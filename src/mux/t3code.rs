@@ -833,14 +833,16 @@ impl T3Code {
         // After a restart of the app a queued message stays unrun while the chat is at rest,
         // and runs, beside the new one, on the next send. Only the queue says it: a read's
         // `recentRuns` holds the newest run alone (seen on 0.1.17).
+        // A queue that cannot be read is held the same way, so that a T3 Code with no such tool
+        // is said and not only silent.
         let queue = json!({"action": "list", "threadId": thread});
-        let Ok(queue) = self.tool("t3_queue", queue).await else {
-            return Question::Unread;
-        };
-        match queue["items"].as_array() {
-            Some(items) if items.is_empty() => Question::Clear,
-            Some(_) => Question::Queued,
-            None => Question::Unread,
+        let queue = self.tool("t3_queue", queue).await;
+        match queue
+            .ok()
+            .and_then(|q| q["items"].as_array().map(Vec::is_empty))
+        {
+            Some(true) => Question::Clear,
+            _ => Question::Queued,
         }
     }
 

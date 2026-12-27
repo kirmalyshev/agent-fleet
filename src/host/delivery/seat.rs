@@ -58,7 +58,7 @@ impl Host {
         let why = match self.cfg.mux.question(pane).await {
             Question::Clear => None,
             Question::Open => Some("its chat has an open question"),
-            Question::Queued => Some("its chat holds a queued message"),
+            Question::Queued => Some("its chat holds a queued message, or does not show its queue"),
             Question::Unread => Some("its chat is not proved idle"),
         };
         // Its messages, read before anything is sent.
@@ -194,6 +194,7 @@ mod tests {
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
             Some(match tool {
                 // The stub's read carries what is queued; T3 Code says it here alone.
+                "t3_queue" if read["no_queue"] == true => json!({}),
                 "t3_queue" => {
                     json!({"items": read["queue"].as_array().cloned().unwrap_or_default()})
                 }
@@ -495,6 +496,26 @@ mod tests {
             host.inventory().await.unwrap();
             assert_eq!(host.cfg.mux.coordinator_away(), None);
         }
+    }
+
+    /// A T3 Code that shows no queue gets no tell, and that is said.
+    #[tokio::test]
+    async fn a_chat_whose_queue_cannot_be_read_gets_nothing_and_it_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, mut read) = idle();
+        read["no_queue"] = true.into();
+        let (host, _) = seated(dir.path(), (listed, read), "").await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
+        send_tells(&host, &["OK"]);
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::Queued)
+        );
+        looping.abort();
     }
 
     /// A send that ends in an error may have arrived: the chat's messages say, before anything
