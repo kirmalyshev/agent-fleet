@@ -4598,6 +4598,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             })
         };
         assert!(post(&mut h, wait("#1")).is_err());
