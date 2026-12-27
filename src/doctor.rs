@@ -3512,6 +3512,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: runs,
                 behind_since: None,
