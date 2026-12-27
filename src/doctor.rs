@@ -1558,6 +1558,20 @@ pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
         .collect()
 }
 
+// A record read while the program writes it is half there: only what both looks could not read.
+fn twice(mut look: impl FnMut() -> Vec<String>, wait: std::time::Duration) -> Vec<String> {
+    let first = look();
+    if first.is_empty() {
+        return first;
+    }
+    std::thread::sleep(wait);
+    // What comes before the reason names the file.
+    let file = |why: &String| why.split(": ").next().map(str::to_string);
+    let mut second = look();
+    second.retain(|w| first.iter().any(|f| file(f) == file(w)));
+    second
+}
+
 /// `session-records`: records of a program's sessions that cannot be read, so no handoff or
 /// rotation can prove an old session ended. `var` is this process's environment: an agent
 /// started with another config folder is not looked at.
@@ -1568,7 +1582,8 @@ pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Find
     detaching
         .filter_map(|d| {
             let folder = (d.folder)(var)?;
-            let why = (d.unreadable)(&folder);
+            let moment = std::time::Duration::from_millis(500);
+            let why = twice(|| (d.unreadable)(&folder), moment);
             let first = why.first()?;
             Some(finding(
                 "session-records",
@@ -7309,6 +7324,21 @@ mod tests {
         let two = found();
         assert_eq!((two.len(), two[0].kind), (1, "session-records"));
         assert!(two[0].detail.starts_with("2 of its"), "{}", two[0].detail);
+    }
+
+    #[test]
+    fn a_record_one_look_alone_cannot_read_is_no_finding() {
+        let looks = |mut all: Vec<Vec<&str>>| {
+            let look = || all.remove(0).into_iter().map(String::from).collect();
+            twice(look, std::time::Duration::ZERO)
+        };
+        assert!(looks(vec![vec!["read a: half"], vec![]]).is_empty());
+        assert!(looks(vec![vec!["read a: half"], vec!["read b: half"]]).is_empty());
+        let both = looks(vec![
+            vec!["read a: at 1", "read b: x"],
+            vec!["read a: at 9"],
+        ]);
+        assert_eq!(both, ["read a: at 9"]);
     }
 
     #[test]

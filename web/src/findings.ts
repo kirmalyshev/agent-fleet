@@ -25,7 +25,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   "agent-name": ["the coordinator", "Its name is one herdr starts nothing under, so it cannot be restarted or brought back; the coordinator or its lead renames it, the command is in the detail."],
   seat: ["the agent's lead", "It holds a profile's seat while work waits for one; its lead frees the seat."],
   "review-capacity": ["the coordinator", "No reviewer can start now; the detail says why."],
-  "session-records": ["the coordinator", "A program's session records on this machine cannot be read (the detail names the first), so a handoff or rotation may leave the old pane up; the file is mended or removed."],
+  "session-records": ["the coordinator", "A program's session records on this machine cannot be read (the detail names the first). Nobody edits or deletes that file: it is the program's own. Usually a newer Claude Code writes another form: the coordinator tells the fleet's maker. Until then look with claude agents before you replace an agent."],
   // Processes
   hung: ["the agent or its lead", "The host sent HUNG with an `agent-fleet kill` command; the agent or its lead runs it after a look. The host restarts nothing."],
   orphan: ["the host", "Its agent or worktree is gone. The host stops a proven orphan after a grace period; one in a live agent's tree is reported only."],
