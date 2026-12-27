@@ -161,7 +161,7 @@ fn attached(socket: &str) -> Option<bool> {
         .env_remove("TMUX")
         .output()
         .ok()?;
-    out.status.success().then(|| !out.stdout.is_empty())
+    out.status.success().then_some(!out.stdout.is_empty())
 }
 
 /// Why `pid`, a real agent program on `server`, is no trial of `owner`'s; `Ok` when it is.
