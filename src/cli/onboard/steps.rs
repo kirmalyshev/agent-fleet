@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::made::{
-    Made, MadePane, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
+    Made, MadePane, Now, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
 };
 use super::proof;
@@ -1176,6 +1176,97 @@ async fn host_gone(ctx: &Ctx) -> Result<bool> {
     Ok(!host_runs(&ctx.paths.dir)? && !lately)
 }
 
+/// What the multiplexer says of the pane listed for an agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seen {
+    /// No server runs, so nothing runs in it.
+    NoServer,
+    /// It could not be asked: nothing is proven.
+    NoAnswer,
+    Missing,
+    ShellOnly,
+    Busy,
+}
+
+/// Whether a listed agent is proven gone. `recorded_alive`: the program `setup` recorded for it
+/// still runs. `seen` is `None` for one with no [`mux_pane`], which no multiplexer can speak of.
+/// A rotated agent is a new program in the same pane, so the recorded one having ended proves
+/// nothing alone.
+fn proven_gone(recorded_alive: bool, seen: Option<Seen>) -> bool {
+    !recorded_alive && matches!(seen, Some(Seen::NoServer | Seen::Missing | Seen::ShellOnly))
+}
+
+/// The listed pane, when it is one a multiplexer can speak of: a T3 Code chat's is not.
+fn mux_pane(pane: Option<&str>) -> Option<&str> {
+    pane.filter(|p| !mux::chat_pane(p))
+}
+
+/// Whether the agent `id`, which the hub lists on this computer, is [`proven_gone`] from it.
+/// Another computer's is taken as listed. `mux` is `None` when no server runs.
+pub(super) async fn gone_from_here(ctx: &Ctx, mux: Option<&Mux>, made: &Made, id: &str) -> bool {
+    let here = agent_id::agent_place(id).is_some_and(|(host, _)| host == ctx.host_name());
+    let Some(state) = state(ctx).await.filter(|_| here) else {
+        return false;
+    };
+    let Some(agent) = state.agents.get(id) else {
+        return false;
+    };
+    let seen = match (mux_pane(agent.pane.as_deref()), mux) {
+        (None, _) => None,
+        (Some(_), None) => Some(Seen::NoServer),
+        (Some(pane), Some(mux)) => Some(match read(mux, pane).await {
+            Ok(None) => Seen::Missing,
+            Ok(Some(now)) => {
+                let kind = agent.kind.as_deref().and_then(Program::of);
+                if nothing_runs(&now, kind.map(|p| p.process)) {
+                    Seen::ShellOnly
+                } else {
+                    Seen::Busy
+                }
+            }
+            Err(_) => Seen::NoAnswer,
+        }),
+    };
+    let program = made.pane(Role::Coordinator).and_then(|p| p.program);
+    proven_gone(program.is_some_and(Proven::alive), seen)
+}
+
+/// Whether only a shell is left in the pane read as `now`. A pane whose first process is the
+/// agent's own program `exe` runs it.
+fn nothing_runs(now: &Now, exe: Option<&str>) -> bool {
+    let first_is_it = now.shell.zip(exe).is_some_and(|(shell, exe)| {
+        crate::platform::argv(shell.pid)
+            .iter()
+            .take(2)
+            .any(|a| Path::new(a).file_name().is_some_and(|f| f == exe))
+    });
+    now.under.is_empty() && !first_is_it
+}
+
+/// [`gone_from_here`] for `setup --check`, which has no multiplexer open and starts none.
+pub(super) async fn gone(ctx: &Ctx, dir: &Path, id: &str) -> bool {
+    let Ok(kind @ (MuxKind::Herdr | MuxKind::Tmux)) = multiplexer_of(dir) else {
+        return false;
+    };
+    let (Some((_, session)), Ok(made)) = (agent_id::agent_place(id), Made::load(&ctx.paths.dir))
+    else {
+        return false;
+    };
+    let socket = match kind {
+        MuxKind::Herdr => match herdr_socket(session) {
+            Ok(Some(socket)) => Some(socket),
+            // No server: nothing runs in it.
+            Ok(None) => return gone_from_here(ctx, None, &made, id).await,
+            Err(_) => return false,
+        },
+        _ => None,
+    };
+    let Ok(mux) = mux::for_host(kind, socket, &ctx.cli.instance, session, None) else {
+        return false;
+    };
+    gone_from_here(ctx, Some(&mux), &made, id).await
+}
+
 /// How long the host's lock must stay free. A host that execs itself takes it again within
 /// milliseconds; a sealed one exits, and its system service (`RestartSec=2`, which [`service`]
 /// does not look for) starts it again.
@@ -1199,15 +1290,14 @@ async fn proved_gone(ctx: &Ctx) -> Result<bool> {
     host_lock_stays_free(&ctx.paths.dir, GONE_OVER).await
 }
 
-/// Whether a host was started here.
-async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
+async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
     let name = ctx.host_name();
     let reports = || say(good(format!("this machine's host ({name}) reports")));
     let runs = host_runs(&ctx.paths.dir)?;
     let last = last_report(ctx).await;
     if runs && last.is_some() {
         reports();
-        return Ok(false);
+        return Ok(());
     }
     // Not known: a host may run that holds no lock. Its next report says.
     if !runs
@@ -1222,7 +1312,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         let next = async || reported(ctx).await.filter(|ts| *ts > seen);
         if until(report_gap(), next).await.is_some() {
             reports();
-            return Ok(false);
+            return Ok(());
         }
     }
     if !runs
@@ -1273,7 +1363,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
             ));
         }
     }
-    Ok(start)
+    Ok(())
 }
 
 /// Connected before the host starts, so that its first report has it.
@@ -1406,7 +1496,6 @@ async fn coordinator(
     panes: &mut Panes,
     program: &'static str,
     person: bool,
-    host_started: bool,
 ) -> Result<()> {
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
@@ -1418,12 +1507,23 @@ async fn coordinator(
         say(if open { good(line) } else { fix(line) });
         return Ok(());
     }
-    if host_started && up().await.is_some() && !panes.running(Role::Coordinator) {
-        // The log may still hold the one from before a restart; the new host says.
-        until(Duration::from_secs(20), async || {
-            up().await.is_none().then_some(())
-        })
-        .await;
+    // The list may still hold the one from before a restart, of the computer or of its host
+    // (#2498): the host takes it off once it can ask the multiplexer.
+    if let Some(id) = up().await
+        && gone_from_here(ctx, Some(&panes.mux), &panes.made, &id).await
+    {
+        say(note(format!(
+            "the list still names {id}, which no longer runs: waiting up to {} s for the host \
+             to take it off",
+            REPORT_WAIT.as_secs()
+        )));
+        let off = async || (up().await.as_ref() != Some(&id)).then_some(());
+        if until(REPORT_WAIT, off).await.is_none() {
+            return Err(Halt::failed(
+                "no coordinator runs, and the list still names the one from before",
+                "run `agent-fleet setup` again in a few minutes, and look with `agent-fleet ps`",
+            ));
+        }
     }
     if let Some(id) = up().await {
         say(good(format!("the coordinator is up ({id})")));
@@ -1842,13 +1942,13 @@ async fn steps(
     }
     journal.wrote(&ours)?;
     journal.doing = Step::HostUp;
-    let started = host(ctx, &mut panes, &home).await?;
+    host(ctx, &mut panes, &home).await?;
     journal.reached(Step::HostUp)?;
     journal.doing = Step::Connected;
     served(ctx, &slug).await;
     journal.reached(Step::Connected)?;
     journal.doing = Step::CoordinatorUp;
-    coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
+    coordinator(ctx, dir, &mut panes, choice.program, person).await?;
     journal.reached(Step::CoordinatorUp)?;
     let at_boot = match panes.services {
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
@@ -2222,6 +2322,54 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gone_only_on_proof() {
+        use Seen::*;
+        // (the recorded program runs, what the pane says, gone)
+        for (alive, seen, gone) in [
+            (false, Some(NoServer), true),
+            (false, Some(Missing), true),
+            (false, Some(ShellOnly), true),
+            // After a rotation the recorded program has always ended.
+            (false, Some(Busy), false),
+            (false, Some(NoAnswer), false),
+            // No pane of a multiplexer, with or without a herdr server.
+            (false, None, false),
+            (true, Some(NoServer), false),
+            (true, Some(Missing), false),
+            (true, Some(ShellOnly), false),
+            (true, Some(Busy), false),
+            (true, Some(NoAnswer), false),
+            (true, None, false),
+        ] {
+            assert_eq!(proven_gone(alive, seen), gone, "{alive} {seen:?}");
+        }
+        // A T3 Code chat, the coordinator's seat or a taken one, counts as no pane.
+        assert_eq!(mux_pane(Some(mux::SEAT_PANE)), None);
+        assert_eq!(mux_pane(Some("t3chat-one")), None);
+        assert_eq!(mux_pane(None), None);
+        assert_eq!(mux_pane(Some("w:1")), Some("w:1"));
+    }
+
+    #[test]
+    fn a_pane_runs_nothing_when_only_a_shell_is_left() {
+        let me = Proven::of(std::process::id()).unwrap();
+        let bare = || Now {
+            shell: Some(me),
+            ..Now::default()
+        };
+        assert!(nothing_runs(&bare(), Some("claude")), "only a shell");
+        let busy = Now {
+            under: vec![me],
+            ..bare()
+        };
+        assert!(!nothing_runs(&busy, Some("claude")));
+        // A pane with no shell between: its first process is the agent.
+        let argv = crate::platform::argv(me.pid);
+        let name = Path::new(&argv[0]).file_name().unwrap().to_str().unwrap();
+        assert!(!nothing_runs(&bare(), Some(name)));
+    }
 
     #[test]
     fn a_coordinator_another_asked_for_is_waited_for_and_never_taken_for_ours() {

@@ -6,6 +6,10 @@
   <string>To scan the pairing code your computer shows.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>To reach your agent-fleet hub.</string>
+  <!-- Export compliance, as the owner answered it: standard algorithms, not offered in France.
+       Ask again before distribution in France, any store release or a change of algorithms. -->
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <false/>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

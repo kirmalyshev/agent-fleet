@@ -858,6 +858,11 @@ command, while the unit is down.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
 session from `herdr session list`.
 
+The files here and the launchd file below name `agent-fleet` as `cargo` installs it. For another
+install, put what `command -v agent-fleet` prints in its place, and its folder first in `PATH`. With
+Homebrew that is the link in `$(brew --prefix)/bin` (or `$(brew --prefix)/opt/agent-fleet/bin`),
+never the versioned `Cellar` folder behind it, which an upgrade removes.
+
 ```ini
 # agent-fleet-hub.service
 [Unit]
@@ -902,7 +907,7 @@ its agents can read, and an agent could post as the host. To close that, run the
 unit started by root. First mint the host its own token (`agent-fleet mint-token host:<name> --out
 <file>` on the hub machine; the shared token or an `agent:` token protects nothing, since every agent
 reads it, and the agents' own `token` file stays where it is). Then, as root:
-`sudo <full path of agent-fleet, e.g. $HOME/.cargo/bin/agent-fleet; sudo's secure_path drops cargo's bin> --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
+`sudo <full path of agent-fleet, as command -v agent-fleet prints it; sudo's secure_path drops the folders of cargo and Homebrew> --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
 <socket> --session <session>` (arguments after `--` are `agent-fleet host`'s; the source file must be a
 regular file owned by that user, not a symlink). It copies the token to a root-owned 0600 file, copies this binary to a
 root-owned path the unit runs as root (so nothing the agents can write ever runs as root), pins the
@@ -2199,12 +2204,13 @@ only when `/exit` is sent, so such an agent is said to be restarted and would th
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
-An implementer's question goes to its lead: `agent-fleet ask` and an `ASK` tell from an
-implementer raise a question for the lead, not a card. The lead answers it (`agent-fleet ask answer
-<id> "<text>"`) or passes it on to the operator in its own name (`--passes <id>` on its card), and
-the operator's answer reaches both. With the lead gone it waits on the coordinator, and with no
-coordinator either, on the operator. One left unanswered rings the lead again, then the coordinator
-(`host --waiting-min`). A `BLOCKED` tell raises a blocker its recipient owns, as before.
+An implementer's question goes to its lead: `agent-fleet ask` from an implementer, and any `ASK`
+tell to a lead or the coordinator, raise a question for its addressee, not a card. The addressee
+answers it (`agent-fleet ask answer <id> "<text>"`) or passes it on to the operator in its own name
+(`--passes <id>` on its card), and the operator's answer reaches both. With the lead gone it waits
+on the coordinator, and with no coordinator either, on the operator. One left unanswered rings the
+addressee again, then the coordinator (`host --waiting-min`). A `BLOCKED` tell raises a blocker its
+recipient owns, as before.
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
 the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
@@ -2319,7 +2325,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
-| `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `--db <hub.db>` reads a log file instead of asking the hub. |
+| `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score`, `assess --correct <task> --kind <kind>` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `spawn` shows it in two lines, with the usual time as a proposed `--expect` where none was given, waits for it no longer than a second, and keeps it, with `--kind <fix\|feature\|text-look\|research\|data\|operation>` when given; `--correct <task> --kind <kind>` gives a task its kind later, the last one counting. `--score` takes a kept advice as it was given, and sets the given kinds against the rules. `--db <hub.db>` reads a log file instead of asking the hub. |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

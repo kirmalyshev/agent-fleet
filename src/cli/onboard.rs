@@ -441,6 +441,15 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     let now = Utc::now();
     let host = ctx.host_name();
     let reported = state.as_ref().and_then(|s| s.hosts.get(&host));
+    let mut coordinator = state
+        .as_ref()
+        .and_then(|s| s.coordinator().map(str::to_string));
+    // Never "up" of one the list only still holds (#2498).
+    if let Some(id) = &coordinator
+        && steps::gone(ctx, dir, id).await
+    {
+        coordinator = None;
+    }
     Ok(Fleet {
         url,
         hub,
@@ -460,9 +469,7 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
             .collect(),
         seat: Sits::of(&ctx.paths.dir),
         app_open: Sits::of(&ctx.paths.dir) == Sits::Chat && crate::seat::app_open(),
-        coordinator: state
-            .as_ref()
-            .and_then(|s| s.coordinator().map(str::to_string)),
+        coordinator,
         findings: state
             .as_ref()
             .map(|s| doctor::findings(s, now))
