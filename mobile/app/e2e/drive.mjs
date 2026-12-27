@@ -44,7 +44,9 @@ const picture = async name => {
   }
 };
 // The strip above the board, which is the app's own view: the hub's name, and the way to the list.
-const STRIP = isIos ? '-ios predicate string:label BEGINSWITH "demo-"' : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
+// On iOS the text inside the button carries the name too, so the button is asked for.
+const button = label => `-ios predicate string:type == "XCUIElementTypeButton" AND label ${label}`;
+const STRIP = isIos ? button('BEGINSWITH "demo-"') : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
 const toHubs = async () => {
   await driver.switchContext('NATIVE_APP');
   try {
@@ -335,14 +337,14 @@ await step('06c-a-lost-port-reopens-from-the-list', async () => {
 await step('06d-words-in-the-page-alone-are-asked-about-over-the-board', async () => {
   // A field no storage follows, as a hub of another version may have.
   await page(`const field = document.createElement('textarea'); field.id = 'kept-nowhere'; field.value = 'Kept nowhere'; document.body.append(field)`);
-  const press = async button => {
+  const press = async name => {
     await driver.switchContext('NATIVE_APP');
     try {
       await (await driver.$(STRIP)).click();
-      const words = await driver.$(isIos ? '-ios predicate string:label CONTAINS "Unsent words on this page will be lost"' : 'android=new UiSelector().textContains("Unsent words on this page will be lost")');
+      const words = await driver.$(isIos ? '-ios predicate string:type == "XCUIElementTypeStaticText" AND label CONTAINS "Unsent words on this page will be lost"' : 'android=new UiSelector().textContains("Unsent words on this page will be lost")');
       await words.waitForDisplayed({timeout: 20000});
       await driver.saveScreenshot(`${out}/pic-question-over-the-board.png`);
-      await (await driver.$(isIos ? `~${button}` : `android=new UiSelector().textMatches("(?i)${button}")`)).click();
+      await (await driver.$(isIos ? button(`== "${name}"`) : `android=new UiSelector().textMatches("(?i)${name}")`)).click();
     } finally {
       await inWeb();
     }
@@ -441,7 +443,7 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
       await strip.waitForDisplayed({timeout: 5000});
       await strip.click();
       // A page that did not say is asked about.
-      const go = await driver.$(isIos ? '~Go' : 'android=new UiSelector().textMatches("(?i)go")');
+      const go = await driver.$(isIos ? button('== "Go"') : 'android=new UiSelector().textMatches("(?i)go")');
       if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();
     } finally {
       await inWeb();
@@ -459,7 +461,7 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     assert.ok(await page(`return document.body.innerText.includes('Inbox')`), 'the board of hub b is gone');
     await driver.switchContext('NATIVE_APP');
     try {
-      assert.ok(await (await driver.$(isIos ? '-ios predicate string:label BEGINSWITH "demo-b"' : 'android=new UiSelector().textStartsWith("demo-b")')).isDisplayed(), 'the strip does not name hub b');
+      assert.ok(await (await driver.$(isIos ? button('BEGINSWITH "demo-b"') : 'android=new UiSelector().textStartsWith("demo-b")')).isDisplayed(), 'the strip does not name hub b');
     } finally {
       await inWeb();
     }
