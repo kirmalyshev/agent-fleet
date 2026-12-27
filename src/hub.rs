@@ -3033,7 +3033,7 @@ async fn before_the_files() -> StatusCode {
 /// The board page loads nothing from elsewhere, runs only its own files and the one inline script
 /// named by its hash (the build writes the file), and is never framed by another page. A file of its own, with
 /// no newline at its end (a header value with one is refused): the web tests read it too.
-const BOARD_CSP: &str = include_str!("board-csp.txt");
+const BOARD_CSP: &str = include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-csp.txt"));
 
 /// One state of the board, built for whoever asks for it.
 struct Built {
@@ -3085,7 +3085,8 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
         all,
         &hub.board_start,
         minute,
-        hub.images_version,
+        // Both only rise, so the sum changes with either.
+        hub.images_version + hub.peers.turns,
         &images,
     );
     if let Some(built) = &hub.board_cache[usize::from(all)] {
@@ -3369,6 +3370,10 @@ fn board_json(
             "all": all_tasks,
         }),
     )?;
+    let peers = hub.peer_links();
+    if !peers.is_empty() {
+        put(&mut body, b",\"peers\":", &peers)?;
+    }
     let today = now.date_naive();
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
@@ -4216,7 +4221,7 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 }
 
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
-const BOARD: &str = include_str!("board-next.html");
+const BOARD: &str = include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-next.html"));
 
 #[cfg(test)]
 mod tests {

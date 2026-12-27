@@ -11947,7 +11947,7 @@
               "type": "string"
             },
             "text": {
-              "description": "The first 200 characters.",
+              "description": "The first 1000 characters.",
               "type": "string"
             },
             "to": {

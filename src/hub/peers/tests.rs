@@ -209,6 +209,9 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     let state = b.http.get(format!("{}/state", b.url)).bearer_auth(&token);
     assert_eq!(state.send().await.unwrap().status(), 401);
 
+    let link = |side: &Side| json!(side.hub.lock().unwrap().peer_links());
+    assert_eq!(link(&a), json!([{"name": "b", "connected": true}]));
+
     peers::remove(a.dir.path(), "b").unwrap();
     for _ in 0..200 {
         if !a.hub.lock().unwrap().peers.links.contains_key("b") {
@@ -218,6 +221,9 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     }
     let (status, said) = a.tell(LEAD, "peer:b/boss", "ASK").await;
     assert_eq!(status, 409, "{said}");
+    let down = link(&a);
+    assert_eq!(down[0]["connected"], false, "{down}");
+    assert!(down[0]["since"].is_string(), "{down}");
 }
 
 /// Two hubs linked, `a` dialing as `a`'s own `b`, and a tell through.
@@ -302,6 +308,10 @@ async fn both_sides_say_whether_the_link_is_up_and_which_of_them_dials() {
         );
         assert!(got[0].since.is_some());
     }
+    // The board's list: from the same record, a linked hub with no tells left out of nothing.
+    let board = b.hub.lock().unwrap().peer_links();
+    let board = serde_json::to_value(board).unwrap();
+    assert_eq!(board, json!([{"name": "a", "connected": true}]));
     let was = links(&b).await[0].since;
     peers::remove(a.dir.path(), "b").unwrap();
     for _ in 0..200 {
@@ -312,6 +322,9 @@ async fn both_sides_say_whether_the_link_is_up_and_which_of_them_dials() {
     }
     let got = links(&b).await;
     assert!(!got[0].up && got[0].since > was, "{got:?}");
+    let board = serde_json::to_value(b.hub.lock().unwrap().peer_links()).unwrap();
+    assert_eq!(board[0]["connected"], false);
+    assert!(board[0]["since"].is_string(), "{board}");
     assert!(links(&a).await.is_empty());
 }
 
@@ -331,11 +344,16 @@ async fn the_second_way_of_a_link_is_refused_where_it_is_made() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_cannot_be_read_ends_no_link() {
     let (a, b, _) = linked().await;
-    // A directory in its place: nobody can read it, root neither.
+    // A directory in its place: nobody can read it, root neither. One rename puts a link to
+    // one there, so that the hub at no moment sees no file, which would rightly end the link.
     for (side, file) in [(&a, peers::DIALED), (&b, peers::TOKENS)] {
         let path = side.dir.path().join(file);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        let folder = path.with_extension("folder");
+        let link = path.with_extension("link");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        std::fs::rename(&link, &path).unwrap();
+        assert!(std::fs::read_to_string(&path).is_err());
     }
     tokio::time::sleep(TICK * 3).await;
     for (from, agent, to) in [(&a, LEAD, "peer:b/boss"), (&b, BOSS, "peer:a/lead")] {

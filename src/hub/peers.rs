@@ -3,7 +3,7 @@
 //! opens this route and nothing else, and over it there are only the two frames: the far hub
 //! sends words, never an event, and this hub writes its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,10 +105,14 @@ impl Link {
 #[derive(Default)]
 pub(super) struct Peers {
     links: BTreeMap<String, Link>,
+    /// Counts the links that came up or went down, so that a kept board is built again.
+    pub(super) turns: u64,
     /// Where the files of the links are, once `start` ran.
     dir: Option<PathBuf>,
     /// When each link last came up or went down.
     changed: BTreeMap<String, DateTime<Utc>>,
+    /// The names that stand in either file, as last read.
+    listed: BTreeSet<String>,
     /// The peers whose link another connection took, or ended soon after it was up, and when
     /// last: while so, its comings and goings are not said.
     unsteady: BTreeMap<String, Instant>,
@@ -178,6 +182,7 @@ impl Peers {
     /// A new link takes the place of any older one, which may be a dead line, and ends it.
     fn seat(&mut self, peer: &str, link: Link) {
         self.changed.insert(peer.to_string(), Utc::now());
+        self.turns += 1;
         match self.links.insert(peer.to_string(), link) {
             Some(old) => {
                 old.gone.notify_one();
@@ -199,6 +204,7 @@ impl Peers {
     fn unseat(&mut self, peer: &str) -> Option<Link> {
         let link = self.links.remove(peer)?;
         self.changed.insert(peer.to_string(), Utc::now());
+        self.turns += 1;
         Some(link)
     }
 
@@ -244,6 +250,16 @@ impl Peers {
                 ),
             };
             self.say_once("both", what);
+            // A hub taken out of both files is listed no more, unless a tell is with it.
+            let listed: BTreeSet<String> = dialed
+                .iter()
+                .map(|d| d.name.clone())
+                .chain(tokens.iter().map(|(n, _)| n.clone()))
+                .collect();
+            if listed != self.listed {
+                self.listed = listed;
+                self.turns += 1;
+            }
         }
         let gone: Vec<String> = self
             .links
@@ -299,6 +315,15 @@ impl Peers {
             })
             .collect())
     }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct PeerLink {
+    name: String,
+    connected: bool,
+    /// Since when it is down; absent for one that was not up since the hub started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<DateTime<Utc>>,
 }
 
 /// Takes a link's place in the hub and gives it up however the link ends.
@@ -579,6 +604,34 @@ impl Hub {
             }),
         };
         self.peer_event(&format!("peer:{peer}"), body, Some(id))
+    }
+
+    /// The hubs linked since this one started and those the tells across hubs are with, and
+    /// whether each is connected now, as the board shows them. From the record `peer ls` reads.
+    pub(super) fn peer_links(&self) -> Vec<PeerLink> {
+        let listed = |name: &&String| {
+            self.peers.listed.contains(*name) || self.peers.links.contains_key(*name)
+        };
+        let names: BTreeSet<&str> = self
+            .state
+            .peer_tells
+            .values()
+            .map(|p| p.peer())
+            .chain(self.peers.changed.keys().filter(listed).map(String::as_str))
+            .collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let connected = self.peers.links.contains_key(name);
+                PeerLink {
+                    name: name.into(),
+                    connected,
+                    since: (!connected)
+                        .then(|| self.peers.changed.get(name).copied())
+                        .flatten(),
+                }
+            })
+            .collect()
     }
 
     /// The receipts owed over the links that are up.

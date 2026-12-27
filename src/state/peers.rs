@@ -13,8 +13,9 @@ const FINISHED_KEPT: chrono::Duration = READ_KEPT;
 pub const PEER_WAIT_KEPT: chrono::Duration = chrono::Duration::days(7);
 /// Most records kept: the oldest finished go first, then the oldest.
 const MAX_PEER_TELLS: usize = 500;
-/// Most of a tell's text kept here; the log and the mail hold it whole.
-const PEER_TEXT: usize = 200;
+/// Most of a tell's text kept here: the board's every answer and each snapshot carry it, and the
+/// far hub writes it. The mail and the log hold the whole text.
+const PEER_TEXT: usize = 1000;
 
 /// How far a tell across hubs got. `Answered` is final; a `Failed` one (dead-lettered or
 /// dropped on the far side) can still be answered by whoever was handed it.
@@ -63,7 +64,7 @@ pub struct PeerTell {
     pub kind: String,
     #[serde(rename = "ref")]
     pub reference: String,
-    /// The first 200 characters.
+    /// The first 1000 characters.
     pub text: String,
     pub since: DateTime<Utc>,
     pub phase: PeerPhase,

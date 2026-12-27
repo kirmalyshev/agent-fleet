@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {diskOf, fieldOf} from './fieldFixture.ts';
+import {ACROSS, acrossAt} from './acrossFixture.ts';
 import {FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
@@ -273,3 +274,36 @@ test('a kept answer that this page cannot draw breaks one load, not the next', (
     await field(tab).waitFor();
   }, /./));
 
+test('a linked fleet stands on Doorbells before a first message has crossed', () => {
+  data = rest();
+  data.state.peer_tells = {};
+  data.peers = [{name: 'garage', connected: true}];
+  return open('#tab=doorbells&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+    await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+    await tab.getByText('Messages to and from another fleet. No message yet.', {exact: true}).waitFor();
+    await tab.getByText('garage: connected', {exact: true}).waitFor();
+    assert.equal(await tab.getByText('Older messages are in', {exact: false}).count(), 0);
+    assert.deepEqual(await overflow(tab), []);
+    if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/empty-390.png`});
+  });
+});
+
+for (const width of [390, 1440]) {
+  test(`messages with another fleet stand on top of Doorbells and nothing runs over at ${width} px`, () => {
+    data = rest();
+    data.state.peer_tells = ACROSS;
+    data.peers = [{name: 'garage', connected: false, since: acrossAt(30)}];
+    return open('#tab=doorbells&token=good', {viewport: {width, height: width === 390 ? 1100 : 900}}, async tab => {
+      await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+      await tab.getByText('2 questions wait for an answer, 1 did not arrive.', {exact: false}).waitFor();
+      await tab.getByText('garage: not connected since', {exact: false}).waitFor();
+      await tab.getByText('send → working, median').waitFor();
+      // The words of the other fleet are never a link.
+      assert.equal(await tab.getByRole('link', {name: /example\.com/}).count(), 0);
+      assert.deepEqual(await overflow(tab), []);
+      assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (width > 390) assert.equal(await tab.evaluate(cutTables), 0);
+      if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/page-${width}.png`});
+    });
+  });
+}
