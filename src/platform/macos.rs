@@ -218,6 +218,10 @@ pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
     None
 }
 
+pub(crate) fn bound_file(_: u64) -> Option<(u64, u32)> {
+    None
+}
+
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
 /// `argc` argv strings, then the environment to the blob's end.
 pub fn environ(pid: u32) -> Option<Vec<u8>> {

@@ -105,6 +105,10 @@ pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
     None
 }
 
+pub(crate) fn bound_file(_: u64) -> Option<(u64, u32)> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }
