@@ -1948,7 +1948,7 @@
               "type": "integer"
             },
             "scope": {
-              "description": "Its command line.",
+              "description": "Its command line, cut.",
               "type": [
                 "string",
                 "null"
@@ -9676,7 +9676,7 @@
               "type": "integer"
             },
             "scope": {
-              "description": "Its command line.",
+              "description": "Its command line, cut.",
               "type": [
                 "string",
                 "null"

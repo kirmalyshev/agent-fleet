@@ -3045,8 +3045,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             format!(
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
-                    .as_deref()
-                    .map_or("?".into(), crate::cmdline::short_cmd),
+                    .as_ref()
+                    .map_or("?".into(), |c| crate::cmdline::short_cmd(c.as_str())),
                 h.pid,
                 h.agent
                     .as_deref()
@@ -6087,7 +6087,7 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("hung", "h:30")], "{f:#?}");
         assert!(
-            f[0].detail.contains("bash scripts/e2e.sh (pid 30")
+            f[0].detail.contains("bash e2e.sh (pid 30")
                 && f[0].detail.contains("o-1")
                 && f[0].detail.contains("0% CPU")
                 && f[0].detail.ends_with("agent-fleet kill 30 31"),

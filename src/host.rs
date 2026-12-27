@@ -494,8 +494,18 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
             .cwd()
             .map(str::to_string)
             .or_else(|| scan::cwd_of(h.pid())),
-        scope: h.scope().map(str::to_string),
+        scope: h.scope().map(|s| said_scope(resource, s)),
         since: h.since(),
+    }
+}
+
+/// A seat's scope as the log gets it (#2663). The heavy queue's is a command line, cut to what may
+/// be shown; another lock's is its runner's own label, which `held`, an eta and the board read.
+fn said_scope(resource: &str, scope: &str) -> String {
+    if resource == crate::heavy::HEAVY {
+        crate::short_cmd::ShortCmd::of(scope).to_string()
+    } else {
+        scope.to_string()
     }
 }
 
@@ -4232,6 +4242,28 @@ pub(crate) mod tests {
             d.get("started").is_none() && d.get("since").is_none(),
             "a full release names no seat: {v}"
         );
+
+        // #2663: no argument of a heavy job's command line reaches the written event.
+        let secret = scan::Seat::Holding {
+            pid: 7,
+            started: Some(started),
+            cwd: Some("/w".into()),
+            scope: Some("cargo test --token=s3cret /home/u/x".into()),
+            since,
+        };
+        for c in [
+            scan::LockChange::Taken(&secret),
+            scan::LockChange::Waiting(&secret),
+        ] {
+            let said = |lock: &str| serde_json::to_value(lock_change_event("h", lock, &c)).unwrap();
+            assert_eq!(said("heavy")["data"]["scope"], "cargo test");
+            assert!(!said("heavy").to_string().contains("s3cret"));
+            // Another lock's scope is a label, kept whole.
+            assert_eq!(
+                said("sim")["data"]["scope"],
+                "cargo test --token=s3cret /home/u/x"
+            );
+        }
 
         let v = serde_json::to_value(unmanaged_wire(
             "h",

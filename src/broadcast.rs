@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
 use crate::event::{COORDINATOR, Level, MsgSent};
+use crate::short_cmd::ShortCmd;
 pub(crate) use crate::state::LOOP_WINDOW;
 use crate::state::{Hold, State};
 
@@ -107,8 +108,7 @@ pub(crate) struct QueueJob<'a> {
     pub since: DateTime<Utc>,
     /// Whose tree the job was started in.
     pub agent: Option<&'a str>,
-    /// Its command line without the arguments (`heavy::harmless`).
-    pub scope: Option<String>,
+    pub scope: Option<ShortCmd>,
 }
 
 /// Each machine whose heavy queue has a job running or waiting.
@@ -130,13 +130,20 @@ pub(crate) fn queues(s: &State) -> Vec<Queue<'_>> {
             pid,
             since,
             agent: cwd.and_then(|c| agent_at(s, host, c)).map(String::as_str),
-            scope: scope.map(crate::heavy::harmless),
+            scope: scope.map(ShortCmd::of),
         };
         let oldest = held.and_then(|r| r.holder.as_ref());
         let jobs = said.and_then(|h| h.heavy.as_ref());
         let running: Vec<_> = match jobs {
             Some(q) => (q.running.iter())
-                .map(|j| job(j.pid, j.since, j.cwd.as_deref(), j.scope.as_deref()))
+                .map(|j| {
+                    job(
+                        j.pid,
+                        j.since,
+                        j.cwd.as_deref(),
+                        j.scope.as_ref().map(ShortCmd::as_str),
+                    )
+                })
                 .collect(),
             None => (oldest.into_iter())
                 .map(|h| job(h.pid, h.since, h.cwd.as_deref(), h.scope.as_deref()))

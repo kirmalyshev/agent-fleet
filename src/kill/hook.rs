@@ -853,10 +853,7 @@ fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
         i += 1;
     }
     let verb = (w.get(i)?.as_str(), w.get(i + 1)?.as_str());
-    if !matches!(
-        verb,
-        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
-    ) {
+    if !crate::short_cmd::herdr_types(verb.0, verb.1) {
         return None;
     }
     // herdr takes these global options after the verb too: `pane send-text p1 x --session s1`.
@@ -955,6 +952,22 @@ Blocked: {} (agent {agent} holds pane {pane})",
         REPAIR_KEYS.join(" "),
         w.cmd
     )
+}
+
+/// The `pane.refused` record: the herdr verb and the pane, nothing of what would have been
+/// typed (#2663), which can be a person's words.
+pub(crate) fn pane_refused(
+    host: String,
+    pane: String,
+    agent: String,
+    w: &HerdrWrite,
+) -> crate::event::PaneRefused {
+    crate::event::PaneRefused {
+        host,
+        pane,
+        agent,
+        command: crate::short_cmd::ShortCmd::of(&w.cmd),
+    }
 }
 
 /// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
@@ -1274,6 +1287,18 @@ mod tests {
             sock(default, "default", "s1").as_deref(),
             Some("/h/sessions/s1/herdr.sock")
         );
+    }
+
+    #[test]
+    fn a_refused_pane_write_is_recorded_without_its_text() {
+        let w = herdr_writes("herdr pane send-text dv 'my password is s3cret'").remove(0);
+        let record = pane_refused("h".into(), "w1:p1".into(), "agent:h/s/a".into(), &w);
+        let written = serde_json::to_string(&crate::event::Known::PaneRefused(record)).unwrap();
+        assert!(
+            written.contains(r#""command":"herdr pane send-text""#),
+            "{written}"
+        );
+        assert!(!written.contains("s3cret"), "{written}");
     }
 
     #[test]
