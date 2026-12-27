@@ -5463,7 +5463,7 @@ prefix = \"s-\"
         assert!(first.exists());
         let why = format!("base worktree {} is left: ", first.display());
         assert!(said.iter().any(|l| l.contains(&why)), "{said:?}");
-        assert_eq!(left_trees(&note), [first.clone()]);
+        assert_eq!(left_trees(&note), std::slice::from_ref(&first));
 
         f.put("red", "");
         let (r, _) = merge().await;
