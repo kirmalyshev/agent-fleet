@@ -3625,7 +3625,10 @@ the host's own retires and `setup` retiring the agent of its own test need no ca
 `--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
 `<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
 the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
-what is missing. It writes `retire.requested` with `rule: idle.task_ended`, so the host treats it
+what is missing. A refused lead is told to clear it and run it again, or to leave it to the
+cleanup, and a peer to ask the agent's lead; only the root coordinator is told of the card. When
+the hub took the write and holds no retire of it (the agent worked meanwhile, or one is open), the
+command says so at once. It writes `retire.requested` with `rule: idle.task_ended`, so the host treats it
 as its own rule's ask (new work, open PRs, the tree, commits on no remote), and before it runs it
 the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
 (an empty input box, no list of sessions, no background shell). A host older than this rule skips

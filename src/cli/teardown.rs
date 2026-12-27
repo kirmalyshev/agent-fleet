@@ -1,6 +1,7 @@
 //! Taking agents and their leftovers down: `sweep` asks the hosts to sweep, `keep` exempts a
 //! process, `retire` retires an agent or a tree, `restart` restarts an agent's program.
 
+use crate::event::Level;
 use crate::*;
 
 /// Who asks for a sweep or a restart: any agent, and a person outside a pane as this machine's
@@ -274,9 +275,7 @@ async fn hub_state(ctx: &Ctx) -> Result<State> {
     )
 }
 
-/// Refuses an agent's `retire <agent>` without the person's yes. With no card, its lead's
-/// `retire` of an agent the cleanup would take is that cleanup asked for now (`Some`: the
-/// idle stretch the ask is about, #2674). `plain`: no `--decide`, `--replace-lead` and so on.
+/// Refuses an agent's `retire <agent>` that `by_agent_may` does not let through.
 async fn gate(
     ctx: &Ctx,
     agent: &str,
@@ -291,16 +290,41 @@ async fn gate(
         return Ok(None);
     }
     let state = hub_state(ctx).await?;
+    by_agent_may(&state, by, agent, card, plain, chrono::Utc::now()).map_err(|(refused, next)| {
+        anyhow::anyhow!("nothing was retired: {refused} ({why}). {next} {PERSON}")
+    })
+}
+
+/// Whether `by` may retire `agent`: with a good card (`Ok(None)`), or, with none, as an agent
+/// above it asking for the cleanup now (`Some`: the idle stretch the ask is about, #2674).
+/// `plain`: no `--decide` and no `--replace-lead`. `Err`: why not, and what to do instead.
+/// Only the root coordinator is told of the card: the operator is not asked such things.
+fn by_agent_may(
+    state: &State,
+    by: &str,
+    agent: &str,
+    card: Option<&str>,
+    plain: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, (String, String)> {
     if state.retires_setup_probe(by, agent) {
         return Ok(None);
     }
+    let above = state.chain(agent).contains(&by);
+    let root = state
+        .roles
+        .get(by)
+        .is_some_and(|r| r.level == Level::RootCoordinator);
     let refused = match card {
         Some(card) => match state.card_to_retire(card, agent) {
             Ok(()) => return Ok(None),
             Err(e) => e,
         },
-        None if plain && state.chain(agent).contains(&by) => {
-            let missing = crate::idle::cleanup_missing(&state, agent, chrono::Utc::now());
+        None if above && !plain => {
+            "with no card a lead retires only with no --decide and no --replace-lead".into()
+        }
+        None if above => {
+            let missing = crate::idle::cleanup_missing(state, agent, now);
             match state.agents.get(agent) {
                 _ if !missing.is_empty() => format!(
                     "with no card a lead retires only an agent the cleanup would take: {}",
@@ -313,11 +337,30 @@ async fn gate(
         }
         None => "an agent retires another only with the person's yes".into(),
     };
-    bail!(
-        "nothing was retired: {refused} ({why}). Close its task and the cleanup takes the agent. \
-         If it has to go by hand: agent-fleet ask retire {agent} '<why>', then agent-fleet retire \
-         {agent} --card <id>. {PERSON}"
-    )
+    let next = if root {
+        format!(
+            "Close its task and the cleanup takes the agent. If it has to go by hand: \
+             agent-fleet ask retire {agent} '<why>', then agent-fleet retire {agent} --card <id>."
+        )
+    } else if above {
+        "Clear that and run it again, or leave it to the cleanup; unsure: ask the coordinator."
+            .into()
+    } else {
+        "Ask its lead.".into()
+    };
+    Err((refused, next))
+}
+
+/// Why the hub holds no retire for an ask just written: the fold drops a rule's ask of an
+/// agent that worked meanwhile, and one like it while another is open.
+fn not_asked(state: &State, agent: &str) -> &'static str {
+    if !state.agents.contains_key(agent) {
+        "it is not up any more"
+    } else if state.retire_open(agent) {
+        "a retire of it is already open"
+    } else {
+        "it has worked since it was found at rest"
+    }
 }
 
 /// Refuses an agent's `retire --worktree` of the tree an agent is in.
@@ -473,6 +516,15 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
     })?;
     println!("{ty} {id}");
+    // Said at once: a retire the hub did not take is not queued, and no answer ever comes.
+    if let Ok(now) = ctx.client()?.state().await
+        && now.retire(&id).is_none()
+    {
+        bail!(
+            "{agent}: nothing was asked: {}",
+            not_asked(&now, &target_agent)
+        );
+    }
     // Another host's retire waits on its locks and hook, or on the host itself: queued, not
     // waited for (#1390).
     if target_host != host {
@@ -642,6 +694,120 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #2674: with no card only an agent above it may, and only of one the cleanup would take.
+    #[test]
+    fn only_a_lead_above_retires_with_no_card() {
+        use crate::event::{Actor, ActorKind, Envelope, Known, Level};
+        use crate::state::State;
+        const A: &str = "agent:h/s/a";
+        let now = chrono::Utc::now();
+        let mut s = State::default();
+        for (id, level, lead) in [
+            ("agent:h/s/root", Level::RootCoordinator, None),
+            ("agent:h/s/top", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/top")),
+            ("agent:h/s/other", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/peer", Level::Implementer, Some("agent:h/s/lead")),
+            (A, Level::Implementer, Some("agent:h/s/lead")),
+        ] {
+            let role = crate::state::Role {
+                level,
+                lead: lead.map(Into::into),
+                domain: None,
+                by: "x".into(),
+                since: now,
+            };
+            s.roles.insert(id.into(), role);
+        }
+        let mut up = crate::spawn::tests::live_agent();
+        up.since = now - chrono::Duration::minutes(10);
+        up.state = crate::event::AgentState::Idle;
+        s.agents.insert(A.into(), up);
+        let spawn: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": A, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "", "why": "t"
+        }))
+        .unwrap();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let asked = Envelope::new(actor, "p", Known::SpawnRequested(Box::new(spawn)));
+        s.apply(&asked.into_event());
+        let done = crate::event::TaskState::Completed;
+        let task = crate::state::task_for_test("p", "t", done, Some(A.into()), now);
+        s.tasks.insert("task:p/t".into(), task);
+
+        let may = |s: &State, by: &str, card: Option<&str>, plain: bool| {
+            super::by_agent_may(s, by, A, card, plain, now)
+        };
+        for by in ["agent:h/s/lead", "agent:h/s/top"] {
+            assert!(may(&s, by, None, true).unwrap().is_some(), "{by}");
+            let (why, next) = may(&s, by, None, false).unwrap_err();
+            assert!(why.contains("--decide"), "{why}");
+            assert!(!next.contains("ask retire"), "{next}");
+        }
+        for by in ["agent:h/s/peer", A, "agent:h/s/other"] {
+            let (why, next) = may(&s, by, None, true).unwrap_err();
+            assert!(why.contains("only with the person's yes"), "{by}: {why}");
+            assert_eq!(next, "Ask its lead.", "{by}");
+        }
+        let (why, next) = may(&s, "agent:h/s/lead", Some("nope"), true).unwrap_err();
+        assert!(why.contains("there is no card"), "{why}");
+        assert!(!next.contains("ask retire"), "{next}");
+
+        s.tasks.clear();
+        let (why, next) = may(&s, "agent:h/s/lead", None, true).unwrap_err();
+        assert!(why.contains("no task that ended"), "{why}");
+        assert!(next.contains("ask the coordinator"), "{next}");
+        let (_, next) = may(&s, "agent:h/s/root", None, true).unwrap_err();
+        assert!(next.contains("ask retire"), "{next}");
+        assert_eq!(
+            super::not_asked(&s, A),
+            "it has worked since it was found at rest"
+        );
+
+        // A card lets anybody through, and the ask is no rule's.
+        let ev = |id: &str, kind, by: &str, ty: &str, re: Option<&str>, data| {
+            let body = serde_json::json!({ "type": ty, "data": data });
+            let by = Actor {
+                kind,
+                id: by.into(),
+            };
+            let body: Known = serde_json::from_value(body).unwrap();
+            let mut e = Envelope::new(by, "p", body).into_event();
+            (e.id, e.re) = (id.into(), re.map(Into::into));
+            e
+        };
+        let carded = State::fold(&[
+            ev(
+                "01",
+                ActorKind::Host,
+                "host:h",
+                "agent.up",
+                None,
+                serde_json::json!({"agent": A, "host": "h", "state": "idle"}),
+            ),
+            ev(
+                "02",
+                ActorKind::Agent,
+                "agent:h/s/lead",
+                "ask.raised",
+                None,
+                serde_json::json!({"question": format!("Retire {A}?"), "options": ["yes", "no"]}),
+            ),
+            ev(
+                "03",
+                ActorKind::Human,
+                "human:board",
+                "ask.answered",
+                Some("02"),
+                serde_json::json!({"answer": "yes", "approve": false, "msg": "03m"}),
+            ),
+        ]);
+        assert_eq!(may(&carded, "agent:h/s/peer", Some("02"), true), Ok(None));
+    }
+
     /// #2674: an agent's `--decide=delete` is refused, a person's goes on to the retire.
     #[test]
     fn deleting_unsaved_work_is_a_persons_own() {
