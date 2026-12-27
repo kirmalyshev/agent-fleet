@@ -45,7 +45,10 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             let headers: Vec<String> = lines
                 .map_while(Result::ok)
                 .take_while(|l| !l.is_empty())
-                .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .filter(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.starts_with("authorization:") || l.starts_with("private-token:")
+                })
                 .collect();
             seen.lock()
                 .unwrap()
@@ -59,6 +62,12 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             };
             let (status, body) = if at.contains("git-receive-pack") {
                 ("401 Unauthorized", String::new())
+            } else if at.starts_with("/api/v4/") && t.join("echo").exists() {
+                // A server that says back what it was sent.
+                (
+                    "401 Unauthorized",
+                    format!(r#"{{"message":"bad {}"}}"#, headers.join(" ")),
+                )
             } else if at.starts_with("/api/v4/") {
                 let tried = seen
                     .lock()
@@ -148,13 +157,17 @@ fn gitlab(t: &Path, at: &str, tried: bool) -> String {
             r#"{{"iid":2,"state":"{state}",{projects}"sha":"{}","source_branch":"feat","target_branch":"base","detailed_merge_status":"{status}"}}"#,
             tip("feat")
         )
-    } else if let Some(branch) = at.strip_prefix("/api/v4/projects/2/repository/branches/") {
+    } else if let Some(branch) = at
+        .strip_prefix("/api/v4/projects/2/repository/branches/")
+        .or_else(|| at.strip_prefix("/api/v4/projects/team%2Fapp/repository/branches/"))
+    {
         let at = match (tried && has("lands"), branch) {
             (true, "base") => sh(t, "git -C origin.git rev-parse refs/merge-requests/2/merge"),
             (true, _) => "9".repeat(40),
             (false, _) => tip(branch),
         };
-        format!(r#"{{"commit":{{"id":"{at}"}}}}"#)
+        let can_push = !has("nopush");
+        format!(r#"{{"commit":{{"id":"{at}"}},"can_push":{can_push}}}"#)
     } else if at.contains("/statuses?") {
         let status = if has("red") { "failed" } else { "success" };
         format!(r#"[{{"name":"check: [a]","status":"{status}"}}]"#)
@@ -582,4 +595,72 @@ fn a_rewrite_of_the_address_in_the_checkout_does_not_move_the_push() {
         }
         assert_eq!(fleet.pushed(), !exact, "{said}");
     }
+}
+
+#[test]
+fn repo_add_connects_a_gitlab_project_and_says_what_is_still_to_do() {
+    let fleet = Fleet::on("gitlab");
+    let app = fleet.at().join("app");
+    let cfg = fleet.at().join("cfg/fleet.toml");
+    let read = || std::fs::read_to_string(&cfg).unwrap();
+    let before = read();
+    let url = before
+        .lines()
+        .find_map(|l| l.strip_prefix("url = "))
+        .unwrap();
+    let url = url.trim_matches('"').to_string();
+    let add = |url: &str| {
+        let app = app.to_str().unwrap();
+        let args = [
+            "repo",
+            "add",
+            "team/new",
+            app,
+            "--forge",
+            "gitlab",
+            "--url",
+            url,
+            "--required-job",
+            "check",
+        ];
+        fleet.run("lead", &args)
+    };
+    let (ok, said) = add(&url);
+    assert!(!ok && said.contains("! no token yet in "), "{said}");
+    assert!(
+        said.contains("bash -c '") && said.contains("Developer"),
+        "{said}"
+    );
+    let written = read();
+    assert!(written.contains("[forge.\"team/new\"]"), "{written}");
+    let port = url.split(':').nth(2).unwrap().split('/').next().unwrap();
+    let file = fleet
+        .at()
+        .join(format!("cfg/tokens/127.0.0.1@{port}+team+app"));
+    assert!(written.contains(file.to_str().unwrap()), "{written}");
+
+    std::fs::write(&file, "glpat-s3cret").unwrap();
+    let alone = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&file, alone).unwrap();
+    std::fs::write(fleet.at().join("nopush"), "").unwrap();
+    let (ok, said) = add(&url);
+    assert!(ok && said.contains("already connected"), "{said}");
+    assert!(said.contains("may not push"), "{said}");
+    assert!(!said.contains("glpat-s3cret"), "{said}");
+
+    std::fs::write(fleet.at().join("echo"), "").unwrap();
+    let (ok, said) = add(&url);
+    assert!(!ok && said.contains("401"), "{said}");
+    assert!(!said.contains("glpat-s3cret"), "{said}");
+
+    // Another address is not written over the entry, and the token's file is left as it is.
+    let kept = read();
+    let (ok, said) = add("https://git.invalid/team/app");
+    assert!(!ok && said.contains("is not written over"), "{said}");
+    assert_eq!(read(), kept);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "glpat-s3cret");
+
+    let (ok, said) = fleet.run("lead", &["repo", "rm", "team/new"]);
+    assert!(ok && said.contains("is still there"), "{said}");
+    assert!(!read().contains("team/new"), "{}", read());
 }

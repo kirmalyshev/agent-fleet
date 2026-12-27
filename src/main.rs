@@ -1399,7 +1399,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
-                let onedev = forge::server_findings(&d).await;
+                let said = ctx.paths.dir.join("forge-said");
+                let onedev = forge::server_findings(&d, Some(&said)).await;
                 f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
                     if broken {
                         doctor::Finding {

@@ -361,6 +361,23 @@ checkout of it asks GitHub for everything that deletes nothing, so give that mac
 too. A build from before this setting refuses a fleet.toml with this table: use `--no-forge` only once
 the hub and every host run one that knows it, and remove the table before you roll a machine back.
 
+### Connect a repository on a server of its own
+
+```
+agent-fleet repo add team/app ~/code/app --forge gitlab --url https://git.example.com/team/app --required-job check
+```
+
+`--forge` is `gitlab`, `onedev` or `none`. On a terminal what you leave out is asked, for an
+`origin` that is not on GitHub. It writes `[forge."team/app"]`, names a token's file of its own
+under the config folder, and asks the server at once, as `doctor` does. The token is never typed
+into the fleet: it prints the command that writes the file, for your own terminal and not an
+agent's chat. An entry that is there is not written over.
+
+A Developer's token on GitLab merges only if the main branch lets Developers push, which opens it to
+every Developer of the project; a Maintainer's works with the usual protection, and can also change
+the project's settings. The workers' own `git push` of their branches uses your git credentials, not
+this token.
+
 ### A repository on OneDev
 
 The fleet lists its pull requests (`dev prs`, with their conflicts and builds, each parameter set

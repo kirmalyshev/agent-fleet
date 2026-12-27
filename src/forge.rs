@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+pub mod connect;
 pub mod github;
 pub mod gitlab;
 pub mod onedev;
@@ -459,10 +460,61 @@ pub fn no_connected_repo_on_github() -> bool {
     !sources().connected().is_empty() && !any_connected_on_github()
 }
 
+/// What is said of one repository's entry now, by `doctor` and by `repo add`: `(broken,
+/// repository, what)`.
+pub async fn entry_findings(
+    repo: &str,
+    entry: crate::fleet_config::ForgeServer,
+) -> Vec<(bool, String, String)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let gitlab = entry.kind == "gitlab";
+    if let Some(file) = missing_token(&entry, home.as_deref()) {
+        let what = format!(
+            "no token yet in {}. In your own terminal, not in an agent's chat: {}  Then `agent-fleet doctor`. {}",
+            file.display(),
+            connect::token_command(&file),
+            connect::rights(&entry.kind)
+        );
+        return vec![(true, repo.into(), what)];
+    }
+    match gitlab {
+        true => gitlab_looked(repo.into(), entry, home.as_deref()).await,
+        false => onedev_looked(repo.into(), entry, home.as_deref()).await,
+    }
+}
+
+/// The token's file `entry` names, when it is not there.
+fn missing_token(entry: &crate::fleet_config::ForgeServer, home: Option<&Path>) -> Option<PathBuf> {
+    let (url, token_file) = (entry.url.as_deref()?, entry.token_file.as_deref()?);
+    let (.., file) = server::address(url, token_file, home).ok()?;
+    // Only a file that is not there: one that cannot be read is said by the check.
+    matches!(file.try_exists(), Ok(false)).then_some(file)
+}
+
+/// Whether the missing token of `repo` is to be said now: not when it was within a day. `said`
+/// is a folder of the fleet's state; `None` says it every time.
+fn due(said: Option<&Path>, repo: &str) -> bool {
+    let Some(dir) = said else { return true };
+    let stamp = dir.join(repo.to_ascii_lowercase().replace('/', "+"));
+    let recent = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < DAY));
+    if !recent {
+        // A stamp that cannot be written only means it is said again.
+        let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&stamp, ""));
+    }
+    !recent
+}
+
+const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// What `doctor` says of each repository of this machine whose `[forge]` entry names a server:
-/// `(broken, repository, what)`, `broken` when a person has something to put right. It reads,
-/// and writes nothing.
-pub async fn server_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
+/// `(broken, repository, what)`, `broken` when a person has something to put right. It asks the
+/// servers only to read; a missing token is said once a day, remembered in `said`.
+pub async fn server_findings(
+    config_dir: &Path,
+    said: Option<&Path>,
+) -> Vec<(bool, String, String)> {
     let entries = |kind| crate::fleet_config::forge_entries(config_dir, kind);
     let (onedev, gitlab) = match (entries("onedev"), entries("gitlab")) {
         (Ok(o), Ok(g)) => (o, g),
@@ -471,19 +523,12 @@ pub async fn server_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
         }
     };
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let onedev = onedev
+    let looked = onedev
         .into_iter()
-        .map(|(repo, entry)| onedev_looked(repo, entry, home.as_deref()));
-    let gitlab = gitlab
-        .into_iter()
-        .map(|(repo, entry)| gitlab_looked(repo, entry, home.as_deref()));
-    let (mut out, more) = futures_util::future::join(
-        futures_util::future::join_all(onedev),
-        futures_util::future::join_all(gitlab),
-    )
-    .await;
-    out.extend(more);
-    out.concat()
+        .chain(gitlab)
+        .filter(|(repo, entry)| missing_token(entry, home.as_deref()).is_none() || due(said, repo))
+        .map(|(repo, entry)| async move { entry_findings(&repo, entry).await });
+    futures_util::future::join_all(looked).await.concat()
 }
 
 /// The lines of one repository, within [`onedev::LIMIT`] for all its calls together.
@@ -506,7 +551,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. The fleet merges only with a merge commit: a pull request set to squash or rebase is merged by a person. OneDev has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. Whether the token may push is not checked: the first merge shows it. The fleet merges only with a merge commit: a pull request set to squash or rebase is merged by a person. OneDev has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }
@@ -589,6 +634,14 @@ async fn gitlab_looked(
     let branch = found
         .default_branch
         .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
+    let push = match found.can_push {
+        Some(true) => "The token may push to the default branch".to_string(),
+        Some(false) => format!(
+            "The token may not push to the default branch: agents open and review, and a merge there will be refused. {}",
+            connect::rights("gitlab")
+        ),
+        None => "Whether the token may push was not answered".into(),
+    };
     let cannot = match found.cannot.is_empty() {
         true => String::new(),
         false => format!(
@@ -600,7 +653,7 @@ async fn gitlab_looked(
         false,
         repo,
         format!(
-            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests, agents open, review and merge them. {}. A merge takes a branch of this project that holds its base, and a token that may push there{cannot}",
+            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests, agents open, review and merge them. {}. A merge takes a branch of this project that holds its base. {push}{cannot}",
             found.user,
             jobs_line(&entry)
         ),

@@ -172,7 +172,7 @@ async fn doctor_asks_the_repositories_at_the_same_time() {
         entry("o/one") + &entry("o/two"),
     )
     .unwrap();
-    let found = crate::forge::server_findings(dir.path()).await;
+    let found = crate::forge::server_findings(dir.path(), None).await;
     let answered = found.iter().filter(|(broken, ..)| !broken).count();
     assert_eq!(answered, 2, "{found:?}");
 }
