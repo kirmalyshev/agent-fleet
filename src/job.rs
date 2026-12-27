@@ -48,6 +48,18 @@ pub(crate) struct Spec {
 struct Owner {
     pid: u32,
     started: DateTime<Utc>,
+    /// The start that a stepped clock leaves alone (`scan::boot_identity`); none off Linux, and
+    /// none from an older binary. An older one ignores it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
+}
+
+impl Owner {
+    fn of(pid: u32) -> Result<Self> {
+        let started = crate::scan::started_of(pid).context("this process's start time")?;
+        let boot = crate::scan::boot_identity(pid);
+        Ok(Self { pid, started, boot })
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -95,7 +107,7 @@ fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn alive(o: &Owner) -> bool {
-    crate::scan::started_of(o.pid) == Some(o.started)
+    !crate::scan::gone(o.pid, Some(o.started.timestamp()), o.boot.as_deref())
 }
 
 fn look(dir: &Path) -> Seen {
@@ -299,8 +311,7 @@ pub(crate) async fn main(dir: &Path) -> Result<()> {
     let spec: Spec =
         read(&dir.join(SPEC)).ok_or_else(|| anyhow!("no job spec in {}", dir.display()))?;
     let pid = std::process::id();
-    let started = crate::scan::started_of(pid).context("this process's start time")?;
-    write(&dir.join(OWNER), &Owner { pid, started })?;
+    write(&dir.join(OWNER), &Owner::of(pid)?)?;
     // The file says the newest step; a note that cannot be written only leaves the host silent.
     let ran = crate::merge::gate_job(&spec, &|step| {
         let _ = write(&dir.join(STEP), &step);
@@ -333,8 +344,7 @@ mod tests {
     fn sh(dir: &Path, script: &str) -> Result<Child> {
         let child = Command::new("sh").args(["-c", script]).arg(dir).spawn()?;
         let pid = child.id().context("pid")?;
-        let started = crate::scan::started_of(pid).context("start time")?;
-        write(&dir.join(OWNER), &Owner { pid, started })?;
+        write(&dir.join(OWNER), &Owner::of(pid)?)?;
         Ok(child)
     }
 
@@ -348,6 +358,29 @@ mod tests {
         start: &(dyn Fn(&Path) -> Result<Child> + Sync),
     ) -> Result<()> {
         run(data, &spec(request), start, &|_| {}, &|_| {}, POLL).await
+    }
+
+    /// #2714: a step of the clock moves the start as a time of day; the job still runs.
+    #[test]
+    fn a_stepped_clock_does_not_lose_a_running_job() {
+        let me = std::process::id();
+        // No boot identity off Linux: there the time of day is all there is.
+        if crate::scan::boot_identity(me).is_none() {
+            return;
+        }
+        let mut owner = Owner::of(me).unwrap();
+        owner.started -= chrono::Duration::hours(1);
+        assert!(
+            alive(&owner),
+            "the boot identity says it is the same process"
+        );
+        owner.boot = Some("another-boot 1".into());
+        assert!(!alive(&owner));
+        // An older binary's file names no boot: the time of day is all there is.
+        owner.boot = None;
+        assert!(!alive(&owner));
+        let old = serde_json::json!({ "pid": me, "started": crate::scan::started_of(me).unwrap() });
+        assert!(alive(&serde_json::from_value(old).unwrap()));
     }
 
     /// What the job's process notes reaches the host that follows it (#1607).
