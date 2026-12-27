@@ -4,6 +4,11 @@ name: Release
 # `release-build.yml` on it. Started by hand, on `main` only.
 on:
   workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit of main to release (40 hex characters); empty takes the newest that will do
+        required: false
+        type: string
 
 # Two starts queue; the second finds the first one's branch.
 concurrency:
@@ -42,8 +47,9 @@ jobs:
       timeout-minutes: 20
       env:
         GH_TOKEN: ${{ github.token }}
+        COMMIT: ${{ inputs.commit }}
       run: |
-        cargo run --locked -- release --plan --notes notes.md >plan
+        cargo run --locked -- release --plan ${COMMIT:+--commit "$COMMIT"} --notes notes.md >plan
         tee -a "$GITHUB_OUTPUT" <plan
         if grep -qx 'commit=' plan; then
           echo "No release: the log of the step \"What the release is\" says why." >>"$GITHUB_STEP_SUMMARY"

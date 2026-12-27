@@ -456,6 +456,10 @@ halves in one.
    waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
    in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
+   To release a commit that was checked, while merges go on, give it as the run's input `commit`
+   (`--commit`, 40 hex): it must be on `main` after the last release, with every Linux job and
+   `build-macos` passed and `main`'s workflow files, else the run ends red and says what is
+   missing. A merge that changes `.github/workflows` still has to wait.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no

@@ -116,6 +116,29 @@ pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
     a.bg_job && now - a.since < HELD_CAP
 }
 
+/// How long after its last ask the cleanup asks again for a reviewer whose PR has ended.
+const LANDED_AGAIN: Duration = Duration::hours(1);
+
+/// Whether the PR the reviewer spawn `sp` was made for is merged or closed.
+fn pr_ended(s: &State, sp: &crate::state::Spawn) -> bool {
+    crate::state::made_parts(&sp.request.why).is_some_and(|(_, slug, pr, _)| {
+        matches!(
+            s.prs.get(&State::verdict_key(&slug, pr)),
+            Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+        )
+    })
+}
+
+/// Whether `id` owned a task, and every task it owns has ended.
+fn tasks_ended(s: &State, id: &str) -> bool {
+    let mut mine = s
+        .tasks
+        .values()
+        .filter(|t| t.owner_or_finisher() == Some(id))
+        .peekable();
+    mine.peek().is_some() && mine.all(|t| t.state().is_terminal())
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
@@ -193,13 +216,24 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
+        // #2437: a reviewer in its author's tree whose PR was merged or closed has nothing left
+        // to do once its review or its tasks ended. It holds the author's tree, so a refused
+        // ask is made again every `LANDED_AGAIN` while nothing below holds it.
+        let landed = sp.is_some_and(|sp| crate::state::borrowed(s, sp) && pr_ended(s, sp));
+        let done = finished || (landed && tasks_ended(s, id));
+        if done && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
             // reviewer may be asked again after that work ends.
             let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
-            let asked = asks.iter().any(|r| r.since >= since);
+            // The rule's own asks count, and a person's decision (`--decide`): a `retire` by
+            // hand that was refused does not stop the cleanup (#913).
+            let asked = asks.iter().any(|r| {
+                r.since >= since
+                    && (r.request.decide.is_some()
+                        || r.request.rule.is_some() && (!landed || now - r.since < LANDED_AGAIN))
+            });
             // Its own review task closes after the post, the reviewer implements no PR, and
             // the retire itself checks its tree.
             let waiting = waiting_work(s, id, a)
@@ -1120,6 +1154,116 @@ mod tests {
             .collect();
         assert_eq!(asks.len(), 1, "exactly one retire across scans");
         assert_eq!(asks[0].rule.as_deref(), Some("review.recorded"));
+    }
+
+    /// #2437: a reviewer in its author's tree whose PR was merged is asked for by the cleanup,
+    /// past a refused `retire` by hand, and again an hour after its own ask was refused.
+    #[test]
+    fn a_borrowed_reviewer_of_a_merged_pr_is_asked_again_until_something_holds_it() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        for sp in s.spawns.values_mut() {
+            sp.request.worktree = Some("/w/author".into());
+        }
+        let now = Utc::now();
+        let retires = |s: &State, now| {
+            due(s, "h", now, &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        let ask = |s: &mut State, rule: Option<&str>, decide: Option<&str>| {
+            let asked = ev(
+                "host:h",
+                Known::RetireRequested(crate::event::RetireRequested {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    decide: decide.map(Into::into),
+                    rule: rule.map(Into::into),
+                    replace_lead: None,
+                }),
+            );
+            let id = asked.id.clone();
+            fold(s, asked);
+            let refused = crate::event::RetireResult::new(
+                reviewer.clone(),
+                crate::event::RetireOutcome::Refused,
+                "its prompt line holds an unsent draft".into(),
+            );
+            fold(s, ev("host:h", Known::RetireResult(refused)).re(&id));
+        };
+        let hour = Duration::minutes(61);
+        let rule = Some(crate::state::RECORDED_RETIRE_RULE);
+
+        ask(&mut s, None, None);
+        assert!(retires(&s, now), "a refused retire by hand stops nothing");
+        ask(&mut s, rule, None);
+        assert!(!retires(&s, now), "refused: not at once again");
+        let shown = |s: &State| {
+            let out = crate::ui::ps(s, now, &Default::default());
+            out.contains("NOT CLEANED UP") && out.contains("unsent draft")
+        };
+        assert!(shown(&s), "ps says why");
+        let mut busy = s.clone();
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(!shown(&busy), "it works again");
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Idle;
+        busy.agents.get_mut(&reviewer).unwrap().worked = Some(now + Duration::minutes(61));
+        assert!(!shown(&busy), "it worked since that refusal");
+        let open = s.clone();
+        let merged = Known::MergeDone(crate::event::MergeDone {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: REVIEW_SHA.into(),
+            commit: Some(REVIEW_SHA.into()),
+            skip_review: None,
+        });
+        fold(&mut s, ev("agent:h/s/lead", merged));
+        assert!(!retires(&s, now), "merged, and asked just now");
+        assert!(retires(&s, now + hour), "an hour later");
+        assert!(!retires(&open, now + hour), "an open PR: once a stretch");
+
+        let mut by_hand = s.clone();
+        let open_ask = Known::RetireRequested(crate::event::RetireRequested {
+            agent: reviewer.clone(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        fold(&mut by_hand, ev("agent:h/s/lead", open_ask));
+        assert!(!retires(&by_hand, now + hour), "one by hand is still open");
+        let mut kept = s.clone();
+        ask(&mut kept, None, Some("keep"));
+        assert!(!retires(&kept, now + hour), "a person said keep");
+        let mut unread = s.clone();
+        let tell = Known::MsgSent(crate::event::MsgSent {
+            to: reviewer.clone(),
+            kind: "INFO".into(),
+            reference: "r".into(),
+            text: "one more".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        fold(&mut unread, ev("agent:h/s/lead", tell));
+        assert!(!retires(&unread, now + hour), "an unread tell");
+        let mut tasked = s.clone();
+        let task = crate::state::task_for_test(
+            "p",
+            "next",
+            crate::event::TaskState::Working,
+            Some(reviewer.clone()),
+            Utc::now(),
+        );
+        tasked.tasks.insert("task:p/next".into(), task);
+        assert!(!retires(&tasked, now + hour), "a new task");
+        let mut working = s.clone();
+        working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(!retires(&working, now + hour), "it works");
+        // Its own tree: not this way.
+        let mut own = s;
+        own.spawns
+            .values_mut()
+            .for_each(|sp| sp.request.worktree = None);
+        assert!(!retires(&own, now + hour), "not borrowed");
     }
 
     /// #713: the reviewer that stopped on its borrowed tree's HEAD mismatch never posts, but
