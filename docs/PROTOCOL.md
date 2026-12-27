@@ -111,6 +111,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.record` | state (`open` `completed` `not_planned`), at — what the forge says of the issue or pull request that is the task's record, which the task's own `task.state` does not say: an agent may close its task with the issue open (#2573). `at` is when the forge says it came to that state, else when the writer asked. The fold keeps one value on the task, none read as `open`; any state follows any by date: a later word stands, a repeat included, an older one changes nothing. A task whose link changes (a url given to it, or a new id where the id is its link) drops the value, and a task nobody wrote of is not made. No writer yet: readers first. | task | host |
 | | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Written by `spawn` (with `--kind`, when given) and by `assess --correct` (the kind alone) | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, wake_at? (#183: when the hold ends, an instant; `block --wake-at` sets it; the host tells the agent `WAKE` then, rings its lead `HELD` only if it is still idle after, and rings nothing before), pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient (#456). A question the agent put to its lead (raised by it, owned by the lead) is answered once the lead told it something since: it holds no ring, whatever its `wake_at` (#1225). | task | agent, host |
@@ -193,7 +194,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
 |  | `goal.closed` | goal, outcome (`reached` `dropped`), why? | re? = the `goal.close_proposed` | agent, human |
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
-|  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal. By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
+|  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal (`task add --no-goal`, `task off-goal`). By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
 | decisions | `answer.marked` | decision (bool) — the answer is a decision, or only a question or a comment. By the asker, a lead above it, the coordinator or the person; once the person has said, only they change it ([Decisions](#decisions)) | re = the `ask.answered`, or the `ask.withdrawn` with `answer` | agent, human |
 |  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
@@ -1789,6 +1790,7 @@ how many worktrees may hold any of a set of resources at once.
 | `lead` | a declared standing lead (`lead.declared`) is missing for 2 min or more (with why: never up, went down, its last start failed, its handoff failed), its start or its handoff was answered ok 3 min ago and the agent never came up, its retire has had no answer for 20 min, or it is stopped (`lead.stopped`, `retire --replace-lead`) (#1265). `agent-fleet doctor` also names one the machine's fleet.toml `[leads]` holds that is not up and that no host has declared yet |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
+| `comeback` | the return after a crash waits for memory or load, with what and since when (#2215); or, by `agent-fleet doctor` for an instance whose multiplexer is herdr: the return is on and herdr's config (`HERDR_CONFIG_PATH`, else `herdr/config.toml` in the user's config folder) does not say `resume_agents_on_restore = false` under `[session]`, or cannot be read |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 170 minutes, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 125 min after it was asked (the wait for another update's lock, 35 min, a seat in the heavy queue, 20, the lock again, 35, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
 | `scan` | a live host, its multiplexer neither down nor away, whose `scanned_at` is 30 min old or more (six scan periods), or that started that long ago, lists its `programs` and has sent none: a remote handoff onto it cannot tell. Subject the host. `doctor` run on that host also names what holds the time, once it has for 30 min: each worktree whose git does not answer and that has no record (subject `<host>:<tree>`, with its repository, since when, and what ends it: a look for work still needed, a repair, else `git worktree remove`/`prune`), and each repository that cannot list its worktrees (subject `<host>:<repo>`). The host's scan keeps them in `scan-held.json` in its data dir, written when they change and removed when nothing holds; a line whose folder is gone, or since which a scan has passed, is not said, and an unreadable file says nothing |
@@ -2701,8 +2703,35 @@ those with open work, the rest), how (runs already, same pane, new pane) or why 
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
 the file. Whether a session also runs outside its pane is not
-looked at here, and nothing is started. For 10 min after, one said not to run that runs after all
-gets a line of its own.
+looked at for the list. For 10 min after, one said not to run that runs after all gets a line of
+its own; after that the entries still open are looked at once a minute, so one ends when its
+agent runs again, also when a person started it. An agent lost longer ago than the log keeps one
+(`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
+
+With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
+them, after the list is logged: one per look, in the list's order, and the next one only after
+the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
+for is in the host log and `doctor`). Before a start, and again right before each time its line is typed,
+it searches every process of this user for the session's id and the agent's own
+`fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
+status line named: a hit outside the pane
+holds the agent and it is not started. Processes that cannot be read hold it too. The coordinator
+is also held while another root coordinator is up in the folded state: on this host, or on a host
+heard of lately (a silent one holds nothing and is named in the log). While this host does not
+follow the hub, that is not known, and the coordinator waits 10 minutes from the list, then
+starts. A start takes the pane the agent had if only a shell stands there, else a new workspace
+in its folder (one herdr already had open is left alone and the agent held), and resumes the record's session with the record's arguments. One start of an
+agent is made per crash, and it types the line up to 3 times while no program comes up in the pane;
+a hit of the search between two tries ends it, and the agent is given up. A start the host died in
+is typed again only if its line never was. An agent
+is back on the pane's own proof (the right program, that session, the fleet's settings, in its
+pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
+start that typed nothing is none of them. Once up, an agent gets its still unowned open tasks and its open blockers back (one the hub
+refuses is said once and not sent again), and one `INFO` if it has a task it can
+go on with and no unread tell; the others stand quietly. Leads get one message a pass naming who
+is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
+up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it once no entry
+of that list is open, the switch is off, or another crash has made another list.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

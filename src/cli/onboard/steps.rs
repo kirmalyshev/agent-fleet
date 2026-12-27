@@ -10,12 +10,15 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
+mod migrate;
+
 use super::made::{
     Made, MadePane, Now, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
 };
 use super::proof;
 use super::run::{self, Agreed, Journal, Step};
+use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session, skill};
@@ -44,6 +47,8 @@ pub(crate) struct Answers {
     pub port: Option<u16>,
     pub agreed: Vec<Agreed>,
     pub service: bool,
+    /// Move the hub and the host back into panes.
+    pub no_service: bool,
     /// Run the last test, with the yes of a run before; `again` also on a fleet that passed.
     pub test: bool,
     pub again: bool,
@@ -62,6 +67,14 @@ fn role_wait() -> Duration {
     let set = std::env::var("AGENT_FLEET_TEST_ROLE_WAIT_S").ok();
     let set = set.and_then(|s| s.parse().ok());
     set.map_or(ROLE_WAIT, Duration::from_secs)
+}
+
+/// The wait of one that left the queue: [`role_wait`], or a test's own, so that a test can keep
+/// the first wait short and give the start all the time a slow machine needs.
+fn left_queue_wait() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or_else(role_wait, Duration::from_secs)
 }
 
 /// One `host.health` interval and a little: a host that runs has reported within it.
@@ -151,7 +164,13 @@ struct Panes {
 }
 
 /// Makes and starts the service that runs `agent-fleet <args>` of this fleet.
-fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
+fn own_service(ctx: &Ctx, path: &str, role: &'static str, args: &[&str]) -> Result<()> {
+    let unit = own_unit(ctx, path, role, args)?;
+    units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
+}
+
+/// The unit of `agent-fleet <args>`.
+fn own_unit(ctx: &Ctx, path: &str, role: &'static str, args: &[&str]) -> Result<Unit<'static>> {
     let exe = crate::cmdline::this_exe()?;
     let mut command = vec![exe.to_string_lossy().into_owned()];
     if ctx.cli.instance != DEFAULT_INSTANCE {
@@ -163,8 +182,31 @@ fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
     if role == "host" {
         env.extend(finds_env());
     }
-    let unit = Unit { role, command, env };
-    units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
+    Ok(Unit { role, command, env })
+}
+
+/// The unit of the fleet's tmux server.
+fn tmux_unit(ctx: &Ctx, path: &str, session: &str) -> Result<Unit<'static>> {
+    let mux = mux::for_host(MuxKind::Tmux, None, &ctx.cli.instance, session, None)?;
+    let Mux::Tmux(tmux) = &mux else {
+        bail!("no tmux server's name");
+    };
+    let command = vec![
+        units::program(path, "tmux")?,
+        "-L".into(),
+        tmux.server_name().into(),
+        // The fleet's server, without the person's tmux settings.
+        "-f".into(),
+        "/dev/null".into(),
+        "-D".into(),
+    ];
+    let mut env = vec![("PATH".to_string(), path.to_string())];
+    env.extend(finds_env());
+    Ok(Unit {
+        role: "tmux",
+        command,
+        env,
+    })
 }
 
 /// What the tmux and host units need to find what `setup` sees: tmux's server, by its
@@ -224,21 +266,8 @@ fn lasting(kind: MuxKind) -> Result<()> {
     Ok(())
 }
 
-/// Whether this run makes services: asked for, or made before. Everything that would stop it is
-/// found here, before anything is changed.
-fn wants_services(
-    ctx: &Ctx,
-    answers: &mut Answers,
-    kind: MuxKind,
-    before: &Made,
-    running: bool,
-    person: bool,
-) -> Result<bool> {
-    let made = !run::services(&ctx.paths.dir)?.units.is_empty();
-    if !made && !answers.service {
-        return Ok(false);
-    }
-    let without = "run `agent-fleet setup` without --service";
+/// Whether services can be made here at all; `false` where no service manager answers.
+fn services_possible(without: &str) -> Result<bool> {
     match units::here() {
         UserServices::Here => {}
         UserServices::NotYet => {
@@ -268,6 +297,27 @@ fn wants_services(
             return Ok(false);
         }
     }
+    Ok(true)
+}
+
+/// Whether this run makes services: asked for, or made before. Everything that would stop it is
+/// found here, before anything is changed.
+fn wants_services(
+    ctx: &Ctx,
+    answers: &mut Answers,
+    kind: MuxKind,
+    before: &Made,
+    running: bool,
+    person: bool,
+) -> Result<bool> {
+    let made = !run::services(&ctx.paths.dir)?.units.is_empty();
+    if !made && !answers.service {
+        return Ok(false);
+    }
+    let without = "run `agent-fleet setup` without --service";
+    if !services_possible(without)? {
+        return Ok(false);
+    }
     lasting(kind)?;
     if made {
         return Ok(true);
@@ -276,9 +326,19 @@ fn wants_services(
         .iter()
         .any(|role| super::service(role, &ctx.cli.instance).is_some());
     let in_panes = before.panes.iter().any(|p| p.role != Role::Coordinator);
-    if running || in_panes || by_hand {
+    // A move takes the hub and the host from their panes while they run: with both up it was
+    // taken before this.
+    if in_panes && !by_hand {
         return Err(Halt::failed(
-            "this fleet already runs; setup cannot move it to services yet, and changed nothing",
+            "this fleet was set up in panes and is not all up; a move takes it as it runs, and \
+             nothing was changed",
+            "run `agent-fleet setup` to bring it up, then `agent-fleet setup --service`",
+        ));
+    }
+    if running || by_hand {
+        return Err(Halt::failed(
+            "this fleet already runs, not in panes of setup's; setup cannot move it to services \
+             yet, and changed nothing",
             without,
         ));
     }
@@ -294,12 +354,15 @@ fn wants_services(
     let what = format!(
         "{names} become services that start with the computer (and so do your other services)"
     );
+    if person {
+        say(note(units::MANAGER_ENDS));
+    }
     if person && ask(&format!("Shall {what} (yes/no)"), "no")? == "yes" {
         answers.agreed.push(Agreed::Services);
         return Ok(true);
     }
     Err(Halt::person(
-        format!("services need your yes: {what}"),
+        format!("services need your yes: {what}. {}", units::MANAGER_ENDS),
         "say yes with `agent-fleet setup --service --agreed services`, or leave out --service",
     ))
 }
@@ -1650,7 +1713,7 @@ async fn coordinator(
             let wait = if person {
                 ROLE_WAIT_PERSON
             } else {
-                role_wait()
+                left_queue_wait()
             };
             say(note(format!(
                 "the coordinator left the queue: {}",
@@ -1775,6 +1838,12 @@ async fn steps(
     // Before anything starts: the file may name another multiplexer than the usual one.
     let kind = multiplexer_of(dir)?;
     let before = Made::load(&ctx.paths.dir)?;
+    if run::stands(&ctx.paths.dir)? == At::Removing {
+        return Err(Halt::failed(
+            "`setup --remove` was begun and not finished; nothing was started",
+            "run `agent-fleet setup --remove` again",
+        ));
+    }
     if before.mux.is_some_and(|was| was != kind) && !before.panes.is_empty() {
         return Err(Halt::failed(
             "fleet.toml names another multiplexer than the one setup's panes are in",
@@ -1799,6 +1868,16 @@ async fn steps(
         ));
     }
     let running = !matches!(hub_says(ctx).await, HubSays::Down);
+    if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
+        migrate::run(ctx, dir, kind, &answers, person).await?;
+        if answers.test {
+            println!(
+                "{}",
+                named("The last test is not part of a move: run `agent-fleet setup --test` now.")
+            );
+        }
+        return Ok(());
+    }
     let services = wants_services(ctx, &mut answers, kind, &before, running, person)?;
     let choice = choose(dir, &answers, &agents, person)?;
     // The session of this machine's coordinator, when the hub answers and knows one.
@@ -1849,26 +1928,7 @@ async fn steps(
         false => None,
     };
     if let (Some(path), MuxKind::Tmux) = (&path, kind) {
-        let mux = mux::for_host(kind, None, &ctx.cli.instance, &session, None)?;
-        let Mux::Tmux(tmux) = &mux else {
-            bail!("no tmux server's name");
-        };
-        let command = vec![
-            units::program(path, "tmux")?,
-            "-L".into(),
-            tmux.server_name().into(),
-            // The fleet's server, without the person's tmux settings.
-            "-f".into(),
-            "/dev/null".into(),
-            "-D".into(),
-        ];
-        let mut env = vec![("PATH".to_string(), path.clone())];
-        env.extend(finds_env());
-        let unit = Unit {
-            role: "tmux",
-            command,
-            env,
-        };
+        let unit = tmux_unit(ctx, path, &session)?;
         units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)?;
         say(good("tmux's server is a service"));
     }
@@ -2037,6 +2097,15 @@ async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Resu
     Ok(())
 }
 
+/// Takes the lock of the move and writes down that everything is being taken away, so that a
+/// removal broken off is never finished as a running fleet.
+fn removing(data_dir: &Path) -> Result<crate::lock::Held> {
+    let held = run::move_lock(data_dir)?;
+    let attempt = run::take_over(data_dir)?;
+    run::enter(data_dir, attempt, At::Removing)?;
+    Ok(held)
+}
+
 /// Removes the services, and notes the host ended when its unit's stop ended it: not one that was
 /// gone before, as the note would cover a host that somebody else started and that holds no lock.
 fn remove_services(ctx: &Ctx) -> Result<()> {
@@ -2139,7 +2208,9 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 _ => "herdr".to_string(),
             };
             refuse_with_agents(&ctx, None, &attach).await?;
+            let _moving = removing(&ctx.paths.dir)?;
             remove_services(&ctx)?;
+            run::forget_shift(&ctx.paths.dir)?;
         }
         stays();
         return Ok(());
@@ -2216,6 +2287,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             }
         }
     }
+    let _moving = removing(&ctx.paths.dir)?;
     // The coordinator first and the hub last: each can still report its end.
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
@@ -2321,8 +2393,9 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         .filter(|p| p.role != Role::Coordinator)
         .any(|p| kept.contains(&p.role) || p.program.is_some_and(Proven::alive));
     if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && ended)
-        && made.tmux.is_some()
-        && run::services(&ctx.paths.dir)?.units.is_empty()
+        && let Some(server) = made.tmux
+        // A server the unit's stop ends is left to it; any other one is not ended by that.
+        && !units::stop_ends(&ctx.paths.dir, &ctx.cli.instance, server.pid)?
         && tmux_server(mux).await == made.tmux
     {
         herdr_call(mux, "server.end_when_empty", json!({})).await?;
@@ -2332,6 +2405,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     }
     made.save(&ctx.paths.dir)?;
     remove_services(&ctx)?;
+    run::forget_shift(&ctx.paths.dir)?;
     board::forget(&ctx.paths.dir);
     take_skill_away(&ctx)?;
     stays();
