@@ -6,8 +6,6 @@ export const TALK_SEEN = 'agent-fleet-talk-seen';
 export const MENU = 'agent-fleet-menu';
 /** The leads whose teams a person opened (#1718). */
 export const TEAMS = 'agent-fleet-teams';
-/** The period of the Stats tab, for both its cards. */
-export const STATS_PERIOD = 'agent-fleet-stats-period';
 
 /** Before the path of an answer of the hub that is kept for the next load (#2572). */
 export const ANSWER = 'agent-fleet-answer ';

@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
 mod presence;

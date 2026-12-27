@@ -6,7 +6,7 @@ import {ANSWER, TOKEN, load, save} from './storage.ts';
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
 const ANSWER_MS = 120_000;
-type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; isOld?: boolean; error?: string; listeners: Set<() => void>};
+type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; isOld?: boolean; error?: string; status?: number; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
 const storedAs = (path: string) => ANSWER + path;
@@ -42,9 +42,11 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
       if (mine.isBusy || Date.now() - mine.at < everyMs) return;
       mine.isBusy = true;
       mine.at = Date.now();
+      mine.error = mine.status = undefined;
       try {
         const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
         if (!reply.ok) {
+          mine.status = reply.status;
           mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
           // A hub that will not give it, not one that is down: what was stored is not its answer.
           if (isStored && reply.status < 500) {
@@ -93,3 +95,6 @@ export const oldSince = (path: string, token: string): number => {
 
 /** The hub's words for the last request of `path` it refused. */
 export const askError = (path: string, token: string): string | undefined => kept.get(`${token} ${path}`)?.error;
+
+/** The status of the last request of `path` the hub refused; none when it gave no answer. */
+export const askStatus = (path: string, token: string): number | undefined => kept.get(`${token} ${path}`)?.status;
