@@ -1,6 +1,7 @@
 //! The built `agent-fleet` binary, run as the hub's follow check runs it.
 
 mod common;
+use common::ClosedHome as _;
 
 use common::{HubSocket, Watch, write_script};
 use std::path::Path;
@@ -251,7 +252,7 @@ fn init_brings_the_person_to_the_web_board() {
     let data = home.path().join("data");
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .arg("init")
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
         .env("AGENT_FLEET_HOME", &data)
         .env_remove("AGENT_FLEET_TOKEN_FILE")
@@ -306,7 +307,7 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     let command = |hub: &str, browser: Option<&std::path::Path>, instance: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.arg("ui")
-            .env("HOME", dir)
+            .closed_home(dir)
             .env("AGENT_FLEET_HOME", dir.join("data"))
             .env("AGENT_FLEET_TOKEN_FILE", &token)
             .env("AGENT_FLEET_HUB", hub)
@@ -439,7 +440,7 @@ fn ui_on_a_server_with_no_screen_prints_the_tunnel() {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
     cmd.arg("ui")
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
         .env("USER", "me");
@@ -474,7 +475,7 @@ fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_f
             cmd.env_remove(k);
         }
         cmd.args(args)
-            .env("HOME", dir)
+            .closed_home(dir)
             .env("AGENT_FLEET_CONFIG_DIR", dir)
             .env("PATH", dir)
             .output()
@@ -1887,7 +1888,7 @@ fn run_heavy_without_a_section_runs_at_once() {
     let home = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -1910,7 +1911,7 @@ fn run_heavy_without_a_section_runs_at_once() {
 fn lower_check_says_when_it_cannot_read() {
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["lower-check", "4294967295"])
-        .env("HOME", "/nonexistent")
+        .closed_home("/nonexistent")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1926,7 +1927,7 @@ fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
     std::fs::write(config.join("fleet.toml"), file).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
     c.args(["run", "--heavy", "--", "sh"])
-        .env("HOME", home)
+        .closed_home(home)
         .env("AGENT_FLEET_HOME", home.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &config)
         .env_remove("AGENT_FLEET_INSTANCE");
@@ -2021,7 +2022,7 @@ fn run_heavy_queues_on_the_machine_dir() {
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
     let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2065,7 +2066,7 @@ fn a_nested_run_heavy_runs_inside_its_parents_admission() {
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy -- sh -c 'exit 7'"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2100,7 +2101,7 @@ fn a_nested_run_heavy_detach_is_refused() {
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2146,7 +2147,7 @@ fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
     }
     let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data/instances/inst"))
         .env("AGENT_FLEET_INSTANCE", "inst")
         .env_remove("AGENT_FLEET_CONFIG_DIR")
@@ -2702,7 +2703,7 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
                 "o/r",
                 "--dry-run",
             ])
-            .env("HOME", home.path())
+            .closed_home(home.path())
             .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
             .env("AGENT_FLEET_HOME", &data)
             .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
@@ -2892,7 +2893,7 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     let command = |args: &[&str], pane: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.args(args)
-            .env("HOME", dir.path())
+            .closed_home(dir.path())
             .env("AGENT_FLEET_HOME", &data)
             .env("AGENT_FLEET_HOST", "h")
             .env("AGENT_FLEET_HUB", format!("http://{addr}"))

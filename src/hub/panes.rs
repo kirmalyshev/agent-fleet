@@ -802,6 +802,16 @@ async fn show(
             .await
             .ok()
     };
+    // What the page was last told of a pane scrolled back in its multiplexer.
+    let mut said_back = false;
+    let tell_back = async |said: &mut bool| {
+        let back = target.scrolled_back();
+        if back != std::mem::replace(said, back) {
+            send(json!({ "type": "scrolled", "back": back }).to_string()).await?;
+        }
+        Some(())
+    };
+    tell_back(&mut said_back).await?;
     loop {
         let Some(mut stream) = target.stream(size).await else {
             return Some("cannot stream the pane".into());
@@ -847,6 +857,7 @@ async fn show(
                         Ok(_) => {}
                         Err(why) => return Some(why),
                     }
+                    tell_back(&mut said_back).await?;
                 }
                 // A phone that left the network sends no close, and a still pane writes nothing.
                 _ = ping.tick() => {
