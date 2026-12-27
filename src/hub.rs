@@ -5250,6 +5250,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 Some(task),
             )
@@ -5402,6 +5403,7 @@ mod tests {
             "agent:h/s/b",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         );
         let release = write(
@@ -5459,6 +5461,7 @@ mod tests {
             (
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 "state",
             ),
@@ -5487,6 +5490,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Some(&first_id),
         );
@@ -5505,6 +5509,7 @@ mod tests {
         for body in [
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
             Known::DepAdded(Dep {
@@ -5684,6 +5689,7 @@ mod tests {
             "p",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1");
@@ -5748,6 +5754,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -5971,6 +5978,7 @@ mod tests {
             };
             let done = TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             };
             for body in [
                 Known::TaskCreated(created),
@@ -6450,6 +6458,7 @@ mod tests {
                 "p",
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(task);

@@ -713,6 +713,7 @@ mod tests {
                 "task:p/1",
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .await
@@ -980,6 +981,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .await
@@ -1061,6 +1063,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
             Some(first.id.clone()),
         )

@@ -1779,6 +1779,9 @@ pub struct TaskUnassigned {
 #[serde(deny_unknown_fields)]
 pub struct TaskStateChanged {
     pub state: TaskState,
+    /// Why, when the writer is not the one whose work it is (#2576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `task` is blocked by `on`.
