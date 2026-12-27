@@ -80,7 +80,7 @@ async function sendOnce(page: Page, text: string) {
 }
 
 async function stands(page: Page, hub: Hub, text: string) {
-  await soon(page, page.locator('[data-given]').getByText(/^Sent/).first().waitFor());
+  await soon(page, page.locator('[data-given]').getByText(/^sent ·/).first().waitFor());
   await page.locator('[data-given]').getByText(text).waitFor();
   assert.deepEqual(hub.tasks.map(t => t.text), [text]);
 }

@@ -25,7 +25,7 @@ const DEVICES_FILE: &str = "phones.json";
 /// A pairing code: 128 random bits.
 pub const CODE_LEN: usize = 16;
 /// How long a code is good for.
-const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
+pub(in crate::hub) const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
 /// Wrong codes before pairing pauses, and for how long.
 const MAX_WRONG: u8 = 5;
 const PAUSE: Duration = Duration::from_secs(10 * 60);
@@ -35,7 +35,7 @@ const MAX_NAME: usize = 64;
 const SEEN_EVERY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
 pub type PublicKey = [u8; 32];
-type CodeHash = [u8; 32];
+pub(in crate::hub) type CodeHash = [u8; 32];
 
 /// A moment on both clocks. A deadline has passed when either says so: the monotonic one stands
 /// still while the machine sleeps, the wall one can be set back.
@@ -60,7 +60,7 @@ impl Moment {
         }
     }
 
-    fn reached(self, deadline: Moment) -> bool {
+    pub(in crate::hub) fn reached(self, deadline: Moment) -> bool {
         self.mono >= deadline.mono || self.wall >= deadline.wall
     }
 }
@@ -240,8 +240,7 @@ impl Phones {
 
     /// A new code, which replaces any earlier one.
     pub fn offer(&self, now: Moment) -> Result<Offered> {
-        let mut code = [0; CODE_LEN];
-        getrandom::fill(&mut code).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+        let code = new_code()?;
         let mut inner = self.inner();
         let (next, moved) = inner.pairing.next(Input::Offer(hash(&code)), now);
         inner.pairing = next;
@@ -437,11 +436,18 @@ fn keys(path: &Path) -> Result<([u8; 32], PublicKey)> {
     Ok((private, public))
 }
 
-fn hash(code: &[u8]) -> CodeHash {
+/// A one-time code: a phone's pairing, and a browser's sign-in (`hub/link.rs`).
+pub(in crate::hub) fn new_code() -> Result<[u8; CODE_LEN]> {
+    let mut code = [0; CODE_LEN];
+    getrandom::fill(&mut code).map_err(|e| anyhow::anyhow!("no random bytes: {e}"))?;
+    Ok(code)
+}
+
+pub(in crate::hub) fn hash(code: &[u8]) -> CodeHash {
     Blake2s256::digest(code).into()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(in crate::hub) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

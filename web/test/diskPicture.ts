@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {diskOf, TODAY} from './diskFixture.ts';
 import {BOARD} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 
 const OUT = fileURLToPath(new URL('../../docs/images/disk-card.png', import.meta.url));
 const HUB = 'http://hub.invalid/';
@@ -27,6 +28,8 @@ try {
   await page.route('**/*', route => {
     const {pathname} = new URL(route.request().url());
     if (pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: readFileSync(new URL('../../src/board-next.html', import.meta.url))});
+    const font = fontAt(pathname);
+    if (font) return route.fulfill({contentType: 'font/woff2', body: font});
     return pathname in answers ? route.fulfill({json: answers[pathname]}) : route.fulfill({status: 404});
   });
   await page.goto(`${HUB}#tab=stats&token=picture`);

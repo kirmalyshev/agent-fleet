@@ -24,8 +24,8 @@ export function WaitingList({kind, project, filter, onFilter, token}: TabProps &
   // The tab may be scrolled down to the number that was pressed.
   const top = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    // Not returned: a browser may answer with a promise, which React would call as a cleanup.
-    top.current?.scrollIntoView();
+    // To the very top, over whatever scrolls: a bar above the page stays in sight.
+    for (let el = top.current?.parentElement; el; el = el.parentElement) el.scrollTop = 0;
   }, [kind, project]);
   const {field, label, summary, none, who} = LISTS[kind];
   const found = flow?.[project];

@@ -313,6 +313,16 @@ what follows is observed on 0.1.17.
   repeated launch of one `clientRequestId` with the same thread (observed on 0.1.17), so closing
   a `reserved` entry sends them once more and archives the thread it gets back.
 
+## A T3 Code started from a terminal pane (0.1.17, tried)
+
+T3 Code hands the environment it was started with to its chats. With its desktop app started
+from a tmux pane, a chat's shell had `TMUX` and `TMUX_PANE` beside its own `T3CODE_THREAD_ID`;
+from a herdr pane, `HERDR_ENV`, `HERDR_SOCKET_PATH`, `HERDR_PANE_ID` and the rest, so
+`agent-fleet` there would read and write as that pane's agent. With the `t3` command line server
+in a tmux pane, its `claude` had the same marks. A shell whose thread id one of the fleet's two
+files of chats names and that has a pane's mark is therefore nobody (`mux/taken.rs`), and such a
+chat is not taken in. A chat the fleet has in neither file still acts as that pane's agent.
+
 ## Still open
 
 Full-access session for the writer; whether a provider-instance variable reaches the agent; the

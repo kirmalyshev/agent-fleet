@@ -9,14 +9,33 @@ use chrono::{DateTime, Utc};
 use super::real;
 use crate::event::{MAX_FILES, WorktreeState};
 
-async fn git(dir: &str, args: &[&str]) -> Option<String> {
+/// git's answer: what it said, `None` for its "no such thing" (exit 1), `Err` for no answer.
+async fn ask(dir: &str, args: &[&str]) -> Result<Option<String>, NoAnswer> {
+    #[cfg(test)]
+    if tests::failing(args) {
+        return Err(NoAnswer);
+    }
     let out = crate::git::command_async(Path::new(dir), args)
         .output()
         .await
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|_| NoAnswer)?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+        Some(1) => Ok(None),
+        _ => Err(NoAnswer),
+    }
+}
+
+/// A git call that failed: nothing about the tree may be concluded from it.
+struct NoAnswer;
+
+/// What git said, where "no such thing" is no answer either.
+async fn answer(dir: &str, args: &[&str]) -> Result<String, NoAnswer> {
+    ask(dir, args).await?.ok_or(NoAnswer)
+}
+
+async fn git(dir: &str, args: &[&str]) -> Option<String> {
+    answer(dir, args).await.ok()
 }
 
 /// The main checkout of the repository `dir` is in.
@@ -201,79 +220,160 @@ pub(crate) fn own_changes<'a>(changed: &'a str, differs: &'a str) -> impl Iterat
     changed.lines().filter(move |f| differs.contains(f))
 }
 
-/// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
-/// `None` when the repo did not answer — the caller must not count its trees as gone on a
-/// transient git failure.
-pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
-    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
-    let mut out = Vec::new();
-    for (path, head, branch) in parse_worktrees(&list) {
-        let Some(last) = git(&path, &["log", "-1", "--format=%cI"]).await else {
-            continue;
-        };
-        let Ok(last_commit) = DateTime::parse_from_rfc3339(last.trim()) else {
-            continue;
-        };
-        let dirty = parse_status(
-            &git(&path, &["status", "--porcelain"])
-                .await
-                .unwrap_or_default(),
-        );
-        let unpushed = git(
-            &path,
-            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-        )
+/// The ref the work in `tree` is measured against: origin's default branch, else `origin/main`,
+/// else, in a repository with neither, the branch its main checkout `repo` is on. `None`: the main
+/// checkout is on no branch, so nothing can be told to be in it.
+async fn base_of(repo: &str, tree: &str) -> Result<Option<String>, NoAnswer> {
+    let default = ask(tree, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).await?;
+    let main = "refs/remotes/origin/main".to_string();
+    for base in default
+        .map(|b| b.trim().to_string())
+        .into_iter()
+        .chain([main])
+    {
+        if ask(tree, &["rev-parse", "-q", "--verify", &base])
+            .await?
+            .is_some()
+        {
+            return Ok(Some(base));
+        }
+    }
+    let Some(own) = ask(repo, &["symbolic-ref", "-q", "HEAD"]).await? else {
+        return Ok(None);
+    };
+    // A main checkout with no commit yet holds nothing a tree could be in.
+    let own = own.trim();
+    let born = ask(tree, &["rev-parse", "-q", "--verify", own]).await?;
+    Ok(born.map(|_| own.to_string()))
+}
+
+/// One listed tree's state; `None` for a tree with no commit yet, of which there is none to tell.
+async fn state_of(
+    host: &str,
+    repo: &str,
+    herdr: Option<&Path>,
+    (path, head, branch): (String, String, Option<String>),
+) -> Result<Option<WorktreeState>, NoAnswer> {
+    // Asked first: `git log` calls a tree with no commit a failure.
+    if ask(&path, &["rev-parse", "-q", "--verify", "HEAD"])
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let last = answer(&path, &["log", "-1", "--format=%cI"]).await?;
+    let last_commit = DateTime::parse_from_rfc3339(last.trim()).map_err(|_| NoAnswer)?;
+    let dirty = parse_status(&answer(&path, &["status", "--porcelain"]).await?);
+    let ahead = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
+    let unpushed = answer(&path, &ahead).await?;
+    let unpushed = unpushed.trim().parse().map_err(|_| NoAnswer)?;
+    let base = base_of(repo, &path).await?;
+    // A failure here only counts a submodule pointer as work.
+    let gitmodules = ["config", "--file", ".gitmodules", "--get-regexp", "path"];
+    let submodules: Vec<String> = git(&path, &gitmodules)
         .await
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0);
-        let base = git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-            .await
-            .map_or_else(|| "origin/main".to_string(), |b| b.trim().to_string());
-        let changed = git(&path, &["diff", "--name-only", &format!("{base}...HEAD")])
-            .await
-            .unwrap_or_default();
-        // A submodule pointer moves on most branches; it is shared plumbing, not overlapping work.
-        let gitmodules = ["config", "--file", ".gitmodules", "--get-regexp", "path"];
-        let submodules: Vec<String> = git(&path, &gitmodules)
-            .await
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-            .collect();
-        // Of what the branch changed, only what still differs from the default branch is its own
-        // work: a merged or squashed branch differs in nothing it changed.
-        let differs = git(&path, &["diff", "--name-only", &base, "HEAD"])
-            .await
-            .unwrap_or_default();
-        let own: BTreeSet<String> = own_changes(&changed, &differs)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    // Of what the branch changed, only what still differs from the base is its own work: a merged
+    // or squashed branch differs in nothing it changed. A submodule pointer moves on most
+    // branches; it is shared plumbing, not overlapping work.
+    let mut own = BTreeSet::new();
+    // Nothing is in a base that cannot be told, or that shares no commit with it.
+    let mut shares = false;
+    if let Some(base) = &base {
+        shares = ask(&path, &["merge-base", base, "HEAD"]).await?.is_some();
+        let (changed, differs) = if shares {
+            let since = format!("{base}...HEAD");
+            let changed = answer(&path, &["diff", "--name-only", &since]).await?;
+            let differs = answer(&path, &["diff", "--name-only", base, "HEAD"]).await?;
+            (changed, differs)
+        } else {
+            // With no common commit (an orphan branch, a shallow clone) its own work is what it
+            // has and the base has not so; a file only the base has is no work of its.
+            let has = ["diff", "--name-only", "--diff-filter=d", base, "HEAD"];
+            let has = answer(&path, &has).await?;
+            (has.clone(), has)
+        };
+        own = own_changes(&changed, &differs)
             .filter(|f| !submodules.iter().any(|s| s == f))
             .map(str::to_string)
             .collect();
-        let in_main = own.is_empty();
-        let files: BTreeSet<String> = own
-            .into_iter()
-            .chain(dirty.iter().filter(|&f| !submodules.contains(f)).cloned())
-            .collect();
-        out.push(WorktreeState {
-            host: host.to_string(),
-            herdr: path != repo && herdr.is_some_and(|d| Path::new(&path).starts_with(d)),
-            path,
-            repo: repo.to_string(),
-            branch,
-            head,
-            unpushed,
-            dirty: dirty.len() as u32,
-            dirty_submodules: dirty.iter().filter(|&f| submodules.contains(f)).count() as u32,
-            files: files.into_iter().take(MAX_FILES).collect(),
-            last_commit: last_commit.with_timezone(&Utc),
-            in_main,
-        });
+    }
+    let in_main = shares && own.is_empty();
+    let files: BTreeSet<String> = own
+        .into_iter()
+        .chain(dirty.iter().filter(|&f| !submodules.contains(f)).cloned())
+        .collect();
+    Ok(Some(WorktreeState {
+        host: host.to_string(),
+        herdr: path != repo && herdr.is_some_and(|d| Path::new(&path).starts_with(d)),
+        path,
+        repo: repo.to_string(),
+        branch,
+        head,
+        unpushed,
+        dirty: dirty.len() as u32,
+        dirty_submodules: dirty.iter().filter(|&f| submodules.contains(f)).count() as u32,
+        files: files.into_iter().take(MAX_FILES).collect(),
+        last_commit: last_commit.with_timezone(&Utc),
+        in_main,
+    }))
+}
+
+/// What a scan saw of one repository's trees. Every tree git lists is in one of the two, so only
+/// a tree in neither is gone.
+#[derive(Debug, Default)]
+pub struct Scanned {
+    pub states: Vec<WorktreeState>,
+    /// Path and branch of each listed tree whose git did not answer: its last record stays.
+    pub silent: Vec<(String, Option<String>)>,
+    /// Path and branch of each listed tree with no commit yet: git answered, and there is no
+    /// state to tell.
+    pub unborn: Vec<(String, Option<String>)>,
+}
+
+impl Scanned {
+    /// The listed trees with no state: path and branch.
+    pub fn stateless(&self) -> impl Iterator<Item = &(String, Option<String>)> {
+        self.silent.iter().chain(&self.unborn)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        let silent = self.stateless().map(|(p, _)| p.as_str());
+        self.states.iter().map(|w| w.path.as_str()).chain(silent)
+    }
+}
+
+/// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
+/// `None` when the repo did not answer — the caller must not count its trees as gone on a
+/// transient git failure.
+pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Scanned> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
+    let mut out = Scanned::default();
+    for tree in parse_worktrees(&list) {
+        let (path, branch) = (tree.0.clone(), tree.2.clone());
+        match state_of(host, repo, herdr, tree).await {
+            Ok(Some(state)) => out.states.push(state),
+            Ok(None) => out.unborn.push((path, branch)),
+            Err(NoAnswer) => out.silent.push((path, branch)),
+        }
     }
     Some(out)
 }
 
 #[cfg(test)]
 mod tests {
+    type Call = fn(&[&str]) -> bool;
+
+    thread_local!(static FAILING: std::cell::Cell<Option<Call>> = const { std::cell::Cell::new(None) });
+
+    /// Whether this test has git fail for a call.
+    pub(super) fn failing(args: &[&str]) -> bool {
+        FAILING.get().is_some_and(|f| f(args))
+    }
+
     use super::*;
 
     /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
@@ -410,7 +510,10 @@ mod tests {
             && cd ../r && echo v > c.txt && git add c.txt && git commit -q -m 'feature (#1)' && git push -q origin main",
         );
         let r = dir.path().join("r");
-        let wts = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
+        let wts = worktrees("h", r.to_str().unwrap(), None)
+            .await
+            .unwrap()
+            .states;
         let by = |b: &str| wts.iter().find(|w| w.branch.as_deref() == Some(b)).unwrap();
         assert!(
             by("sq").in_main && by("sq").files.is_empty(),
@@ -422,6 +525,125 @@ mod tests {
             "{:?}",
             by("wip")
         );
+    }
+
+    fn git_in(dir: &Path, cmd: &str) {
+        let ok = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{cmd}");
+    }
+
+    /// #2288: no answer from git is never "clean", "pushed" or "in main", and never "gone".
+    #[tokio::test]
+    async fn a_tree_whose_git_does_not_answer_is_listed_and_has_no_state() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(
+            dir.path(),
+            "git init -q --bare o.git && git init -q -b main r && cd r && git remote add origin ../o.git \
+            && git commit -q --allow-empty -m base && git push -q origin main \
+            && git worktree add -q ../w -b wip && cd ../w && echo w > d.txt && git add d.txt && git commit -q -m wip",
+        );
+        let r = dir.path().canonicalize().unwrap().join("r");
+        let r = r.to_str().unwrap();
+        let calls: [(&str, Call); 10] = [
+            ("HEAD", |a| a[0] == "rev-parse" && a.last() == Some(&"HEAD")),
+            ("merge-base", |a| a[0] == "merge-base"),
+            ("log", |a| a[0] == "log"),
+            ("status", |a| a[0] == "status"),
+            ("rev-list", |a| a[0] == "rev-list"),
+            ("diff since", |a| a[0] == "diff" && a.len() == 3),
+            ("diff base", |a| a[0] == "diff" && a.len() == 4),
+            ("origin/HEAD", |a| a[0] == "symbolic-ref" && a[2] != "HEAD"),
+            ("verify", |a| a[0] == "rev-parse" && a.contains(&"--verify")),
+            // Asked only where origin has no branch to measure against.
+            ("main's branch", |a| {
+                a[0] == "rev-parse" && a.contains(&"--verify") || a[0] == "symbolic-ref"
+            }),
+        ];
+        for (name, call) in calls {
+            FAILING.set(Some(call));
+            let seen = worktrees("h", r, None).await.unwrap();
+            FAILING.set(None);
+            assert!(seen.states.is_empty(), "{name}: {seen:?}");
+            assert_eq!(seen.paths().count(), 2, "{name}: {seen:?}");
+            assert_eq!(seen.silent[1].1.as_deref(), Some("wip"), "{name}");
+        }
+        let seen = worktrees("h", r, None).await.unwrap();
+        assert!(seen.silent.is_empty(), "{seen:?}");
+        // A tree git no longer names is in neither.
+        git_in(Path::new(r), "git worktree remove ../w");
+        let seen = worktrees("h", r, None).await.unwrap();
+        assert_eq!(seen.paths().collect::<Vec<_>>(), [r]);
+    }
+
+    /// git answers for these; exit 128 from `diff base...HEAD` or `log` is not silence.
+    #[tokio::test]
+    async fn no_common_commit_and_no_commit_at_all_are_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(
+            dir.path(),
+            "git init -q -b main r && cd r && echo a > a.txt && git add a.txt && git commit -q -m base \
+            && git branch other && git worktree add -q ../pages other && cd ../pages \
+            && git checkout -q --orphan gh && git rm -rqf . && echo p > p.txt && git add p.txt \
+            && git commit -q -m page && cd .. \
+            && cd r && git worktree add -q ../same -b same && cd ../same && git checkout -q --orphan copy \
+            && git commit -q -m copy && cd .. \
+            && git clone -q --depth 1 file://$PWD/r s && cd s && git fetch -q --depth 1 origin gh:gh \
+            && git worktree add -q ../sp gh && cd .. && git init -q -b main empty",
+        );
+        let at = dir.path().canonicalize().unwrap();
+        for (repo, tree) in [("r", "pages"), ("s", "sp")] {
+            let repo = at.join(repo);
+            let seen = worktrees("h", repo.to_str().unwrap(), None).await.unwrap();
+            assert!(seen.stateless().next().is_none(), "{seen:?}");
+            let tree = at.join(tree).display().to_string();
+            let w = seen.states.iter().find(|w| w.path == tree).unwrap();
+            assert!(!w.in_main, "{w:?}");
+            assert_eq!(w.files, ["p.txt"], "{w:?}");
+        }
+        // Nothing of its own and still not in main: no commit of it is there.
+        let seen = worktrees("h", at.join("r").to_str().unwrap(), None).await;
+        let states = seen.unwrap().states;
+        let copy = states.iter().find(|w| w.branch.as_deref() == Some("copy"));
+        let copy = copy.unwrap();
+        assert!(!copy.in_main && copy.files.is_empty(), "{copy:?}");
+        let empty = at.join("empty").display().to_string();
+        let seen = worktrees("h", &empty, None).await.unwrap();
+        assert!(seen.states.is_empty() && seen.silent.is_empty(), "{seen:?}");
+        assert_eq!(seen.paths().collect::<Vec<_>>(), [empty.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn without_a_remote_a_commit_on_a_branch_only_is_not_in_main() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(
+            dir.path(),
+            "git init -q -b trunk r && cd r && git commit -q --allow-empty -m base \
+            && git worktree add -q ../w -b wip && git worktree add -q ../done -b done \
+            && cd ../w && echo w > d.txt && git add d.txt && git commit -q -m wip",
+        );
+        let r = dir.path().canonicalize().unwrap().join("r");
+        let by = |seen: &Scanned, b: &str| {
+            let w = seen.states.iter().find(|w| w.branch.as_deref() == Some(b));
+            let w = w.unwrap_or_else(|| panic!("{b}: {seen:?}"));
+            (w.in_main, w.files.clone())
+        };
+        let seen = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
+        assert_eq!(by(&seen, "wip"), (false, vec!["d.txt".to_string()]));
+        assert_eq!(by(&seen, "done"), (true, Vec::new()));
+        // A main checkout on no branch: nothing is told to be in it.
+        git_in(&r, "git checkout -q --detach");
+        let seen = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
+        assert!(!by(&seen, "done").0, "{seen:?}");
     }
 
     #[tokio::test]
@@ -448,7 +670,7 @@ mod tests {
         let repo = repo.canonicalize().unwrap();
         let r = repo.to_str().unwrap();
         assert_eq!(repo_of(&format!("{}/../w", r)).await.as_deref(), Some(r));
-        let mut wts = worktrees("h", r, repo.parent()).await.unwrap();
+        let mut wts = worktrees("h", r, repo.parent()).await.unwrap().states;
         wts.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(wts.len(), 2, "{wts:#?}");
         let w = wts
@@ -463,7 +685,7 @@ mod tests {
         assert!(w.herdr, "a linked worktree under the herdr directory");
         let main = wts.iter().find(|w| w.path == r).unwrap();
         assert!(!main.herdr, "a main checkout is never herdr's");
-        let none = worktrees("h", r, None).await.unwrap();
+        let none = worktrees("h", r, None).await.unwrap().states;
         assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
         assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
         assert!(

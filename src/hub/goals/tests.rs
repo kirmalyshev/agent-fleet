@@ -4,18 +4,18 @@ use serde_json::{Value, json};
 use super::*;
 use crate::event::*;
 
-const ROOT: &str = "agent:h/s/root";
-const LEAD: &str = "agent:h/s/lead";
+pub(super) const ROOT: &str = "agent:h/s/root";
+pub(super) const LEAD: &str = "agent:h/s/lead";
 const IDLE: &str = "agent:h/s/idle";
 const WORKER: &str = "agent:h/s/worker";
 
-struct Log {
-    s: State,
+pub(super) struct Log {
+    pub(super) s: State,
     at: DateTime<Utc>,
 }
 
 impl Log {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut l = Log {
             s: State::default(),
             at: "2026-01-05T10:00:00Z".parse().unwrap(),
@@ -91,7 +91,7 @@ impl Log {
     }
 
     fn board(&self) -> Value {
-        serde_json::to_value(board(&self.s, self.at).unwrap()).unwrap()
+        serde_json::to_value(board(&self.s, &Default::default(), self.at).unwrap()).unwrap()
     }
 
     fn page(&self, id: &str) -> Value {
@@ -103,7 +103,7 @@ impl Log {
 fn with_no_goal_there_is_nothing_on_the_board() {
     let mut l = Log::new();
     l.task("task:p/1", None);
-    assert!(board(&l.s, l.at).is_none());
+    assert!(board(&l.s, &Default::default(), l.at).is_none());
     assert!(page(&l.s, "goal:none", l.at).is_none());
 }
 
@@ -423,8 +423,29 @@ async fn the_goal_page_is_the_operators_and_a_paired_phones() {
         };
         assert_eq!(get("goal:a", token).await, 200);
         assert_eq!(get("goal:none", token).await, 404);
+        let press = client
+            .post(base.trim_end_matches("/goal"))
+            .bearer_auth(token);
+        let press = press.json(&json!({"press": "p", "do": "accept", "goal": "goal:a",
+            "version": 1}));
+        assert_eq!(press.send().await.unwrap().status().as_u16(), 200);
         if !token.is_empty() {
             assert_eq!(get("goal:a", "hosttok").await, 403);
         }
     }
+}
+
+#[test]
+fn a_dropped_proposals_tasks_stay_as_work_with_no_goal() {
+    let mut l = Log::new();
+    l.goal(ROOT, "goal:a", "A", true);
+    l.task("task:p/1", Some("goal:a"));
+    assert_eq!(l.board()["projects"][0]["noGoal"]["open"], 0);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Dropped,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    assert_eq!(l.board()["projects"][0]["noGoal"]["open"], 1);
 }

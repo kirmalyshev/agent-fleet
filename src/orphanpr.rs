@@ -137,7 +137,7 @@ pub fn classify(
 }
 
 async fn gh(bin: &str, args: &[&str]) -> Result<Value> {
-    let out = crate::gh::text(bin, args).await?;
+    let out = crate::forge::github::text(bin, args).await?;
     serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
 }
 
@@ -352,7 +352,7 @@ where
     );
     let nn = n.to_string();
     let args = ["pr", "close", &nn, "-R", repo, "--comment", &comment];
-    crate::gh::text(bin, &args).await?;
+    crate::forge::github::text(bin, &args).await?;
     Ok(CloseOut::Closed)
 }
 

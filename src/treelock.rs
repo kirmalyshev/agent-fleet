@@ -142,8 +142,10 @@ fn gone(s: &State, agent: &str, locked_at: Option<SystemTime>, now: DateTime<Utc
     if s.agents.contains_key(agent) {
         return false;
     }
-    let tree = crate::tree::tree_of(s, &[agent.to_string()], now);
-    if crate::tree::may_retire(&tree, now, crate::tree::DEAD_AFTER) {
+    let owners = [agent.to_string()];
+    let tree = crate::tree::tree_of(s, &owners, now);
+    // The lock stays as long as the tree does.
+    if crate::tree::may_retire(&tree, now, crate::tree::dead_after(s, &owners, now)) {
         return true;
     }
     let forgotten =

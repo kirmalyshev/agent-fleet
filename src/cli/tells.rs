@@ -421,6 +421,39 @@ fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<Str
     ))
 }
 
+/// `State::ready_owner` over the trees reported in the last day, not the whole log. `None` also
+/// when the hub does not give them: the tell goes on.
+async fn owner_of_ready(
+    ctx: &Ctx,
+    state: &state::State,
+    slug: &str,
+    pr: u64,
+    me: &str,
+    said: &str,
+) -> Option<String> {
+    if !state.lead_or_root(me) {
+        return None;
+    }
+    let sha = state::sha_of(said)?;
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let events = ctx
+        .client()
+        .ok()?
+        .events_of(&["worktree.state"], crate::room::cursor(state, since))
+        .await
+        .ok()?;
+    let seen: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e.body {
+            event::Body::Known(Known::WorktreeState(w)) => Some(w),
+            _ => None,
+        })
+        .collect();
+    state
+        .ready_owner(slug, pr, me, &sha, &seen)
+        .map(str::to_string)
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -428,6 +461,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         reference,
         text,
         force,
+        goal,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -439,15 +473,23 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
     }
+    if goal.is_some() && TellKind::parse(kind) != TellKind::Go {
+        bail!("--goal goes with GO");
+    }
+    // `-`: from the standard input, for words that must not pass through a shell (#2192).
+    let text = crate::cli::chat::words_or_stdin(text.join(" "))?;
     if agent == event::BOARD_ACTOR {
-        return answer_board(ctx, kind, reference, &text.join(" ")).await;
+        return answer_board(ctx, kind, reference, &text).await;
     }
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }
     let mut to = tell_to(&state, agent)?;
-    let mut said = text.join(" ");
+    if let Some(why) = crate::cli::chat::refuses_call_off(&state, kind, reference) {
+        bail!("{why}");
+    }
+    let mut said = text;
     let mut rerouted = false;
     {
         // An agent under a domain lead reports to it, not to the root (#803).
@@ -507,14 +549,36 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .recipient(&to)
         .and_then(|r| state.agents.get(r))
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
+    // A taken chat has no hook: what waits reaches it when it rests.
+    let recipient_chat = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| a.pane.as_deref().is_some_and(crate::mux::taken_pane));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // Before the tell: a GO whose goal is refused is not sent.
+    if let Some(g) = goal {
+        let named = ctx.task_id(reference);
+        let task = if state.tasks.contains_key(&named) {
+            named
+        } else {
+            let to = state.recipient(&to).unwrap_or(&to);
+            let mut own = (state.tasks.iter())
+                .filter(|(_, t)| t.owner() == Some(to) && !t.state().is_terminal());
+            match (own.next(), own.next()) {
+                (Some((id, _)), None) => id.clone(),
+                _ => bail!("--goal: {reference} names no task, and {to} has not exactly one"),
+            }
+        };
+        super::goals::hang(ctx, &me, &task, &super::goals::goal_id(g)).await?;
+    }
     // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
     let mut note = None;
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
         let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
-        let named = state::pr_of(reference, &said)
+        let named = state
+            .pr_in(reference, &said)
             .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)));
         // With no forge there is no pull request to name: say what to tell instead.
         if let Some(of) = named.as_ref().map(|(slug, _)| slug.as_str()).or(repo) {
@@ -523,18 +587,27 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         let Some((slug, n)) = named else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
-        let gh = crate::gh::bin();
-        match crate::tick::not_a_pr(&gh, &slug, n).await {
-            Some(crate::tick::NotAPr::Number) => {
+        let gh = crate::forge::program();
+        match crate::forge::not_a_pr(&gh, &slug, n).await {
+            Some(crate::forge::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
             }
-            Some(crate::tick::NotAPr::Repository) => anyhow::bail!(
+            Some(crate::forge::NotAPr::Repository) => anyhow::bail!(
                 "READY refused: GitHub shows `gh` here no repository {slug}, so no review would start; name the PR as `<owner/repo>#{n}`"
             ),
             None => {}
         }
         let head = crate::merge::live_head(&gh, &slug, n).await.ok();
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
+        // #2252: a lead that tells a worker's READY before the worker did becomes the author.
+        if replica.is_none()
+            && let Some(owner) = owner_of_ready(ctx, &state, &slug, n, &me.id, &said).await
+        {
+            anyhow::bail!(
+                "READY refused: the head stands in {}'s tree: the READY is theirs to send; pass it on as INFO",
+                short(&owner)
+            );
+        }
         if replica.is_none() {
             note = state.ready_note(&slug, n, &me.id, chrono::Utc::now());
         }
@@ -659,7 +732,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     if busy {
-        let how = if recipient_queues {
+        let how = if recipient_chat {
+            "sent into its chat once that is at rest"
+        } else if recipient_queues {
             "queued, read at its next tool call (`hook unread`) or turn boundary"
         } else {
             "delivers at its next tool call (`hook mail`) or when idle"
@@ -672,6 +747,18 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_of_the_pr_form_names_its_pull_request() {
+        let mut s = State::default();
+        let named = Some(("team/app".to_string(), 2));
+        assert_eq!(s.pr_in("team/app#pr2", ""), named);
+        assert_eq!(s.pr_in("team/app#2", ""), named);
+        s.numbers_apart.insert("team/app".into());
+        assert_eq!(s.pr_in("Team/App#pr2", ""), Some(("Team/App".into(), 2)));
+        // There `#2` is the issue: a READY that names it starts no review.
+        assert_eq!(s.pr_in("team/app#2", "READY team/app#2"), None);
+    }
 
     /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its
     /// refusal gives the right form, filled in only as far as the reference and the sender's own

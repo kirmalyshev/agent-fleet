@@ -3,15 +3,15 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
+import {goalsBoard} from './goalsFixture.ts';
 import {fakeHub} from './harness.ts';
 import {arrived} from './fakeHub.ts';
+import {isWebKit} from './engine.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
-let panes = [seat];
-/** What a hub of another build sends as the terminal's code; `undefined`: this one's. */
-let otherTerm: string | undefined;
-const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : path === '/board/term.js' ? otherTerm : undefined));
+let panes: object[] = [seat];
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -67,10 +67,29 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
       await shows(page, count => count === 30);
       await page.getByRole('button', {name: 'Fit to this screen'}).click();
       await shows(page, count => count > 30);
+      // The size asked for fits the box in the font the terminal is drawn in (#2311).
+      await page.waitForFunction(() => {
+        const host = document.querySelector('[data-pane]')!;
+        const screen = host.querySelector('.xterm-screen')!.getBoundingClientRect();
+        return screen.width <= host.parentElement!.clientWidth && screen.height <= host.parentElement!.clientHeight;
+      });
       await page.getByRole('button', {name: 'Release size'}).click();
       await shows(page, count => count === 30);
     }));
 }
+
+test('the terminal is drawn in a font the page has, Latin and Cyrillic', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await live(page);
+    await shows(page, count => count === 30);
+    const asked = await page.locator('[data-pane] .xterm-rows').evaluate(node => getComputedStyle(node).fontFamily.split(',')[0].replaceAll('"', ''));
+    assert.equal(await page.locator('[data-pane] .xterm-rows').evaluate(node => getComputedStyle(node).fontVariantLigatures), 'none');
+    // Both faces of that name, one for each script.
+    await page.waitForFunction(family => [...document.fonts].filter(face => face.family.replaceAll('"', '') === family && face.status === 'loaded').length === 2, asked);
+    // A row no taller than the system's box-drawing letters.
+    const line = await page.locator('[data-pane] .xterm-rows > div').first().evaluate(row => row.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(row.parentElement!).fontSize));
+    assert.ok(line <= 1.2, `a row is ${line} em high`);
+  }));
 
 /** A finger drag down (`by` > 0) or up, from the middle of what `at` finds. */
 async function drag(page: Page, at: Locator, by: number) {
@@ -177,8 +196,8 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     if (await page.getByRole('button', {name: 'Switch to light mode'}).count()) await page.getByRole('button', {name: 'Switch to light mode'}).click();
     await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(253, 252, 255)');
     await page.getByRole('button', {name: 'Switch to dark mode'}).click();
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(22, 22, 26)');
-    assert.equal(await back(), 'rgb(22, 22, 26)');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(17, 15, 24)');
+    assert.equal(await back(), 'rgb(17, 15, 24)');
   }));
 
 /** One more write at the pane's own size. */
@@ -213,6 +232,28 @@ test('an emoji takes the two cells the program counts for it', () =>
     assert.equal((await rows(page).first().textContent())!.trimEnd(), '🚀z✅z');
   }));
 
+test('a phone picks Read or Screen with a finger, and a press on Read reads again', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    pane.send(JSON.stringify({type: 'composes'}));
+    const read = page.getByRole('radio', {name: 'Read'});
+    await read.waitFor();
+    const asks = () => pane.said.filter(input => (input as {type: string}).type === 'history').length;
+    await page.getByText('history line 200').first().waitFor();
+    const before = asks();
+    await read.tap();
+    // A reading is asked for no more than every 2 s.
+    for (const until = Date.now() + 5000; asks() === before && Date.now() < until; ) await page.waitForTimeout(50);
+    assert.ok(asks() > before, `${asks()} asks after ${before}`);
+    await page.getByText('history line 200').first().waitFor();
+    const style = (at: Locator) => at.evaluate(node => [getComputedStyle(node).fontSize, node.getBoundingClientRect().height] as const);
+    const [size, height] = await style(read);
+    const [button] = await style(page.getByRole('button', {name: 'Fit to this screen'}));
+    assert.equal(size, button);
+    assert.ok(height >= 44, `${height} px`);
+  }));
+
 test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
@@ -224,7 +265,7 @@ test('a phone opens Panes on the list, and a row opens that agent without the ba
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
 
-const termAsked = () => hub.asked.filter(path => path === '/board/term.js').length;
+const termAsked = () => hub.asked.filter(path => path === '/board/app/test/term.js').length;
 
 test('the terminal’s code is asked for when a pane is first shown, and once', () => {
   hub.asked.length = 0;
@@ -239,33 +280,25 @@ test('the terminal’s code is asked for when a pane is first shown, and once', 
   });
 });
 
-test('a hub with another build loads the page again, once, and then the pane says so', async () => {
-  hub.asked.length = 0;
-  otherTerm = '/* agent-fleet terminal 0000000000000000 */\n';
-  try {
-    await hub.open('#tab=kanban&token=good', DESK, async page => {
-      let loads = 0;
-      page.on('load', () => loads++);
-      await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => socket.send(frame(223, 30)));
-      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
-      await page.getByText('The terminal did not load.').waitFor();
-      // Asks go on, without another load.
-      for (const from = termAsked(); termAsked() < from + 2; ) await page.clock.runFor(2000);
-      assert.equal(loads, 1);
-      // The hub has the page's build again.
-      otherTerm = undefined;
-      for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
-      await shows(page, count => count === 30);
-    });
-  } finally {
-    otherTerm = undefined;
-  }
-});
+test('a hub with another build has no code for the pane, which says so and offers Reload, with no reload of its own', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route('**/board/app/*/term.js', route => route.fulfill({status: 404}));
+    await live(page);
+    let loads = 0;
+    page.on('load', () => loads++);
+    await page.getByText('The terminal did not load.').waitFor();
+    // Asked again meanwhile, and no reload of its own.
+    await page.clock.runFor(10_000);
+    assert.equal(loads, 0);
+    await page.getByRole('button', {name: 'Reload'}).click();
+    await page.getByText('The terminal did not load.').waitFor();
+    assert.equal(loads, 1);
+  }, /status of 404/));
 
 test('a hub that does not answer for the code is asked again, with no reload', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     let isDown = true;
-    await page.route('**/board/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
+    await page.route('**/board/app/*/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
     await live(page);
     let loads = 0;
     page.on('load', () => loads++);
@@ -316,7 +349,7 @@ for (const [where, view] of [['a desktop', DESK], ['a phone', PHONE]] as const) 
         await card(page).locator('[data-command]').getByRole('button', {name: 'Copy'}).waitFor();
         await card(page).getByText('make release', {exact: true}).first().waitFor();
         if (where === 'a phone') return;
-        await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+        await page.context().grantPermissions(isWebKit ? ['clipboard-read'] : ['clipboard-read', 'clipboard-write']);
         await card(page).focus();
         await page.keyboard.press('y');
         await card(page).getByRole('button', {name: 'Copied'}).waitFor();
@@ -913,3 +946,48 @@ test('an Enter while a word is still composed is sent, once', () =>
     await arrived(pane.said, 3);
     assert.deepEqual(pane.said, ['status', '\r', 'x'].map(text => ({type: 'text', text})));
   }));
+
+test('with goals a phone’s bar stands under the coordinator’s pane, and covers neither it nor what is over the keyboard', async () => {
+  board = {...BOARD, goals: goalsBoard(), given: {coordinator: seat.agent, sent: []}};
+  try {
+    await hub.open('#tab=kanban&token=good', PHONE, async page => {
+      const pane = await live(page);
+      await shows(page, count => count === 30);
+      pane.send(JSON.stringify({type: 'composes'}));
+      const bar = page.getByRole('navigation', {name: 'Views'});
+      assert.equal(await bar.getByRole('link', {name: 'Coordinator'}).getAttribute('aria-current'), 'true');
+      const key = page.getByRole('button', {name: 'Esc'});
+      const {y} = (await bar.boundingBox())!;
+      for (const at of [key, page.getByRole('textbox', {name: 'Message to the agent'})]) {
+        const box = (await at.boundingBox())!;
+        assert.ok(box.y + box.height <= y, `${box.y + box.height} over ${y}`);
+        await inSight(page, at, 844);
+      }
+      const screen = (await page.locator('[data-talk]').boundingBox())!;
+      assert.ok(screen.y + screen.height <= y + 1, `${screen.y + screen.height} over ${y}`);
+      const field = page.getByRole('textbox', {name: 'Message to the agent'});
+      await field.tap();
+      await keyboard(page, 420);
+      await inSight(page, field, 420);
+      await inSight(page, key, 420);
+      await inSight(page, page.getByRole('button', {name: 'Back'}), 420);
+    });
+  } finally {
+    board = BOARD;
+  }
+});
+
+for (const [width, height] of [[390, 844], [1440, 900]]) {
+  test(`at ${width} px an agent of another computer says where it is, and the command is copied (#2500)`, () => {
+    const command = 'agent-fleet peek agent:attic/acme/coordinator';
+    const far = {...seat, host: 'attic', agent: 'agent:attic/acme/coordinator', reason: 'it runs on host attic, another computer', commands: [{machine: 'attic', command}]};
+    return hub.open('#tab=kanban&token=good', {viewport: {width, height}}, async page => {
+      panes = [far];
+      await page.context().grantPermissions(isWebKit ? ['clipboard-read'] : ['clipboard-read', 'clipboard-write']);
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.getByText(`No terminal: ${far.reason}`).waitFor();
+      await page.getByRole('button', {name: /Copy/}).click();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
+    }).finally(() => (panes = [seat]));
+  });
+}

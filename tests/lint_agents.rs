@@ -19,6 +19,11 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// Lints `after` against `before` (both `(path, text)` lists) and returns (passed, output).
 fn lint(before: &[(&str, &str)], after: &[(&str, &str)]) -> (bool, String) {
+    lint_on(before, after, None)
+}
+
+/// `lint` in CI, where `event` is the file of the run's event.
+fn lint_on(before: &[(&str, &str)], after: &[(&str, &str)], event: Option<&str>) -> (bool, String) {
     let t = tempfile::tempdir().unwrap();
     let d = t.path();
     git(d, &["init", "-q", "-b", "main"]);
@@ -38,12 +43,18 @@ fn lint(before: &[(&str, &str)], after: &[(&str, &str)]) -> (bool, String) {
         }
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/lint-agents.sh");
-    let out = Command::new(script)
+    let mut script = Command::new(script);
+    script
         .current_dir(d)
         .env("AGENTS_LINT_BASE", "base")
-        .env_remove("GIT_DIR")
-        .output()
-        .unwrap();
+        .env_remove("GITHUB_EVENT_PATH")
+        .env_remove("GIT_DIR");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    if let Some(event) = event {
+        std::fs::write(file.path(), event).unwrap();
+        script.env("GITHUB_EVENT_PATH", file.path());
+    }
+    let out = script.output().unwrap();
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -164,4 +175,30 @@ fn a_new_signal_or_delete_site_belongs_to_a_proof_owner() {
         lintf("src/merge.rs", in_tests).0,
         "tests clean up after themselves"
     );
+}
+
+#[test]
+fn a_change_of_the_macos_file_needs_the_label_mac() {
+    let mac = "src/platform/macos.rs";
+    let before = [(mac, "fn a() {}\n")];
+    let after = [(mac, "fn b() {}\n")];
+    let pr = |labels: &str| {
+        // A body that quotes a label is no label.
+        format!(
+            "{{\"pull_request\": {{\"body\": \"\\\"name\\\": \\\"mac\\\"\", \"labels\": [{labels}]}}}}"
+        )
+    };
+    let with = pr(r#"{"id": 1, "name": "mac"}"#);
+    let (ok, said) = lint_on(&before, &after, Some(&with));
+    assert!(ok, "{said}");
+    for without in [pr(""), pr(r#"{"name": "mac-mini"}"#)] {
+        let (ok, said) = lint_on(&before, &after, Some(&without));
+        assert!(!ok && said.contains("add the label mac"), "{said}");
+    }
+    // By hand there is no event: said, not failed.
+    let (ok, said) = lint(&before, &after);
+    assert!(ok && said.contains("needs the label mac"), "{said}");
+    let other = [("src/platform/linux.rs", "fn a() {}\n")];
+    let (ok, said) = lint_on(&before, &[(before[0]), other[0]], Some(&pr("")));
+    assert!(ok && said.is_empty(), "another file: {said}");
 }
