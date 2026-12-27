@@ -14,6 +14,8 @@ const DARK: usize = 3;
 #[derive(Debug, PartialEq)]
 pub struct Night {
     pub workflow: String,
+    /// GitHub's id of the workflow of `run`; 0 when the list did not say.
+    pub workflow_id: u64,
     /// The newest failed run, or the newest without an answer.
     pub run: u64,
     pub sha: String,
@@ -24,7 +26,7 @@ pub struct Night {
 }
 
 pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Vec<Night>> {
-    let fields = "workflowName,conclusion,status,attempt,headSha,databaseId";
+    let fields = "workflowName,workflowDatabaseId,conclusion,status,attempt,headSha,databaseId";
     let list =
         |event| crate::forge::runs_started_by(bin, repo, branch, event, fields, super::LISTED);
     let scheduled = list("schedule").await?;
@@ -73,6 +75,7 @@ pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> 
         };
         out.push(Night {
             workflow: workflow.to_string(),
+            workflow_id: r["workflowDatabaseId"].as_u64().unwrap_or_default(),
             run: id_of(r),
             sha: r["headSha"].as_str().unwrap_or_default().to_string(),
             green: green.map(|at| id_of(runs[at])),
@@ -206,6 +209,7 @@ mod tests {
         }
         let night = |run, green| Night {
             workflow: "night".into(),
+            workflow_id: 0,
             run,
             sha: "abcdef0123".into(),
             green: Some(green),

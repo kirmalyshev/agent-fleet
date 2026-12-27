@@ -414,6 +414,30 @@ account that manages the project may read, so the two are not compared. The serv
 still hold at the push, and its refusal is shown as it words it; a branch that requires a review
 is merged by a person. A fleet older than this one ignores `required_jobs` and merges nothing there.
 
+### A repository on GitLab
+
+`dev prs` lists its open merge requests with their conflicts and jobs, and agents open, review and
+judge them as on OneDev above: `pr open` and `pr comment`, `group/app#pr3` for the merge request
+(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. `agent-fleet merge`
+does not merge there yet: a person does. A line of a comment or a description that starts with `/`
+is sent with a `\` before it, since GitLab would run it as a command of the token's account.
+
+```toml
+[forge."group/app"]
+kind = "gitlab"
+url = "https://gitlab.example.org/group/app"   # the server and the project's path
+token_file = "~/.config/agent-fleet/gitlab-token"
+```
+
+To read, the token needs the scope `read_api` and at least the role Reporter; to open and comment,
+the scope `api` and at least the role Developer. `token_file` is read as for
+OneDev above, `agent-fleet doctor` checks it, and it names what a merge by the fleet will not do as
+the project is set: required squash, fast-forward only, merge trains. A job that failed reads as
+red even where its pipeline passes without it (`allow_failure`); a manual job nobody started, and
+that the pipeline does not wait for, is left out. A commit with 100 builds or more shows no checks. A merge request from a fork shows no checks. A
+GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
+`url` is read as the project's.
+
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
 
@@ -592,6 +616,15 @@ argv only, no shell, 15-minute limit — and reports each exit status and the GB
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
 
+Below the disk floor the host does not wait for a script: it deletes build output, compiler
+caches and retired agents' scratch, and on a Mac, while still short, these caches of tools,
+which fill again by themselves: CocoaPods, Homebrew downloads, Yarn, Go build, node-gyp,
+SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCache. Each only
+at its default place, and only while nothing has a file in it open. It leaves the Simulator's
+caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
+when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
+kept goes to the coordinator, unique work first.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.
@@ -727,6 +760,15 @@ day of the list prices and that it is not a bill; the tokens not at list price a
 and in the task's details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed
+
+Closing an agent removes its scratch folder, but not a repository in it that could be somebody's
+work: one whose remote is an address or a path outside the temp dirs. The folder is then moved to
+`.held` beside the sessions' folders, and each such repository is removed only when the host proves
+it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
+stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
+told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
+needed, then delete the folder. A repository with no remote, or one in a temp dir, is taken for a
+test's and goes with the folder.
 
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
@@ -1388,6 +1430,8 @@ cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
 A scheduled run that fails there is told to the same agents and holds nothing.
+A notice whose workflow was removed or disabled by hand is taken back, once; one that GitHub disabled for inactivity
+is said, with the command that enables it. The hold on merges stays as above.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1715,6 +1759,11 @@ someone else than the asker writes it, the hub tells the asker those words in th
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
 deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
 settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
+agent before it raises a question: a repeated question, or a second card within an hour on an
+issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
+you answer only "already decided", the agent's lead is told to find the decision, so it does not
+come back to you.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -2248,6 +2297,11 @@ task and keeps stay. `agent-fleet restart --all` does this host's agents one at 
 the caller, lists the ones it skipped with the reason, and stops at the first that does not come
 back; that agent's lead gets the command to recover it.
 
+An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
+program under such a name. So it is not restarted (nothing is closed), a bare one is not put
+right, and it does not come back by itself after a crash: its lead gets the commands to resume it
+by hand. `agent-fleet doctor` names each one with the `agent-fleet rename` that mends it.
+
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
 key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
@@ -2390,7 +2444,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
 | `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
-| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
+| `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
+| `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
@@ -2408,7 +2463,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |
-| `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
+| `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped`. One to an agent of another hub is `sent`, `delivered`, `read`, `answered` or `failed` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
 | `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score`, `assess --correct <task> --kind <kind>` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `spawn` shows it in two lines, with the usual time as a proposed `--expect` where none was given, waits for it no longer than a second, and keeps it, with `--kind <fix\|feature\|text-look\|research\|data\|operation>` when given; `--correct <task> --kind <kind>` gives a task its kind later, the last one counting. `--score` takes a kept advice as it was given, and sets the given kinds against the rules. `--db <hub.db>` reads a log file instead of asking the hub. |

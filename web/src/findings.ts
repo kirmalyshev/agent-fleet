@@ -22,6 +22,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   limit: ["the agent's lead", "The limits cover it and no command of its has been in its group yet. If it has run commands since they went on, its lead has it started again or told /clear."],
   "unknown-pane": ["the coordinator", "An agent the hub does not know; the detail has the `agent-fleet adopt` that brings it in."],
   name: ["the coordinator", "herdr names the pane differently from the fleet; the detail has the rename, or why it is refused."],
+  "agent-name": ["you", "herdr starts nothing under its name, so it cannot be restarted or brought back; give it a name with the rename in the detail.", true],
   seat: ["the agent's lead", "It holds a profile's seat while work waits for one; its lead frees the seat."],
   "review-capacity": ["the coordinator", "No reviewer can start now; the detail says why."],
   // Processes

@@ -623,5 +623,7 @@ fn may_mark(s: &State, actor: &Actor, asker: Option<&str>) -> bool {
     }
 }
 
+pub mod search;
+
 #[cfg(test)]
 mod tests;

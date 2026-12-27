@@ -214,6 +214,9 @@ pub(crate) struct Ground<'a> {
     pub(crate) data_dir: &'a Path,
     pub(crate) history: &'a BTreeMap<String, Named>,
     pub(crate) probe: Prober,
+    /// The connected checkouts, what a repository in a folder is proved against (#2567).
+    pub(crate) checkouts: &'a [PathBuf],
+    pub(crate) pr_head: super::PrHead,
     /// The wall clock, asked again for each folder judged.
     pub(crate) clock: fn() -> SystemTime,
     /// The last pass may be at most this old for a pass to remove: else the clock may have
@@ -315,8 +318,34 @@ async fn work(repo: &Path, dir: &Path) -> Option<&'static str> {
     outside.then_some("a worktree of it, or its repository, is outside the folder")
 }
 
+async fn unproven(g: &Ground<'_>, dir: &Path, repos: &[&PathBuf]) -> Option<String> {
+    let temp = crate::tmpdir::repos::temp_roots(dir);
+    let all: Vec<PathBuf> = repos.iter().map(|r| (*r).clone()).collect();
+    let lent = match super::proof::lent_among(&all) {
+        Ok(lent) => lent,
+        Err(why) => return Some(format!("not known: {why}")),
+    };
+    let mut prover = super::proof::Prover::new(g.checkouts, g.pr_head);
+    for repo in repos {
+        if !crate::tmpdir::repos::could_be_work(repo, &temp)
+            || super::proof::a_tests(repo, dir, g.checkouts)
+        {
+            continue;
+        }
+        let verdict = prover.judge(repo, &lent).await;
+        if verdict.fails.is_some() {
+            return Some(format!(
+                "holds work: {}: {}",
+                repo.display(),
+                verdict.line()
+            ));
+        }
+    }
+    None
+}
+
 /// Whether one of our tests gives a repository at `repo` under `dir` this name.
-fn a_tests_name(repo: &Path, dir: &Path) -> bool {
+pub(super) fn a_tests_name(repo: &Path, dir: &Path) -> bool {
     repo.strip_prefix(dir)
         .unwrap_or(repo)
         .components()
@@ -388,6 +417,10 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
                 break;
             }
         }
+    }
+    // #2567: what `work` cannot see: ignored files, and settings, that exist nowhere else.
+    if kept.is_none() {
+        kept = unproven(g, dir, &repos).await;
     }
     let mut goes_on = None;
     if kept.is_none() {
@@ -789,6 +822,8 @@ mod tests {
                 data_dir: &self.data,
                 history: &history,
                 probe,
+                checkouts: &[],
+                pr_head: crate::sweep::real_pr_head,
                 clock: self.clock,
                 gap: self.gap,
             };
