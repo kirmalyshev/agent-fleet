@@ -2384,7 +2384,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// as this one or built on it (not a rollback; unknown refuses), and it can run this hub's log
 /// (`hub --check`, read-only, with this hub's own arguments): replacing the only hub with a
 /// binary that cannot start would leave no hub.
-async fn followable(exe: &Path) -> Result<(), Refusal> {
+async fn followable(exe: &Path, config: Option<&Path>) -> Result<(), Refusal> {
+    // The commit the machine holds; a table that cannot be read holds none, so older is refused.
+    let held = config
+        .and_then(|d| crate::fleet_config::update_config(d).ok())
+        .and_then(|c| c.hold)
+        .map(|h| h.commit);
     // A Homebrew install has no clone: the version orders two builds.
     let clone = crate::update::clone_dir();
     followable_with(
@@ -2393,6 +2398,7 @@ async fn followable(exe: &Path) -> Result<(), Refusal> {
             .is_none()
             .then_some(clone.as_path()),
         crate::cmdline::COMMIT,
+        held.as_deref(),
         CHECK_LIMIT,
     )
     .await
@@ -2402,13 +2408,17 @@ async fn followable_with(
     exe: &Path,
     clone: Option<&Path>,
     running: Option<&str>,
+    held: Option<&str>,
     limit: Duration,
 ) -> Result<(), Refusal> {
     // It did not run, or not in time: nothing is proved either way.
     let says = crate::update::binary_says(exe)
         .await
         .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
+    // An older build is followed only when it is the very commit the machine holds (#2003).
+    let goes_back = held.is_some_and(|h| says.split_whitespace().last() == Some(h));
     match clone {
+        _ if goes_back => {}
         Some(clone) => crate::update::can_follow(clone, running, &says).await?,
         None => version_follows(crate::cmdline::VERSION, running, &says)?,
     }
@@ -2492,7 +2502,9 @@ pub async fn serve(
     hub.local.host = host;
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
-    let own_prices = crate::fleet_config::machine_dir(&instance)
+    let config_dir = crate::fleet_config::machine_dir(&instance);
+    let own_prices = config_dir
+        .clone()
         .map(|d| crate::fleet_config::prices_override(&d))
         .transpose()
         .and_then(|own| crate::prices::Table::load(own.flatten()));
@@ -2563,8 +2575,8 @@ pub async fn serve(
                 BINARY_POLL,
                 RETRY,
                 move || {
-                    let exe = check.clone();
-                    async move { followable(&exe).await }
+                    let (exe, config) = (check.clone(), config_dir.clone());
+                    async move { followable(&exe, config.as_deref()).await }
                 },
                 move || {
                     // A kept `/board` is answered now, not cut off by the replacement.
@@ -4115,7 +4127,7 @@ mod tests {
         let f = follow_fx();
         let limit = Duration::from_secs(5);
         script(&f, &f.new, 0, 0);
-        followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
+        followable_with(&f.exe, Some(&f.clone), Some(&f.old), None, limit)
             .await
             .unwrap();
         let said = std::fs::read_to_string(&f.argv).unwrap();
@@ -4125,7 +4137,7 @@ mod tests {
         );
         // The check fails: definite, and it says why.
         script(&f, &f.new, 1, 0);
-        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), None, limit)
             .await
             .unwrap_err();
         assert!(
@@ -4138,6 +4150,7 @@ mod tests {
             &f.exe,
             Some(&f.clone),
             Some(&f.old),
+            None,
             Duration::from_millis(300),
         )
         .await
@@ -4152,9 +4165,15 @@ mod tests {
     async fn an_older_build_is_refused_before_it_is_ever_asked_to_check_the_log() {
         let f = follow_fx();
         script(&f, &f.old, 0, 0);
-        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.new), Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let e = followable_with(
+            &f.exe,
+            Some(&f.clone),
+            Some(&f.new),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, Refusal::Definite(_)), "{e:?}");
         assert!(!f.argv.exists(), "the check was not run");
     }
@@ -7195,6 +7214,7 @@ console.log("ok");
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
+                held: None,
                 renames: true,
                 succeeds: true,
                 scanned_at: None,

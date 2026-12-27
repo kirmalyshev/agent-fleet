@@ -13,8 +13,8 @@ use chrono::Utc;
 use crate::client::Client;
 use crate::cmdline::COMMIT;
 use crate::cmdline::tail;
-use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
-use crate::fleet_config::Follows;
+use crate::event::{HeldRelease, Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
+use crate::fleet_config::{Follows, UpdateConfig};
 use crate::follow::Refusal;
 use crate::heavy;
 use crate::host::Host;
@@ -70,7 +70,7 @@ fn believed(recorded: Option<PathBuf>, compiled: &Path) -> PathBuf {
 /// What a round of the update loop does.
 #[derive(Debug, PartialEq)]
 enum Round {
-    Take(Follows),
+    Take(UpdateConfig),
     /// Somebody meant updates to work: said where `doctor` looks, unasked.
     Say(String),
     /// Nothing is wrong, this program just has no clone (the desktop app installs one built on
@@ -84,12 +84,12 @@ fn round(
     recorded: Option<&Path>,
     clone: &Path,
 ) -> Round {
-    let follow = match config {
-        Ok(config) => config.follow,
+    let config = match config {
+        Ok(config) => config,
         Err(e) => return Round::Say(format!("{e:#}")),
     };
     if clone.join(".git").exists() {
-        return Round::Take(follow);
+        return Round::Take(config);
     }
     let none = format!("there is no clone at {} to update from", clone.display());
     match recorded {
@@ -158,6 +158,9 @@ pub(crate) const NO_SEAT: &str = "no seat in the heavy queue";
 /// The same where a build goes behind every job (`heavy::Rule::builds_last`): `doctor` says it
 /// only once no quiet moment has come for hours.
 pub(crate) const NO_QUIET: &str = "no seat in the heavy queue: no quiet moment";
+
+/// How the answer of a held host begins (`[update] hold`): no failed try.
+pub(crate) const HELD: &str = "this machine holds";
 
 /// The machine's heavy queue, where a build waits its turn like any other heavy job.
 #[derive(Clone)]
@@ -240,7 +243,7 @@ impl Held {
 }
 
 /// Which commits an update takes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Takes {
     /// The head of `origin/main`.
     Head,
@@ -249,26 +252,53 @@ enum Takes {
     /// The newest release after the running commit. With `built`, only one that also has a
     /// published build: a tag pushed by hand is there before CI has tested its commit.
     Release { built: bool },
+    /// The release the machine holds, back to it too. `built` as for `Release`.
+    Held { hold: HeldRelease, built: bool },
 }
 
 impl Takes {
     /// A macOS host takes only a commit that CI published a build of (#1751): CI publishes once
     /// every check is green, the macOS one too, so no Mac runs code no Mac has tested.
-    fn here(follows: Follows) -> Self {
+    fn here(config: UpdateConfig) -> Self {
         let tested = crate::platform::FACTS.published_only;
-        match follows {
+        if let Some(hold) = config.hold {
+            return Self::Held {
+                hold,
+                built: tested,
+            };
+        }
+        match config.follow {
             Follows::Releases => Self::Release { built: tested },
             Follows::Main if tested => Self::Published,
             Follows::Main => Self::Head,
         }
     }
 
+    /// Whether a hold keeps the host at `running`.
+    fn holds(&self, running: Option<&str>) -> bool {
+        matches!(self, Self::Held { hold, .. } if running == Some(hold.commit.as_str()))
+    }
+
+    /// The answer to a request for another commit while held.
+    fn held_words(&self) -> String {
+        match self {
+            Self::Held { hold, .. } => format!(
+                "{HELD} release {} since {}: nothing else is taken until `hold` leaves [update] \
+                 in this machine's fleet.toml",
+                hold.release,
+                hold.since.format("%Y-%m-%d %H:%MZ")
+            ),
+            _ => String::new(),
+        }
+    }
+
     /// What the newest commit to take is called.
-    fn newest(self) -> &'static str {
+    fn newest(&self) -> &'static str {
         match self {
             Self::Head => "origin/main",
             Self::Published => "the newest commit with a published build",
             Self::Release { .. } => "the newest release",
+            Self::Held { .. } => "the held release",
         }
     }
 }
@@ -620,13 +650,13 @@ async fn update_seated(
     takes: Takes,
     seat: Option<impl Future<Output = Result<Held>>>,
 ) -> Result<Outcome> {
-    let mut found = look(clone, running, wait, takes).await?;
+    let mut found = look(clone, running, wait, &takes).await?;
     // Given back when this returns, whatever the second look finds.
     let mut held = None;
     if let (Look::Build { .. }, Some(seat)) = (&found, seat) {
         drop(found);
         held = Some(seat.await?);
-        found = look(clone, running, wait, takes).await?;
+        found = look(clone, running, wait, &takes).await?;
     }
     match found {
         Look::Done(outcome) => Ok(outcome),
@@ -664,7 +694,7 @@ enum Look {
     },
 }
 
-async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes) -> Result<Look> {
+async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: &Takes) -> Result<Look> {
     // First: the checks below must hold while this update pulls. Another host of this machine
     // may be building in the same clone: wait for it rather than fail, or this host would
     // answer `failed` and, with nothing left to ask for, stay on the old binary.
@@ -707,13 +737,17 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes)
             Some(running) => binary_change(clone, running, &target).await,
             None => true,
         },
-        Takes::Release { .. } => true,
+        Takes::Release { .. } | Takes::Held { .. } => true,
     };
     // The version the build is told, when it is a release's.
     let mut release = None;
     if picks {
         target = match takes {
-            Takes::Release { built } => match newest_release(clone, running, built).await? {
+            Takes::Held { hold, built } => {
+                release = Some(hold.release.clone());
+                held_commit(clone, hold, *built).await?
+            }
+            Takes::Release { built } => match newest_release(clone, running, *built).await? {
                 Some((version, commit)) => {
                     release = Some(version);
                     commit
@@ -736,7 +770,13 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes)
     let mut head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
     // The build is of the clone's HEAD, which someone may have moved further, by hand.
     let mut own = false;
-    if picks && binary_change(clone, &target, &head).await {
+    if matches!(takes, Takes::Held { .. }) {
+        // Exactly the held commit: a person asked for it, so nothing in the clone speaks
+        // against it.
+        if head != target {
+            (head, own) = (target, true);
+        }
+    } else if picks && binary_change(clone, &target, &head).await {
         // Pulled along `origin/main` and nothing else: the running commit decides (#1993). A
         // commit of the clone's own may be a person holding this host back.
         let pulled = running.is_some()
@@ -1023,10 +1063,38 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
 }
 
 /// What `settled` reads of this host's answer to a request: one that got no seat in the heavy
-/// queue reads as never answered, so it is asked again and is no failed try.
+/// queue, or met a hold, reads as never answered, so it is asked again and is no failed try.
 fn answered_ok(r: Option<&HostUpdate>) -> Option<bool> {
-    r.filter(|r| !r.error().is_some_and(|e| e.starts_with(NO_SEAT)))
-        .map(|r| r.ok())
+    r.filter(|r| {
+        !r.error()
+            .is_some_and(|e| e.starts_with(NO_SEAT) || e.starts_with(HELD))
+    })
+    .map(|r| r.ok())
+}
+
+/// [`settled`] for `target` from the fold. A request for it counts only when no later one, for
+/// something else, was answered ok: the host went elsewhere since (a hold took it back), and what
+/// it once answered of `target` says nothing now.
+fn settled_for(s: &State, me: &str, target: &str) -> bool {
+    let mine = || {
+        s.updates
+            .values()
+            .filter(|u| u.host.as_deref().is_none_or(|h| h == me))
+    };
+    let left = mine()
+        .filter(|u| {
+            u.target.as_deref() != Some(target)
+                && u.results
+                    .get(me)
+                    .is_some_and(|r| r.ok() && r.commit() != Some(target))
+        })
+        .map(|u| u.since)
+        .max();
+    settled(
+        mine()
+            .filter(|u| u.target.as_deref() == Some(target) && left.is_none_or(|l| u.since > l))
+            .map(|u| (u.since, answered_ok(u.results.get(me)))),
+    )
 }
 
 /// Whether nothing is left to ask for a target, from each request for it: its time and, when
@@ -1169,19 +1237,7 @@ impl Io for HostIo {
 
     fn settled(&self, target: &str) -> Option<bool> {
         match self.0.view() {
-            Ok(v) => {
-                let me = self.0.cfg.host.as_str();
-                Some(settled(
-                    v.state
-                        .updates
-                        .values()
-                        .filter(|u| {
-                            u.target.as_deref() == Some(target)
-                                && u.host.as_deref().is_none_or(|h| h == me)
-                        })
-                        .map(|u| (u.since, answered_ok(u.results.get(me)))),
-                ))
-            }
+            Ok(v) => Some(settled_for(&v.state, &self.0.cfg.host, target)),
             Err(err) => {
                 eprintln!("agent-fleet host: replica: {err}");
                 None
@@ -1523,7 +1579,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         gate_drain_max: GATE_DRAIN_MAX,
         check_every: CHECK_EVERY,
         // Nothing is taken from here on.
-        takes: Takes::here(Follows::Main),
+        takes: Takes::here(UpdateConfig::default()),
     };
     let_work_end(&io, &c, "a Homebrew upgrade".into(), None, false).await;
     restart(&host, exe)
@@ -1594,9 +1650,11 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             (Some(target), _) if Some(target) == c.running => {
                 Ok(Outcome::Current(target.to_string()))
             }
+            // Asked to another commit while at the held one: said, not answered `current`.
+            (Some(_), _) if c.takes.holds(c.running) => Err(anyhow!(c.takes.held_words())),
             (_, Ok(exe)) => {
                 let seat = io.queue().map(|q| seat_in(io, q, c.clone, c.due));
-                update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes, seat).await
+                update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes.clone(), seat).await
             }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
@@ -1759,15 +1817,39 @@ async fn newest_release(
     Ok(None)
 }
 
+/// The commit of a held release: the one the hold pins, where `origin` still has that release of
+/// it on `origin/main`, with `built` with a published build.
+async fn held_commit(clone: &Path, hold: &HeldRelease, built: bool) -> Result<String> {
+    let wanted = crate::version::triple(&hold.release);
+    let tagged = remote_tags(clone, "refs/tags/*")
+        .await?
+        .into_iter()
+        .any(|(name, commit)| crate::version::triple(&name) == wanted && commit == hold.commit);
+    let takeable = tagged
+        && main_commits(clone).await?.lines().any(|c| c == hold.commit)
+        && (!built || built_commits(clone).await?.contains(&hold.commit));
+    if !takeable {
+        bail!(
+            "{HELD} release {} at {}, and origin has no such release of that commit{}: nothing is taken",
+            hold.release,
+            short(Some(&hold.commit)),
+            if built { " with a published build" } else { "" }
+        );
+    }
+    Ok(hold.commit.clone())
+}
+
 /// `origin/main`, or with `Takes::Release` the newest release, when this binary's commit is an
-/// ancestor of it and not it: the host is behind. The caller holds the clone's lock for the fetch.
-async fn behind(clone: &Path, running: Option<&str>, takes: Takes) -> Result<Option<String>> {
+/// ancestor of it and not it: the host is behind. With `Takes::Held`, the held commit when this
+/// binary is not it, older or newer. The caller holds the clone's lock for the fetch.
+async fn behind(clone: &Path, running: Option<&str>, takes: &Takes) -> Result<Option<String>> {
     let Some(running) = running else {
         return Ok(None);
     };
     fetch_main(clone).await?;
     let target = match takes {
-        Takes::Release { built } => match newest_release(clone, Some(running), built).await? {
+        Takes::Held { hold, built } => held_commit(clone, hold, *built).await?,
+        Takes::Release { built } => match newest_release(clone, Some(running), *built).await? {
             Some((_, commit)) => commit,
             None => return Ok(None),
         },
@@ -1779,7 +1861,7 @@ async fn behind(clone: &Path, running: Option<&str>, takes: Takes) -> Result<Opt
     // Behind only when the commits change what the binary is built from. A docs-only
     // `origin/main` is not a reason to restart, and does not start `behind_since`.
     if !ancestor(clone, running, &target).await? {
-        return Ok(None);
+        return Ok(matches!(takes, Takes::Held { .. }).then_some(target));
     }
     if binary_differs(clone, running, &target)
         .await
@@ -1811,7 +1893,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
     let Ok(_lock) = lock(c.clone).await else {
         return;
     };
-    match behind(c.clone, c.running, c.takes).await {
+    match behind(c.clone, c.running, &c.takes).await {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
             t.waiting = false;
@@ -1994,9 +2076,9 @@ pub async fn update_loop(host: Arc<Host>) {
             .map_or(Ok(Default::default()), crate::fleet_config::update_config);
         let clone = clone_dir();
         let takes = match round(config, recorded_clone().as_deref(), &clone) {
-            Round::Take(follows) => {
+            Round::Take(config) => {
                 told = None;
-                Takes::here(follows)
+                Takes::here(config)
             }
             Round::Say(why) => {
                 take_nothing(&io, &me, COMMIT, &why, &mut told).await;
@@ -3255,7 +3337,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let head = sh(&origin, &["rev-parse", "HEAD"]);
         tag(&origin, "0.1.3");
         let mac = Takes::Release { built: true };
-        let take = || update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, mac);
+        let take = || update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, mac.clone());
         assert_eq!(take().await.unwrap(), Outcome::Current(a.clone()));
         tag(&origin, &format!("build-{head}"));
         assert_eq!(take().await.unwrap(), Outcome::Replaced(head));
@@ -3320,6 +3402,164 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         }
     }
 
+    fn held(release: &str, commit: &str) -> Takes {
+        Takes::Held {
+            hold: HeldRelease {
+                release: release.into(),
+                commit: commit.into(),
+                since: Utc::now() - chrono::Duration::days(2),
+            },
+            built: false,
+        }
+    }
+
+    /// The case the hold is for: a host on `main` past a release goes back to it, and stays.
+    #[tokio::test]
+    async fn a_held_host_goes_back_to_the_release_and_takes_nothing_newer() {
+        let (_t, origin, clone, exe) = fixture_with(&noting());
+        // A release that can be built from a tree apart, as 0.1.5 is.
+        commit_file(
+            &origin,
+            "src/main.rs",
+            &format!("// {NAMES_ITS_CLONE}\n"),
+            "two",
+        );
+        let release = sh(&origin, &["rev-parse", "HEAD"]);
+        tag(&origin, "0.1.5");
+        commit_file(&origin, "src/other.rs", "\n", "three");
+        let main = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&clone, &["pull", "-q"]);
+        let takes = held("0.1.5", &release);
+        fetch_main(&clone).await.unwrap();
+        let target = behind(&clone, Some(&main), &takes).await.unwrap();
+        assert_eq!(target.as_ref(), Some(&release));
+        let done = update_waiting(&clone, &exe, Some(&main), LOCK_WAIT, takes.clone()).await;
+        assert_eq!(done.unwrap(), Outcome::Replaced(release.clone()));
+        let asked = std::fs::read_to_string(exe.with_file_name("release")).unwrap();
+        assert_eq!(asked.trim(), "0.1.5");
+        assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), main, "the clone stays");
+        // At the held commit: not behind, and main moving on changes nothing.
+        commit_file(&origin, "src/other.rs", "\n\n", "four");
+        tag(&origin, "0.1.6");
+        fetch_main(&clone).await.unwrap();
+        assert_eq!(behind(&clone, Some(&release), &takes).await.unwrap(), None);
+        let done = update_waiting(&clone, &exe, Some(&release), LOCK_WAIT, takes).await;
+        assert_eq!(done.unwrap(), Outcome::Current(release));
+    }
+
+    #[tokio::test]
+    async fn a_hold_takes_only_that_release_of_that_commit() {
+        let (_t, origin, clone, exe) = fixture();
+        let first = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let second = sh(&origin, &["rev-parse", "HEAD"]);
+        tag(&origin, "0.1.5");
+        // No such release, a release of another commit (a tag moved since), no published build.
+        for takes in [
+            held("0.1.4", &second),
+            held("0.1.5", &first),
+            Takes::Held {
+                hold: match held("0.1.5", &second) {
+                    Takes::Held { hold, .. } => hold,
+                    _ => unreachable!(),
+                },
+                built: true,
+            },
+        ] {
+            let err = update_waiting(&clone, &exe, Some(&first), LOCK_WAIT, takes.clone())
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").starts_with(HELD), "{takes:?}: {err:#}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old", "{takes:?}");
+        }
+    }
+
+    /// A request for another commit is told of the hold, and is no failed try.
+    #[tokio::test]
+    async fn a_request_to_another_commit_is_answered_that_the_host_is_held() {
+        let (_t, origin, clone, exe) = fixture();
+        let release = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let main = sh(&origin, &["rev-parse", "HEAD"]);
+        let exe = Ok(exe);
+        let io = Fake::default();
+        io.requests.borrow_mut().push(Pending {
+            id: "r1".into(),
+            since: Utc::now(),
+            target: Some(main),
+        });
+        let c = Ctx {
+            takes: held("0.1.5", &release),
+            ..ctx(&clone, &exe, Some(&release))
+        };
+        tick(&io, &c, &mut HostUpdates::default()).await;
+        let results = io.results.borrow();
+        let error = results[0].error().unwrap();
+        assert!(
+            error.starts_with(HELD) && error.contains("0.1.5"),
+            "{error}"
+        );
+        let failed = HostUpdate::Failed {
+            commit: None,
+            error: Some(error.into()),
+        };
+        assert_eq!(answered_ok(Some(&failed)), None);
+    }
+
+    /// A target answered ok before the host was taken back from it is asked again: else a hold
+    /// let go would leave the host where it was.
+    #[test]
+    fn what_was_taken_before_a_hold_took_it_back_is_not_settled() {
+        use crate::state::Update;
+        let now = Utc::now();
+        let answered = |ago: i64, target: &str, commit: &str| Update {
+            by: "host:h".into(),
+            since: now - chrono::Duration::hours(ago),
+            host: Some("h".into()),
+            target: Some(target.into()),
+            results: [(
+                "h".to_string(),
+                HostUpdate::Updated {
+                    commit: Some(commit.into()),
+                },
+            )]
+            .into(),
+        };
+        let mut s = State::default();
+        s.updates.insert("new".into(), answered(3, "new", "new"));
+        assert!(settled_for(&s, "h", "new"), "a hand rollback keeps it so");
+        s.updates.insert("back".into(), answered(2, "old", "old"));
+        assert!(!settled_for(&s, "h", "new"));
+        assert!(settled_for(&s, "h", "old"));
+        s.updates.insert("again".into(), answered(1, "new", "new"));
+        assert!(settled_for(&s, "h", "new"));
+        assert!(!settled_for(&s, "h", "old"), "and the next hold of it");
+    }
+
+    #[test]
+    fn a_hold_is_read_whole_or_not_at_all() {
+        let t = tempfile::tempdir().unwrap();
+        let read = |hold: &str| {
+            let toml = format!("[update]\nfollow = \"releases\"\nhold = {hold}\n");
+            std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
+            crate::fleet_config::update_config(t.path())
+        };
+        let commit = "0".repeat(40);
+        let since = "since = \"2026-12-27T10:00:00Z\"";
+        let good = format!("{{ release = \"0.1.5\", commit = \"{commit}\", {since} }}");
+        let config = read(&good).unwrap();
+        assert!(matches!(Takes::here(config), Takes::Held { .. }));
+        for wrong in [
+            "\"0.1.5\"".to_string(),
+            format!("{{ release = \"0.1.5\", {since} }}"),
+            format!("{{ release = \"main\", commit = \"{commit}\", {since} }}"),
+            format!("{{ release = \"0.1.5\", commit = \"0ba9f81\", {since} }}"),
+            good.replace(" }", ", until = 1 }"),
+        ] {
+            assert!(read(&wrong).is_err(), "{wrong}");
+        }
+    }
+
     #[tokio::test]
     async fn the_timer_of_a_host_that_follows_releases_is_behind_only_a_release() {
         let (_t, origin, clone, exe) = fixture();
@@ -3380,9 +3620,15 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let (clone, none) = (t.path().join("clone"), t.path().join("none"));
         std::fs::create_dir_all(clone.join(".git")).unwrap();
         let ok = || Ok(Default::default());
-        assert_eq!(round(ok(), None, &clone), Round::Take(Follows::Main));
+        assert_eq!(
+            round(ok(), None, &clone),
+            Round::Take(UpdateConfig::default())
+        );
         // A record not believed, with the compiled clone there: that one counts.
-        assert_eq!(round(ok(), Some(&none), &clone), Round::Take(Follows::Main));
+        assert_eq!(
+            round(ok(), Some(&none), &clone),
+            Round::Take(UpdateConfig::default())
+        );
         // No record, no clone: the desktop app's program. Silent until asked.
         let Round::Refuse(why) = round(ok(), None, &none) else {
             panic!("said unasked");
@@ -4156,7 +4402,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         assert!(io.log.borrow().is_empty(), "nothing to rebuild: no request");
         assert!(t.behind_since.is_none());
         assert!(
-            behind(&clone, Some(&first), Takes::Head)
+            behind(&clone, Some(&first), &Takes::Head)
                 .await
                 .unwrap()
                 .is_none()
@@ -4336,7 +4582,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         // A real commit that is not an ancestor of origin/main: not ours to replace.
         let mut t = Timer::default();
         assert!(
-            behind(&clone, Some(&local), Takes::Head)
+            behind(&clone, Some(&local), &Takes::Head)
                 .await
                 .unwrap()
                 .is_none()
@@ -4345,7 +4591,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         assert!(io.log.borrow().is_empty());
         // An unknown commit is an error, not a request.
         assert!(
-            behind(&clone, Some(&"0".repeat(40)), Takes::Head)
+            behind(&clone, Some(&"0".repeat(40)), &Takes::Head)
                 .await
                 .is_err()
         );
@@ -4386,7 +4632,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let (_t, clone, _exe, runs) = losing_fetches(1);
         let head = sh(&clone, &["rev-parse", "HEAD"]);
         assert!(
-            behind(&clone, Some(&head), Takes::Head)
+            behind(&clone, Some(&head), &Takes::Head)
                 .await
                 .unwrap()
                 .is_some()
@@ -4398,7 +4644,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     async fn a_fetch_that_always_loses_the_ref_race_gives_up() {
         let (_t, clone, _exe, runs) = losing_fetches(100);
         let head = sh(&clone, &["rev-parse", "HEAD"]);
-        let err = behind(&clone, Some(&head), Takes::Head).await.unwrap_err();
+        let err = behind(&clone, Some(&head), &Takes::Head).await.unwrap_err();
         assert!(lost_ref_race(&format!("{err:#}")), "{err:#}");
         assert_eq!(lines(&runs), FETCH_TRIES as usize);
     }
@@ -4763,6 +5009,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                     claude_untrusted: None,
                     commit: commit.map(String::from),
                     behind_since: None,
+                    held: None,
                     renames: false,
                     succeeds: false,
                     scanned_at: None,

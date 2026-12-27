@@ -1419,6 +1419,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     &state,
                     &crate::fleet_config::leads(&d)?,
                 ));
+                f.extend(doctor::hold_findings(&state, &ctx.host_name(), &d, now));
                 f.extend(doctor::tick_findings(
                     &state,
                     &ctx.host_name(),

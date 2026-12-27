@@ -464,6 +464,9 @@ pub struct Host {
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
+    /// The release it holds, as its last `host.health` said (#2003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::event::HeldRelease>,
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
@@ -2442,6 +2445,7 @@ impl State {
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
+                        held: d.held.clone(),
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
@@ -6894,6 +6898,7 @@ mod tests {
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
                     numbers_apart: None,
+                    held: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7114,6 +7119,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7420,6 +7426,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7476,6 +7483,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7537,6 +7545,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7566,6 +7575,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -7643,6 +7653,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7699,6 +7710,7 @@ mod tests {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
             numbers_apart: None,
+            held: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,

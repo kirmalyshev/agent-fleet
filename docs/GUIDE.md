@@ -877,6 +877,20 @@ follow = "releases"   # default: "main"
 It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
 it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
 rolling the machine back to a binary from before this setting: that one refuses the file.
+
+**A release is broken.** At once, with no build: rename `agent-fleet.prev` over `agent-fleet` (both
+are beside each other where it is installed) and restart the service. To go back to an earlier
+release and stay there, add the release, the full commit its tag names and the time to the
+machine's `fleet.toml`:
+
+```toml
+[update]
+hold = { release = "0.1.5", commit = "<40 hex characters>", since = "2026-12-27T10:00:00Z" }
+```
+
+The host builds and takes that release within 5 minutes and nothing newer until you remove the
+line ([details](PROTOCOL.md#self-update)). `doctor` there says the machine is held, and for how
+long.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself

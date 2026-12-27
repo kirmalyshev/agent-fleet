@@ -1158,6 +1158,35 @@ pub fn bun_findings(
         .collect()
 }
 
+/// A hold is loud from the first day (#2003): the machine takes nothing newer until it is let go.
+fn held_finding(host: &str, hold: &crate::event::HeldRelease, now: DateTime<Utc>) -> Finding {
+    finding(
+        "update",
+        format!("host:{host}"),
+        format!(
+            "held at release {} ({}) since {} ago: it takes no other; take `hold` out of [update] in its fleet.toml to let go",
+            hold.release,
+            crate::update::short(Some(&hold.commit)),
+            ago(now, hold.since)
+        ),
+    )
+}
+
+/// This machine's own hold, read from its fleet.toml: its host does not report it yet. An
+/// unreadable table is told by the host's failed update.
+pub fn hold_findings(
+    s: &State,
+    host: &str,
+    dir: &std::path::Path,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    if s.hosts.get(host).is_some_and(|h| h.held.is_some()) {
+        return None;
+    }
+    let hold = crate::fleet_config::update_config(dir).ok()?.hold?;
+    Some(held_finding(host, &hold, now))
+}
+
 /// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
 /// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
 /// machine, and still report within the half hour a change already waits before it wakes.
@@ -2323,6 +2352,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if !host_live(h.ts, now) {
             continue;
         }
+        if let Some(hold) = &h.held {
+            out.push(held_finding(name, hold, now));
+        }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
         {
@@ -3243,6 +3275,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: Some(old),
@@ -4377,6 +4410,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4465,6 +4499,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4547,6 +4582,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4613,6 +4649,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4696,6 +4733,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4760,6 +4798,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -5379,6 +5418,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5460,6 +5500,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5547,6 +5588,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -7242,6 +7284,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,

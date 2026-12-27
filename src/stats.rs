@@ -538,6 +538,7 @@ mod tests {
         Known::HostHealth(Box::new(HostHealth {
             host: "h".into(),
             numbers_apart: None,
+            held: None,
             disk_free: 1,
             disk_total: 2,
             agents: 1,

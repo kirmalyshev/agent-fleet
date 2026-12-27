@@ -1801,6 +1801,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,

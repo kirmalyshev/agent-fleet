@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::event::HeldRelease;
+
 use super::{IdleConfig, IdleRepos, LeadDecl, LeadLimits, WatchPrs};
 
 /// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
@@ -646,6 +648,11 @@ pub struct UpdateConfig {
     /// accepted first, since a release that does not know a key here takes nothing.
     #[allow(dead_code)]
     pub download: Option<bool>,
+    /// The one release this machine takes, whatever `follow` says, an older one too (#2003).
+    /// Written by hand until a command writes it. A release that does not know the key refuses
+    /// the table and so takes nothing: an older program holds too.
+    /// `hold = { release = "0.1.5", commit = "<40 hex>", since = "<RFC 3339>" }`.
+    pub hold: Option<HeldRelease>,
 }
 
 /// The machine's `[update]`, `follow = "main"` when there is no fleet.toml or no table. Only this
@@ -663,9 +670,22 @@ pub fn update_config(dir: &Path) -> Result<UpdateConfig> {
     let Some(update) = table.remove("update") else {
         return Ok(Default::default());
     };
-    update
+    let update: UpdateConfig = update
         .try_into()
-        .with_context(|| format!("{}: [update]", p.display()))
+        .with_context(|| format!("{}: [update]", p.display()))?;
+    if let Some(hold) = &update.hold {
+        let full =
+            |c: &str| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if crate::version::triple(&hold.release).is_none() || !full(&hold.commit) {
+            bail!(
+                "{}: [update] hold wants a release like \"0.1.5\" and its full commit, not {:?} and {:?}",
+                p.display(),
+                hold.release,
+                hold.commit
+            );
+        }
+    }
+    Ok(update)
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
