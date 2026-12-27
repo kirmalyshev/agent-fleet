@@ -150,34 +150,56 @@ await step('05-both-are-there-after-a-restart', async () => {
   const names = await listed();
   assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
 });
-// From the press to the board drawn with what it kept: an upper bound, by the time one look takes.
-const drawn = async (press, words) => {
+// The app anew, on its list: no board is kept behind it.
+const restart = async () => {
+  await driver.switchContext('NATIVE_APP');
+  const id = isIos ? {bundleId: appId} : {appId};
+  await driver.execute('mobile: terminateApp', id);
+  await driver.execute('mobile: activateApp', id);
+  await inWeb();
+  await onScreen('home');
+};
+// From the press to the board drawn with its rows: an upper bound, by the time one look takes.
+const drawn = async press => {
   const from = await page(`const at = Date.now(); ${press}; return at`);
-  const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && document.querySelector('textarea')?.value === ${JSON.stringify(words)}`;
+  const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
   return Number(await driver.waitUntil(() => page(`return ${seen} ? Date.now() : 0`).catch(() => 0), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'})) - from;
 };
-// The element of the page that scrolls.
-const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
+// The element of the page that scrolls; how far it can differs from screen to screen.
+const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
-  const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`, '');
-  const words = 'A made-up task';
-  await (await driver.$('textarea')).setValue(words);
-  await page(`const input = document.querySelector('input[type=file]'); const files = new DataTransfer(); files.items.add(new File(['made up'], 'made-up.txt', {type: 'text/plain'})); input.files = files.files; input.dispatchEvent(new Event('change', {bubbles: true}))`);
-  await until(`return document.body.innerText.includes('made-up.txt') && !document.querySelector('[data-attached="uploading"]')`, 'the file was not attached');
-  await page(`document.activeElement.blur(); ${SCROLLER}.scrollTop = 150`);
-  await sleep(1000);
-  const place = await page(`return ${SCROLLER}.scrollTop`);
-  const took = [];
-  for (let go = 0; go < 5; go++) {
-    await toHubs();
-    took.push(await drawn(`document.getElementById('back').click()`, words));
+  try {
+    const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
+    console.log(`first load ${first} ms`);
+    const words = 'A made-up task';
+    await (await driver.$('textarea')).setValue(words);
+    await page(`const input = document.querySelector('input[type=file]'); const files = new DataTransfer(); files.items.add(new File(['made up'], 'made-up.txt', {type: 'text/plain'})); input.files = files.files; input.dispatchEvent(new Event('change', {bubbles: true}))`);
+    await until(`return document.body.innerText.includes('made-up.txt') && !document.querySelector('[data-attached="uploading"]')`, 'the file was not attached');
+    await page(`document.activeElement.blur()`);
     await sleep(1000);
-    assert.ok(await page(`return document.body.innerText.includes('made-up.txt')`), 'the file is gone');
-    assert.equal(await page(`return ${SCROLLER}.scrollTop`), place, 'the place is lost');
+    const place = await page(`const e = ${SCROLLER}; if (e) e.scrollTop = 40; return e ? e.scrollTop : 0`);
+    await sleep(1000);
+    // The times first, each said at once: what is lost on the way is told after them.
+    const took = [];
+    const lost = [];
+    for (let go = 0; go < 5; go++) {
+      await toHubs();
+      took.push(await drawn(`document.getElementById('back').click()`));
+      console.log(`back ${go + 1}: ${took[go]} ms`);
+      await sleep(1000);
+      const kept = await page(`return {words: document.querySelector('textarea').value, file: document.body.innerText.includes('made-up.txt'), place: (${SCROLLER})?.scrollTop ?? 0}`);
+      if (kept.words !== words || !kept.file || kept.place !== place) lost.push(`go ${go + 1}: ${JSON.stringify(kept)}`);
+    }
+    const sorted = [...took].sort((a, b) => a - b);
+    const times = `back: middle ${sorted[2]} ms, worst ${sorted[4]} ms of ${took.join(' ')}; first load ${first} ms; place ${place}`;
+    console.log(times);
+    assert.ok(place > 0, `nothing to scroll, so the place was not tried; ${times}`);
+    assert.deepEqual(lost, [], times);
+    return times;
+  } finally {
+    // For the steps after, also when this one fails.
+    await restart();
   }
-  const sorted = [...took].sort((a, b) => a - b);
-  console.log(`back: ${took.join(' ')} ms, first load ${first} ms`);
-  return `back: middle ${sorted[2]} ms, worst ${sorted[4]} ms of ${took.join(' ')}; first load ${first} ms; place ${place}`;
 });
 await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
   hubs('stop', 'a');
