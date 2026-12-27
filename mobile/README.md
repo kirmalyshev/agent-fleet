@@ -55,13 +55,19 @@ CI's `android-release` job builds it, runs it on an emulator and, on a push to `
 unsigned as the artifact `phone-android-release-unsigned` for 7 days. Sign it on your own machine;
 the key never goes into a repository or CI.
 
-**Sign only the APK of a successful `push` run on `main`, at a commit you mean to ship.** Whoever
-chooses the bytes that are signed gets a phone that can type into your terminals. A pull request's
-run, a fork's too, is built from unreviewed code, and so is a fork's branch that is called `main`.
+**Sign only the APK of a `push` run on `main` whose `android-release` job succeeded, at a commit you
+mean to ship.** Whoever chooses the bytes that are signed gets a phone that can type into your
+terminals. A pull request's run, a fork's too, is built from unreviewed code, and so is a fork's
+branch that is called `main`.
 
 ```sh
 mobile/app/platform/sign_apk.sh new-key                     # once
-gh run list -w mobile.yml -e push -b main -s success --json databaseId,headSha
+# the runs you may sign from, newest first: run id and commit
+gh run list -w mobile.yml -e push -b main --json databaseId,headSha -q '.[] | "\(.databaseId) \(.headSha)"' |
+while read -r id sha; do
+  gh run view "$id" --json jobs -q '.jobs[] | select(.name == "android-release") | .conclusion' |
+    grep -qx success && echo "$id $sha"
+done
 gh run download <run id from that list> -n phone-android-release-unsigned
 mobile/app/platform/sign_apk.sh unsigned.apk agent-fleet.apk
 ```
