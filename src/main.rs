@@ -1408,7 +1408,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
-                let onedev = forge::onedev_findings(&d).await;
+                let onedev = forge::server_findings(&d).await;
                 f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
                     if broken {
                         doctor::Finding {
@@ -1448,6 +1448,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let waits = host::comeback_waits(&ctx.paths.dir);
+            f.extend(doctor::comeback_findings(waits));
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            // This instance's own multiplexer: herdr installed beside another is not in use.
+            if let Some(dir) = dir
+                && matches!(
+                    crate::fleet_config::mux_kind(&dir),
+                    Ok(crate::fleet_config::MuxKind::Herdr)
+                )
+                && let Some(config) = scan::herdr_config()
+            {
+                let on = crate::fleet_config::comeback_start(&dir);
+                f.extend(doctor::herdr_resume_finding(on, &config));
+            }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
@@ -1978,7 +1992,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
         Cmd::Read { .. } => return cli::tells::read(&ctx).await,
-        Cmd::Sent => return cli::tells::sent(&ctx).await,
+        Cmd::Sent { .. } => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
     }

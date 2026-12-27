@@ -21,6 +21,7 @@ pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
     opener: "xdg-open",
     caches: ".cache",
+    tool_caches: &[],
     tmp: &["/tmp"],
     tmpdir_is_apps: false,
     apple_devices: false,

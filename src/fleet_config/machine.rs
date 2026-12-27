@@ -459,6 +459,9 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw, as in `FleetConfig` (`comeback_start`).
+    #[serde(default)]
+    comeback: Option<toml::Value>,
     /// Raw for the same reason as `watch_prs` (`prices_override`).
     #[serde(default)]
     prices: Option<toml::Value>,
@@ -678,7 +681,7 @@ pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
-/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
+/// by [`forge_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -704,8 +707,8 @@ pub struct ForgeServer {
     pub required_jobs: Option<Vec<String>>,
 }
 
-/// The `[forge."owner/repo"]` entries of kind `onedev`.
-pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+/// The `[forge."owner/repo"]` entries of `kind`, a kind of server.
+pub fn forge_entries(dir: &Path, kind: &str) -> Result<BTreeMap<String, ForgeServer>> {
     let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
         return Ok(Default::default());
     };
@@ -714,7 +717,7 @@ pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries
         .into_iter()
-        .filter(|(_, e)| e.kind == "onedev")
+        .filter(|(_, e)| e.kind == kind)
         .collect())
 }
 
@@ -794,6 +797,10 @@ pub struct HeavyConfig {
     /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// A self-update waits behind every job and gives way when memory runs short, as on a
+    /// machine with no load ceiling. A binary from before this key refuses the whole file.
+    #[serde(default)]
+    pub update_last: bool,
 }
 
 /// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
@@ -823,11 +830,19 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
         .map(|h| {
             h.check()?;
             Ok(crate::heavy::Rule {
+                update_last: h.update_last,
                 max_load_per_core: h.max_load_per_core,
                 min_memory_free: crate::state::Limits::default().min_memory_free,
             })
         })
         .transpose()
+}
+
+/// `[comeback] start`: whether the host starts the agents of the list itself after a crash
+/// (#2215). Off unless the machine's file says `true`.
+pub fn comeback_start(dir: &Path) -> bool {
+    let table = machine(dir).ok().flatten().and_then(|m| m.comeback);
+    table.and_then(|t| t.get("start")?.as_bool()) == Some(true)
 }
 
 /// The machine's `[heavy] commands`: none without the section or with a file that does not load.
