@@ -875,12 +875,23 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         let act = red_main::lost::act;
                         rings.extend(act(&gh, &state, slug, &branch, &ci.lost, &spooled).await);
                     }
+                    let now = chrono::Utc::now();
+                    let on = format!("{slug}@{branch}");
+                    let moved = red_main::mend::rings;
+                    rings.extend(moved(&state, slug, &on, &ci.red, now, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
                     ));
                 }
-                Ok(None) => {}
+                // All green: what was told as mended is proved now.
+                Ok(None) => {
+                    let now = chrono::Utc::now();
+                    for on in red_main::mend::told_on(&state, slug, &spooled) {
+                        let moved = red_main::mend::rings;
+                        rings.extend(moved(&state, slug, &on, &[], now, &spooled));
+                    }
+                }
                 Err(e) => {
                     eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
                 }

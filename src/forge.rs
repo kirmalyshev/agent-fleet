@@ -107,6 +107,11 @@ pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)>
     github::workflow(gh, repo, id).await
 }
 
+/// The last updated closed PRs of `repo` into `base`, as GitHub lists them.
+pub async fn closed_prs(gh: &str, repo: &str, base: &str, n: usize) -> Result<serde_json::Value> {
+    github::closed_prs(gh, repo, base, n).await
+}
+
 /// The annotations of the CI job `job`, as GitHub lists them.
 pub async fn annotations(gh: &str, repo: &str, job: u64) -> Result<serde_json::Value> {
     github::annotations(gh, repo, job).await

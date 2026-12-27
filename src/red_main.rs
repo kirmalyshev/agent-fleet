@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
@@ -17,6 +18,7 @@ use crate::event::{Level, MsgSent};
 mod filters;
 pub mod gone;
 pub mod lost;
+pub mod mend;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
@@ -41,6 +43,10 @@ pub struct Red {
     pub waiting: Option<Waiting>,
     /// A run by hand that may have mended this, when that could not be told.
     pub unsure: Option<String>,
+    /// The failed jobs are known and all ran on a Mac.
+    pub mac: bool,
+    /// #2775: whether its mend is in.
+    pub state: mend::State,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,12 +72,13 @@ impl Red {
         };
         let unsure = self.unsure.as_ref().map(|u| format!("; {u}"));
         format!(
-            "{} failed at {}, waiting for {waits}, {}, {}{}",
+            "{} failed at {}, waiting for {waits}, {}, {}{}{}",
             self.workflow,
             short(&self.failed[0]),
             self.first(),
             self.since(),
-            unsure.unwrap_or_default()
+            unsure.unwrap_or_default(),
+            self.state.says()
         )
     }
 
@@ -165,6 +172,8 @@ const AT_ONCE: usize = 6;
 pub struct Cache {
     old: BTreeMap<String, Value>,
     used: Mutex<BTreeMap<String, Value>>,
+    /// Whether the last [`read`] with this cache found a red on a Mac.
+    mac_red: AtomicBool,
 }
 
 impl Cache {
@@ -176,7 +185,13 @@ impl Cache {
         Cache {
             old: old.unwrap_or_default(),
             used: Mutex::default(),
+            mac_red: AtomicBool::default(),
         }
+    }
+
+    /// #2775: a Mac job that has started may then be what proves a mend.
+    pub fn mac_red(&self) -> bool {
+        self.mac_red.load(Ordering::Relaxed)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -513,6 +528,8 @@ fn judge_with(
         if !stands.is_empty() {
             out.push(Red {
                 unsure: None,
+                mac: false,
+                state: mend::State::Red,
                 workflow,
                 workflow_id,
                 green,
@@ -658,7 +675,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
     let mut dropped = Vec::new();
     let mut jobs = BTreeMap::new();
     let mut unread = Vec::new();
-    for workflow in checks_prs {
+    for &workflow in &checks_prs {
         let (newer, green) = since_green(runs_of, workflow);
         let of_it = runs_of.iter().filter(|r| name_of(r) == workflow).count();
         if green.is_none() && of_it > 0 && runs_of.len() >= LISTED {
@@ -715,7 +732,19 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             jobs: &jobs,
         };
         (red, lifted) = lift(&look, branch, red).await;
+        let checks = &checks_prs;
+        mend::mark(
+            (bin, repo, branch),
+            runs_of,
+            checks,
+            &jobs,
+            &mut red,
+            &mut unread,
+        )
+        .await;
     }
+    let mac_red = red.iter().any(|r| r.mac);
+    cache.mac_red.store(mac_red, Ordering::Relaxed);
     Ok(Ci {
         red,
         lifted,
@@ -787,6 +816,15 @@ pub async fn holding(
     let mut left = Vec::new();
     let mut said = Vec::new();
     for red in reds {
+        if matches!(red.state, mend::State::Mended { .. }) {
+            said.push(format!(
+                "goes past the red {} (run {}){}",
+                red.workflow,
+                red.run,
+                red.state.says()
+            ));
+            continue;
+        }
         match gone::removed_after(bin, repo, base, red).await {
             Ok(Some(by)) => said.push(format!(
                 "goes past the red {} (run {}): {} removed its workflow file, after the failed {}, and no workflow of that name is on {base}",
@@ -1060,6 +1098,8 @@ mod tests {
                 first_run: 2,
                 jobs: Vec::new(),
                 unsure: None,
+                mac: false,
+                state: Default::default(),
                 // The running one is the newest: it may clear this.
                 waiting: Some(Waiting {
                     run: 5,
@@ -1092,6 +1132,8 @@ mod tests {
             jobs: vec!["test".into()],
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         }]
     }
 
@@ -1938,6 +1980,8 @@ esac
             jobs: Vec::new(),
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         };
         let mut said = rings(&s, "o/r", "main", &[red], &[]);
         let told = lifted_rings(&s, "o/r", "main", &lifted, &said);

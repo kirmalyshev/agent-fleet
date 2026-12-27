@@ -449,6 +449,8 @@ esac
             jobs: Vec::new(),
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         };
         let (holds, said) = super::super::holding(&gh, "o/r", "main", "fff", &[red]).await;
         (holds.len(), said)
@@ -565,6 +567,8 @@ esac
                 jobs: Vec::new(),
                 waiting: None,
                 unsure: None,
+                mac: false,
+                state: Default::default(),
             }],
             ..Default::default()
         };

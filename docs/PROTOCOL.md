@@ -4671,6 +4671,15 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    failed job in it. A finished run's jobs never change, so the tick keeps them in `ci-jobs.json`
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
    list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
+   A red whose failed jobs are all known and ran on a Mac (their `labels` say `macos-*`) has states (#2775), worked
+   out on each read, never kept: red; mended, not proved; red again. Mended: a PR merged into the base has a line
+   `Fixes-main:` naming a commit of this red older than its merge, each failed job has such a mend for one of its own
+   failures and none since the newest one, and every job not on a Mac passed at that merge commit or a newer one.
+   Merges then go on; the merge says by which PR. A job that fails again at a mend's commit or newer gives no second
+   pass, whatever follows: only the mend merges until the jobs pass. A red older than the 50 runs read, a Linux job
+   among the failed, an unread job or list of PRs: red. The tick tells each move once (mended, not proved after 90
+   minutes, red again, no longer red). While a red is on a Mac, `--batch` leaves a run whose Mac job has started
+   (`ends_older_runs`): it may be the proof. The workflow keeps it too, as `build-macos` replaces only a waiting job.
    The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
    red workflow concerns (#2254), or a red that can never turn green (#2628): its workflow file is not in
    `.github/workflows` on the base, the last commit that touched it is newer than the newest failed one, and no
