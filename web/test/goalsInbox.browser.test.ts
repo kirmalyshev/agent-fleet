@@ -1,0 +1,158 @@
+// What goals put in the Inbox and the bar, and the decisions written down (#2166).
+import assert from 'node:assert/strict';
+import {beforeEach, test} from 'node:test';
+import type {Board} from '../src/board.ts';
+import {agent, CHECKOUT, GIFT, GIFT_ID, goalPage, proposedPage, withGoals, WORDS} from './goalsFixture.ts';
+import {COMPUTER, PHONE, fits, goal, goalsHub, until, without} from './goalsHub.ts';
+
+let board: Board = withGoals();
+let page = goalPage();
+let gift = proposedPage();
+const {at} = goalsHub(() => ({board, page, gift}));
+beforeEach(() => {
+  board = withGoals();
+  page = goalPage();
+  gift = proposedPage();
+});
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the Inbox shows the goals that wait and a lead's new one, which is accepted, on ${name}`, () =>
+    at('inbox', size, async (tab, sent) => {
+      board.goals!.waiting = [
+        {kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')},
+        {kind: 'wait', goal: {id: GIFT_ID, text: GIFT}, what: 'Check addresses in Ireland', pr: {number: 221, url: 'https://example.test/pr/221'}, since: new Date(Date.now() - 3 * 86_400_000).toISOString()},
+      ];
+      board.goals!.fresh = [{id: 'goal:sold-out', project: 'storefront', text: 'Nobody orders a thing we do not have.', known: 'For four weeks no order is cancelled for it.', version: 1, by: agent('stock-lead'), at: new Date(Date.now() - 12 * 60_000).toISOString()}];
+      await tab.getByText(/Goals that wait for you \d/).waitFor();
+      await tab.getByText('New goals, written by a lead 1').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await until(tab, () => sent.length === 1);
+      assert.equal(sent[0].do, 'accept');
+      assert.equal(sent[0].goal, 'goal:sold-out');
+    }));
+}
+
+test('a phone’s bar has Goals and the coordinator where the hub sends goals, and Agents is in More', () =>
+  at('goals', PHONE, async tab => {
+    const bar = tab.getByRole('navigation', {name: 'Views'});
+    for (const name of [/^Inbox/, 'Goals', 'Coordinator', 'Panes', 'More']) await bar.getByRole('link', {name}).waitFor();
+    assert.equal(await bar.getByRole('link', {name: 'Agents'}).count(), 0);
+    await bar.getByRole('link', {name: 'More'}).click();
+    await tab.getByRole('link', {name: /Agents/}).waitFor();
+  }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`proposed goals are one line of the Inbox that leads to Goals, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      // Nothing else in it: the line alone keeps the prompt away, as a new goal does.
+      board = {...board, inbox: []};
+      board.goals!.counts.proposed = 3;
+      await tab.getByRole('link', {name: '3 proposed goals wait for your yes'}).waitFor();
+      await tab.getByRole('button', {name: /Start new/}).waitFor();
+      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      await fits(tab);
+      board.goals!.counts.proposed = 1;
+      await tab.getByRole('link', {name: '1 proposed goal waits for your yes'}).click();
+      await tab.getByRole('heading', {name: 'Goals'}).first().waitFor();
+    }));
+}
+
+const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
+    at(goal, size, async tab => {
+      page = {...goalPage(), decisions: undefined, decisionsAll: undefined, decisionsFailed: UNREAD};
+      await tab.getByText(UNREAD).waitFor();
+      await tab.getByRole('heading', {name: 'Decisions'}).waitFor();
+      await fits(tab);
+    }));
+
+  test(`decisions that cannot be read are one quiet line of the Inbox, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      // Nothing else in it: the line keeps the prompt away, and counts nowhere.
+      board = {...board, inbox: []};
+      board.goals = {...board.goals!, waiting: [], fresh: [], noted: [], inbox: 0, decisionsFailed: UNREAD};
+      await tab.getByText(UNREAD).waitFor();
+      await tab.getByRole('button', {name: /Start new/}).waitFor();
+      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('No questions for you', {exact: false}).count(), 0);
+      await fits(tab);
+    }));
+}
+
+test('the Inbox counts no question where only a goal waits', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
+    await tab.getByText('1 thing on goals waits for you.').waitFor();
+    // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
+    await tab.getByRole('button', {name: /Start new/}).click();
+    await tab.getByRole('dialog').waitFor();
+  }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a project’s decisions: struck out, taken back, and a comment made a decision, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+      await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
+      await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
+      await tab.getByText('Is this goal reached?').waitFor();
+      await tab.getByText('No goal: for all of storefront').waitFor();
+      await tab.getByText('1 older').click();
+      await tab.getByRole('button', {name: 'Show the earlier words'}).click();
+      await tab.getByText('“No.”').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Strike out'}).first().click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'strike', note: 'd1'});
+      await tab.getByRole('button', {name: 'Undo', exact: true}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'undo', strike: 's1'});
+      await tab.getByRole('button', {name: 'Show them'}).first().click();
+      await tab.getByRole('button', {name: 'It is a decision'}).click();
+      await until(tab, () => sent.length === 3);
+      assert.deepEqual(without(sent[2]), {do: 'is-decision', answer: 'c1'});
+      // The leads' answers name nobody, and are not said to be the person's.
+      await tab.getByRole('button', {name: 'Show them'}).click();
+      await tab.getByText('Answered by checkout-lead', {exact: false}).waitFor();
+      await fits(tab);
+      await tab.getByPlaceholder('Filter').fill('holidays');
+      await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();
+    }));
+}
+
+test('while the hub reads its book, no number is drawn and the page says the hub’s words', () =>
+  at('goals', COMPUTER, async tab => {
+    for (const p of board.goals!.projects) delete p.decisions.made;
+    await tab.route('**/board/goals/decisions*', route => route.fulfill({status: 503, json: {error: 'reading the log'}}));
+    await tab.getByRole('link', {name: 'Decisions: 2 open', exact: true}).click();
+    await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
+  }, /503/));
+
+test('the leads’ answers the hub refuses are said in its words, not waited for without end', () =>
+  at('goals', COMPUTER, async tab => {
+    await tab.route('**/board/goals/decisions*', route => (route.request().url().includes('who=leads') ? route.fulfill({status: 503, json: {error: 'reading the log'}}) : route.fallback()));
+    await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+    await tab.getByRole('button', {name: 'Show them'}).last().click();
+    await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
+  }, /503/));
+
+test('the Inbox’s lines of what was written down are struck out or cleared', () =>
+  at('inbox', COMPUTER, async (tab, sent) => {
+    board.goals!.noted = [{id: 'n1', words: 'Keep paying by invoice, but only for firms.', project: 'storefront', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead'), said: 'chat', at: new Date().toISOString()}];
+    await tab.getByText('Written down as said by you 1').waitFor();
+    await tab.getByRole('button', {name: 'Strike out'}).click();
+    await until(tab, () => sent.length === 1);
+    await tab.getByRole('button', {name: 'Clear from the list: Keep paying by invoice, but only for firms.'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual(sent.map(without), [{do: 'strike', note: 'n1'}, {do: 'clear', note: 'n1'}]);
+    await fits(tab);
+  }));
+
+test('a goal’s page has its newest decisions and the way to all of them', () =>
+  at(goal, COMPUTER, async tab => {
+    await tab.getByText('“Keep paying by invoice, but only for firms.”').waitFor();
+    await tab.getByRole('link', {name: 'All 7'}).click();
+    await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
+  }));
