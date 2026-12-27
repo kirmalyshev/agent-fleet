@@ -753,6 +753,10 @@ pub(crate) fn open_pr_keeps(
     agent: &str,
     open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
 ) -> Option<String> {
+    // Its retire closes the pane alone: the tree and its PR are the successor's (#2698).
+    if state.superseded(agent).is_some() {
+        return None;
+    }
     let Some(sp) = crate::state::find_spawn(state, agent) else {
         return Some(format!(
             "{agent} has no spawn record to name its repository"
@@ -7393,6 +7397,16 @@ profile = "p"
         sh(&f.wt, &["switch", "-q", "--detach"]);
         let why = open_pr_keeps(&s, id, &heads(&[])).expect("no branch to name");
         assert!(why.contains("cannot be named"), "{why}");
+        // #2698: once replaced, its retire closes the pane alone, and no PR is its own.
+        let mut s = s;
+        for sp in s.spawns.values_mut() {
+            sp.handoff = crate::handoff::Handoff::Replaced {
+                by: "agent:h/s/t-2".into(),
+                old_closed: false,
+                name: Default::default(),
+            };
+        }
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["feat"])), None);
     }
 
     #[cfg(unix)]

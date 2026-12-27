@@ -640,6 +640,17 @@ impl State {
         (current == id).then_some((id, target))
     }
 
+    /// Whether the newest spawn record shaped like request `r` has no answer yet.
+    pub(crate) fn handoff_unanswered(&self, r: &SpawnRequested) -> bool {
+        let newest = self
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == r.agent && s.request.replaces == r.replaces)
+            .max_by_key(|s| s.since);
+        newest
+            .is_some_and(|s| matches!(s.phase, SpawnPhase::Requested | SpawnPhase::Running { .. }))
+    }
+
     /// The current handoff proof for the newest spawn record shaped like request `r`.
     pub(crate) fn current_handoff_target_of_request<'a>(
         &'a self,

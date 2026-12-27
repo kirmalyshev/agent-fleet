@@ -2226,6 +2226,24 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
     true
 }
 
+/// How often, and how far apart, [`finish_up`] asks a slow hub for the success again.
+const PROOF_ASKS: u32 = 8;
+const PROOF_GAP: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+
+/// The hub's state, asked again for a short while as long as the replacement of `r` has no
+/// answer there: the success may still be on its way (#2698). Any other answer is final.
+async fn handoff_state(host: &Host, r: &SpawnRequested) -> Result<crate::state::State> {
+    let mut fresh = host.client.state().await?;
+    for _ in 1..PROOF_ASKS {
+        if !fresh.handoff_unanswered(r) {
+            break;
+        }
+        tokio::time::sleep(PROOF_GAP).await;
+        fresh = host.client.state().await?;
+    }
+    Ok(fresh)
+}
+
 /// What an ok answer does next: the role the request asked for, the tasks, and the close of a
 /// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
 /// log is known to hold the success.
@@ -2247,7 +2265,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let mut unknown = Vec::new();
     let (tasks, mut tasks_known): (Vec<(String, Option<String>)>, bool) = match &r.replaces {
         None => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
-        Some(_) => match host.client.state().await {
+        Some(_) => match handoff_state(host, r).await {
             Ok(fresh) => {
                 if fresh.current_handoff_target_of_request(r).is_some() {
                     let scan = handoff_moves(&fresh, r);
@@ -7705,6 +7723,46 @@ profile = "devin"
             "with the work moved, the replaced pane closes: {:?}",
             stub.calls()
         );
+    }
+
+    /// #2698: a success that reaches the hub late still closes the replaced pane; one that
+    /// never does leaves it running, and the lead is told.
+    #[tokio::test]
+    async fn a_handoff_asks_again_for_a_success_the_hub_has_not_got_yet() {
+        for late in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = json!({"result": {"agent":
+                {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+            let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+            let old = "agent:h/s/dv-7";
+            let mut r = req(None);
+            r.replaces = Some(old.into());
+            r.name = "dv-7-2".into();
+            r.agent = "agent:h/s/dv-7-2".into();
+            let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone())))
+                .into_event();
+            let answered = replacement_answered(&asked, &r);
+            for e in spawned_old(old).into_iter().chain([asked.clone()]) {
+                write_replayed(&host, &e).await;
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+            host.replica.lock().unwrap().append(&answered).unwrap();
+            if late {
+                let (host, answered) = (host.clone(), answered.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(PROOF_GAP * 2).await;
+                    write_replayed(&host, &answered).await;
+                });
+                down_once_closed(&host, &stub, old);
+            }
+            finish_up(&host, &spawn_of(r), true).await;
+            assert_eq!(
+                stub.calls().contains(&"pane.close".into()),
+                late,
+                "{:?}",
+                stub.calls()
+            );
+        }
     }
 
     /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is
