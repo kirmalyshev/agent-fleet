@@ -1496,14 +1496,16 @@ agent-fleet coordinator move --to herdr    # the way back
 ```
 
 **The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
-and waits for your answer, also while you are away. Right after the move, approve the commands that
-begin with `agent-fleet`: it is taking its place; unanswered for 30 minutes, the coordinator goes
+and waits for your answer, also while you are away. Right after the move, approve the commands of
+`agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator
+claim …`): it is taking its place; unanswered for 30 minutes, the coordinator goes
 back to herdr.
 To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
-["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; the fleet does not write it. Such a rule
-holds for every Claude of yours, not only this chat, and lets each start agents, which ask nothing), or pick Full access in the chat, where it runs any
-command without asking. For the one launch of the chat the fleet may act in your T3 Code; it ends
-that right after.
+["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; such a rule covers commands written
+`agent-fleet`, not with a whole path; the fleet does not write it. Such a rule holds for every
+Claude of yours, not only this chat, and lets each start agents, which ask nothing), or pick Full
+access in the chat, where it runs any command without asking. For the one launch of the chat the
+fleet may act in your T3 Code; it ends that right after.
 
 Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
 chat, which still believes it is the coordinator. While the app is closed nobody hands

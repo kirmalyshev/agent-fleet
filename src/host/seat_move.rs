@@ -869,15 +869,13 @@ mod tests {
 
     /// A `t3` of the test's own, by its path: notes what it is asked; a revoke exits `revoke`.
     fn pretend_t3(dir: &Path, revoke: u8) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let file = dir.join("t3");
         let script = format!(
             "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$3\" = revoke ] && exit {revoke}\n\
              echo '{{\"sessionId\":\"new\",\"token\":\"secret\"}}'\n",
             dir.join("asked").display()
         );
-        std::fs::write(&file, script).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::write_script(&file, &script);
         file
     }
 

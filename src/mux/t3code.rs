@@ -1744,6 +1744,36 @@ pub(crate) mod tests {
         assert!(none.unwrap_err().to_string().contains("no project"));
     }
 
+    #[tokio::test]
+    async fn the_chats_project_is_found_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // T3 Code names the real path, whichever one it was given.
+        let root = std::fs::canonicalize(&real).unwrap();
+        let projects = json!({"nextCursor": null,
+            "projects": [{"id": "p", "workspaceRoot": root}]});
+        let (url, seen) = stub(vec![
+            ("t3_project_list", projects),
+            ("t3_thread_launch", json!({"threadId": "mcp:launch:aaa"})),
+        ])
+        .await;
+        let settings = Settings {
+            url,
+            token_file: d.path().join("none"),
+            project: String::new(),
+            data_dir: d.path().to_path_buf(),
+        };
+        let server = T3Code::new(settings, "").unwrap().holding("tok".into());
+        server
+            .launch_asking(&link, "coordinator", "m", "first")
+            .await
+            .unwrap();
+        let (_, args) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(args["projectId"], "p");
+    }
+
     fn t3(dir: &Path, url: &str) -> Arc<T3Code> {
         std::fs::write(dir.join("tok"), "tok\n").unwrap();
         Arc::new(

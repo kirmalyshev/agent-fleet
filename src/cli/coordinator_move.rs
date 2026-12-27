@@ -85,18 +85,20 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     for line in &builds {
         println!("{line}");
     }
+    let exe = program();
     println!(
         "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
          - The chat asks you before it runs a command or changes a file (T3 Code calls this \
-         Supervised), and waits for your answer, also while you are away. Two ways to stop \
-         that, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
-         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json; the fleet does \
-         not write it; it holds for every Claude of yours, and lets each start agents, which ask \
+         Supervised), and waits for your answer, also while you are away. Two ways to be \
+         asked less, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
+         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json, which covers commands written `agent-fleet`, not with a \
+         whole path; the fleet does not write it; it holds for every Claude of yours, and lets each start agents, which ask \
          nothing), or pick Full \
          access in the chat, where it runs any command without asking.\n\
          - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
-         - Right after the start, open the chat `coordinator` and approve the commands that begin \
-         with `agent-fleet`: it is taking its place.\n\
+         - Right after the start, open the chat `coordinator` and approve the commands of \
+         agent-fleet: it is taking its place. Each stands there with the program's whole path: \
+         `{exe} coordinator claim ...`, then `role me`, `read` and `repo ls`.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
          - The chat begins anew: it does not know the talk you had with the old coordinator. \
          Tasks, questions and messages stay.\n\
@@ -162,7 +164,10 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     let done = watch(&data, before, To::Chat).await;
     match &done {
         Ok(()) => {
-            println!("Approve its next commands that begin with `agent-fleet` in the chat too.")
+            println!(
+                "Approve its next commands of `{}` in the chat too.",
+                program()
+            )
         }
         // It went home by itself: in a new pane.
         Err(_) => follow(ctx, &data, from, kind).await,
@@ -320,8 +325,21 @@ fn over(seat: &Read, to: To) -> Option<Result<()>> {
 }
 
 const ASK_AGAIN: Duration = Duration::from_secs(60);
-const APPROVE: &str = "Open the chat `coordinator` in T3 Code and approve the commands that begin \
-    with `agent-fleet`: it is taking its place.";
+/// The fleet's program as the chat is told to run it.
+fn program() -> String {
+    crate::cmdline::this_exe().map_or_else(
+        |_| "agent-fleet".into(),
+        |exe| crate::cmdline::sh_quote(&exe.to_string_lossy()).to_string(),
+    )
+}
+
+/// What the person is to do, naming the commands as the chat shows them: with the whole path.
+fn approve(program: &str) -> String {
+    format!(
+        "Open the chat `coordinator` in T3 Code and approve the commands that run `{program}`: \
+         it is taking its place."
+    )
+}
 
 fn waits_for_claim(seat: &Read) -> bool {
     matches!(
@@ -359,7 +377,7 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
             && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN)
         {
             asked = Some(tokio::time::Instant::now());
-            println!("{APPROVE}");
+            println!("{}", approve(&program()));
         }
         if began.elapsed() > WATCH {
             bail!(
@@ -529,15 +547,13 @@ mod tests {
 
     /// A `t3` of the test's own, by its path: `issue` does `issue`, a revoke is noted.
     fn t3(dir: &Path, issue: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let file = dir.join("t3");
         let revoked = dir.join("revoked");
         let script = format!(
             "#!/bin/sh\nif [ \"$3\" = revoke ]; then echo \"$4\" >> '{}'; exit 0; fi\n{issue}\n",
             revoked.display()
         );
-        std::fs::write(&file, script).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::write_script(&file, &script);
         file
     }
 
