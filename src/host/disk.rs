@@ -1243,6 +1243,7 @@ impl Host {
             )
             .await;
             if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_sessions(&cli, &mut trep).await;
                 crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
             }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
@@ -1281,6 +1282,18 @@ impl Host {
                 };
                 crate::sweep::relieve(
                     cands,
+                    crate::sweep::floor_line(),
+                    fs,
+                    probe,
+                    stop,
+                    retired_since,
+                    &mut trep,
+                )
+                .await;
+                // Tool caches after all that, so what runs now is asked just before they go.
+                let apple = crate::platform::apple_running(&crate::platform::processes());
+                crate::sweep::relieve(
+                    crate::sweep::cache_candidates(&crate::sweep::tool_caches(), apple),
                     crate::sweep::floor_line(),
                     fs,
                     probe,

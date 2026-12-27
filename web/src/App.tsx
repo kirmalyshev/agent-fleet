@@ -4,7 +4,7 @@ import {Frame} from './Frame.tsx';
 import {forget} from './inboxStore.ts';
 import {SignIn, type LinkFailure} from './SignIn.tsx';
 import {keepView} from './taskView.ts';
-import {LAST_TAB, TOKEN, load, save} from './storage.ts';
+import {LAST_TAB, TOKEN, forgetAnswers, load, save} from './storage.ts';
 
 /** The hash as `takeAddress` last left it. */
 let taken = '';
@@ -52,7 +52,10 @@ export function App({onAppearance, linkFailure}: {onAppearance: (mode: 'light' |
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== TOKEN) return;
       const next = load(TOKEN);
-      if (!next) forget();
+      if (!next) {
+        forget();
+        forgetAnswers();
+      }
       setRefused(false);
       setToken(next);
     };
@@ -69,6 +72,7 @@ export function App({onAppearance, linkFailure}: {onAppearance: (mode: 'light' |
   const signOut = useCallback(() => {
     save(TOKEN, null);
     forget();
+    forgetAnswers();
     keepView(null);
     setToken(null);
   }, []);
