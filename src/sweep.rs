@@ -3263,19 +3263,28 @@ async fn aside_first(
     since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool, String> {
     let temp = crate::tmpdir::repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir));
-    let repos = crate::tmpdir::repos::find(dir);
-    if repos.unread.is_empty()
-        && !repos
-            .found
-            .iter()
-            .any(|r| crate::tmpdir::repos::could_be_work(r, &temp))
-    {
+    // A scratch can hold hundreds of thousands of files: walked off the runtime.
+    let (at, roots) = (dir.to_path_buf(), temp.clone());
+    let work = tokio::task::spawn_blocking(move || {
+        let repos = crate::tmpdir::repos::find(&at);
+        !repos.unread.is_empty()
+            || repos
+                .found
+                .iter()
+                .any(|r| crate::tmpdir::repos::could_be_work(r, &roots))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !work {
         return Ok(false);
     }
     if !relieve_holders(dir, probe, stop, since).await? {
         return Err("a process is in it".into());
     }
-    crate::tmpdir::repos::set_aside(dir, &temp)
+    let at = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::repos::set_aside(&at, &temp))
+        .await
+        .map_err(|e| e.to_string())?
         .map(|held| held.is_some())
         .map_err(|e| e.to_string())
 }
@@ -7191,6 +7200,41 @@ mod tests {
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
     /// the dir, so one no longer retired stays.
+    #[tokio::test]
+    async fn the_floor_pass_moves_a_repository_that_may_be_work_aside_and_takes_the_rest() {
+        let root = tmp("t2567f");
+        let (work, plain) = (root.join("sess/work"), root.join("sess/plain"));
+        std::fs::create_dir_all(work.join("repo/.git")).unwrap();
+        std::fs::write(
+            work.join("repo/.git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/thing.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("f"), "x").unwrap();
+        let retired = [work.clone(), plain.clone()];
+        let cands = floor_candidates(None, None, &retired, &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_| {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(!work.exists() && !plain.exists(), "{rep:?}");
+        let held = root.join(".held/sess");
+        let moved: Vec<PathBuf> = std::fs::read_dir(held)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
     #[tokio::test]
     async fn a_dir_no_longer_retired_stays() {
         let root = tmp("t577r");

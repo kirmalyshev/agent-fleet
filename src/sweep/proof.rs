@@ -401,6 +401,7 @@ fn fetch_tips(at: &Path) -> Option<Vec<String>> {
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
+            "--no-recurse-submodules",
             "--refmap=",
             "origin",
         ];
@@ -687,6 +688,7 @@ pub(crate) async fn settle(
         Ok(_) => return Err(BUSY.into()),
         Err(e) => return Err(e),
     }
+    repos::finish_move(&held).map_err(|e| format!("its git paths could not be rewritten: {e}"))?;
     let walk = held.clone();
     let connected = checkouts.to_vec();
     let (repos, work) = tokio::task::spawn_blocking(move || {
@@ -1478,6 +1480,57 @@ mod tests {
         let got = f.settle(&held, no_pr).await;
         assert_eq!((got.kept.len(), got.rubbish), (1, 2), "{got:?}");
         assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc").exists());
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_that_fails_loses_nothing_and_is_done_before_anything_is_judged() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Fixture::new();
+        let review = f.clone_of("review");
+        git(
+            &f.scratch,
+            &["clone", "-q", review.to_str().unwrap(), "try"],
+        );
+        git(
+            &f.scratch.join("try"),
+            &["commit", "-q", "--allow-empty", "-m", "mine"],
+        );
+        // As a full disk: nothing new can be written beside `try`'s config.
+        let lock = |at: &Path, mode| {
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(&f.scratch.join("try/.git"), 0o500);
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h")[0].0.clone();
+        let config = held.join("try/.git/config");
+        let old = std::fs::read_to_string(&config).unwrap();
+        assert!(old.contains(f.scratch.to_str().unwrap()), "{old}");
+        let got = settle(&held, std::slice::from_ref(&f.checkout), idle(), no_pr).await;
+        assert!(got.unwrap_err().contains("could not be rewritten"));
+        assert!(held.join("try/.git").is_dir() && held.join("review/.git").is_dir());
+        lock(&held.join("try/.git"), 0o700);
+        assert_eq!(f.settle(&held, no_pr).await.kept.len(), 1);
+        let new = std::fs::read_to_string(&config).unwrap();
+        assert!(new.contains(held.to_str().unwrap()), "{new}");
+        assert!(!repos::moved_from(&held).exists());
+    }
+
+    #[tokio::test]
+    async fn a_move_a_crash_cut_short_is_finished_by_the_next_pass() {
+        let f = Fixture::new();
+        let main = f.clone_of("main");
+        git(&main, &["worktree", "add", "-q", "--detach", "../tree"]);
+        put(&f.scratch.join("tree/new"), "uncommitted");
+        let held = f.base.join(repos::HELD).join("s/dv-1@1");
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        put(
+            &repos::moved_from(&held),
+            &format!("{}\n", f.scratch.display()),
+        );
+        std::fs::rename(&f.scratch, &held).unwrap();
+        f.settle(&held, no_pr).await;
+        assert!(held.join("tree/new").is_file());
+        git(&held.join("tree"), &["status"]);
     }
 
     #[tokio::test]

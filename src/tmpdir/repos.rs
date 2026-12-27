@@ -3,6 +3,7 @@
 //! `<base>/.held`, and the sweep's proof says what of it goes. Nothing here runs git: thousands
 //! of repositories that killed test runs left are told apart by their config alone.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The folder under the scratch base that holds the dirs moved aside. No session is named so.
@@ -177,12 +178,31 @@ pub fn repository_at(path: &Path) -> Option<PathBuf> {
     (path.join("HEAD").is_file() && path.join("config").is_file()).then(|| path.to_path_buf())
 }
 
-/// After `from` was renamed to `to`: the absolute paths git keeps in the repositories `repos`
-/// (paths under `from`) name the new place, so what was one repository before is one still.
-fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) {
-    let rewrite = |file: &Path| {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            return;
+/// Puts `text` at `file` by a new file beside it and a rename: a full disk or a crash leaves
+/// the old text, never a part of one.
+fn replace(file: &Path, text: &str) -> std::io::Result<()> {
+    let dir = file
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    new.write_all(text.as_bytes())?;
+    if let Ok(was) = std::fs::metadata(file) {
+        new.as_file().set_permissions(was.permissions())?;
+    }
+    new.as_file().sync_all()?;
+    new.persist(file)?;
+    Ok(())
+}
+
+/// The absolute paths git keeps in the repositories `repos`, moved from under `from` to under
+/// `to`, name the new place, so what was one repository before is one still. Done twice it
+/// changes nothing.
+fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) -> std::io::Result<()> {
+    let rewrite = |file: &Path| -> std::io::Result<()> {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         let mut new = text.clone();
         for old in from {
@@ -195,25 +215,24 @@ fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) {
                 new.replace_range(new.len() - old.len().., &to);
             }
         }
-        if new != text
-            && let Err(e) = std::fs::write(file, new)
-        {
-            eprintln!("agent-fleet: {}: {e}", file.display());
+        match new == text {
+            true => Ok(()),
+            false => replace(file, &new),
         }
     };
     for repo in repos {
         let dot = repo.join(".git");
         if dot.is_file() {
-            rewrite(&dot);
+            rewrite(&dot)?;
             continue;
         }
         let mut git_dirs = vec![dot];
         while let Some(git) = git_dirs.pop() {
-            rewrite(&git.join("config"));
-            rewrite(&git.join("objects/info/alternates"));
+            rewrite(&git.join("config"))?;
+            rewrite(&git.join("objects/info/alternates"))?;
             let below = |name: &str| std::fs::read_dir(git.join(name)).into_iter().flatten();
             for tree in below("worktrees").flatten() {
-                rewrite(&tree.path().join("gitdir"));
+                rewrite(&tree.path().join("gitdir"))?;
             }
             git_dirs.extend(
                 below("modules")
@@ -223,6 +242,28 @@ fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) {
             );
         }
     }
+    Ok(())
+}
+
+/// Beside a dir moved aside, until git's paths in it are rewritten: where it was.
+pub fn moved_from(held: &Path) -> PathBuf {
+    let mut name = held.file_name().unwrap_or_default().to_os_string();
+    name.push(".from");
+    held.with_file_name(name)
+}
+
+/// Finishes the move of `held`: rewrites what still names the old place. Nothing in it may be
+/// judged before this says `Ok`.
+pub fn finish_move(held: &Path) -> std::io::Result<()> {
+    let note = moved_from(held);
+    let text = match std::fs::read_to_string(&note) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let was: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
+    relocate(&was, held, &find(held).found)?;
+    std::fs::remove_file(note)
 }
 
 /// `dir`, a scratch dir (`<base>/<session>/<name>`), moved under `<base>/.held` when a
@@ -253,15 +294,21 @@ pub fn set_aside(dir: &Path, temp: &[PathBuf]) -> std::io::Result<Option<PathBuf
         n += 1;
         to = held.join(format!("{}@{secs}-{n}", name.to_string_lossy()));
     }
-    let was = [Some(dir.to_path_buf()), std::fs::canonicalize(dir).ok()];
-    let was: Vec<PathBuf> = was.into_iter().flatten().collect();
-    std::fs::rename(dir, &to)?;
-    let moved: Vec<PathBuf> = repos
-        .found
-        .iter()
-        .filter_map(|r| r.strip_prefix(dir).ok())
-        .map(|r| to.join(r))
+    let was: Vec<String> = [Some(dir.to_path_buf()), std::fs::canonicalize(dir).ok()]
+        .into_iter()
+        .flatten()
+        .map(|p| format!("{}\n", p.display()))
         .collect();
-    relocate(&was, &to, &moved);
+    // The old place is on disk before anything moves.
+    let note = moved_from(&to);
+    replace(&note, &was.concat())?;
+    if let Err(e) = std::fs::rename(dir, &to) {
+        let _ = std::fs::remove_file(&note);
+        return Err(e);
+    }
+    // Moved: what fails here is done again before anything in it is judged.
+    if let Err(e) = finish_move(&to) {
+        eprintln!("agent-fleet: {}: {e}", to.display());
+    }
     Ok(Some(to))
 }
