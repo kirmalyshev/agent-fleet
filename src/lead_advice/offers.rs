@@ -94,7 +94,7 @@ fn unheld(s: &State, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
             };
             free && now - moved(t) >= GIVING
                 && !spawning.contains(*id)
-                && !s.blockers.values().any(|b| b.task.as_deref() == Some(*id))
+                && s.holding(id).next().is_none()
                 && !t
                     .blocked_by
                     .iter()

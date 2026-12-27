@@ -1518,13 +1518,6 @@ impl Hub {
             }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
-        // A person may answer a question for an agent at any time (#1750), on the board or not.
-        if open.addressee.is_none() && !self.state.inbox().iter().any(|i| i.id == ask) {
-            return Err(Reject::Forbidden(format!(
-                "{} has no declared role; its lead answers for it",
-                open.by
-            )));
-        }
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
@@ -8150,10 +8143,8 @@ console.log("ok");
         .task("task:p/2");
         let gid = ghost.id.clone();
         h.submit(&serde_json::to_value(ghost).unwrap()).unwrap();
-        assert!(matches!(
-            h.answer(&gid, "a", false, None),
-            Err(Reject::Forbidden(_))
-        ));
+        // No coordinator is up: its question is the person's, and they may answer it (#2714).
+        h.answer(&gid, "a", false, None).unwrap();
     }
 
     #[test]
@@ -9485,6 +9476,8 @@ console.log("ok");
         let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        let role = declares(lead, Level::DomainLead, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
         presence(&mut h, root, Some(AgentState::Idle));
         let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
             let body = Known::MsgSent(event::MsgSent {
@@ -9711,6 +9704,10 @@ console.log("ok");
         let (root, lead, chat) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/chat/abc");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        for asker in [lead, "agent:h/s/gone"] {
+            let role = declares(asker, Level::DomainLead, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
         presence(&mut h, root, Some(AgentState::Idle));
         let now = chrono::Utc::now();
         assert!(h.given(now).get("chats").is_none(), "nothing of a chat");
@@ -10778,7 +10775,13 @@ console.log("ok");
         ));
         assert_eq!(h.attach_image(&by_host, PNG, &own).unwrap(), "1.png");
 
-        // An ask outside the Inbox (an agent with no declared role) takes none.
+        // An ask outside the Inbox takes none: one of an agent with no role, while a coordinator
+        // is up to answer it (#2714).
+        lead_asks(&mut h, "agent:h/s/rc", Level::RootCoordinator);
+        let up = json!({"id": crate::event::new_id(), "v": 1, "ts": chrono::Utc::now(),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "agent.up",
+            "data": {"agent": "agent:h/s/rc", "host": "h", "state": "idle"}});
+        h.submit(&up).unwrap();
         let ghost = Envelope::new(
             agent("agent:h/s/ghost"),
             "p",

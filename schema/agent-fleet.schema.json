@@ -16537,6 +16537,14 @@
           },
           "description": "What waits on each lead, and where its reports' trees change files (#2009)."
         },
+        "lead_told": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` from the agent's own lead chain, or the coordinator where it has no\nlead: what answers a question it put to its lead (#2714).",
+          "type": "object"
+        },
         "left_pane": {
           "additionalProperties": {
             "format": "date-time",
