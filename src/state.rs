@@ -478,6 +478,9 @@ pub struct Host {
     /// Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
+    /// The heavy queue as its last `host.health` said it (#2598); a report without it clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<crate::event::HeavyQueue>,
     /// Its last `host.health` said its binary was installed with Homebrew (#1834).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub homebrew: bool,
@@ -2448,6 +2451,7 @@ impl State {
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
                         heavy_running: d.heavy_running,
+                        heavy: d.heavy.clone(),
                         homebrew: d.homebrew == Some(true),
                         session: e.project.clone(),
                         with_cleanup: d
@@ -6910,6 +6914,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     stats: uptime_s.map(|u| HostStats {
@@ -7124,6 +7129,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
@@ -7430,6 +7436,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
@@ -7486,6 +7493,7 @@ mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     stats: None,
@@ -7547,6 +7555,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
@@ -7573,6 +7582,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now,
             started: None,
@@ -7653,6 +7663,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: None,
                 with_cleanup: None,
                 stats: None,
@@ -7733,6 +7744,7 @@ mod tests {
             succeeds: None,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: None,
             with_cleanup: None,
             programs: None,

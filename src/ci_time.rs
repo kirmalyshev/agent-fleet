@@ -330,6 +330,7 @@ mod tests {
                     secs,
                     jobs: BTreeMap::new(),
                 }),
+                title: None,
             })
         };
         for i in 0..50 {

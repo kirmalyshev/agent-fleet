@@ -62,6 +62,10 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
             post(files::post_file).layer(DefaultBodyLimit::max(crate::files::MAX_FILE_BYTES)),
         )
         .route("/files/{file}", get(files::get_file))
+        .layer(middleware::from_fn_with_state(
+            hub.clone(),
+            crate::hub::commit::committed,
+        ))
         .layer(middleware::from_fn_with_state(operator, grant))
         .with_state(hub)
 }

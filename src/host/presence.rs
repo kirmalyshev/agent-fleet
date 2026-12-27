@@ -89,26 +89,7 @@ fn agent_state(v: &Value) -> AgentState {
 const SLOW: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 const RENAME_RETRY: Duration = Duration::from_secs(300);
 
-/// The herdr session an agent last ran: `agent_session.value`, and its program.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Session {
-    pub(crate) id: String,
-    pub(crate) kind: String,
-}
-
-const SESSIONS: &str = "sessions.json";
-
-/// What `save_sessions` wrote, for a reader that must change nothing: a file that cannot be
-/// read is said and stays where it is.
-pub(super) fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>, String> {
-    let file = dir.join(SESSIONS);
-    let said = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
-    match std::fs::read(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(said(&e)),
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| said(&e)),
-    }
-}
+pub(crate) use crate::transcripts::{SESSIONS, Session, read_sessions};
 
 /// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
 pub(super) fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
