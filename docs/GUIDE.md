@@ -873,7 +873,8 @@ with the computer. A unit that stops after five faults in five minutes stays dow
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
 fleet's settings. On a fleet that `setup` started
 in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
-them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+them back; no agent is ended or started again (neither runs while the coordinator is on its way
+between a pane and a chat), and what they say is then in `journalctl --user -u
 <unit>`. Before you go back to an older version of the program, run `setup --no-service`: an older
 `setup` does not know this move, and its `--remove` leaves the services running. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
