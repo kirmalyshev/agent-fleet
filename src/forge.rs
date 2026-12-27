@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod github;
@@ -193,17 +193,43 @@ pub struct PrCommits {
 
 /// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
 pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
-    github::not_a_pr(gh, repo, n).await
+    match sources().onedev(repo).ok()? {
+        Some(server) => within(15, async { Ok(server.not_a_pr(n).await) })
+            .await
+            .ok()?,
+        None => github::not_a_pr(gh, repo, n).await,
+    }
 }
 
 /// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
 pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
-    github::pr_open(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(10, server.pr_open(pr)).await,
+        None => github::pr_open(gh, repo, pr).await,
+    }
 }
 
 /// The head and commits of `<repo>#<pr>`, within 10 s.
 pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
-    github::pr_commits(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(10, server.pr_commits(pr)).await,
+        None => github::pr_commits(gh, repo, pr).await,
+    }
+}
+
+/// The head of `<repo>#<pr>` where a OneDev server has it; `None` for every other repository.
+async fn onedev_head(repo: &str, pr: u64) -> Result<Option<String>> {
+    match sources().onedev(repo)? {
+        Some(server) => Ok(Some(within(10, server.pr_commits(pr)).await?.head)),
+        None => Ok(None),
+    }
+}
+
+/// `read`, which may be several requests, within `secs` in all.
+async fn within<T>(secs: u64, read: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(secs), read)
+        .await
+        .with_context(|| format!("OneDev did not answer within {secs} s"))?
 }
 
 /// Whether `error`, of a call above, says there is no such repository, or none this account
@@ -221,6 +247,24 @@ pub async fn issue(repo: &str, n: u64) -> Result<Issue> {
 /// usable. `gh` is the program to run for a repository on GitHub.
 pub async fn issue_closed(gh: &str, repo: &str, n: &str) -> Option<bool> {
     github::issue_closed(gh, repo, n).await
+}
+
+/// What the forge's CLI says about a `github.com` URL that answered 404 anonymously (#2351).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkCheck {
+    /// Confirmed to exist via authenticated API.
+    Exists,
+    /// Confirmed missing (authenticated API answered 404).
+    Missing(String),
+    /// Cannot tell (unsupported URL shape, `gh` missing or not signed in, 401/403, or other error).
+    Unknown,
+    /// Network or timeout error from `gh`.
+    Offline,
+}
+
+/// Checks whether a `github.com` URL exists using the host's `gh` login, within `limit` (#2351).
+pub async fn check_github_link(url: &str, limit: std::time::Duration) -> LinkCheck {
+    github::check_link(&github::bin(), url, limit).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
