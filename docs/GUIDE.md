@@ -632,6 +632,10 @@ size. Without the key nothing is removed, the 24 hours are counted all the same,
 once a day the report says in one line how many would go, their size at most and the key; and
 what cannot be read or written is then not reported.
 
+Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
+memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
+not as freed disk.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.

@@ -489,11 +489,20 @@ fn reason(kept: &str) -> &str {
 /// The pass in one line, no folder named: what would go, and how many stay for each reason.
 fn summary(rows: &[Row]) -> String {
     let go: Vec<&Row> = rows.iter().filter(|r| r.kept.is_none()).collect();
+    let sum = |memory: bool| {
+        let of = go
+            .iter()
+            .filter(|r| super::lies_in_memory(&r.path) == memory);
+        of.map(|r| r.bytes).sum::<u64>() as f64 / 1e9
+    };
     let mut line = format!(
         "leftover scratch: {} folders would go, {:.1} GB",
         go.len(),
-        go.iter().map(|r| r.bytes).sum::<u64>() as f64 / 1e9
+        sum(false)
     );
+    if sum(true) > 0.0 {
+        line += &format!(" and {:.1} GB of memory", sum(true));
+    }
     let writes = || go.iter().filter_map(|r| r.last_write);
     if let (Some(oldest), Some(newest)) = (writes().min(), writes().max()) {
         line += &format!(", last written {} to {}", day(oldest), day(newest));
@@ -613,13 +622,14 @@ pub(crate) async fn sweep_leftover_scratch(
         }
         match crate::tmpdir::remove(&r.path) {
             Ok(()) => {
-                rep.freed += again.bytes;
-                rep.cleared
-                    .add(None, crate::cleared::TEMPORARY, again.bytes);
+                if rep.took(&r.path, again.bytes) {
+                    rep.cleared
+                        .add(None, crate::cleared::TEMPORARY, again.bytes);
+                }
+                let at = r.path.display().to_string();
                 rep.removed.push(format!(
-                    "{} ({:.1} GB, last written {})",
-                    r.path.display(),
-                    again.bytes as f64 / 1e9,
+                    "{at} ({}, last written {})",
+                    super::size_said(&at, again.bytes),
                     again.last_write.map_or_else(|| "unknown".into(), day)
                 ));
             }
