@@ -31,7 +31,7 @@ export type Board = {
     first_steps?: {machine: boolean; repository: boolean; coordinator: boolean; agent: boolean};
   };
   findings: Finding[];
-  /** The other hubs `peer_tells` are with. */
+  /** The other hubs: those `peer_tells` are with and those linked. */
   peers?: PeerLink[];
   inbox?: Item[];
   /** The goals (#2130), empty or not; a hub older than goals sends none. */

@@ -4,7 +4,7 @@
 //! sends words, never an event, and this hub writes its own.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::commit::{NOT_WRITTEN, Since};
 use super::phones::invisible;
@@ -27,7 +27,7 @@ use crate::event::{
     Actor, ActorKind, AgentState, COORDINATOR, Envelope, Known, MsgDelivered, MsgRead, MsgSent,
     TellKind,
 };
-use crate::peers::{self, Carried, Dialed, Frame, Receipt};
+use crate::peers::{self, Carried, Dialed, Frame, LinkState, Receipt};
 use crate::state::{PeerPhase, STILL_WAITING};
 
 /// How often the hub looks for reminders, receipts and links to dial.
@@ -40,6 +40,11 @@ const REPLY: Duration = Duration::from_secs(10);
 const REDIAL: Duration = Duration::from_secs(5);
 /// The longest a failing dial waits before the next.
 const REDIAL_MOST: Duration = Duration::from_secs(60);
+/// A link that lived this long ended on its own account: the next dial does not wait longer.
+/// Over `REDIAL_MOST`, so that two hubs taking one place from each other never reach it.
+const LIVED: Duration = Duration::from_secs(120);
+/// How long without a second connection or a short link before its lines are said again.
+const QUIET: Duration = Duration::from_secs(600);
 /// The longest a refused receipt waits before it goes again.
 const REFUSED_AGAIN: Duration = Duration::from_secs(3600);
 /// Unread tells of one peer this hub holds before it takes no more.
@@ -55,6 +60,17 @@ pub(super) struct Link {
     out: mpsc::UnboundedSender<String>,
     pending: Pending,
     next: Arc<std::sync::atomic::AtomicU64>,
+    /// Told to end it.
+    gone: Arc<Notify>,
+    stands: Arc<Stands>,
+}
+
+/// What a link stands on: the line of a file that must still be there.
+enum Stands {
+    /// This hub dialed it: its line in `peers`.
+    Dialed(Dialed),
+    /// It dialed in: the token it showed, in `peer-tokens`.
+    Token(String),
 }
 
 enum Failed {
@@ -89,17 +105,25 @@ impl Link {
 #[derive(Default)]
 pub(super) struct Peers {
     links: BTreeMap<String, Link>,
-    /// When each link that was up since the hub started went down.
-    down: BTreeMap<String, DateTime<Utc>>,
     /// Counts the links that came up or went down, so that a kept board is built again.
     pub(super) turns: u64,
+    /// Where the files of the links are, once `start` ran.
+    dir: Option<PathBuf>,
+    /// When each link last came up or went down.
+    changed: BTreeMap<String, DateTime<Utc>>,
+    /// The peers whose link another connection took, or ended soon after it was up, and when
+    /// last: while so, its comings and goings are not said.
+    unsteady: BTreeMap<String, Instant>,
+    /// What was last said of each file of the links that could not be read, or of names that
+    /// stand in both.
+    said: BTreeMap<&'static str, String>,
     /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
     /// the far hub's table ignores a repeat.
     receipted: BTreeMap<String, Receipt>,
     /// The receipts the far hub refused: which, how often, and not to go again before when.
     refused: BTreeMap<String, (Receipt, u32, Instant)>,
     /// What the last dial of each peer failed with and how long it then waited, until a link
-    /// to it is up.
+    /// to it has lived.
     failing: BTreeMap<String, (String, Duration)>,
 }
 
@@ -134,13 +158,168 @@ impl Peers {
             .insert(peer.to_string(), (why.to_string(), wait));
         (new, wait)
     }
+
+    /// A dialed link that ended after `lived`: how long to wait before the next dial. One that
+    /// ended soon counts as a failed dial, as when another takes its place each time.
+    fn dial_ended(&mut self, peer: &str, lived: Duration) -> Duration {
+        if lived >= LIVED {
+            self.failing.remove(peer);
+            self.unsteady.remove(peer);
+            return REDIAL;
+        }
+        self.unsteady.insert(peer.to_string(), Instant::now());
+        self.dial_failed(peer, "the link ended soon").1
+    }
+
+    fn unsteady(&self, peer: &str) -> bool {
+        self.unsteady
+            .get(peer)
+            .is_some_and(|at| at.elapsed() < QUIET)
+    }
+
+    /// A new link takes the place of any older one, which may be a dead line, and ends it.
+    fn seat(&mut self, peer: &str, link: Link) {
+        self.changed.insert(peer.to_string(), Utc::now());
+        self.turns += 1;
+        match self.links.insert(peer.to_string(), link) {
+            Some(old) => {
+                old.gone.notify_one();
+                if !self.unsteady(peer) {
+                    // Also what a stolen token looks like.
+                    eprintln!(
+                        "agent-fleet hub: a new connection of hub {peer} took the place of the old one; after a lost line that is normal, if it keeps on, its token is used twice"
+                    );
+                }
+                self.unsteady.insert(peer.to_string(), Instant::now());
+            }
+            None if !self.unsteady(peer) => {
+                eprintln!("agent-fleet hub: the link to hub {peer} is up");
+            }
+            None => {}
+        }
+    }
+
+    fn unseat(&mut self, peer: &str) -> Option<Link> {
+        let link = self.links.remove(peer)?;
+        self.changed.insert(peer.to_string(), Utc::now());
+        self.turns += 1;
+        Some(link)
+    }
+
+    /// `what`, when it was not the last thing said under `key`; "" forgets it.
+    fn say_once(&mut self, key: &'static str, what: String) {
+        let last = self.said.entry(key).or_default();
+        if *last != what {
+            if !what.is_empty() {
+                eprintln!("agent-fleet hub: {what}");
+            }
+            *last = what;
+        }
+    }
+
+    /// `read`, or `None` with why said once.
+    fn readable<T>(&mut self, key: &'static str, read: anyhow::Result<T>) -> Option<T> {
+        let why = read
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        self.say_once(key, why);
+        read.ok()
+    }
+
+    /// Ends every link whose line is gone from its file: `peer rm`, or a new `mint-token`. A file
+    /// that cannot be read says nothing of its links: they stay.
+    fn prune(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        let dialed = self.readable(peers::DIALED, peers::dialed(&dir.join(peers::DIALED)));
+        let tokens = self.readable(peers::TOKENS, peers::tokens(&dir.join(peers::TOKENS)));
+        if let (Some(dialed), Some(tokens)) = (&dialed, &tokens) {
+            let both: Vec<&str> = dialed
+                .iter()
+                .filter(|d| tokens.iter().any(|(n, _)| *n == d.name))
+                .map(|d| d.name.as_str())
+                .collect();
+            let what = match both.is_empty() {
+                true => String::new(),
+                false => format!(
+                    "hub {} both dials in and is dialed: each way takes the other's place; `agent-fleet peer rm` it and set up one",
+                    both.join(", ")
+                ),
+            };
+            self.say_once("both", what);
+            // A hub taken out of both files is no link of this one any more.
+            let had = self.changed.len();
+            self.changed.retain(|name, _| {
+                self.links.contains_key(name)
+                    || dialed.iter().any(|d| d.name == *name)
+                    || tokens.iter().any(|(n, _)| n == name)
+            });
+            if self.changed.len() != had {
+                self.turns += 1;
+            }
+        }
+        let gone: Vec<String> = self
+            .links
+            .iter()
+            .filter(|(name, link)| match &*link.stands {
+                Stands::Dialed(entry) => dialed.as_ref().is_some_and(|d| !d.contains(entry)),
+                Stands::Token(token) => tokens.as_ref().is_some_and(|tokens| {
+                    !tokens
+                        .iter()
+                        .any(|(n, t)| n == *name && same(t.as_bytes(), token.as_bytes()))
+                }),
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            if let Some(link) = self.unseat(&name) {
+                link.gone.notify_one();
+                eprintln!("agent-fleet hub: the link to hub {name} is closed, it was removed");
+            }
+        }
+    }
+
+    /// The link to `peer`, if it is up and may still stand.
+    fn link(&mut self, peer: &str) -> Option<Link> {
+        self.prune();
+        self.links.get(peer).cloned()
+    }
+
+    /// Each side this hub has a link's line for, and whether that link is up.
+    fn states(&self) -> anyhow::Result<Vec<LinkState>> {
+        let Some(dir) = &self.dir else {
+            return Ok(Vec::new());
+        };
+        let dialed = peers::dialed(&dir.join(peers::DIALED))?;
+        let tokens = peers::tokens(&dir.join(peers::TOKENS))?;
+        let sides = dialed
+            .into_iter()
+            .map(|d| (d.name, true))
+            .chain(tokens.into_iter().map(|(name, _)| (name, false)));
+        Ok(sides
+            .map(|(name, dials)| {
+                let up = self
+                    .links
+                    .get(&name)
+                    .is_some_and(|l| matches!(&*l.stands, Stands::Dialed(_)) == dials);
+                let since = self.changed.get(&name).copied();
+                LinkState {
+                    name,
+                    dials,
+                    up,
+                    since,
+                }
+            })
+            .collect())
+    }
 }
 
 #[derive(serde::Serialize)]
 pub(super) struct PeerLink {
     name: String,
     connected: bool,
-    /// When it went down; absent for one that was not up since the hub started.
+    /// Since when it is down; absent for one that was not up since the hub started.
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<DateTime<Utc>>,
 }
@@ -162,16 +341,16 @@ impl Drop for Seat {
             .get(&self.peer)
             .is_some_and(|l| l.out.same_channel(&self.link.out))
         {
-            hub.peers.links.remove(&self.peer);
-            hub.peers.down.insert(self.peer.clone(), Utc::now());
-            hub.peers.turns += 1;
-            eprintln!("agent-fleet hub: the link to hub {} is down", self.peer);
+            hub.peers.unseat(&self.peer);
+            if !hub.peers.unsteady(&self.peer) {
+                eprintln!("agent-fleet hub: the link to hub {} is down", self.peer);
+            }
         }
         self.link.pending.lock().unwrap().clear();
     }
 }
 
-/// One link, from the socket up to its end. `keep` says whether it is still wanted.
+/// One link, from the socket up to its end.
 async fn carry<S, M, E>(
     hub: Shared,
     peer: String,
@@ -179,7 +358,7 @@ async fn carry<S, M, E>(
     text: fn(String) -> M,
     ping: fn() -> M,
     read: fn(M) -> Option<String>,
-    keep: impl Fn() -> bool,
+    stands: Stands,
 ) where
     S: Stream<Item = Result<M, E>> + Sink<M> + Unpin,
 {
@@ -188,15 +367,11 @@ async fn carry<S, M, E>(
         out,
         pending: Pending::default(),
         next: Arc::default(),
+        gone: Arc::default(),
+        stands: Arc::new(stands),
     };
-    {
-        let mut held = hub.lock().unwrap();
-        held.peers.failing.remove(&peer);
-        held.peers.links.insert(peer.clone(), link.clone());
-        held.peers.down.remove(&peer);
-        held.peers.turns += 1;
-    }
-    eprintln!("agent-fleet hub: the link to hub {peer} is up");
+    let gone = link.gone.clone();
+    hub.lock().unwrap().peers.seat(&peer, link.clone());
     let seat = Seat { hub, peer, link };
     let mut tick = tokio::time::interval(PING);
     let mut heard = tokio::time::Instant::now();
@@ -211,8 +386,9 @@ async fn carry<S, M, E>(
                 continue;
             }
             Some(frame) = outbox.recv() => text(frame),
+            _ = gone.notified() => break,
             _ = tick.tick() => {
-                if heard.elapsed() > SILENT || !keep() {
+                if heard.elapsed() > SILENT {
                     break;
                 }
                 ping()
@@ -228,6 +404,13 @@ async fn carry<S, M, E>(
 }
 
 impl Seat {
+    /// Whether what this link says is still taken: it holds the peer's place and may stand.
+    fn seated(&self, hub: &mut Hub) -> bool {
+        hub.peers
+            .link(&self.peer)
+            .is_some_and(|l| l.out.same_channel(&self.link.out))
+    }
+
     /// One frame from the far hub. A frame of a later version this one cannot read is passed by:
     /// its sender hears no reply and says so.
     fn hear(&self, said: &str) {
@@ -243,10 +426,17 @@ impl Seat {
                 return;
             }
             Frame::Tell { req, tell } => {
-                (req, self.hub.lock().unwrap().peer_take(&self.peer, tell))
+                let mut hub = self.hub.lock().unwrap();
+                if !self.seated(&mut hub) {
+                    return;
+                }
+                (req, hub.peer_take(&self.peer, tell))
             }
             Frame::Receipt { req, id, what } => {
                 let mut hub = self.hub.lock().unwrap();
+                if !self.seated(&mut hub) {
+                    return;
+                }
                 (req, hub.peer_heard(&self.peer, &id, what))
             }
         };
@@ -414,17 +604,27 @@ impl Hub {
         self.peer_event(&format!("peer:{peer}"), body, Some(id))
     }
 
-    /// The hubs the tells across hubs are with, and whether each is connected now, as the
-    /// board shows them.
+    /// The hubs linked since this one started and those the tells across hubs are with, and
+    /// whether each is connected now, as the board shows them. From the record `peer ls` reads.
     pub(super) fn peer_links(&self) -> Vec<PeerLink> {
-        let names: std::collections::BTreeSet<&str> =
-            self.state.peer_tells.values().map(|p| p.peer()).collect();
+        let names: std::collections::BTreeSet<&str> = self
+            .state
+            .peer_tells
+            .values()
+            .map(|p| p.peer())
+            .chain(self.peers.changed.keys().map(String::as_str))
+            .collect();
         names
             .into_iter()
-            .map(|name| PeerLink {
-                name: name.into(),
-                connected: self.peers.links.contains_key(name),
-                since: self.peers.down.get(name).copied(),
+            .map(|name| {
+                let connected = self.peers.links.contains_key(name);
+                PeerLink {
+                    name: name.into(),
+                    connected,
+                    since: (!connected)
+                        .then(|| self.peers.changed.get(name).copied())
+                        .flatten(),
+                }
             })
             .collect()
     }
@@ -564,7 +764,7 @@ async fn send(hub: &Shared, scope: &Scope, b: TellBody) -> Result<Accepted, Reje
     };
     // Once more after a lost reply, under the same id: the far hub takes it once.
     for again in [false, true] {
-        let link = hub.lock().unwrap().peers.links.get(peer).cloned();
+        let link = hub.lock().unwrap().peers.link(peer);
         let Some(link) = link else {
             let why = match again {
                 false => format!(
@@ -625,17 +825,15 @@ pub(super) async fn accept(
         let file = dir.join(peers::TOKENS);
         let token = bearer(&headers)?.to_string();
         let peer = peers::accepted(&file, &token, same)?;
-        Some((file, token, peer))
+        Some((token, peer))
     });
-    let Some((file, token, peer)) = known else {
+    let Some((token, peer)) = known else {
         return error(StatusCode::UNAUTHORIZED, "missing or wrong peer token");
     };
     match ws {
         Ok(ws) => ws
             .max_message_size(peers::MAX_FRAME)
             .on_upgrade(move |socket: WebSocket| {
-                let name = peer.clone();
-                let keep = move || peers::accepted(&file, &token, same).as_ref() == Some(&name);
                 carry(
                     hub,
                     peer,
@@ -646,15 +844,32 @@ pub(super) async fn accept(
                         Message::Text(t) => Some(t.as_str().to_string()),
                         _ => None,
                     },
-                    keep,
+                    Stands::Token(token),
                 )
             }),
         Err(e) => e.into_response(),
     }
 }
 
-/// Dials `to` and carries the link until it ends.
-async fn dial(hub: &Shared, to: &Dialed) -> anyhow::Result<()> {
+/// `GET /peers`, for the operator: each link's side and state.
+pub(super) async fn get_links(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+) -> Response {
+    if !matches!(scope, Scope::Shared(_)) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the shared token reads the links",
+        );
+    }
+    match hub.lock().unwrap().peers.states() {
+        Ok(links) => Json(links).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+/// Dials `to` and carries the link until it ends: how long it was up.
+async fn dial(hub: &Shared, to: &Dialed) -> anyhow::Result<Duration> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
     use tokio_tungstenite::tungstenite::{Message, http};
@@ -670,6 +885,7 @@ async fn dial(hub: &Shared, to: &Dialed) -> anyhow::Result<()> {
     let config = WebSocketConfig::default().max_message_size(Some(peers::MAX_FRAME));
     let dialing = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
     let (socket, _) = tokio::time::timeout(REPLY, dialing).await??;
+    let up = Instant::now();
     carry(
         hub.clone(),
         to.name.clone(),
@@ -680,16 +896,17 @@ async fn dial(hub: &Shared, to: &Dialed) -> anyhow::Result<()> {
             Message::Text(t) => Some(t.as_str().to_string()),
             _ => None,
         },
-        || true,
+        Stands::Dialed(to.clone()),
     )
     .await;
-    Ok(())
+    Ok(up.elapsed())
 }
 
 /// The hub's work for its peers: dials those its `peers` file names, sends the receipts it owes
 /// and the reminders that are due. The file is read each time, so `peer add` and `peer rm` take
 /// effect without a restart.
 pub(super) fn start(hub: &Shared, dir: PathBuf) {
+    hub.lock().unwrap().peers.dir = Some(dir.clone());
     tokio::spawn(run(Arc::downgrade(hub), dir));
 }
 
@@ -697,12 +914,13 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
     // The dropped set aborts the dials with the hub.
     let mut dials = tokio::task::JoinSet::new();
     let mut up: BTreeMap<String, (Dialed, tokio::task::AbortHandle)> = BTreeMap::new();
-    let mut unread = String::new();
     while let Some(hub) = hub.upgrade() {
-        let dialed = read_dialed(&dir, &mut unread);
+        // A `peers` file that cannot be read leaves the dials as they are.
+        let read = peers::dialed(&dir.join(peers::DIALED)).ok();
+        let dialed = read.clone().unwrap_or_default();
         while dials.try_join_next().is_some() {}
         up.retain(|name, (entry, task)| {
-            let wanted = dialed.iter().any(|d| d.name == *name && d == entry);
+            let wanted = read.is_none() || dialed.iter().any(|d| d.name == *name && d == entry);
             if !wanted {
                 task.abort();
             }
@@ -712,15 +930,18 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
             if !up.contains_key(&to.name) {
                 let (hub, entry) = (hub.clone(), to.clone());
                 let task = dials.spawn(async move {
-                    let mut wait = REDIAL;
-                    if let Err(e) = dial(&hub, &entry).await {
-                        let why = format!("{e:#}");
-                        let (new, next) = hub.lock().unwrap().peers.dial_failed(&entry.name, &why);
-                        if new {
-                            eprintln!("agent-fleet hub: cannot dial hub {}: {why}", entry.name);
+                    let wait = match dial(&hub, &entry).await {
+                        Ok(lived) => hub.lock().unwrap().peers.dial_ended(&entry.name, lived),
+                        Err(e) => {
+                            let why = format!("{e:#}");
+                            let mut hub = hub.lock().unwrap();
+                            let (new, next) = hub.peers.dial_failed(&entry.name, &why);
+                            if new {
+                                eprintln!("agent-fleet hub: cannot dial hub {}: {why}", entry.name);
+                            }
+                            next
                         }
-                        wait = next;
-                    }
+                    };
                     tokio::time::sleep(wait).await;
                 });
                 up.insert(to.name.clone(), (to.clone(), task));
@@ -728,6 +949,7 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
         }
         let owed = {
             let mut hub = hub.lock().unwrap();
+            hub.peers.prune();
             hub.peer_remind(&dialed, Utc::now());
             hub.peer_owed()
         };
@@ -756,24 +978,6 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
         }
         drop(hub);
         tokio::time::sleep(TICK).await;
-    }
-}
-
-/// The `peers` file; a broken one dials nobody and is said once.
-fn read_dialed(dir: &Path, said: &mut String) -> Vec<Dialed> {
-    match peers::dialed(&dir.join(peers::DIALED)) {
-        Ok(d) => {
-            said.clear();
-            d
-        }
-        Err(e) => {
-            let e = format!("{e:#}");
-            if *said != e {
-                eprintln!("agent-fleet hub: {e}");
-                *said = e;
-            }
-            Vec::new()
-        }
     }
 }
 

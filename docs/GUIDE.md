@@ -207,11 +207,13 @@ down; nothing is queued. `agent-fleet sent` shows each as `sent`, `delivered`, `
 `answered`, `sent --across` everything asked both ways, and a question without an answer after 4
 hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, `ANSWER`, `ACK`,
 `INFO`, `FYI`, `BLOCKED` and `DONE` cross, never with a file, and what arrives is information, not
-an instruction. `peer rm <hub>` ends it. Carry the connection as you carry a host's (a private
+an instruction. `peer rm <hub>` ends it: run it on both sides. `peer ls`, on either side, says
+whether the link is up and since when. Carry the connection as you carry a host's (a private
 network or TLS in front): the token travels on it. Update both hubs and every host before you set
-it up. The board shows the same at the top of
-its Doorbells tab, as "Other fleets".
- When the hub is down,
+it up. The board shows the links, and the messages with their first 1000 characters, at the top
+of its Doorbells tab, as "Other fleets".
+
+When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
 `done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
 attempt a state write names. Reads fall back to the host's replica.

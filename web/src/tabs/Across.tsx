@@ -64,16 +64,17 @@ const COLUMNS: Column<AcrossRow>[] = [
   {key: 'state', header: 'State', width: 170, phoneWidth: 120, isFirstOnPhone: true, cell: t => <Reached t={t} />},
 ];
 
-/** Nothing at all while there are no such messages. */
+/** Nothing at all while there is no linked fleet and no such message. */
 export function Across({board, filter}: {board: Rest; filter: string}) {
   const tells = board.state.peer_tells ?? {};
-  if (!Object.keys(tells).length) return null;
+  const any = Object.keys(tells).length > 0;
+  if (!any && !board.peers?.length) return null;
   const {rows, isCut, waiting, failed} = acrossRows(tells, t => matches(filter, t.from, t.to, person(t.from), person(t.to), t.kind, t.ref, t.text), Date.now());
   return (
     <VStack gap={2}>
       <VStack gap={0.5}>
         <Heading level={2}>Other fleets</Heading>
-        <Text type="supporting" color="secondary">{acrossLine(waiting, failed)}</Text>
+        <Text type="supporting" color="secondary">{acrossLine(waiting, failed, any)}</Text>
         {(board.peers ?? []).map(link => (
           <Text key={link.name} type="supporting" color="secondary">
             {/* While it is down nothing goes out. */}
@@ -81,7 +82,7 @@ export function Across({board, filter}: {board: Rest; filter: string}) {
           </Text>
         ))}
       </VStack>
-      <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['Nothing new', 'Older messages are in agent-fleet sent --across.']} foot={isCut ? <Dim>more in agent-fleet sent --across</Dim> : undefined} />
+      {any && <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['Nothing new', 'Older messages are in agent-fleet sent --across.']} foot={isCut ? <Dim>more in agent-fleet sent --across</Dim> : undefined} />}
     </VStack>
   );
 }

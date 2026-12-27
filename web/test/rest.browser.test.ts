@@ -274,6 +274,21 @@ test('a kept answer that this page cannot draw breaks one load, not the next', (
     await field(tab).waitFor();
   }, /./));
 
+test('a linked fleet stands on Doorbells before a first message has crossed', () => {
+  data = rest();
+  data.state.peer_tells = {};
+  data.peers = [{name: 'garage', connected: true}];
+  return open('#tab=doorbells&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+    await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+    await tab.getByText('Messages to and from another fleet. No message yet.', {exact: true}).waitFor();
+    await tab.getByText('garage: connected', {exact: true}).waitFor();
+    assert.equal(await tab.getByText('Older messages are in', {exact: false}).count(), 0);
+    assert.equal(await tab.getByRole('columnheader', {name: 'Message'}).count(), 0);
+    assert.deepEqual(await overflow(tab), []);
+    if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/empty-390.png`});
+  });
+});
+
 for (const width of [390, 1440]) {
   test(`messages with another fleet stand on top of Doorbells and nothing runs over at ${width} px`, () => {
     data = rest();

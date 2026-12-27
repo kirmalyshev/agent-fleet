@@ -1007,6 +1007,12 @@ An address on another hub is `peer:<peer>/<name>` (#2570), `<name>` a short name
 `<name> <url> <token> <hours>` in `peers` (`agent-fleet peer add`). Both files are 0600, and no
 older hub reads them. A dials `GET /peer/link` (a WebSocket, `Authorization: Bearer`), pings it,
 takes 45 s of silence for down and dials again. A peer token opens that route and nothing else.
+One token is let in for each name: `mint-token peer:<a>` again replaces the line. `peer rm` and a
+new token end the running link within a second, and no tell crosses it from the change on. A
+second connection with the token takes the first one's place and ends it; the hub logs that once,
+as it is also what a stolen token looks like. A dialed link that ended within 2 min is dialed again
+like a failed dial, 5 s doubling to 60 s. `GET /peers` (the shared token) lists each line of both
+files as `{name, dials, up, since?}`, for `agent-fleet peer ls`.
 Frames are JSON, `{"frame": "tell" | "receipt" | "reply", "req": n, …}`, and only these:
 
 - `tell`: `{id, from, to, kind, ref, text, answers?}`, short names. The receiving hub checks the
@@ -1042,7 +1048,8 @@ marks `reminded`. Finished records (answered, failed, or read when no answer is 
 but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
 `agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them. `GET /board` has
 them as `state.peer_tells`, and beside them `peers`: `{name, connected, since?}` of each hub they
-are with, `since` when its link went down. The board's Doorbells tab shows both.
+are with and of each linked since the hub started, `since` when its link went down, from the same
+record as `GET /peers`. The board's Doorbells tab shows both.
 
 ## Doorbells
 

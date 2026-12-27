@@ -28,7 +28,11 @@ test('names, refs and links as a person reads them', () => {
   assert.equal(refLink('acme/widgets#4'), 'https://github.com/acme/widgets/issues/4');
   assert.deepEqual([refLink('https://evil.example'), refLink('task:acme/x')], [null, null]);
   assert.equal(linkLine({name: 'studio', connected: true}), 'studio: connected');
-  assert.match(linkLine({name: 'studio', connected: false, since: acrossAt(1)}), /^studio: not connected since \d\d:\d\d$/);
+  const noon = new Date(2026, 4, 20, 12, 0).getTime();
+  const down = (at: Date) => linkLine({name: 'studio', connected: false, since: at.toISOString()}, noon);
+  assert.equal(down(new Date(2026, 4, 20, 9, 5)), 'studio: not connected since 09:05');
+  assert.match(down(new Date(2026, 4, 19, 17, 9)), /^studio: not connected since 19 May,? (at )?17:09$/);
+  assert.equal(acrossLine(0, 0, false), 'Messages to and from another fleet. No message yet.');
 });
 
 test('only what the other fleet asked somebody here waits here', () => {

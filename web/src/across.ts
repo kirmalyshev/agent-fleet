@@ -1,5 +1,6 @@
 // The messages to and from another fleet (#2570), as the Doorbells tab shows them.
 import {shortId} from './findings.ts';
+import {dayTime} from './goalsView.ts';
 
 export type PeerTell = {
   from: string; to: string; kind: string; ref: string; text: string; since: string;
@@ -52,12 +53,19 @@ export function acrossRows(tells: Record<string, PeerTell>, match: (t: PeerTell)
 }
 
 /** The line under the title, counted over all of them, whatever the filter shows. */
-export function acrossLine(waiting: number, failed: number): string {
+export function acrossLine(waiting: number, failed: number, any = true): string {
+  if (!any) return 'Messages to and from another fleet. No message yet.';
   const asked = waiting === 0 ? 'Nothing waits for an answer' : waiting === 1 ? '1 question waits for an answer' : `${waiting} questions wait for an answer`;
   return `Messages to and from another fleet. ${asked}${failed ? `, ${failed} did not arrive` : ''}.`;
 }
 
-export function linkLine({name, connected, since}: PeerLink): string {
+/** When a link went down: the time, and the day too when that was not today. */
+const downAt = (since: string, now: number) => {
+  const at = new Date(since);
+  return at.toDateString() === new Date(now).toDateString() ? at.toTimeString().slice(0, 5) : dayTime(since);
+};
+
+export function linkLine({name, connected, since}: PeerLink, now = Date.now()): string {
   if (connected) return `${name}: connected`;
-  return since ? `${name}: not connected since ${new Date(since).toTimeString().slice(0, 5)}` : `${name}: not connected`;
+  return since ? `${name}: not connected since ${downAt(since, now)}` : `${name}: not connected`;
 }
