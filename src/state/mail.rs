@@ -441,7 +441,7 @@ impl State {
     }
 
     /// The tells of another hub's agents that wait here or were read here, newest first.
-    pub fn from_another_hub(&self, now: DateTime<Utc>) -> Vec<&Msg> {
+    pub fn told_by_another_hub(&self, now: DateTime<Utc>) -> Vec<&Msg> {
         let mut v: Vec<&Msg> = self
             .mail
             .values()

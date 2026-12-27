@@ -176,7 +176,7 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     }
     let agent = s.current(agent);
     let now = chrono::Utc::now();
-    if let Some(told) = s.from_another_hub(now).iter().find(|m| m.from == agent) {
+    if let Some(told) = s.told_by_another_hub(now).iter().find(|m| m.from == agent) {
         bail!(
             "{agent} is of another hub: this hub has no way to it. Answer with a comment on the issue its tell named ({})",
             told.reference
@@ -202,7 +202,7 @@ fn other_of_the_name(
     }
     let me = s.current(me);
     let other = s
-        .from_another_hub(now)
+        .told_by_another_hub(now)
         .into_iter()
         .find(|m| short(&m.from) == agent && s.recipient(&m.to) == Some(me))?;
     Some(format!(
