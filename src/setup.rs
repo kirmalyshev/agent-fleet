@@ -2612,4 +2612,31 @@ digest_sec = 0
         assert!(matches!(got, Some((_, None))), "{got:?}");
         assert!(started.elapsed().as_secs() < 30);
     }
+
+    #[tokio::test]
+    async fn only_a_version_told_and_older_is_below() {
+        let d = tempfile::tempdir().unwrap();
+        let below = async |said: &str| {
+            let script = format!("#!/bin/sh\necho '{said}'\n");
+            crate::write_script(&d.path().join("claude"), &script);
+            version_below(d.path().as_os_str(), "claude", "2.1.295").await
+        };
+        assert_eq!(
+            below("2.1.94 (Claude Code)").await.as_deref(),
+            Some("2.1.94")
+        );
+        for said in [
+            "2.1.295 (Claude Code)",
+            "2.1.358 (Claude Code)",
+            "2.2 (Claude Code)",
+            "no version here",
+            "",
+        ] {
+            assert_eq!(below(said).await, None, "{said:?}");
+        }
+        assert_eq!(
+            version_below(d.path().as_os_str(), "absent", "2.1.295").await,
+            None
+        );
+    }
 }

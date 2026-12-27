@@ -578,12 +578,11 @@ async fn run_spawn(
             prof.kind
         );
     }
-    if prof.kind == "cursor" {
-        if let Some(path) = programs
-            && let Some(why) = crate::setup::cursor_is_grok(&path).await
-        {
-            bail!("profile {:?}: {why}", r.profile);
-        }
+    if prof.kind == "cursor"
+        && let Some(path) = programs
+        && let Some(why) = crate::setup::cursor_is_grok(&path).await
+    {
+        bail!("profile {:?}: {why}", r.profile);
     }
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
@@ -7141,6 +7140,46 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+    }
+
+    #[tokio::test]
+    async fn herdr_app_refuses_an_old_claude_before_any_tree_or_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\necho '2.1.94 (Claude Code)'\n";
+        crate::write_script(&bin.join("claude"), script);
+        let (mut host, stub) = run(dir.path(), &[]).await;
+        // No Core listens: a terminal asked for would fail this another way.
+        Arc::get_mut(&mut host).unwrap().cfg.mux = crate::mux::for_host(
+            crate::fleet_config::MuxKind::HerdrApp,
+            None,
+            "inst",
+            "sess",
+            None,
+            Some(crate::mux::AppSettings {
+                socket: dir.path().join("core.sock"),
+                data_dir: dir.path().to_path_buf(),
+            }),
+        )
+        .unwrap();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(SpawnRequested {
+                profile: "sonnet".into(),
+                ..req(None)
+            }),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let error = result(&host).unwrap().error.unwrap();
+        assert!(error.contains("2.1.94"), "{error}");
+        assert!(error.contains("before 2.1.295"), "{error}");
+        assert!(!co.join(".worktree").exists());
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
     }
 
     #[tokio::test]
