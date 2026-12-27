@@ -2334,6 +2334,19 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// Says once in a run that agents here get no memory or process limit, where they get none: among
+/// the marked lines, so each way through a run says it before its sentences.
+pub(super) fn say_limits(ctx: &Ctx) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let config = fleet_config::machine_dir(&ctx.cli.instance);
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        say(fyi(line));
+    }
+}
+
 async fn steps(
     ctx: &Ctx,
     dir: &Path,
@@ -2394,6 +2407,7 @@ async fn steps(
     }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
         migrate::run(ctx, dir, kind, &answers, person).await?;
+        say_limits(ctx);
         let coordinator = coordinator_program(ctx).await;
         chat::say_later(&ctx.paths.dir, kind, coordinator.as_deref(), false);
         if answers.test {
@@ -2526,10 +2540,7 @@ async fn steps(
         again: answers.again,
     };
     let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
-    let config = fleet_config::machine_dir(&ctx.cli.instance);
-    if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        say(fyi(line));
-    }
+    say_limits(ctx);
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
