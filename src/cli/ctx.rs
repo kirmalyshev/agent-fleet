@@ -632,14 +632,14 @@ pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
     Ok(all)
 }
 
-/// The state of each instance on this machine that has a fleet, by name, but the one whose data
-/// dir is `own` (a canonical path).
 /// A folder under `instances/` that is no fleet to ask after: no file of one, or only a drained
 /// spool (#2623). Any other is read, and one that cannot be keeps every tree.
 fn not_an_instance(dir: &std::path::Path) -> bool {
     worktree::no_fleet_files(&[dir.to_path_buf()]) || client::only_a_drained_spool(dir)
 }
 
+/// The state of each instance on this machine that has a fleet, by name, but the one whose data
+/// dir is `own` (a canonical path).
 pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, Result<State>)>> {
     let all = Paths::instance_dirs().context("the instances cannot be listed")?;
     let mut out = Vec::new();
