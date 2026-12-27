@@ -1776,9 +1776,10 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   15 minutes old goes while no heavy job runs, and says so. A waiter says on stderr once why it
   waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time). A job admitted less than 60 s ago
-  has not shown in either figure yet, so it counts as 3 more of load and 4 GB less of memory
+  has not shown in either figure yet, so it counts as 3 more of load and 5 GB less of memory
   until then, and the next starts while both still hold with those counted; two admissions are
-  3 s apart at the least (#2224). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  3 s apart at the least (#2224). Beside other jobs memory has to hold for the one about to start
+  too, at the same 5 GB; the first on an empty queue goes by the floor alone. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -3442,8 +3443,7 @@ the memory floor the build counts, so nothing starts beside it.
 Where jobs run one at a time (`max_load_per_core = 0`, the default), or where `[heavy] update_last
 = true` says so, the update goes behind every job. Its build starts only when no job runs or waits
 and memory is over the floor; it files no ticket meanwhile, so it stands in front of nobody, and
-its age counts for nothing. A running build is ended when memory is short and another job runs or
-waits. It holds no merge gate. `doctor` says it only once tries with no quiet moment have gone on
+its age counts for nothing. A running build is ended when a job that waits finds no memory beside it, by the count its own admission uses, or memory is under the floor beside a job that runs. It holds no merge gate. `doctor` says it only once tries with no quiet moment have gone on
 for 12 hours; nothing pushes the update ahead. A binary from before `update_last` refuses the whole
 file, so no fleet.toml takes the key until every host runs one that knows it; an older binary's
 waiter counts a running build as any job, and its own waiting build keeps a ticket, which newer

@@ -35,7 +35,7 @@ const QUEUE_GAP_S: i64 = 3;
 /// as meanwhile (#2224).
 const FRESH_S: i64 = 60;
 const FRESH_LOAD: f64 = 3.0;
-const FRESH_BYTES: u64 = 4 << 30;
+const FRESH_BYTES: u64 = 5 << 30;
 /// What a host's build needs on top of the memory floor before it starts (#2224).
 const BUILD_BYTES: u64 = 5 << 30;
 /// How long the oldest waiter, with room for it, leaves its turn to the one picked ahead of it.
@@ -373,7 +373,14 @@ pub(crate) fn take(
         let first = waiting.iter().find(|t| !passed_by(t));
         (first, rule.max_load_per_core)
     } else {
-        next(root, rule, m.load_per_core, &waiting, now.timestamp(), held)
+        next(
+            root,
+            rule,
+            then.load_per_core,
+            &waiting,
+            now.timestamp(),
+            held,
+        )
     };
     let picked = head.is_some_and(|t| t.pid == me.pid);
     let oldest = waiting
@@ -390,7 +397,13 @@ pub(crate) fn take(
     );
     let build = me.scope == BUILD_SCOPE;
     let only_builds = run.iter().all(Job::is_build);
-    let room = !low && !then.under_floor(rule);
+    // A build's own memory is what `build_fits` asks; a job beside others counts itself.
+    let room = !low
+        && if build {
+            !then.under_floor(rule)
+        } else {
+            room_for_one(rule, &m, &run, now.timestamp())
+        };
     // A `last` in the future — the clock stepped back — reads as spaced, never as a wall
     // the queue sits behind until real time catches up.
     let spaced = || {
@@ -503,15 +516,25 @@ fn seat_job(
     Ok(job)
 }
 
-/// Whether a build that runs is to be ended: it goes last on this machine, memory is short,
-/// and a job that is no build runs or waits.
-pub(crate) fn gives_way(root: &Path, rule: &Rule, m: &Measure) -> Result<bool> {
-    if !rule.builds_last() || !m.under_floor(rule) {
+/// Whether a build that runs is to be ended: it goes last on this machine, and a job waits
+/// that finds no memory beside it, or memory is short beside a job that runs.
+pub(crate) fn gives_way(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<bool> {
+    if !rule.builds_last() {
         return Ok(false);
     }
     let _lock = crate::lock::lock_blocking(&flock_path(root))?;
-    prune(root, Utc::now().timestamp());
-    Ok(running(root).iter().any(|r| !r.is_build()) || tickets(root).iter().any(|t| !t.is_build()))
+    prune(root, now);
+    let run = running(root);
+    let waits = tickets(root).iter().any(|t| !t.is_build());
+    Ok((waits && !room_for_one(rule, m, &run, now))
+        || (m.under_floor(rule) && run.iter().any(|r| !r.is_build())))
+}
+
+/// Whether there is memory for one more job beside `run`: the jobs just started and this one
+/// counted (#2224). One function for a job's admission and for a build giving way to it, so
+/// that they cannot differ.
+fn room_for_one(rule: &Rule, m: &Measure, run: &[Job], now: i64) -> bool {
+    !m.with(fresh(run, now) + 1).under_floor(rule)
 }
 
 /// How many of the running jobs were admitted too short ago to show in a measure.
@@ -556,7 +579,7 @@ impl Seat {
 
     /// Whether the job that got this seat is to be ended (`gives_way`).
     pub fn gives_way(&self, measure: &dyn Fn() -> Measure) -> Result<bool> {
-        gives_way(&self.root, &self.rule, &measure())
+        gives_way(&self.root, &self.rule, &measure(), Utc::now().timestamp())
     }
 
     /// One look at the queue (`take`): whether the job may run now.
@@ -711,7 +734,7 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
         n => format!(", {n} just started counted in"),
     };
     let held = !rule.build_fits(&then);
-    let (_, ceiling) = next(root, rule, m.load_per_core, &waiting, now, held);
+    let (_, ceiling) = next(root, rule, then.load_per_core, &waiting, now, held);
     out.push(if waiting.is_empty() {
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
@@ -726,7 +749,7 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
             "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}{counted}",
             then.load_per_core
         )
-    } else if !run.is_empty() && then.under_floor(rule) {
+    } else if !run.is_empty() && !room_for_one(rule, m, &run, now) {
         format!("next is held by memory{counted}")
     } else if !run.is_empty() && gap > 0 {
         format!("next is held by the gap between starts: {gap} s left")
@@ -1368,6 +1391,50 @@ mod tests {
         assert!(!looks(root, &other, BUILD_SCOPE, true, calm(), 4100));
     }
 
+    /// Where builds go last a job that finds no memory beside the build does not wait for it:
+    /// the build is ended and the job goes at once, as the first on an empty queue.
+    #[test]
+    fn a_build_gives_way_to_a_job_that_has_no_memory_beside_it() {
+        const GB: u64 = 1 << 30;
+        let rule = Rule {
+            min_memory_free: 2 * GB,
+            ..ONE_AT_A_TIME
+        };
+        let free = |gib: u64| Measure {
+            memory_total: 16 * GB,
+            memory_free: Some(gib * GB),
+            ..calm()
+        };
+        // At second 300 the build's memory is in the figures; at 110 it is not yet.
+        for (at_s, gib, beside) in [
+            (300, 5, false),
+            (300, 8, true),
+            (110, 8, false),
+            (110, 12, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (build, job) = (Sleeper::new(), Sleeper::new());
+            assert!(look_under(
+                &rule,
+                root,
+                &build,
+                BUILD_SCOPE,
+                false,
+                free(14),
+                100
+            ));
+            let look = || look_under(&rule, root, &job, "a", false, free(gib), at_s);
+            assert_eq!(look(), beside, "{gib} GB at {at_s}");
+            let gives = gives_way(root, &rule, &free(gib), at_s).unwrap();
+            assert_eq!(gives, !beside, "{gib} GB at {at_s}");
+            if gives {
+                release(root, build.pid()).unwrap();
+                assert!(look(), "its place at once");
+            }
+        }
+    }
+
     /// A build's own rustc takes memory no floor of 2 GB covers: it starts with the floor and
     /// 5 GB, or half of a small machine.
     #[test]
@@ -1421,7 +1488,7 @@ mod tests {
         let root = tmp.path();
         let (build, job) = (Sleeper::new(), Sleeper::new());
         assert!(looks(root, &build, BUILD_SCOPE, false, calm(), 100));
-        let gives = |m: Measure| gives_way(root, &ONE_AT_A_TIME, &m).unwrap();
+        let gives = |m: Measure| gives_way(root, &ONE_AT_A_TIME, &m, 250).unwrap();
         assert!(!gives(short_of_memory()), "no other job");
         let second = Sleeper::new();
         assert!(!looks(root, &second, BUILD_SCOPE, false, calm(), 150));
@@ -1434,7 +1501,7 @@ mod tests {
         };
         assert!(!gives(unread), "what cannot be read is not short");
         assert!(gives(short_of_memory()));
-        assert!(!gives_way(root, &OVERLAPPING, &short_of_memory()).unwrap());
+        assert!(!gives_way(root, &OVERLAPPING, &short_of_memory(), 250).unwrap());
         // Ended, the build's seat goes, and the job starts.
         release(root, build.pid()).unwrap();
         assert!(looks(root, &job, "a", false, calm(), 300));
@@ -1812,11 +1879,13 @@ mod tests {
     fn a_burst_of_waiters_gets_in_as_far_as_the_jobs_just_started_leave_room() {
         // 16 cores at 1.5: 24 of load, 3 for each fresh job. Memory is plenty.
         assert_eq!(burst(16, 62, 55), (8, true));
-        // 8 cores, 16 GB: no more in a minute than the 20 s gap let in (4).
+        // 8 cores, 16 GB, 14 free: two, under what the 20 s gap let in in a minute (4).
         let (small, later) = burst(8, 16, 14);
         assert!((2..=4).contains(&small) && later, "{small}");
-        // Memory: 4 GB for each fresh job.
-        assert_eq!(burst(64, 62, 11).0, 3);
+        // Memory: 5 GB for each fresh job and for the one about to start; the first on an
+        // empty queue goes by the floor alone.
+        assert_eq!(burst(64, 62, 30).0, 5);
+        assert_eq!(burst(64, 62, 11).0, 1);
         // Under the floor: none.
         assert_eq!(burst(16, 62, 1).0, 0);
     }
