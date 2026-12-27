@@ -1793,17 +1793,18 @@ async fn write_reject(
     mv
 }
 
-/// Unanswered spawns this host started whose agent is already up: the old run's result was
-/// lost, so the new run adopts the live pane instead of calling the start lost.
+/// The unanswered spawns of this host and session whose agent is up, which `select` passes
+/// over: one an earlier run started (its answer was lost), and one no run recorded a start of,
+/// which is otherwise nobody's for ever (#2437).
 fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String> {
     state
         .spawns
         .iter()
-        .filter(|(id, sp)| {
+        .filter(|(_, sp)| {
             sp.request.host == host
                 && sp.request.session == session
-                && state.spawn_phase(id) == crate::state::SpawnPhaseKind::Running
-                && sp.start().is_some_and(|started| started.run != run)
+                && sp.result().is_none()
+                && sp.start().is_none_or(|started| started.run != run)
                 && state.agents.contains_key(&sp.request.agent)
         })
         .map(|(id, _)| id.clone())
@@ -1884,38 +1885,117 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     agent["pane_id"].as_str().map(str::to_string)
 }
 
+/// The pane of the agent that is up under `r`'s name, when it is proved to be the one of a
+/// request made at `since`: the agent came up after it, the multiplexer shows one of that name,
+/// in the pane it reports, and, for a tree the spawn was given, inside that tree. Else what is
+/// missing (#2437). An older agent of the same name proves nothing.
+pub(crate) async fn proven_pane(
+    mux: &crate::mux::Mux,
+    r: &SpawnRequested,
+    since: DateTime<Utc>,
+    up: Option<&crate::state::Agent>,
+) -> std::result::Result<String, &'static str> {
+    let up = up.ok_or("no agent of that name is up")?;
+    let born = ulid::Ulid::from_string(&up.life).map(|id| DateTime::<Utc>::from(id.datetime()));
+    if born.is_none_or(|at| at < since) {
+        return Err("the agent that is up did not come up after the request");
+    }
+    let got = herdr_call(mux, "agent.get", json!({ "target": r.name }))
+        .await
+        .map_err(|_| "the multiplexer shows no agent of that name")?;
+    let agent = crate::mux::running_agent(&got)
+        .filter(|a| a["name"].as_str().is_none_or(|n| n == r.name))
+        .ok_or("the multiplexer shows no agent of that name")?;
+    let pane = agent["pane_id"]
+        .as_str()
+        .ok_or("the multiplexer names no pane for it")?;
+    if up.pane.as_deref().is_some_and(|p| p != pane) {
+        return Err("its pane is not the one the agent reports");
+    }
+    if let Some(tree) = &r.worktree {
+        let tree = crate::scan::real(tree);
+        let inside = ["foreground_cwd", "cwd"]
+            .iter()
+            .filter_map(|k| agent[*k].as_str())
+            .any(|d| Path::new(&crate::scan::real(d)).starts_with(&tree));
+        if !inside {
+            return Err("its pane is not in the tree the spawn was given");
+        }
+    }
+    Ok(pane.to_string())
+}
+
 /// Answers a started spawn whose pane is already up. The pane alone proves nothing: a host that
 /// died between `agent.start` and the brief left an agent at an empty prompt, so adoption also
 /// needs the agent seen `working` since the start. What cannot be proved within
 /// `REQUEST_MAX_AGE` of the start is answered failed once, and no agent is touched.
 async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events: &[Event]) -> bool {
     let r = &sp.request;
-    if host.adopt_refused.lock().unwrap().contains(id) {
+    if host.adopt_refused.lock().unwrap().contains(id) || host.rejects.lock().unwrap().contains(id)
+    {
         return false;
     }
-    let Some(start) = sp.start() else {
-        return false;
-    };
-    let proof = if reached_working(events, &r.agent, start.at) {
-        (
-            adopted_pane(host, r).await,
-            adopted_worktree(host, r, start.at).await,
-        )
-    } else {
-        (None, None)
-    };
-    let (Some(pane), Some(worktree)) = proof else {
-        if Utc::now() - start.at > REQUEST_MAX_AGE {
-            let why =
-                "host restarted: the agent is up, but its brief, pane or worktree is unproven";
-            eprintln!("agent-fleet host: spawn {id}: {why}");
-            reject(host, id, sp, why, state).await;
+    let start = sp.start();
+    let since = start.map_or(sp.since, |s| s.at);
+    let over = Utc::now() - since > REQUEST_MAX_AGE;
+    let unproven = |missing: &str| match start {
+        Some(_) => {
+            "host restarted: the agent is up, but its brief, pane or worktree is unproven".into()
         }
-        return false;
+        None => format!("no host recorded a start of this request: {missing}"),
+    };
+    // A later request for the same name is the one that agent answers to.
+    let later = start.is_none()
+        && state
+            .spawns
+            .values()
+            .any(|x| x.request.agent == r.agent && x.since > sp.since);
+    let proof = if later {
+        Err("a later request names this agent")
+    } else if !reached_working(events, &r.agent, since) {
+        Err("the agent was not seen working since the request")
+    } else {
+        let pane = match start {
+            Some(_) => adopted_pane(host, r)
+                .await
+                .ok_or("the multiplexer shows no agent of that name"),
+            None => proven_pane(&host.cfg.mux, r, since, state.agents.get(&r.agent)).await,
+        };
+        match pane {
+            Ok(pane) => adopted_worktree(host, r, since)
+                .await
+                .map(|w| (pane, w))
+                .ok_or("no tree of this request is found"),
+            Err(e) => Err(e),
+        }
+    };
+    let (pane, worktree) = match proof {
+        Ok(p) => p,
+        Err(missing) => {
+            if over {
+                let why = unproven(missing);
+                eprintln!("agent-fleet host: spawn {id}: {why}");
+                reject(host, id, sp, &why, state).await;
+            }
+            return false;
+        }
     };
     // The fold refuses a success for a tree a retire owns (#505): wait for that retire to end,
     // never send it every tick, and never undo a live agent.
     if crate::state::retire_owns_landed(&state.retiring, r, Some(&worktree)) {
+        let waited = {
+            let mut waits = host.adopt_waits.lock().unwrap();
+            let first = *waits.entry(id.to_string()).or_insert_with(|| {
+                eprintln!(
+                    "agent-fleet host: spawn {id}: not answered while a retire owns its tree"
+                );
+                Utc::now()
+            });
+            Utc::now() - first
+        };
+        if waited > REQUEST_MAX_AGE {
+            reject(host, id, sp, "a retire still owns the tree", state).await;
+        }
         return false;
     }
     // Held to the end of the follow-up: it is never retried, so a drain waits for it.
@@ -1937,8 +2017,11 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     if let Err(err) = host.client.write_unspooled(&e).await {
         eprintln!("agent-fleet host: spawn {id}: adoption not written: {err:#}");
         // A definitive refusal never changes on a retry: stop offering this spawn (#755).
-        if err.downcast_ref::<crate::client::Refused>().is_some() {
+        if let Some(refused) = err.downcast_ref::<crate::client::Refused>() {
             host.adopt_refused.lock().unwrap().insert(id.to_string());
+            let why = crate::cmdline::without_quoted(&refused.message);
+            let why = format!("the hub refused the adoption: {why}");
+            reject(host, id, sp, &why, state).await;
         }
         return false;
     }
@@ -1947,6 +2030,9 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     }
     let landed = success_refused(host, id);
     if landed == Some(true) {
+        if over {
+            reject(host, id, sp, "the adoption did not take", state).await;
+        }
         return false;
     }
     finish_up(host, sp, landed == Some(false)).await;
@@ -10093,6 +10179,108 @@ profile = "devin"
             );
             assert_eq!(result.branch.as_deref(), (!detached).then_some("dv-7-2"));
         }
+    }
+
+    /// A borrowed request `ago` minutes old that no run recorded a start of, the agent of its
+    /// name up in `pane` since now, or since `born` minutes ago, and seen working.
+    fn unstarted(tree: &str, ago: i64, born: i64) -> (Spawn, State, Vec<Event>) {
+        let r = req(Some(tree.into()));
+        let (_, events) = started_and_worked(r.clone(), 1);
+        let mut sp = spawn_of(r.clone());
+        sp.since = Utc::now() - chrono::Duration::minutes(ago);
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        let born = std::time::SystemTime::now() - Duration::from_secs(born as u64 * 60);
+        up.life = ulid::Ulid::from_datetime(born).to_string();
+        let mut state = State::default();
+        state.agents.insert(r.agent.clone(), up);
+        state.spawns.insert("req1".into(), sp.clone());
+        (sp, state, events)
+    }
+
+    fn in_pane(cwd: &str) -> Value {
+        json!({ "result": { "agent": {
+            "agent": "devin", "name": "dv-7", "pane_id": "w:9", "cwd": cwd
+        } } })
+    }
+
+    /// #2437: `select` passes an up agent's request over, so one with no start was nobody's.
+    #[tokio::test]
+    async fn an_unstarted_request_whose_agent_is_up_is_answered_from_its_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt-author");
+        std::fs::create_dir(&wt).unwrap();
+        let wt = crate::scan::real(wt.to_str().unwrap());
+        let (sp, state, events) = unstarted(&wt, 210, 200);
+        assert_eq!(adoptable(&state, "h", "s", "run"), ["req1"]);
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![in_pane(&wt)])]).await;
+        assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
+        let got = result(&host).unwrap();
+        assert!(got.ok, "{got:?}");
+        assert_eq!(got.pane.as_deref(), Some("w:9"));
+        assert_eq!(got.worktree.as_deref(), Some(wt.as_str()));
+    }
+
+    /// An agent of the same name that was up before the request, one outside the given tree and
+    /// one a later request names prove nothing: the request waits its time, then fails.
+    #[tokio::test]
+    async fn an_unstarted_request_is_never_answered_ok_by_an_agent_not_proved_its_own() {
+        for case in ["older agent", "another tree", "a later request"] {
+            let dir = tempfile::tempdir().unwrap();
+            let wt = checkout(dir.path()).join("wt-author");
+            std::fs::create_dir(&wt).unwrap();
+            let wt = crate::scan::real(wt.to_str().unwrap());
+            let cwd = if case == "another tree" { "/" } else { &wt };
+            let got = vec![in_pane(cwd), in_pane(cwd)];
+            let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", got)]).await;
+            for (ago, over) in [(5, false), (60, true)] {
+                let born = if case == "older agent" { ago + 1 } else { 1 };
+                let (sp, mut state, events) = unstarted(&wt, ago, born);
+                if case == "a later request" {
+                    let mut later = sp.clone();
+                    later.since = Utc::now();
+                    state.spawns.insert("req2".into(), later);
+                }
+                assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+                match result(&host) {
+                    None => assert!(!over, "{case}: no answer after its time"),
+                    Some(r) => {
+                        assert!(over && !r.ok, "{case}: {r:?}");
+                        assert!(r.error.unwrap().contains("no host recorded a start"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// #2437: an adoption held by a retire of its tree does not wait for ever.
+    #[tokio::test]
+    async fn an_adoption_a_retire_holds_is_answered_after_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt-author");
+        std::fs::create_dir(&wt).unwrap();
+        let wt = crate::scan::real(wt.to_str().unwrap());
+        let (sp, mut state, events) = unstarted(&wt, 5, 1);
+        state.retiring.insert(
+            format!("h:{wt}"),
+            crate::state::RetiringTree {
+                by: "host:h".into(),
+                at: Utc::now(),
+                agent: None,
+            },
+        );
+        let got = vec![in_pane(&wt), in_pane(&wt)];
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", got)]).await;
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        assert!(result(&host).is_none(), "the retire may still end");
+        let long_ago = Utc::now() - REQUEST_MAX_AGE - chrono::Duration::minutes(1);
+        host.adopt_waits
+            .lock()
+            .unwrap()
+            .insert("req1".into(), long_ago);
+        assert!(!adopt_started(&host, "req1", &sp, &state, &events).await);
+        let got = result(&host).unwrap();
+        assert!(!got.ok && got.error.unwrap().contains("a retire"));
     }
 
     #[tokio::test]

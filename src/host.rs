@@ -329,6 +329,8 @@ pub(crate) struct Host {
     pub(crate) reject_rings: Mutex<HashSet<String>>,
     /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
     pub(crate) adopt_refused: Mutex<HashSet<String>>,
+    /// Since when each adoption waits for a retire of its tree to end, so that wait ends too.
+    pub(crate) adopt_waits: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Spawns wait for tmux's unit to have its server, and that has been said.
     pub(crate) awaits_server: std::sync::atomic::AtomicBool,
 }
@@ -753,6 +755,7 @@ impl Host {
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
+            adopt_waits: Mutex::default(),
             awaits_server: Default::default(),
         }
     }
