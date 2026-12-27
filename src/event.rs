@@ -1350,6 +1350,10 @@ pub struct HostHealth {
     /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
+    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).
+    /// No host writes it yet: the hub and every host must read it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<HeavyQueue>,
     /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
     /// Absent from every other host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1417,6 +1421,29 @@ pub struct DiskReport {
     /// list it has (#1526). Empty with another `breakdown_at`: measured, and nothing found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakdown: Vec<DiskEntry>,
+}
+
+/// What runs in a machine's heavy queue, and what holds the next job (#2598).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyQueue {
+    pub running: Vec<HeavyJob>,
+    /// Why the oldest waiter does not start: the load, the memory or the gap between starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyJob {
+    pub pid: u32,
+    /// When it was admitted.
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Its command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`

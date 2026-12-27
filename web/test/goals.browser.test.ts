@@ -133,16 +133,44 @@ test('a goal the hub does not give says so and keeps asking', () =>
     await tab.getByText('The hub did not give this goal. Asking again.', {exact: true}).waitFor();
   }, /404/));
 
-test('the side bar has Goals only for a hub that sends goals', async () => {
-  await open('#tab=inbox&token=good', COMPUTER, async tab => {
-    await tab.getByRole('link', {name: /^Goals\b/}).waitFor();
-  });
+test('a hub older than goals: the tab stays and says to update it', async () => {
   board = BOARD;
-  await open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByRole('heading', {name: 'This hub sends no goals'}).waitFor();
-    assert.equal(await tab.getByRole('link', {name: /^Goals\b/}).count(), 0);
-  });
+  for (const size of WIDTHS)
+    await open('#tab=goals&token=good', size, async tab => {
+      await tab.getByRole('heading', {name: 'This hub is older than goals'}).waitFor();
+      await tab.getByText('Update it to see them.', {exact: true}).waitFor();
+      await tab.getByRole('link', {name: /^Goals\b/}).waitFor();
+      await fits(tab);
+    });
 });
+
+const NO_GOALS = {...withGoals().goals!, rows: [], projects: [], byLead: [], counts: {goals: 0, waits: 0, still: 0, nobody: 0}, inbox: 0, waiting: [], fresh: [], noted: []};
+
+for (const size of WIDTHS) {
+  const width = size.viewport.width;
+  test(`an empty fleet at ${width} px: the tab is there with no badge, says what a goal is for and offers Start new`, () => {
+    board = {...BOARD, inbox: [], given: {coordinator: agent('coordinator'), sent: []}, goals: NO_GOALS};
+    return open('#tab=goals&token=good', size, async tab => {
+      await tab.getByRole('heading', {name: 'No goals yet'}).waitFor();
+      await tab.getByText('A goal is a result you want. Say it once: the fleet splits it into tasks and works until it is reached.', {exact: true}).waitFor();
+      // One button, in the middle: none in the corner.
+      assert.equal(await tab.getByRole('button', {name: 'Start new'}).count(), 1);
+      await tab.getByRole('button', {name: 'Start new'}).click();
+      await tab.getByRole('dialog').waitFor();
+      assert.equal(await tab.getByRole('link', {name: /^Goals\s*0/}).count(), 0);
+    });
+  });
+
+  test(`goals that all ended at ${width} px: they show, with Start new above`, () => {
+    board = {...BOARD, given: {coordinator: agent('coordinator'), sent: []}, goals: {...NO_GOALS, projects: [{name: 'shop', decisions: {open: 0}, noGoal: {open: 0, working: 0}, reached: 0, dropped: 1}]}};
+    return open('#tab=goals&token=good', size, async tab => {
+      await tab.getByText('1 goal dropped').waitFor();
+      await tab.getByRole('button', {name: 'Start new'}).first().waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'No goals yet'}).count(), 0);
+      await fits(tab);
+    });
+  });
+}
 
 test('the Goals file is asked for when a goal can be shown, and a failure says so and is tried again', async () => {
   board = BOARD;
@@ -186,10 +214,10 @@ test('after an update an open page says so, offers Reload and keeps what was typ
 });
 
 // What the hub sends when every goal has ended, and for unlooked tasks under a goal with no lead.
-test('leads with no goal and no open goal: By project says so, and no filter is blamed', () => {
-  board = {...board, goals: {...withGoals().goals!, rows: [], projects: [], byLead: [{lead: {agent: agent('stock-lead')}, goals: [], noGoalSince: new Date().toISOString()}]}};
+test('leads with no goal and no open goal: By project keeps the reached ones, By lead the lead', () => {
+  board = {...board, goals: {...withGoals().goals!, rows: [], projects: [{name: 'shop', decisions: {open: 0}, noGoal: {open: 0, working: 0}, reached: 1}], byLead: [{lead: {agent: agent('stock-lead')}, goals: [], noGoalSince: new Date().toISOString()}]}};
   return open('#tab=goals&token=good', COMPUTER, async tab => {
-    await tab.getByRole('heading', {name: 'No open goal'}).waitFor();
+    await tab.getByText('1 goal reached').waitFor();
     await tab.getByRole('radio', {name: 'By lead'}).click();
     await tab.getByText('stock-lead').waitFor();
   });

@@ -420,6 +420,38 @@ pub fn how_to_answer(id: &str) -> String {
 pub const GONE_AFTER: chrono::Duration = chrono::Duration::minutes(10);
 
 impl State {
+    /// Whether `from` is an agent this hub knows nothing of: a host can be up here while the
+    /// agents on it belong to another hub (#2634). One of ours long forgotten reads so too; no
+    /// tell reaches it either.
+    pub fn of_another_hub(&self, from: &str, now: DateTime<Utc>) -> bool {
+        // A chat that hands a task in (`agent:<host>/chat/<id>`) is this hub's, never up.
+        from.starts_with("agent:")
+            && from.split('/').nth(1) != Some("chat")
+            && !self.knows_agent(from, now)
+            && !self.agents.remembers(from)
+    }
+
+    /// How a tell's line names its sender: the short name, or for one of another hub the full
+    /// id, so that nobody takes it for this hub's agent of that name (#2634).
+    pub fn sender(&self, from: &str, now: DateTime<Utc>) -> String {
+        match self.of_another_hub(from, now) {
+            true => format!("{from} (of another hub)"),
+            false => crate::agent_id::short(from).to_string(),
+        }
+    }
+
+    /// The tells of another hub's agents that wait here or were read here, newest first.
+    pub fn told_by_another_hub(&self, now: DateTime<Utc>) -> Vec<&Msg> {
+        let mut v: Vec<&Msg> = self
+            .mail
+            .values()
+            .map(|m| &m.msg)
+            .filter(|m| self.of_another_hub(&m.from, now))
+            .collect();
+        v.sort_by_key(|m| std::cmp::Reverse(m.since));
+        v
+    }
+
     /// Tells not rung yet, by id.
     // ponytail: built per call, the fleet holds tens of tells; index by state if it grows.
     pub fn msgs(&self) -> BTreeMap<String, &Msg> {
@@ -999,7 +1031,7 @@ impl State {
                 "\n- {}h{:02}m ago {} → {} {} {}: {}",
                 age.num_hours(),
                 age.num_minutes() % 60,
-                crate::agent_id::short(&m.from),
+                self.sender(&m.from, now),
                 crate::agent_id::short(&m.to),
                 m.kind,
                 m.reference,

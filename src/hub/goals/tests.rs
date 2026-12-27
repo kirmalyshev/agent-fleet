@@ -46,6 +46,14 @@ impl Log {
     }
 
     fn say(&mut self, actor: &str, body: Known, task: Option<&str>) -> String {
+        self.said(actor, body, task, None)
+    }
+
+    fn say_re(&mut self, actor: &str, body: Known, re: Option<String>) -> String {
+        self.said(actor, body, None, re)
+    }
+
+    fn said(&mut self, actor: &str, body: Known, task: Option<&str>, re: Option<String>) -> String {
         self.at += Duration::minutes(1);
         let kind = match actor.split(':').next() {
             Some("human") => ActorKind::Human,
@@ -60,6 +68,7 @@ impl Log {
         e.id = ulid::Ulid::from_datetime(self.at.into()).to_string();
         e.ts = self.at;
         e.task = task.map(str::to_string);
+        e.re = re;
         let e = e.into_event();
         self.s.apply(&e);
         e.id
@@ -91,7 +100,7 @@ impl Log {
     }
 
     fn board(&self) -> Value {
-        serde_json::to_value(board(&self.s, &Default::default(), None, self.at).unwrap()).unwrap()
+        serde_json::to_value(board(&self.s, &Default::default(), None, self.at)).unwrap()
     }
 
     fn page(&self, id: &str) -> Value {
@@ -100,11 +109,56 @@ impl Log {
 }
 
 #[test]
-fn with_no_goal_there_is_nothing_on_the_board() {
+fn with_no_goal_the_board_has_the_goals_block_all_the_same() {
     let mut l = Log::new();
     l.task("task:p/1", None);
-    assert!(board(&l.s, &Default::default(), None, l.at).is_none());
+    let b = l.board();
+    assert_eq!(b["rows"], json!([]));
+    assert_eq!(b["counts"]["goals"], 0);
+    assert_eq!(b["inbox"], 0);
+    assert_eq!(b["waiting"], json!([]));
     assert!(page(&l.s, "goal:none", None, l.at).is_none());
+}
+
+#[test]
+fn goals_that_all_ended_leave_their_project_with_each_outcome_counted() {
+    let mut l = Log::new();
+    for (id, outcome) in [
+        ("goal:a", GoalOutcome::Reached),
+        ("goal:b", GoalOutcome::Dropped),
+    ] {
+        l.goal(ROOT, id, id, false);
+        // Only a reached one is closed on the lead's proposal.
+        let re = matches!(outcome, GoalOutcome::Reached).then(|| {
+            let given = Known::GoalGiven(GoalGiven {
+                goal: id.into(),
+                lead: LEAD.into(),
+            });
+            l.say(crate::event::BOARD_ACTOR, given, None);
+            let confirmed = Known::GoalConfirmed(GoalConfirmed {
+                goal: id.into(),
+                version: 1,
+            });
+            l.say(LEAD, confirmed, None);
+            let proposal = Known::GoalCloseProposed(GoalCloseProposed {
+                goal: id.into(),
+                version: 1,
+                reached: vec!["done".into()],
+                left: None,
+            });
+            l.say(LEAD, proposal, None)
+        });
+        let closed = Known::GoalClosed(GoalClosed {
+            goal: id.into(),
+            outcome,
+            why: None,
+        });
+        l.say_re(crate::event::BOARD_ACTOR, closed, re);
+    }
+    let b = l.board();
+    assert_eq!(b["rows"], json!([]));
+    assert_eq!(b["projects"][0]["reached"], 1);
+    assert_eq!(b["projects"][0]["dropped"], 1);
 }
 
 #[test]
