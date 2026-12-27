@@ -4505,7 +4505,9 @@ own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
 **The clone** (#2374). A host updates from the clone its program was built in. A file
 `agent-fleet.clone` beside the program may name another by an absolute path; it is believed only
 when that path's `origin` is the repository the program names, else the built-in path counts.
-With no clone at the path, the host takes nothing and says why, as below for a wrong `[update]`.
+With no clone at the path, the host takes nothing: where a record names one, it says why, as below
+for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
+it asks and tells nothing, and answers a request `failed` with the reason.
 Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
 write it only once every host runs a release that knows the key.
 

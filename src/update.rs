@@ -46,7 +46,7 @@ pub(crate) fn recorded_clone() -> Option<PathBuf> {
 
 fn record_in(record: &Path) -> Option<PathBuf> {
     let named = PathBuf::from(std::fs::read_to_string(record).ok()?.trim());
-    named.is_absolute().then_some(named)
+    Some(named)
 }
 
 /// The clone this program updates itself from: the recorded one, when its `origin` is the
@@ -59,11 +59,46 @@ fn believed(recorded: Option<PathBuf>, compiled: &Path) -> PathBuf {
     let ours = crate::fleet_config::slug_from_url(env!("CARGO_PKG_REPOSITORY"));
     recorded
         .filter(|p| {
-            crate::fleet_config::slug_of(p)
-                .zip(ours)
-                .is_some_and(|(its, ours)| its.eq_ignore_ascii_case(&ours))
+            p.is_absolute()
+                && crate::fleet_config::slug_of(p)
+                    .zip(ours)
+                    .is_some_and(|(its, ours)| its.eq_ignore_ascii_case(&ours))
         })
         .unwrap_or_else(|| compiled.into())
+}
+
+/// What a round of the update loop does.
+#[derive(Debug, PartialEq)]
+enum Round {
+    Take(Follows),
+    /// Somebody meant updates to work: said where `doctor` looks, unasked.
+    Say(String),
+    /// Nothing is wrong, this program just has no clone (the desktop app installs one built on
+    /// GitHub): nothing is asked or told, and a request is answered with the reason.
+    Refuse(String),
+}
+
+/// `clone` is what [`clone_dir`] answered, `recorded` what the record names, if there is one.
+fn round(
+    config: Result<crate::fleet_config::UpdateConfig>,
+    recorded: Option<&Path>,
+    clone: &Path,
+) -> Round {
+    let follow = match config {
+        Ok(config) => config.follow,
+        Err(e) => return Round::Say(format!("{e:#}")),
+    };
+    if clone.join(".git").exists() {
+        return Round::Take(follow);
+    }
+    let none = format!("there is no clone at {} to update from", clone.display());
+    match recorded {
+        Some(named) => Round::Say(format!(
+            "{CLONE_RECORD} names {}, which is no clone of this program, and {none}",
+            named.display()
+        )),
+        None => Round::Refuse(none),
+    }
 }
 
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
@@ -1887,20 +1922,18 @@ pub async fn update_loop(host: Arc<Host>) {
             .as_deref()
             .map_or(Ok(Default::default()), crate::fleet_config::update_config);
         let clone = clone_dir();
-        let takes = match config.and_then(|c| {
-            anyhow::ensure!(
-                clone.join(".git").exists(),
-                "there is no clone at {} to update from",
-                clone.display()
-            );
-            Ok(c.follow)
-        }) {
-            Ok(follows) => {
+        let takes = match round(config, recorded_clone().as_deref(), &clone) {
+            Round::Take(follows) => {
                 told = None;
                 Takes::here(follows)
             }
-            Err(e) => {
-                take_nothing(&io, &me, COMMIT, &format!("{e:#}"), &mut told).await;
+            Round::Say(why) => {
+                take_nothing(&io, &me, COMMIT, &why, &mut told).await;
+                continue;
+            }
+            Round::Refuse(why) => {
+                told = None;
+                refuse_updates(&io, &me, COMMIT, &why).await;
                 continue;
             }
         };
@@ -3201,6 +3234,30 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             std::fs::write(&record, format!("{}\n", named.display())).unwrap();
             assert_eq!(read(), want, "{named:?}");
         }
+    }
+
+    #[test]
+    fn only_a_record_or_a_wrong_setting_is_said_unasked_where_there_is_no_clone() {
+        let t = tempfile::tempdir().unwrap();
+        let (clone, none) = (t.path().join("clone"), t.path().join("none"));
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let ok = || Ok(Default::default());
+        assert_eq!(round(ok(), None, &clone), Round::Take(Follows::Main));
+        // A record not believed, with the compiled clone there: that one counts.
+        assert_eq!(round(ok(), Some(&none), &clone), Round::Take(Follows::Main));
+        // No record, no clone: the desktop app's program. Silent until asked.
+        let Round::Refuse(why) = round(ok(), None, &none) else {
+            panic!("said unasked");
+        };
+        assert!(why.contains("there is no clone at"), "{why}");
+        // A record that names no clone of this program: somebody meant it to work.
+        let gone = t.path().join("gone");
+        let Round::Say(why) = round(ok(), Some(&gone), &none) else {
+            panic!("kept quiet");
+        };
+        assert!(why.contains(CLONE_RECORD) && why.contains("gone"), "{why}");
+        let wrong = round(Err(anyhow::anyhow!("[update] is wrong")), None, &none);
+        assert_eq!(wrong, Round::Say("[update] is wrong".into()));
     }
 
     #[test]
