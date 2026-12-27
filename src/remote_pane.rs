@@ -214,10 +214,7 @@ pub(crate) async fn find(
         let panes = panes.as_ref().map_err(Clone::clone)?;
         return View::orca(muxes.orca, panes, pane, name);
     }
-    if pane
-        .strip_prefix('t')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if crate::mux::core_terminal_address(pane) {
         let socket = muxes
             .app
             .ok_or("this machine's fleet.toml names no core_socket")?;
@@ -277,6 +274,8 @@ mod tests {
             found.err().unwrap()
         };
         assert!(said(&muxes, "t7").await.contains("core_socket"));
+        // Core goes on past the digits: `t1b`.
+        assert!(said(&muxes, "t1b").await.contains("core_socket"));
         let socket = d.path().join("core.sock");
         muxes.app = Some(&socket);
         assert!(said(&muxes, "t7").await.contains("did not list"));

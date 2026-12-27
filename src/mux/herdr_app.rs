@@ -15,7 +15,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 pub(super) mod view;
 
-use super::{CALL_TIMEOUT, HERDR_PROTOCOL, NotTaken, WAIT_POLL, Want, acted, wants_of};
+use super::{
+    CALL_TIMEOUT, HERDR_PROTOCOL, NotTaken, WAIT_POLL, Want, acted, core_terminal_address, wants_of,
+};
+
+/// One terminal's last screen; `None` in it: it could not be read.
+type Screen = tokio::sync::Mutex<Option<(tokio::time::Instant, Option<String>)>>;
 
 /// How often the screen of an agent that reports nothing is read.
 const SCREEN_EVERY: Duration = Duration::from_secs(2);
@@ -45,6 +50,8 @@ pub struct HerdrApp {
     app: PathBuf,
     trees_file: PathBuf,
     trees: Mutex<BTreeMap<String, Tree>>,
+    /// The last screen read of each silent terminal, and when.
+    screens: Mutex<BTreeMap<String, Arc<Screen>>>,
 }
 
 impl std::fmt::Debug for HerdrApp {
@@ -78,9 +85,17 @@ fn owned(t: &Value, instance: &str) -> bool {
 /// The terminal list of an answer or a snapshot. An answer without one says nothing, and is
 /// never read as an empty list.
 fn terminals<'a>(method: &str, v: &'a Value) -> Result<&'a Vec<Value>> {
-    v["terminals"]
+    let list = v["terminals"]
         .as_array()
-        .with_context(|| format!("core {method}: unreadable answer: no terminal list"))
+        .with_context(|| format!("core {method}: unreadable answer: no terminal list"))?;
+    // An entry left out as not ours would be proof that its pane is gone.
+    if list
+        .iter()
+        .any(|t| !t["state"].is_string() || !t["labels"].is_object())
+    {
+        bail!("core {method}: unreadable answer: a terminal without a state or labels");
+    }
+    Ok(list)
 }
 
 /// What the program itself reported: its root 7501 record, else a blocked child record (a
@@ -181,17 +196,6 @@ fn refusal(method: &str, err: &Value) -> anyhow::Error {
     }
 }
 
-/// A local Core terminal address (`t1`, then Core's own no-vowel alphabet), never a mirrored
-/// `machine/t1` and never herdr's `%1`.
-fn core_terminal_address(pane: &str) -> bool {
-    pane.strip_prefix('t').is_some_and(|rest| {
-        rest.starts_with(|c: char| matches!(c, '1'..='9'))
-            && rest
-                .bytes()
-                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
-    })
-}
-
 /// The address of the terminal `terminal.run` answered with.
 fn address_of(t: &Value) -> Result<String> {
     t["address"]
@@ -227,7 +231,8 @@ fn apply_event(record: &mut Value, kind: &str, data: &Value) {
         "status" => set(record, &["status", "records", "reported", "status_ms"]),
         "turn" => set(record, &["turn"]),
         "title" => set(record, &["title"]),
-        "labels" => set(record, &["labels"]),
+        // An event without them says nothing of them.
+        "labels" if data["labels"].is_object() => set(record, &["labels"]),
         "keep" => set(record, &["keep"]),
         "size" => set(record, &["cols", "rows"]),
         "foreground" => record["foreground"] = data.clone(),
@@ -416,8 +421,8 @@ impl CoreFeed {
                 continue;
             };
             // A read that hangs is left for the next look: events wait behind this one.
-            let Ok(seen) = tokio::time::timeout(SCREEN_EVERY, self.app.seen(t.clone())).await
-            else {
+            let look = self.app.seen_within(t.clone(), SCREEN_EVERY / 2);
+            let Ok(seen) = tokio::time::timeout(SCREEN_EVERY, look).await else {
                 continue;
             };
             if seen != t {
@@ -501,6 +506,7 @@ impl HerdrApp {
             app,
             trees_file,
             trees: Mutex::new(trees),
+            screens: Mutex::default(),
         })
     }
 
@@ -513,6 +519,7 @@ impl HerdrApp {
             app: PathBuf::new(),
             trees_file: PathBuf::new(),
             trees: Mutex::default(),
+            screens: Mutex::default(),
         }
     }
 
@@ -615,12 +622,32 @@ impl HerdrApp {
 
     /// `t` with the screen's verdict, where its program reports none. A screen that cannot be
     /// read is `unknown`.
-    async fn seen(&self, mut t: Value) -> Value {
+    async fn seen(&self, t: Value) -> Value {
+        self.seen_within(t, WAIT_POLL).await
+    }
+
+    /// `seen`, taking a screen that anyone read less than `age` ago: every feed and every wait
+    /// looks at every silent agent, and Core is read once for all of them.
+    async fn seen_within(&self, mut t: Value, age: Duration) -> Value {
         let Some(kind) = read_off_screen(&t).map(str::to_string) else {
             return t;
         };
         let address = t["address"].as_str().unwrap_or_default().to_string();
-        let state = self.screen(&address).await.map_or("unknown", |s| {
+        let slot = {
+            let mut screens = self.screens.lock().unwrap();
+            screens.entry(address.clone()).or_default().clone()
+        };
+        // Whoever comes while it is read waits for that read.
+        let mut last = slot.lock().await;
+        let screen = match &*last {
+            Some((at, screen)) if at.elapsed() < age => screen.clone(),
+            _ => {
+                let screen = self.screen(&address).await.ok();
+                *last = Some((tokio::time::Instant::now(), screen.clone()));
+                screen
+            }
+        };
+        let state = screen.map_or("unknown", |s| {
             crate::program::screen::word_on_screen(&kind, &s)
         });
         t["seen"] = json!({ "state": state, "app": kind });
@@ -976,10 +1003,12 @@ impl HerdrApp {
                     if matches!(kind, "removed" | "finished" | "lost") {
                         bail!("pane_not_found: {pane} ended while waiting");
                     }
-                    if let Some(t) = &mut term {
-                        apply_event(t, kind, &p["data"]);
-                    } else if matches!(kind, "created" | "restarted") {
+                    if matches!(kind, "created" | "restarted") {
                         term = Some(p["data"].clone());
+                    } else if kind == "labels" && p["data"]["record"].is_object() {
+                        term = Some(p["data"]["record"].clone());
+                    } else if let Some(t) = &mut term {
+                        apply_event(t, kind, &p["data"]);
                     }
                 }
                 Some("missed") => {
@@ -2790,6 +2819,39 @@ pub(crate) mod tests {
             let e = refusal("terminal.send", &err);
             assert_eq!(e.downcast_ref::<NotTaken>().is_some(), refused, "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_entry_without_state_or_labels_is_no_proof_of_a_gone_pane() {
+        for missing in ["state", "labels"] {
+            let mut t = terminal("t1", "/tree", fleet_labels(&[]));
+            t.as_object_mut().unwrap().remove(missing);
+            let list = json!({ "terminals": [t] });
+            let why = terminals("terminal.list", &list).unwrap_err().to_string();
+            assert!(why.contains("without a state or labels"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_labels_event_without_labels_keeps_them() {
+        let mut t = terminal("t1", "/tree", fleet_labels(&[("fleet.name", "w-1")]));
+        apply_event(&mut t, "labels", &json!({}));
+        assert_eq!(t["labels"]["fleet.name"], "w-1");
+    }
+
+    #[tokio::test]
+    async fn a_silent_screen_is_read_once_for_all_who_look() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut t = terminal("t1", "/tree", fleet_labels(&[("fleet.kind", "claude")]));
+        t["reported"] = json!(false);
+        put_terminal(&core, t.clone());
+        let app = backend(&core, d.path());
+        assert!(read_off_screen(&t).is_some(), "a silent agent");
+        let age = Duration::from_secs(600);
+        let looks = (0..5).map(|_| app.seen_within(t.clone(), age));
+        futures_util::future::join_all(looks).await;
+        assert_eq!(requests(&core, "terminal.read").len(), 1);
     }
 
     #[tokio::test]

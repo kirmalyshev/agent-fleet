@@ -162,6 +162,12 @@ pub(crate) fn codex_screen(
         return None;
     }
     let input = lines[top].trim_start_matches('›').trim();
+    // A draft whose first line is blank leaves the glyph alone, its text in a block of its own
+    // before the footer's.
+    let blocks = lines[top + 1..]
+        .split(|l| l.trim().is_empty())
+        .filter(|b| !b.is_empty())
+        .count();
     let screen = |state, until, fixed| Screen {
         state,
         until,
@@ -178,7 +184,7 @@ pub(crate) fn codex_screen(
     if above.iter().any(|l| l.contains("esc to interrupt")) {
         return Some(screen(AgentState::Working, None, false));
     }
-    if !(input.is_empty() || input.starts_with("Ask Codex to do anything")) {
+    if !(input.is_empty() && blocks <= 1 || input.starts_with("Ask Codex to do anything")) {
         return None;
     }
     // The notice is one wrapped paragraph opened by the program's `■`.

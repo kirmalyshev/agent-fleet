@@ -519,6 +519,17 @@ pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T
     )
 }
 
+/// A local Core terminal address (`t1`, then Core's own no-vowel alphabet), never a mirrored
+/// `machine/t1` and never herdr's `%1`.
+pub(crate) fn core_terminal_address(pane: &str) -> bool {
+    pane.strip_prefix('t').is_some_and(|rest| {
+        rest.starts_with(|c: char| matches!(c, '1'..='9'))
+            && rest
+                .bytes()
+                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
+    })
+}
+
 /// How often the shared poller reads the multiplexer's panes.
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 /// How often a wait re-reads a terminal or an agent's state.

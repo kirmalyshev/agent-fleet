@@ -848,6 +848,15 @@ mod tests {
         let boxed = |text: &str| format!("{0}\n❯ {text}\n{0}\n", "─".repeat(20));
         assert!(waits_empty("claude", &boxed("")));
         assert!(!waits_empty("claude", &boxed("half a line")));
+        // A draft that begins with a blank line is no empty prompt.
+        assert!(!waits_empty(
+            "codex",
+            "› \n\n  send it\n\n  ? for shortcuts\n"
+        ));
+        assert!(waits_empty("codex", "› \n\n  ? for shortcuts\n"));
+        // Devin: the first line of its box is blank, the message below it.
+        let devin = "──────────────\n❭ \n  send it\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
+        assert!(!waits_empty("devin", devin));
         assert!(waits_empty("codex", "› \n"));
         assert!(waits_empty("codex", "› Ask Codex to do anything\n"));
         assert!(!waits_empty("codex", "› half a line\n"));

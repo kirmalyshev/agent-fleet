@@ -211,7 +211,13 @@ pub(crate) fn devin_screen(
     let top = (0..lines.len().saturating_sub(1))
         .rev()
         .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
-    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
+    // The first line of the box that says anything: a draft may begin with a blank one.
+    let input = lines[top + 1..]
+        .iter()
+        .take_while(|l| !rule(l))
+        .map(|l| l.trim_start().trim_start_matches('❭').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
     let spinner = lines[top.saturating_sub(4)..]
         .iter()
         .any(|l| l.contains("(esc"));

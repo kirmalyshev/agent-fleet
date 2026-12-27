@@ -94,6 +94,10 @@ pub fn refuse_mux(
             "AGENT_FLEET_CONFIG_DIR is not disposable, so its [t3code] may name the live one: no \
              flag allows it"
         }
+        MuxKind::HerdrApp if config_dir.and_then(disposable).is_none() => {
+            "AGENT_FLEET_CONFIG_DIR is not disposable, so its core_socket may name the live Core: \
+             no flag allows it"
+        }
         _ => return None,
     };
     Some(why.to_string())
@@ -172,6 +176,9 @@ mod tests {
             (MuxKind::Orca, true, Some(own.as_path()), None, true),
             (MuxKind::T3Code, true, None, Some(real), true),
             (MuxKind::T3Code, false, None, Some(own.as_path()), false),
+            (MuxKind::HerdrApp, true, None, None, true),
+            (MuxKind::HerdrApp, true, None, Some(real), true),
+            (MuxKind::HerdrApp, false, None, Some(own.as_path()), false),
         ] {
             assert_eq!(
                 refuse_mux(kind, flag, tmux, config).is_some(),

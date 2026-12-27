@@ -2190,6 +2190,10 @@ holds. The host stops it itself only when it is known by more than `AGENT_FLEET_
 cwd or the folder of a file it writes is gone; otherwise the line gives the `kill <pid>` a person
 runs. `keep` silences it.
 
+For an agent that reports no status, the fleet reads its screen right before typing and types only
+into a prompt it can see is empty and waiting. Core may hold the text for some seconds before it
+reaches the program: a dialog that comes up meanwhile gets the text.
+
 ## How it works
 
 agent-fleet is one event log. Every fact (an agent came up, a task was claimed, a blocker was
