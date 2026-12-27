@@ -403,6 +403,67 @@ fn what_this_process_started_is_no_shell_of_the_session() {
 }
 
 #[test]
+fn a_command_gets_the_old_process_s_folder_or_none() {
+    let f = Folder::new();
+    let claude = program::Program::of("claude").unwrap();
+    let d = claude.detaching.as_ref().unwrap();
+    let mut held = f.held(1);
+    let envs = |c: tokio::process::Command| -> Vec<(String, Option<String>)> {
+        let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+        let all = c.as_std().get_envs();
+        all.map(|(k, v)| (text(k), v.map(text))).collect()
+    };
+    let set = f.0.path().display().to_string();
+    let var = "CLAUDE_CONFIG_DIR".to_string();
+    assert_eq!(
+        envs(command(&held, d, "stop", "j")),
+        [(var.clone(), Some(set))]
+    );
+    held.folder_set = None;
+    assert_eq!(envs(command(&held, d, "stop", "j")), [(var, None)]);
+}
+
+/// A quiet shell goes with `rm`, and is named; `stop` alone may leave it.
+#[tokio::test]
+async fn end_names_the_quiet_shells() {
+    for (isolation, said) in [("none", "ended with it"), ("worktree", "may run on")] {
+        let own = format!("c11cbe11-0000-4000-8000-{isolation:0>12}");
+        let (f, _worker) = moved(&own, isolation, "idle");
+        let pid_file = f.0.path().join("shell.pid");
+        let notes = f.0.path().join("s/notes");
+        std::fs::create_dir_all(f.0.path().join("s/tasks")).unwrap();
+        let output = std::fs::File::create(f.0.path().join("s/tasks/a.output")).unwrap();
+        let long_ago = SystemTime::now() - SHELL_QUIET * 2;
+        output.set_modified(long_ago).unwrap();
+        let started = Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $! >\"$0\""])
+            .arg(&pid_file)
+            .env("CLAUDE_CODE_SESSION_ID", &own)
+            .env("CLAUDE_CODE_CHILD_NOTES_DIR", &notes)
+            .status()
+            .unwrap();
+        assert!(started.success());
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        let _shell = Adopted(pid);
+        if platform::environ(pid).is_none() {
+            return;
+        }
+        let claude = program::Program::of("claude").unwrap();
+        let d = claude.detaching.as_ref().unwrap();
+        let mut found = shells(d, &HashSet::from([own.clone()]), &HashSet::new());
+        // A process started now is young: as `end` would see it ten minutes on.
+        found[0].started = Some(long_ago.into());
+        assert!(!found[0].works(SystemTime::now()), "{found:?}");
+        let note = shells_note(&found, isolation == "none").unwrap();
+        assert!(
+            note.contains(said) && note.contains(&format!("pid {pid}")),
+            "{note}"
+        );
+    }
+}
+
+#[test]
 fn the_list_of_sessions_is_known_by_its_own_lines() {
     let list = "  Your session moved to the background · enter to open · esc to return\n\
                 \n❯ ✻ hello         ok, done.\n\

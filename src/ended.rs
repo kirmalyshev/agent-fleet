@@ -380,6 +380,13 @@ fn listed(shells: &[Shell]) -> String {
 const UNSEEN: &str = "a command the old session started may still run, and another session may \
                       write under its name: neither could be looked up on this machine";
 
+/// Said beside a result that rests on the pane alone, for a program that can move a session away.
+pub(crate) const PANE_ONLY: &str = "the old session showed no record of itself, so the pane at its \
+                                    shell was the only proof that it ended: look with claude agents";
+
+/// For a session told to `stop` or `remove`; the records say afterwards what happened.
+const COMMAND_WAIT: Duration = Duration::from_secs(30);
+
 /// What could not be looked at for `held`, to be said beside "ended".
 pub(crate) fn unseen(held: &Held) -> Option<&'static str> {
     (!held.sees_shells).then_some(UNSEEN)
@@ -420,22 +427,43 @@ fn may_end(elsewhere: &[Other], shells: &[Shell], now: SystemTime) -> Result<()>
     Ok(())
 }
 
-async fn run(held: &Held, d: &Detaching, command: &str, job: &str) {
+fn command(held: &Held, d: &Detaching, command: &str, job: &str) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(&held.program);
-    c.args([command, job]);
-    if let Some(dir) = &held.folder_set {
-        c.env(d.folder_var, dir);
-    }
+    c.args([command, job])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // The folder the old process used, not the one this process happens to have.
+    match &held.folder_set {
+        Some(dir) => c.env(d.folder_var, dir),
+        None => c.env_remove(d.folder_var),
+    };
+    c
+}
+
+async fn run(held: &Held, d: &Detaching, what: &str, job: &str) {
     // What the records say afterwards counts, not the exit code.
-    match c.output().await {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => eprintln!(
-            "agent-fleet: {command} {job}: {}: {}",
+    match tokio::time::timeout(COMMAND_WAIT, command(held, d, what, job).output()).await {
+        Ok(Ok(o)) if o.status.success() => {}
+        Ok(Ok(o)) => eprintln!(
+            "agent-fleet: {what} {job}: {}: {}",
             o.status,
             String::from_utf8_lossy(&o.stderr).trim()
         ),
-        Err(e) => eprintln!("agent-fleet: {command} {job}: {e}"),
+        Ok(Err(e)) => eprintln!("agent-fleet: {what} {job}: {e}"),
+        Err(_) => eprintln!(
+            "agent-fleet: {what} {job}: no answer within {} s",
+            COMMAND_WAIT.as_secs()
+        ),
     }
+}
+
+/// What is said of the quiet `shells` of a session that is ended.
+fn shells_note(shells: &[Shell], removed: bool) -> Option<String> {
+    let went = match removed {
+        true => "a shell of the old session ended with it",
+        false => "a shell of the old session may run on",
+    };
+    (!shells.is_empty()).then(|| format!("{went}: {}", listed(shells)))
 }
 
 /// Ends the sessions the program moved the conversation to, when all of them are at rest and no
@@ -457,17 +485,21 @@ pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
     let shells = shells(d, &lineage(&held.session, &records), &sessions);
     may_end(&elsewhere, &shells, SystemTime::now())?;
     let mut left = Vec::new();
+    let mut all_removed = true;
     for o in &elsewhere {
         let Some(job) = &o.live.job else { continue };
         run(held, d, d.stop, job).await;
         // `remove` also takes a worktree of the session's own, and a shell it started before the
         // move: only where neither can be lost.
         if o.live.own_worktree || !held.sees_shells {
+            all_removed = false;
             left.push(format!("session {job} is stopped and stays listed"));
         } else {
             run(held, d, d.remove, job).await;
         }
     }
+    // Quiet ones: `remove` ends them too, `stop` alone leaves one started before the move.
+    left.extend(shells_note(&shells, all_removed));
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     loop {
         let now = (d.records)(&held.folder)?;

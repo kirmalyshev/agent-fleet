@@ -746,6 +746,24 @@ pub struct RecoveredRotation {
     pub reason: String,
     pub at_shell: bool,
     pub pane: String,
+    /// The swap had proved that the old session ended (`OldGone` or later).
+    pub old_gone: bool,
+}
+
+/// What to do after a recovered rotation. Without `OldGone` nothing proved that the old session
+/// ended: it may run in the background, and starting one beside it makes a second coordinator
+/// (#2409).
+pub fn after_recovery(r: &RecoveredRotation) -> String {
+    let start = format!("agent-fleet coordinator claude --pane {}", r.pane);
+    match (r.at_shell, r.old_gone) {
+        (true, true) => format!("start it with: {start}"),
+        (true, false) => format!(
+            "nothing proved that the old session ended, and it may run in the background: look \
+             first with: claude agents; end what is left of the old coordinator; only then start \
+             it with: {start}"
+        ),
+        (false, _) => "inspect the rotation and start it again".into(),
+    }
 }
 
 /// Whether `session` is the fresh coordinator incarnation that completes `rotation`. Once the
@@ -778,6 +796,7 @@ pub async fn recover_dead_rotation(
         pid_started,
         started,
         pane,
+        step,
         ..
     } = &rotation
     else {
@@ -802,6 +821,7 @@ pub async fn recover_dead_rotation(
             reason,
             at_shell,
             pane: pane.clone(),
+            old_gone: matches!(step, Step::OldGone | Step::Starting { .. }),
         })),
         Err(_) => Ok(None),
     }
@@ -1114,7 +1134,7 @@ async fn leave(
                     format!("the old session in {pane} went to the background and may still run; no new session started")
                 })?;
             left.extend(more);
-            close_list(sock, pane).await?;
+            close_list(sock, pane, w).await?;
             closed = true;
         }
         if !answered {
@@ -1261,6 +1281,9 @@ async fn swap(
     )?;
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
+    if held.is_none() {
+        left.push(ended::PANE_ONLY.to_string());
+    }
     // Already in the background, and the pane only views it: `/exit` would end nothing.
     let moved = match held.as_ref() {
         Some(h) => ended::elsewhere(h).context(
@@ -1274,7 +1297,7 @@ async fn swap(
             left = ended::finish_off(held, false, w.exit, w.retry)
                 .await
                 .context("no new session started; the old one is still the coordinator")?;
-            close_list(sock, pane).await?;
+            close_list(sock, pane, w).await?;
         }
         None => {
             herdr_call(
@@ -1656,12 +1679,28 @@ fn exit_chosen(screen: &str) -> bool {
     })
 }
 
-/// Closes a program's list of sessions, back to the pane's shell: `ctrl+c` twice.
-async fn close_list(sock: &Mux, pane: &str) -> Result<()> {
-    keys(sock, pane, &["ctrl+c", "ctrl+c"])
-        .await
-        .with_context(|| format!("close the list of sessions in {pane}"))?;
-    Ok(())
+/// Closes a program's list of sessions, back to the pane's shell: `ctrl+c` twice, once more if
+/// the program is still there after `w.retry`.
+async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
+    for _ in 0..2 {
+        keys(sock, pane, &["ctrl+c", "ctrl+c"])
+            .await
+            .with_context(|| format!("close the list of sessions in {pane}"))?;
+        let deadline = tokio::time::Instant::now() + w.retry;
+        while tokio::time::Instant::now() < deadline {
+            // Not by the screen: the list's lines stay above the shell's prompt.
+            match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+                Ok(got) if running_agent(&got).is_none() => return Ok(()),
+                Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep((w.retry / 20).max(Duration::from_millis(1))).await;
+        }
+    }
+    bail!(
+        "{pane} still shows the program's list of sessions; no new session started: close it there \
+         (ctrl+c twice), then rotate again"
+    )
 }
 
 async fn screen(sock: &Mux, pane: &str) -> Result<String> {
@@ -3093,7 +3132,8 @@ mod tests {
             ..Pane::default()
         };
         let (d, fake, done) = swap_to(pane, &new).await;
-        assert_eq!(done.unwrap(), None);
+        // This shell wrote no record of a session, and that is said.
+        assert_eq!(done.unwrap().as_deref(), Some(ended::PANE_ONLY));
         let shell = fake.shell.as_ref().unwrap().0.id();
         assert_eq!(crate::scan::cwd_of(shell), Some(new.display().to_string()));
         assert_eq!(starts(d.path()), 1);
@@ -3117,11 +3157,13 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("did not get to"), "why: {said}");
+        let folder = said.strip_suffix(&format!("; {}", ended::PANE_ONLY));
+        let folder = folder.expect("says the proof was the pane alone");
         assert_eq!(starts(d.path()), 1);
         assert_eq!(fake.typed.lock().unwrap().len(), 1);
         let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
         assert!(
-            prompt.starts_with("RULES") && prompt.contains(&said),
+            prompt.starts_with("RULES") && prompt.contains(folder),
             "{prompt}"
         );
     }
@@ -3546,6 +3588,41 @@ mod tests {
         );
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);
+    }
+
+    #[test]
+    fn the_start_command_follows_a_recovery_only_past_old_gone() {
+        let said = |at_shell, old_gone| {
+            after_recovery(&RecoveredRotation {
+                agent: "a".into(),
+                attempt: 1,
+                session: "s".into(),
+                reason: "gone".into(),
+                at_shell,
+                pane: "w:1".into(),
+                old_gone,
+            })
+        };
+        let start = "agent-fleet coordinator claude --pane w:1";
+        assert_eq!(said(true, true), format!("start it with: {start}"));
+        let unproved = said(true, false);
+        assert!(unproved.starts_with("nothing proved"), "{unproved}");
+        assert!(unproved.contains("claude agents") && unproved.ends_with(start));
+        assert!(!said(false, true).contains(start));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_does_not_close_is_pressed_twice_and_said() {
+        let (_d, fake, sock, _) = rig(Pane::default(), 0).await;
+        *fake.exited.lock().unwrap() = true;
+        *fake.leave_after.lock().unwrap() = usize::MAX;
+
+        let why = close_list(&sock, "w:1", &FAST).await.unwrap_err();
+
+        assert!(why.to_string().contains("still shows"), "{why}");
+        let calls = fake.calls.lock().unwrap().clone();
+        let pressed = calls.iter().filter(|c| *c == "agent.send_keys").count();
+        assert_eq!(pressed, 2, "{calls:?}");
     }
 
     #[tokio::test]

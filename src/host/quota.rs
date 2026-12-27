@@ -343,14 +343,7 @@ impl Host {
                         if !self.publish(fact).await {
                             eprintln!("agent-fleet host: write rotate.failed failed");
                         }
-                        let how = if recovered.at_shell {
-                            format!(
-                                "start it with: agent-fleet coordinator claude --pane {}",
-                                recovered.pane
-                            )
-                        } else {
-                            "inspect the rotation and start it again".into()
-                        };
+                        let how = crate::rotate::after_recovery(&recovered);
                         let text = format!(
                             "coordinator rotation of {agent} attempt {} failed: {reason}; {how}",
                             recovered.attempt
@@ -1543,6 +1536,85 @@ mod tests {
                 )),
             "the coordinator copy carries the start command and waits for the next holder"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dead_finish_before_the_old_one_is_proved_gone_says_to_look_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        *fake.blind.lock().unwrap() = true;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Start {
+                session: session.clone(),
+                attempt: 1,
+                agent: root.into(),
+                pid: DEAD_PID,
+                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                started: Utc::now(),
+                handover: "handover".into(),
+                pane: "w:1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        crate::rotate::update_rotation(
+            &cfgdir,
+            &crate::rotate::RotationEvent::Step {
+                attempt: 1,
+                session,
+                step: crate::rotate::Step::ExitSent {
+                    dialog_answered: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        *fake.left.lock().unwrap() = true;
+        *fake.blind.lock().unwrap() = false;
+        host.rotate_once(&mut false).await;
+        let said: Vec<String> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "BLOCKED" => Some(m.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!said.is_empty(), "the failure is told");
+        for text in said {
+            assert!(
+                text.contains("look first with: claude agents; end what is left"),
+                "{text}"
+            );
+        }
     }
 
     /// A dead finish child past the exit with an unreadable pane gets a bounded grace for

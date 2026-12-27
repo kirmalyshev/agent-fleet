@@ -2765,7 +2765,10 @@ a session that may have a worktree, nor where a shell's environment cannot be re
 records are read again. Nothing is ended while a session is in a turn past the exit wait, while
 a shell it started is younger than 10 minutes or still writing, or when a person holds the session
 itself; rotate then fails at once, naming why. A pane that only views a moved session gets no
-`/exit`. Not yet asked by the move to another multiplexer, `setup --remove` or `restart`.
+`/exit`. What rests on less is said beside the result: a pane whose program showed no record of
+itself, and the quiet shells that were ended or may run on. A rotation whose finishing process
+died before `OldGone` proves nothing: what is told then says to look with `claude agents` first,
+and only then gives the start command. Not yet asked by the move to another multiplexer, `setup --remove` or `restart`.
 
 `[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both
 `coordinator` with a program and `coordinator rotate` start the session in; absent, it starts where
