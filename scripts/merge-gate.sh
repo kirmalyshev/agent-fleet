@@ -315,6 +315,39 @@ includes() {
           full = path[1]; for (i = 2; i <= top; i++) full = full "/" path[i]
           print full " " by }'
 }
+# The files that name the script $1: in src/, tests/ and build.rs, and those of the scripts and
+# workflows that call it. A script another script calls is named by what names that one too.
+named_by() {
+    todo=$1
+    done_=
+    while [ -n "$todo" ]; do
+        s=${todo%% *}
+        case $todo in *" "*) todo=${todo#* } ;; *) todo= ;; esac
+        case " $done_ " in *" $s "*) continue ;; esac
+        done_="$done_ $s"
+        for by in $(git grep -lF -e "${s##*/}" -- src tests build.rs scripts .github 2>/dev/null); do
+            case $by in
+            "$s") ;;
+            scripts/*) todo="${todo:+$todo }$by" ;;
+            *) echo "$by" ;;
+            esac
+        done
+    done | sort -u
+}
+# Adds to pick's `sources` and `targets` what runs for the files that name $1; `named` lists them.
+run_named() {
+    named=$(named_by "$1")
+    for b in $named; do
+        case $b in
+        src/*.rs) sources="$sources $b" ;;
+        tests/*/main.rs) t=${b#tests/}; targets="$targets ${t%/main.rs}" ;;
+        tests/*/*) why="$1 is named by $b, which the tests share" ;;
+        tests/*.rs) t=${b#tests/}; targets="$targets ${t%.rs}" ;;
+        .github/*) targets="$targets ci_workflow" ;;
+        build.rs) why="$1 is named by build.rs" ;;
+        esac
+    done
+}
 # Sorts the changed files into `sources` (whose unit tests run) and `targets` (of tests/), or sets
 # `why`, the reason for the whole suite.
 pick() {
@@ -338,8 +371,21 @@ pick() {
         tests/*.rs) t=${f#tests/}; [ ! -f "$f" ] || targets="$targets ${t%.rs}" ;;
         # The guard of the schema covers it.
         schema/*) ;;
-        .github/*) targets="$targets ci_workflow" ;;
-        Cargo.* | build.rs | .cargo/* | scripts/* | programs/*) why="$f changes what is built or run" ;;
+        # A workflow or an action runs every test of the workflows, as one may build the name it
+        # reads, and the tests that name it.
+        .github/*)
+            for t in tests/*workflow*.rs; do
+                [ ! -f "$t" ] || { t=${t#tests/}; targets="$targets ${t%.rs}"; }
+            done
+            run_named "$f" ;;
+        # The gate's own: what decides what runs and what is red.
+        scripts/merge-gate* | scripts/gate-report.sh | scripts/webkit-gate.sh | scripts/lint-agents.sh)
+            why="$f is the gate's own" ;;
+        # Any other script runs the tests that name it (#2696); one nothing names is like a doc.
+        scripts/*)
+            run_named "$f"
+            [ -n "$named" ] || step "no test names $f" ;;
+        Cargo.* | build.rs | .cargo/* | programs/*) why="$f changes what is built or run" ;;
         # Workspaces of their own, which no run of this gate tests; web/ has the step above.
         desktop/* | mobile/* | web/*) step "no test here for $f" ;;
         src/*) [ -n "$by" ] || why="$f is in src/ and no source includes it" ;;
@@ -509,8 +555,13 @@ else
 fi
 rm -f "$log"
 
-# The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
-reducer='^src/(state\.rs|state/|event\.rs|idle_state\.rs)'
+# The reducer replay (#1052). What it is run for: the list in the base tip and the one in the merge
+# result together, so a PR can add to the list its own gate reads and never take from it (#2714).
+reducer=$({ git show "$base_tip:scripts/replay-files.txt" 2>/dev/null || :
+    git show HEAD:scripts/replay-files.txt 2>/dev/null || :; } |
+    sed -e '/^#/d' -e '/^$/d' -e 's/\./\\./g' -e 's/[^/]$/&$/' | sort -u | paste -sd'|' -)
+# No list at all: every file.
+if [ -n "$reducer" ]; then reducer="^($reducer)"; else reducer=.; fi
 # The PRs whose own change touches them: in a stack, each must name the difference.
 touching() {
     if [ -z "$stack" ]; then

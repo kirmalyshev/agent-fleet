@@ -619,7 +619,7 @@ pub fn sweep(dir: &Path, older_than: Duration) {
 /// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
 /// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
 /// `programs/` holds the programs that are a file (#2018).
-const COMPILED_IN: [&str; 7] = [
+const COMPILED_IN: [&str; 8] = [
     "agents/coordinator.md",
     "skills/fleet/SKILL.md",
     "docs/brief.example.md",
@@ -627,6 +627,7 @@ const COMPILED_IN: [&str; 7] = [
     "docs/SETUP-GUIDE.md",
     "docs/shipped/",
     "programs/",
+    "scripts/replay-files.txt",
 ];
 
 /// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*`

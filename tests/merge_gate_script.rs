@@ -59,6 +59,10 @@ fn setup(t: &Path) -> (PathBuf, String) {
     );
     git(&work, &["checkout", "-q", "-b", "main"]);
     commit(&work, "base.txt", "1");
+    // The gate reads its replay list out of the commits.
+    std::fs::create_dir_all(work.join("scripts")).unwrap();
+    let list = include_str!("../scripts/replay-files.txt");
+    commit(&work, "scripts/replay-files.txt", list);
     git(&work, &["push", "-q", "origin", "main"]);
     git(&work, &["checkout", "-q", "-b", "pr"]);
     let head = commit(&work, "pr.txt", "pr");
@@ -1100,6 +1104,55 @@ fn what_maps_to_no_test_runs_the_whole_suite_and_says_why() {
         args.contains("--bins ") && !args.contains("--exact"),
         "{args}"
     );
+}
+
+#[test]
+fn a_changed_script_runs_the_tests_that_name_it() {
+    let base = [
+        ("tests/y.rs", "const S: &str = \"scripts/run.sh\";\n"),
+        ("tests/z.rs", "const S: &str = \"scripts/outer.sh\";\n"),
+        ("src/a.rs", "// scripts/run.sh\n#[test]\nfn t() {}\n"),
+        ("scripts/outer.sh", "scripts/inner.sh\n"),
+        (".github/workflows/w.yml", "run: scripts/ci-only.sh\n"),
+    ];
+    let changes = [
+        ("scripts/run.sh", "x\n"),
+        ("scripts/inner.sh", "x\n"),
+        ("scripts/ci-only.sh", "x\n"),
+        ("scripts/nobody.sh", "x\n"),
+    ];
+    let (ok, out, err, args) = short_gate(&base, &changes, &[], &["a::t"]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(out.contains("no test names scripts/nobody.sh"), "{out}");
+    for target in ["--test y ", "--test z ", "--test ci_workflow "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+    assert!(args.contains(" a::t"), "{args}");
+}
+
+#[test]
+fn a_changed_workflow_runs_ci_workflow_and_the_tests_that_name_it() {
+    let base = [
+        ("tests/w.rs", "const W: &str = \"workflows/release.yml\";\n"),
+        ("tests/ci_workflow.rs", ""),
+        ("tests/built_workflow.rs", "// reads a name it builds\n"),
+    ];
+    let change = [(".github/workflows/release.yml", "x\n")];
+    let (ok, out, err, args) = short_gate(&base, &change, &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    for target in ["--test ci_workflow ", "--test built_workflow ", "--test w "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+}
+
+#[test]
+fn a_change_of_the_gates_own_script_runs_the_whole_suite() {
+    let (ok, out, err, args) = short_gate(&[], &[("scripts/webkit-gate.sh", "exit 0\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("is the gate's own"), "{out}");
+    assert!(args.contains("test --no-fail-fast --bins "), "{args}");
 }
 
 #[test]
