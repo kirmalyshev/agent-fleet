@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 
 /// An entry's `url` and `token_file`: the server (scheme, host and port), the project's path,
 /// and the file, an absolute path or one under `home` written `~/…`.
@@ -67,6 +67,38 @@ pub fn client(base: &Url, limit: Duration) -> reqwest::ClientBuilder {
     match loopback(base) {
         true => client.no_proxy(),
         false => client,
+    }
+}
+
+/// Why a write has no answer to go by.
+pub enum Failed {
+    /// The server said no: nothing was written.
+    Refused(anyhow::Error),
+    /// Sent, or half sent: it may have been written.
+    Lost(anyhow::Error),
+}
+
+/// What the `answer` to a write says of it; `said` words a status that is no success.
+pub fn judged(
+    answer: Result<(StatusCode, String)>,
+    said: impl FnOnce(StatusCode, &str) -> anyhow::Error,
+) -> Result<(), Failed> {
+    let (status, text) = answer.map_err(|e| {
+        let unsent = e
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect);
+        match unsent {
+            true => Failed::Refused(e),
+            false => Failed::Lost(e),
+        }
+    })?;
+    if status.is_success() {
+        return Ok(());
+    }
+    // A 408 is a wait given up on, not a no.
+    match status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+        true => Err(Failed::Refused(said(status, &text))),
+        false => Err(Failed::Lost(said(status, &text))),
     }
 }
 

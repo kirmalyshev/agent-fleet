@@ -63,6 +63,7 @@ mod org;
 mod peers;
 pub(crate) mod pr;
 mod proofs;
+pub(crate) mod repeats;
 mod restarts;
 mod retire;
 mod spawns;

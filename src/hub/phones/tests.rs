@@ -444,6 +444,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/flow", None),
     ("/disk", None),
     ("/did", None),
+    ("/did/field", None),
     ("/kept", None),
     ("/tokens", None),
     ("/asks/{ask}/images", None),
@@ -464,6 +465,10 @@ const PATHS: &[(&str, Option<&str>)] = &[
         Some("for a lead's planning; the page draws none"),
     ),
     ("/schema", Some("for programs")),
+    (
+        "/decisions",
+        Some("for the command line; the board has its own decisions page"),
+    ),
     (
         "/said",
         Some("what was typed in panes; no page shows it yet"),

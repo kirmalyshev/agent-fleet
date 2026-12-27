@@ -359,6 +359,7 @@ mod tests {
         );
         assert!(ask(Some("job-token")).is_some(), "no live job has it");
         let rule = crate::heavy::Rule {
+            update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
         };
@@ -368,6 +369,7 @@ mod tests {
             cwd: "/w",
             token: "job-token",
             passed: Default::default(),
+            overdue: false,
         };
         let idle = || crate::heavy::Measure {
             load_per_core: 0.0,

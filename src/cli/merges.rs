@@ -157,9 +157,9 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
     crate::forge::require_pulls(&repo)?;
-    // OneDev's verdicts bind to the head it has now: a head a force push threw away is named by
-    // nothing else there.
-    if crate::forge::onedev_of(&repo).is_some() {
+    // On a server of the settings a verdict binds to the head it has now: a head a force push
+    // threw away is named by nothing else there.
+    if crate::forge::remote_of(&repo).is_some() {
         let gh = crate::forge::program();
         let head = merge::live_head(&gh, &repo, pr)
             .await
@@ -241,12 +241,19 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
     );
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
-    if v == event::Verdict::Ready && crate::forge::onedev_of(&repo).is_some() {
-        println!(
-            "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
-            crate::forge::pr_name(&repo, pr),
-            crate::forge::pr_url(&repo, pr)
-        );
+    if v == event::Verdict::Ready {
+        match crate::forge::remote_of(&repo) {
+            Some(crate::forge::Remote::OneDev(_)) => println!(
+                "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
+                crate::forge::pr_name(&repo, pr),
+                crate::forge::pr_url(&repo, pr)
+            ),
+            Some(crate::forge::Remote::GitLab(_)) => println!(
+                "approved. `agent-fleet merge` does not merge on GitLab yet: a person merges it at {}",
+                crate::forge::pr_url(&repo, pr)
+            ),
+            None => {}
+        }
     }
     Ok(())
 }
@@ -521,6 +528,12 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
                 server.pulls_url()
             );
         }
+        if matches!(
+            crate::forge::remote_of(&repo),
+            Some(crate::forge::Remote::GitLab(_))
+        ) {
+            bail!("agent-fleet merge does not merge on GitLab yet: a person merges there");
+        }
         return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
     let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
@@ -551,6 +564,12 @@ async fn merge_one(
     let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
+    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(&repo) {
+        bail!(
+            "agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
+            server.pr_url(pr)
+        );
+    }
     let cfg = match crate::forge::onedev_of(&repo) {
         Some(server) => {
             merge::onedev::required(&repo, pr)?;
