@@ -128,7 +128,7 @@ function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, co
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
   return (
-    <VStack gap={1} height="100%">
+    <VStack gap={1} height="100%" style={why ? {overflowY: 'auto'} : undefined}>
       {replaced && <Text type="supporting">{`Replaced: this was ${shortName(replaced)}.`}</Text>}
       {why ? (
         <>
@@ -144,7 +144,14 @@ function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, co
           )}
           {about}
           <Text color="secondary">{`No terminal: ${why}`}</Text>
-          {!isGone && seat.commands?.map(of => <CommandBlock key={of.command} of={of} />)}
+          {!isGone &&
+            seat.commands?.map(of => (
+              <VStack key={of.command} gap={0.5}>
+                {of.says && <Text>{of.says}</Text>}
+                <CommandBlock of={of} />
+              </VStack>
+            ))}
+          {!isGone && seat.price && <Text color="secondary">{seat.price}</Text>}
           {below}
         </>
       ) : (
@@ -564,7 +571,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       {isLimitsOpen && (
         <div style={{paddingInline: 'var(--spacing-3)'}}>
           <Text type="supporting" color="secondary">
-            herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. A pane of another computer is only read, once that is turned on there. No mouse. History is
+            herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. A pane of another computer is only read, once that is turned on there, with no history. No mouse. History is
             the recent output, read when you ask. The browser keeps some shortcuts, such as Ctrl+W.
           </Text>
         </div>

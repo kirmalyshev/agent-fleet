@@ -164,6 +164,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   /** What the hub says of typing on that computer. */
   const [notTyped, setNotTyped] = useState<string | null>(null);
   const noBox = useRef<HTMLDivElement>(null);
+  /** Raised by "Try again" after a final end: a new terminal and socket. */
+  const [tries, setTries] = useState(0);
   // This pane's own files on their way: up to three terminals are drawn at once.
   const [files, setFiles] = useState<Attached[]>([]);
   const waiting = useRef<Attached[]>([]);
@@ -497,7 +499,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       unfollow();
       term.dispose();
     };
-  }, [code, agent, token, mode, isAndroid, isRemote]);
+  }, [code, agent, token, mode, isAndroid, isRemote, tries]);
 
   // A phone's Read comes up with the output; leaving it leaves none of it behind.
   useEffect(() => {
@@ -578,6 +580,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
             {!isNarrow && !split && !onlyReads && !isRemote && `${isFitted ? HELD : FITS} `}
             {!code && hasFailed && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
+            {link.state === 'gone' && link.isFinal && <Button size="sm" label="Try again" onClick={() => setTries(n => n + 1)} />}
             {note ?? (isRemote ? `${spoken(keyFor('leave')!.press[0])} leaves it.` : isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
           </Text>
         )}

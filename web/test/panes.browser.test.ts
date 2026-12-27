@@ -1002,7 +1002,7 @@ for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
       await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
         sockets++;
         socket.onMessage(message => said.push(JSON.parse(String(message))));
-        socket.send(JSON.stringify({type: 'machine', host: 'attic', typing: false, why: 'Typing there is not built yet.'}));
+        socket.send(JSON.stringify({type: 'machine', host: 'attic', typing: false, why: 'You cannot type there yet.'}));
         socket.send(JSON.stringify({type: 'answers'}));
         socket.send(frame(80, 24));
         end = () => {
@@ -1012,7 +1012,7 @@ for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
       });
       await page.reload();
       await page.evaluate(() => void (location.hash = 'panes/coordinator'));
-      await page.getByText('On attic, another computer. Read only. Typing there is not built yet.').waitFor();
+      await page.getByText('On attic, another computer. Read only. You cannot type there yet.').waitFor();
       await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
       for (const name of ['History', 'Fit to this screen', 'Esc', 'Read', 'Send']) assert.equal(await page.getByRole('button', {name, exact: true}).count(), 0, name);
       assert.equal(await page.locator('[data-talk] textarea:not([readonly]), [data-talk] input:not([type=hidden]):not([type=file])').count(), 0);
@@ -1023,6 +1023,65 @@ for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
       await page.getByText('Reading was turned off on host attic.').waitFor();
       await page.waitForTimeout(2500);
       assert.equal(sockets, 1);
+      // Said and stays, until the person asks.
+      await page.getByRole('button', {name: 'Try again'}).click();
+      await page.getByText('Reading was turned off on host attic.').waitFor({state: 'detached'});
+      await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
+      assert.equal(sockets, 2);
     }).finally(() => (panes = [seat]));
   });
 }
+
+const far = {...seat, host: 'attic', agent: 'agent:attic/acme/coordinator', remote: true};
+
+/** Panes on the pane of another computer, with `screen` on it. */
+async function read(page: Page, screen: string, then?: (socket: WebSocketRoute, n: number) => void) {
+  panes = [far];
+  let n = 0;
+  await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+    socket.send(JSON.stringify({type: 'machine', host: 'attic', typing: false, why: 'You cannot type there yet.'}));
+    socket.send(JSON.stringify({type: 'answers'}));
+    if (++n === 1) socket.send(screen);
+    then?.(socket, n);
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+}
+
+test('the screen of another computer stays while the list is asked for during a cut (#2500)', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    let cut = () => {};
+    await read(page, frame(80, 24), (socket, n) => {
+      if (n === 1)
+        cut = () => {
+          socket.send(JSON.stringify({type: 'gone', reason: 'the connection to host attic was lost'}));
+          void socket.close();
+        };
+    });
+    await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
+    let lists = 0;
+    page.on('request', request => void (request.url().endsWith('/board/panes') && lists++));
+    cut();
+    await page.getByText('Reconnecting.').waitFor();
+    for (const until = Date.now() + 20_000; lists < 2; await page.waitForTimeout(200)) assert.ok(Date.now() < until, 'the list was not asked for');
+    assert.equal(await rows(page).filter({hasText: 'row 24 of 80x24'}).count(), 1);
+    assert.equal(await page.getByText('No terminal').count(), 0);
+  }).finally(() => (panes = [seat])));
+
+// The touch is Chromium's own protocol.
+test('on a phone a wide pane of another computer is scrolled sideways by a finger (#2500)', {skip: isWebKit}, () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    await read(page, frame(200, 40));
+    await rows(page).filter({hasText: 'row 40 of 200x40'}).waitFor();
+    const box = page.locator('[data-pane]').locator('..');
+    const left = () => box.evaluate(node => node.scrollLeft);
+    assert.ok(await box.evaluate(node => node.scrollWidth > 2 * node.clientWidth), 'the pane is wider than the phone');
+    assert.equal(await left(), 0);
+    const {x, y, width} = (await box.boundingBox())!;
+    const session = await page.context().newCDPSession(page);
+    const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', at?: number) => session.send('Input.dispatchTouchEvent', {type, touchPoints: at === undefined ? [] : [{x: at, y: y + 100}]});
+    await touch('touchStart', x + width - 40);
+    for (let step = 1; step <= 10; step++) await touch('touchMove', x + width - 40 - step * 25);
+    await touch('touchEnd');
+    await page.waitForFunction(node => (node as Element).scrollLeft > 100, await box.elementHandle());
+  }).finally(() => (panes = [seat])));

@@ -12,7 +12,9 @@ export type Seat = {
   /** Why there is no terminal for it, if there is none. */
   reason: string | null;
   /** What a person runs about it, in order: for an agent of another machine. */
-  commands?: Command[];
+  commands?: (Command & {says?: string})[];
+  /** What turning those commands on exposes, said after them. */
+  price?: string;
   /** It runs on another computer than the hub: its terminal is read only (#2500). */
   remote?: boolean;
 };
