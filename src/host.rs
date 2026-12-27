@@ -498,7 +498,7 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
 /// be shown; another lock's is its runner's own label, which `held`, an eta and the board read.
 fn said_scope(resource: &str, scope: &str) -> String {
     if resource == crate::heavy::HEAVY {
-        crate::heavy::harmless(scope)
+        crate::short_cmd::ShortCmd::of(scope).to_string()
     } else {
         scope.to_string()
     }

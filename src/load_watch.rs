@@ -142,14 +142,14 @@ fn owner<'a>(cwd: &str, homes: &'a [(String, String)]) -> Option<&'a str> {
 /// The job as the message names it, which goes into the log: its command line without the
 /// arguments, and its folder only outside `home` (#2663).
 fn said(job: &Job, owner: Option<&str>, home: Option<&Path>) -> String {
-    let scope = job.scope.as_deref().map(crate::heavy::harmless);
+    let scope = job.scope.as_deref().map(crate::short_cmd::ShortCmd::of);
     let folder = (job.cwd.as_deref())
         .filter(|c| !home.is_some_and(|h| Path::new(c).starts_with(h)))
         .map(|c| format!("in {c}, "))
         .unwrap_or_default();
     format!(
         "`{}` (pid {}, {folder}of {})",
-        scope.as_deref().unwrap_or("?"),
+        scope.as_ref().map_or("?", |s| s.as_str()),
         job.pid,
         owner.unwrap_or("no agent the fleet knows")
     )

@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
 use crate::event::{HeavyJob, HeavyQueue};
+use crate::short_cmd::ShortCmd;
 
 /// The resource name the queue reports as, on disk and on the wire.
 pub const HEAVY: &str = "heavy";
@@ -888,65 +889,6 @@ fn held(
     }
 }
 
-/// What of a command line may be shown and logged (#2598): the program and, for one known to have
-/// them, its subcommand; for a shell or interpreter the name of the script it runs (#2663).
-/// Nothing else, as an argument may carry a token or a home path.
-pub(crate) fn harmless(scope: &str) -> String {
-    const WITH_SUBCOMMAND: [&str; 11] = [
-        "agent-fleet",
-        "bun",
-        "cargo",
-        "docker",
-        "git",
-        "go",
-        "make",
-        "npm",
-        "pnpm",
-        "uv",
-        "yarn",
-    ];
-    let plain = |w: &&str| {
-        w.len() <= 20
-            && w.starts_with(|c: char| c.is_ascii_lowercase())
-            && w.chars()
-                .all(|c| c.is_ascii_lowercase() || c == '-' || c == ':')
-    };
-    let mut words = scope.split_whitespace();
-    let first = words.next().unwrap_or("?");
-    // Behind an assignment or `env` a quoted value's words cannot be told from a program's.
-    if first.contains('=') || first.ends_with("env") {
-        return "env".into();
-    }
-    let program = first.rsplit('/').next().unwrap_or(first);
-    let mut out = program.to_string();
-    // Only the word right after it: behind a flag (`-c`, `-m`) a word may be anything.
-    let script = |w: &&str| {
-        let name = w.rsplit('/').next().unwrap_or(w);
-        !w.starts_with('-')
-            && name.len() <= 40
-            && [".sh", ".py", ".js", ".mjs", ".ts"]
-                .iter()
-                .any(|end| name.ends_with(end))
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-    };
-    if ["sh", "bash", "zsh", "python", "python3", "node"].contains(&program) {
-        if let Some(file) = words.next().filter(script) {
-            out = format!("{out} {}", file.rsplit('/').next().unwrap_or(file));
-        }
-    } else if WITH_SUBCOMMAND.contains(&program)
-        && let Some(sub) = words.next().filter(plain)
-    {
-        out = format!("{out} {sub}");
-        let runs_scripts = matches!(program, "bun" | "npm" | "pnpm" | "yarn") && sub == "run";
-        if let Some(script) = words.next().filter(|w| runs_scripts && plain(w)) {
-            out = format!("{out} {script}");
-        }
-    }
-    out
-}
-
 /// How many running jobs a report names, as it goes into the log every minute; the count is
 /// `HostHealth.heavy_running`.
 const REPORTED_RUNNING: usize = 20;
@@ -971,7 +913,7 @@ pub fn queue(
             pid: j.pid,
             since: DateTime::from_timestamp(j.admitted, 0).unwrap_or_default(),
             cwd: j.cwd.clone(),
-            scope: j.scope.as_deref().map(harmless),
+            scope: j.scope.as_deref().map(ShortCmd::of),
         })
         .collect::<Vec<_>>();
     // A dead waiter's ticket stays until the next prune.
@@ -1405,7 +1347,10 @@ mod tests {
         let q = queue(root, &rule(), unasked, 100).unwrap();
         assert_eq!(q.running.len(), 7);
         assert_eq!(q.running[0].pid, jobs[6].pid(), "oldest first");
-        assert_eq!(q.running[0].scope.as_deref(), Some("cargo test"));
+        assert_eq!(
+            q.running[0].scope.as_ref().map(ShortCmd::as_str),
+            Some("cargo test")
+        );
         let said = serde_json::to_string(&q).unwrap();
         assert!(!said.contains("s3cret"), "{said}");
         // What a report grows by with seven jobs: said in #2598's PR.
@@ -1425,34 +1370,6 @@ mod tests {
         // A mark that cannot be read: a directory in its place.
         std::fs::create_dir(marks.join("1")).unwrap();
         assert_eq!(queue(root, &rule(), unasked, 100), None);
-    }
-
-    #[test]
-    fn a_command_line_is_shown_without_its_arguments() {
-        for (line, shown) in [
-            ("cargo test --bin x -- token", "cargo test"),
-            ("bun run build --key s3cret", "bun run build"),
-            ("cargo run s3cret", "cargo run"),
-            ("/home/u/bin/deploy s3cret", "deploy"),
-            ("sh -c TOKEN=s3cret make", "sh"),
-            ("env A=one two cargo test", "env"),
-            ("TOKEN=s3cret cargo test", "env"),
-            ("git https://u:s3cret@host/r", "git"),
-            ("cargo s3cret", "cargo"),
-            ("bash scripts/x.sh s3cret", "bash x.sh"),
-            ("/bin/bash /home/u/tools/e2e.sh", "bash e2e.sh"),
-            (
-                "python3 /home/u/seed.py --password s3cret",
-                "python3 seed.py",
-            ),
-            ("node build.mjs", "node build.mjs"),
-            ("bash -c ./x.sh", "bash"),
-            ("python3 -m http.server", "python3"),
-            ("sh s3cret", "sh"),
-            ("bash a=s3cret.sh", "bash"),
-        ] {
-            assert_eq!(harmless(line), shown, "{line}");
-        }
     }
 
     #[test]

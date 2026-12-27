@@ -93,7 +93,7 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
                 out,
                 "  {what:<14} {:>7}  {who:<24} {}",
                 ago(now, j.since),
-                j.scope.as_deref().unwrap_or("?")
+                j.scope.as_ref().map_or("?", |s| s.as_str())
             );
         };
         let runs = if q.oldest_only {

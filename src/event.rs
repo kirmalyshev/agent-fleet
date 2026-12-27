@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::short_cmd::ShortCmd;
 use serde_json::{Value, json};
 
 use crate::state::State;
@@ -1548,9 +1550,10 @@ pub struct HeavyJob {
     pub since: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Its command line.
+    /// Its command line, cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub scope: Option<ShortCmd>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -1854,7 +1857,8 @@ pub struct PaneRefused {
     pub host: String,
     pub pane: String,
     pub agent: String,
-    pub command: String,
+    #[schemars(with = "String")]
+    pub command: ShortCmd,
 }
 
 /// A host's latest read of one thing it watches (a log's last refusal line, a unit's state):
@@ -2270,7 +2274,8 @@ pub struct ProcessHung {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub command: Option<ShortCmd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
     /// CPU, the last output, the deepest descendant's command.
@@ -2404,7 +2409,8 @@ pub struct ProcessDetached {
     pub agent: String,
     /// The command line it started, for `ps` to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cmd: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub cmd: Option<ShortCmd>,
     /// The leader's start time; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
