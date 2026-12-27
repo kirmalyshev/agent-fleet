@@ -159,6 +159,28 @@ impl super::Host {
                 self.end_old(seat, &pane).await
             }
             Step::OldEnded => {
+                // An empty pane proves nothing of a session the program can move away (#2409).
+                if let Some(held) = notes.as_ref().and_then(|n| n.old.as_ref()) {
+                    if crate::ended::ask(held, true) != crate::ended::Answer::Ended {
+                        match crate::rotate::end_left(held).await {
+                            Ok(left) => left.iter().for_each(|l| say(data, l)),
+                            Err(e) => {
+                                let why = format!(
+                                    "the old coordinator left its pane, and its conversation may \
+                                     still run: {e:#}. To go on: {}",
+                                    seat_move::LOOK_FIRST
+                                );
+                                return self.no_successor(seat, &why).await;
+                            }
+                        }
+                    }
+                    if let Some(unseen) = crate::ended::unseen(held) {
+                        say(data, unseen);
+                    }
+                } else {
+                    // Nothing told its session apart: the pane was the whole proof.
+                    say(data, crate::ended::PANE_ONLY);
+                }
                 let place = place(&seat.at).context("the seat names no chat server")?;
                 if let Some(Notes {
                     pane: Some(pane),
@@ -194,16 +216,16 @@ impl super::Host {
                 *self.moving.home_tries.lock().unwrap() = Tries::default();
                 self.finish(seat).await?;
                 // Taken back after an `/exit`, the old one may leave a moment later.
-                say(
-                    data,
-                    match facts.home_up {
-                        true => "the coordinator is home",
-                        false => {
-                            "the move is taken back, and no coordinator is listed: start it with \
-                             `agent-fleet coordinator claude`"
-                        }
-                    },
-                );
+                match facts.home_up {
+                    true => say(data, "the coordinator is home"),
+                    false => say(
+                        data,
+                        &format!(
+                            "the move is taken back, and no coordinator is listed: {}",
+                            seat_move::LOOK_FIRST
+                        ),
+                    ),
+                }
                 Ok(())
             }
         }
@@ -316,22 +338,90 @@ impl super::Host {
             if !resting || self.hold_exit(pane, program).await.is_some() {
                 return Ok(());
             }
+            // What tells its session apart, while the pane still holds it (#2409).
+            let looked = match crate::ended::capture(sock, pane).await {
+                Ok(held) => match held.as_ref().map(crate::ended::elsewhere) {
+                    Some(moved) => moved.map(|moved| (held, moved)),
+                    None => Ok((held, false)),
+                },
+                Err(e) => Err(e),
+            };
+            let (held, moved) = match looked {
+                Ok(looked) => looked,
+                Err(e) => {
+                    let why = format!("whether it would end for good is not known: {e:#}");
+                    return self.abort_move(seat, &why).await;
+                }
+            };
+            seat_move::update(data, &seat.attempt, |n| n.old = held.clone())?;
+            // Already in the background, and the pane only views it: `/exit` would end nothing.
+            if let Some(held) = held.as_ref().filter(|_| moved) {
+                return match crate::rotate::end_moved(sock, pane, held).await {
+                    Ok(left) => {
+                        left.iter().for_each(|l| say(data, l));
+                        seat_move::update(data, &seat.attempt, |n| n.asked = true)
+                    }
+                    Err(e) if e.is::<crate::rotate::AtShell>() => {
+                        self.no_successor(seat, &format!("{e:#}")).await
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "it runs in the background and was not ended, so it is still the \
+                             coordinator: {e:#}"
+                        );
+                        self.abort_move(seat, &why).await
+                    }
+                };
+            }
             say(data, "the coordinator is at rest: asking it to /exit");
             seat_move::update(data, &seat.attempt, |n| n.asked = true)?;
             if let Err(e) = crate::rotate::ask_exit(sock, pane).await {
                 say(data, &format!("{e:#}: it may have arrived all the same"));
             }
         }
-        if let Err(e) = crate::rotate::await_exit(sock, pane).await {
-            say(
+        let held = seat_move::noted(data).and_then(|n| n.old);
+        match crate::rotate::await_exit(sock, pane, program, held.as_ref()).await {
+            Ok(left) => left.iter().for_each(|l| say(data, l)),
+            Err(e) if e.is::<crate::rotate::AtShell>() => {
+                return self.no_successor(seat, &format!("{e:#}")).await;
+            }
+            Err(e) => say(
                 data,
                 &format!(
                     "the coordinator has not left yet ({e:#}): watching it; `agent-fleet \
                      coordinator move --to herdr` gives the move up"
                 ),
-            );
+            ),
         }
         Ok(())
+    }
+
+    /// Gives the move up where no coordinator may be left to hear it: the standing leads do.
+    async fn no_successor(&self, seat: &Seat, why: &str) -> Result<()> {
+        say(
+            &self.cfg.data_dir,
+            &format!(
+                "given up, no chat is started and {}: {why}",
+                seat_move::NO_COORDINATOR
+            ),
+        );
+        // Said first: a command that sees the seat at home reads this line with it.
+        self.move_to(seat, At::Home)?;
+        match self.view() {
+            Ok(view) => {
+                for to in crate::rotate::failure_recipients(&view.state, true) {
+                    let text = format!("coordinator move: no chat is started: {why}");
+                    if !self.tell_ref(to, "BLOCKED", "coordinator-move", text).await {
+                        say(&self.cfg.data_dir, "the leads were not told");
+                    }
+                }
+            }
+            Err(e) => say(
+                &self.cfg.data_dir,
+                &format!("the leads were not told: {e:#}"),
+            ),
+        }
+        self.finish(seat).await
     }
 
     /// Why nothing may be typed into `pane` now: `/exit` behind a draft would send the draft.
@@ -342,7 +432,12 @@ impl super::Host {
         let ansi = got
             .ok()
             .and_then(|v| v["read"]["text"].as_str().map(str::to_string));
+        // The list of sessions has a prompt line too, and it reads as a draft: named first.
+        let listed = crate::stuck::screen_of(self, pane)
+            .await
+            .is_some_and(|t| crate::program::screen::session_list(Some(program), &t));
         let why = match ansi.map(|a| crate::program::screen::typed(program, &a)) {
+            _ if listed => Some("its pane shows the program's list of sessions"),
             Some(Some(false)) => None,
             Some(Some(true)) => Some("its prompt line holds an unsent draft"),
             Some(None) => Some("its prompt line is not on the screen (a dialog?)"),
@@ -586,6 +681,17 @@ impl super::Host {
         let At::OldEnded(place) = &seat.at else {
             bail!("a chat starts only after the old coordinator ended");
         };
+        // Since `old_ended` there may have been a restart and any wait: asked once more
+        // (#2409). What runs now began after the move ended the old one, so it is left alone.
+        let runs = |held| crate::ended::ask(held, true) != crate::ended::Answer::Ended;
+        if notes.old.as_ref().is_some_and(runs) {
+            let why = format!(
+                "the old coordinator's conversation runs again, or whether it does is not \
+                 known. To go on: {}",
+                seat_move::LOOK_FIRST
+            );
+            return self.no_successor(seat, &why).await;
+        }
         let Mux::Joined(joined) = &self.cfg.mux else {
             bail!("this host has no joined port");
         };
@@ -983,7 +1089,22 @@ mod tests {
             .lock()
             .unwrap()
             .insert("w:1".into(), COORDINATOR.into());
+        // Pid 1 is no pane's shell: nothing under it is taken for the pane's session.
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 1);
         (host, fake, notes)
+    }
+
+    /// #2409: whether the old one would end for good is not known: it is not told to.
+    #[tokio::test]
+    async fn no_exit_is_typed_into_a_pane_whose_session_cannot_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        seat_move::note(dir.path(), &notes).unwrap();
+        *fake.info_fails.lock().unwrap() = true;
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
     }
 
     #[tokio::test]
@@ -1081,6 +1202,15 @@ mod tests {
         assert!(why.contains("unsent draft"), "{why}");
         host.end_old(&seat, "w:1").await.unwrap();
         assert!(fake.prompts.lock().unwrap().is_empty());
+        // The list of sessions has a prompt line too: it is named, not taken for a draft.
+        let rule = "─".repeat(40);
+        *fake.screen.lock().unwrap() = format!(
+            "  Working\n{rule}\n❯ describe a task for a new session\n{rule}\n  ? for shortcuts"
+        );
+        let why = host.hold_exit("w:1", "claude").await.expect("held");
+        assert!(why.contains("list of sessions"), "{why}");
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
         *fake.screen.lock().unwrap() = prompt_box("");
         assert_eq!(host.hold_exit("w:1", "claude").await, None);
     }
@@ -1147,6 +1277,103 @@ mod tests {
             panic!("the move goes on");
         };
         assert_eq!(now.at, At::OldEnded(place()));
+    }
+
+    /// The old coordinator's identity, its pane's process gone; with `runs_on`, its
+    /// conversation is in a turn in the background, under a process that runs: this test's own.
+    fn old_session(dir: &Path, runs_on: bool) -> crate::ended::Held {
+        let folder = dir.join("claude");
+        let write = |at: &str, value: Value| {
+            let file = folder.join(at);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, value.to_string()).unwrap();
+        };
+        let (old, moved) = (
+            "09b7b907-ad5f-48ee-b608-fda335ae8dca",
+            "b7dcd047-df20-4cf6-ac95-e3e0b2fccd70",
+        );
+        if runs_on {
+            let (pid, now) = (std::process::id(), chrono::Utc::now().timestamp_millis());
+            write(
+                &format!("sessions/{pid}.json"),
+                json!({ "pid": pid, "sessionId": moved, "startedAt": now, "kind": "bg",
+                    "status": "busy", "jobId": "b7dcd047" }),
+            );
+            write(
+                "jobs/b7dcd047/state.json",
+                json!({ "sessionId": moved, "movedFromSessionId": old }),
+            );
+        }
+        crate::ended::Held {
+            kind: "claude".into(),
+            // No such process.
+            pid: u32::MAX - 1,
+            started: chrono::Utc::now(),
+            session: old.into(),
+            folder: folder.clone(),
+            folder_set: None,
+            program: folder.join("claude"),
+            sees_shells: true,
+            marks: Default::default(),
+        }
+    }
+
+    /// #2409: a session that begins after `old_ended` starts no chat.
+    #[tokio::test]
+    async fn the_old_session_is_asked_after_once_more_before_the_chat_starts() {
+        for runs_on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _, mut notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::OldEnded(place()));
+            notes.old = Some(old_session(dir.path(), runs_on));
+            let done = host.start_chat(&seat, &notes).await;
+            let log = seat_move::said(dir.path());
+            match runs_on {
+                true => {
+                    done.unwrap();
+                    assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
+                    assert!(log.contains("runs again"), "{log}");
+                    assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
+                }
+                // The start goes on, as far as this pretend host has what it takes.
+                false => assert!(!log.contains("runs again"), "{log}"),
+            }
+        }
+    }
+
+    /// #2409: the pane at its shell, the session alive in the background: no chat starts.
+    #[tokio::test]
+    async fn no_chat_starts_while_the_old_session_runs_behind_an_empty_pane() {
+        for runs_on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, mut notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::Agreed(place()));
+            notes.asked = true;
+            notes.old = Some(old_session(dir.path(), runs_on));
+            seat_move::note(dir.path(), &notes).unwrap();
+            *fake.left.lock().unwrap() = true;
+            host.seat_step(&seat).await.unwrap();
+            tokio::time::sleep(EMPTY_HOLDS * 2).await;
+            host.seat_step(&seat).await.unwrap();
+            let now = seat::read(dir.path());
+            match runs_on {
+                true => {
+                    assert_eq!(now, Read::Missing, "given up");
+                    let log =
+                        std::fs::read_to_string(dir.path().join("coordinator-move.log")).unwrap();
+                    assert!(log.contains("may still run"), "{log}");
+                    assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
+                    // No bare start command: the old one may run beside what it starts.
+                    assert!(log.contains("look first with: claude agents"), "{log}");
+                }
+                false => {
+                    let Read::Seat(now) = now else {
+                        panic!("the move goes on: {now:?}");
+                    };
+                    assert_eq!(now.at, At::OldEnded(place()));
+                }
+            }
+        }
     }
 
     #[tokio::test]

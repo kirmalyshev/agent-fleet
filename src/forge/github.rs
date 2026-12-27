@@ -139,6 +139,47 @@ pub(super) async fn runs_started_by(
     serde_json::from_str(&text(bin, &args).await?).context("gh run list: bad JSON")
 }
 
+pub(super) async fn workflow(bin: &str, repo: &str, id: u64) -> Result<(String, String)> {
+    let at = format!("repos/{repo}/actions/workflows/{id}");
+    let out = answer::answer(bin, &["api", &at], &[], LIMIT).await?;
+    let v: Value = serde_json::from_str(&out).context("gh api: bad JSON")?;
+    let state = v["state"].as_str().context("the workflow has no state")?;
+    let path = v["path"].as_str().unwrap_or_default();
+    Ok((state.to_string(), path.to_string()))
+}
+
+pub(super) async fn answers_for(bin: &str, repo: &str) -> Result<()> {
+    text(bin, &["api", &format!("repos/{repo}"), "--jq", ".id"]).await?;
+    Ok(())
+}
+
+pub(super) async fn names_in(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    dir: &str,
+) -> Result<Vec<String>> {
+    let dir = match dir {
+        "" => String::new(),
+        dir => format!("/{}", super::enc(dir)),
+    };
+    let at = format!("repos/{repo}/contents{dir}?ref={}", super::enc(branch));
+    let out = answer::answer(bin, &["api", &at, "--jq", ".[].name"], &[], LIMIT).await?;
+    Ok(out.lines().map(String::from).collect())
+}
+
+pub(super) async fn last_commit_of(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    let (path, branch) = (super::enc(path), super::enc(branch));
+    let at = format!("repos/{repo}/commits?path={path}&sha={branch}&per_page=1");
+    let out = text(bin, &["api", &at, "--jq", ".[0].sha // empty"]).await?;
+    Ok(Some(out.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 pub(super) async fn compare_status(
     bin: &str,
     repo: &str,
@@ -437,6 +478,7 @@ pub(super) async fn ended_pr(bin: &str, repo: &str, pr: u64) -> Result<Option<su
             review: None,
             mergeable: None,
             ci: None,
+            title: None,
         },
         pr: seen,
     }))

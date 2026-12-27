@@ -288,12 +288,14 @@ mod tests {
 
     const GB: u64 = 1 << 30;
     const RULE: Rule = Rule {
+        update_last: false,
         max_load_per_core: 2.0,
         min_memory_free: 8 * GB,
     };
 
     fn machine(load_per_core: f64, free: u64, swap_used: u64) -> Measure {
         Measure {
+            cores: 16,
             load_per_core,
             memory_free: Some(free),
             memory_total: 64 * GB,

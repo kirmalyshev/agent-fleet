@@ -26,6 +26,10 @@ pub(crate) struct Notes {
     /// The old coordinator was asked to `/exit`: from here its end counts, however late.
     #[serde(default)]
     pub asked: bool,
+    /// What tells the old coordinator's session apart, taken before its `/exit` (#2409):
+    /// `None` where its program keeps no records, and the pane is the whole proof.
+    #[serde(default)]
+    pub old: Option<crate::ended::Held>,
     /// A pane on the way back whose start is not yet seen to have left one coordinator or none.
     #[serde(default)]
     pub home_pane: Option<String>,
@@ -68,6 +72,15 @@ pub(crate) fn update(
 
 /// In the line that says the host gave up on a step: a command that watches stops there.
 pub(crate) const GAVE_UP: &str = "no further try";
+
+/// In the line that says a move ended and left no coordinator anywhere: the seat reads as at
+/// home all the same, so a command that watches is told by this.
+pub(crate) const NO_COORDINATOR: &str = "no coordinator is left";
+
+/// The start command, where nothing proved that the old session ended (#2409): one that runs in
+/// the background would be a second coordinator beside the new one.
+pub(crate) const LOOK_FIRST: &str = "look first with: claude agents; end what is left of the old \
+    coordinator; only then start it with: agent-fleet coordinator claude";
 
 /// A line of what the host did, for the person who waits at the command and for later.
 pub(crate) fn say(data_dir: &Path, line: &str) {

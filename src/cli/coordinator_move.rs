@@ -32,6 +32,15 @@ enum Yes {
     Recorded,
 }
 
+/// Whether the chat's commands would reach another fleet: from the default instance, a command
+/// goes to the instance named after its session, where this computer has one. The default
+/// instance is in that list itself, and is not another.
+fn another_fleet_takes(instance: &str, session: &str, instances: &[(String, String)]) -> bool {
+    instance == client::DEFAULT_INSTANCE
+        && session != instance
+        && instances.iter().any(|(name, _)| name == session)
+}
+
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
     move_into_chat(ctx, Yes::Ask).await
@@ -76,6 +85,7 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
     ) {
         bail!("the move needs the agents in herdr");
     }
+    crate::cli::onboard::services_at_rest(&data)?;
     match seat::read(&data) {
         Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => {}
         Read::Seat(s) => bail!("the coordinator is moved or on its way: {:?}", s.at),
@@ -92,11 +102,7 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
         "no `t3` program: open the T3 Code app once on this computer, it puts `t3` in ~/.local/bin",
     )?;
     let server = seat::server()?;
-    if ctx.cli.instance == client::DEFAULT_INSTANCE
-        && client::Paths::instances()?
-            .iter()
-            .any(|(name, _)| *name == session)
-    {
+    if another_fleet_takes(&ctx.cli.instance, &session, &client::Paths::instances()?) {
         bail!(
             "another fleet on this computer is named {session}, as this fleet's session is: the \
              chat's commands would go to that one"
@@ -167,6 +173,8 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
                 program()
             )
         }
+        // There is no coordinator to follow into a new pane.
+        Err(e) if e.is::<NoCoordinator>() => {}
         // It went home by itself: in a new pane.
         Err(_) => follow(ctx, &data, from, kind).await,
     }
@@ -233,8 +241,8 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             At::Agreed(_) => {
                 if seat_move::noted(&data).is_some_and(|n| n.attempt == seat.attempt && n.asked) {
                     println!(
-                        "The coordinator was asked to /exit. If it still leaves, start it with \
-                         `agent-fleet coordinator claude`."
+                        "The coordinator was asked to /exit. If it still leaves, {}",
+                        seat_move::LOOK_FIRST
                     );
                 }
                 Some(At::Home)
@@ -338,6 +346,22 @@ enum To {
     Home,
 }
 
+/// The move ended and no coordinator runs, in herdr or in a chat: whoever called it must not
+/// say that one stayed.
+#[derive(Debug)]
+pub(crate) struct NoCoordinator(
+    /// The host's reason, which names what to do.
+    pub(crate) String,
+);
+
+impl std::fmt::Display for NoCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the move ended and no coordinator is left: see above")
+    }
+}
+
+impl std::error::Error for NoCoordinator {}
+
 /// How the watch ends, once the seat says the move is over.
 fn over(seat: &Read, to: To) -> Option<Result<()>> {
     let home = matches!(seat, Read::Missing | Read::Seat(Seat { at: At::Home, .. }));
@@ -382,8 +406,17 @@ fn waits_for_claim(seat: &Read) -> bool {
     )
 }
 
+/// Why the move that began at `from` in the host's log left no coordinator, where it did.
+fn left_none(said: &str, from: usize) -> Option<String> {
+    let new = said.get(from..).unwrap_or_default();
+    let (_, after) = new.split_once(seat_move::NO_COORDINATOR)?;
+    let line = after.lines().next().unwrap_or_default();
+    Some(line.trim_start_matches(':').trim().to_string())
+}
+
 /// Prints what the host says until the move ends.
 async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
+    let began_at = printed;
     let began = tokio::time::Instant::now();
     let mut asked: Option<tokio::time::Instant> = None;
     loop {
@@ -398,8 +431,13 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
         let seat = seat::read(data);
         if let Some(end) = over(&seat, to) {
             // The line that says why may have come after the look above.
-            if let Some(rest) = seat_move::said(data).get(printed..) {
-                print!("{rest}");
+            let rest = seat_move::said(data);
+            let rest = rest.get(printed..).unwrap_or_default();
+            print!("{rest}");
+            if to == To::Chat
+                && let Some(why) = left_none(&seat_move::said(data), began_at)
+            {
+                return Err(NoCoordinator(why).into());
             }
             return end;
         }
@@ -570,6 +608,18 @@ fn crash_return_under_way(data: &Path, root: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// #2227: the ordinary install, instance and session both `default`, moves.
+    #[test]
+    fn only_another_fleet_named_as_the_session_stops_a_move() {
+        let listed = |names: &[&str]| -> Vec<(String, String)> {
+            names.iter().map(|n| (n.to_string(), "d".into())).collect()
+        };
+        let all = listed(&["default", "work"]);
+        assert!(!another_fleet_takes("default", "default", &all));
+        assert!(another_fleet_takes("default", "work", &all));
+        assert!(!another_fleet_takes("work", "work", &all));
+    }
+
     #[test]
     fn a_claim_that_says_who_it_is_does_not_count() {
         assert!(not_as(Some("agent:box/s/coordinator")).is_err());
@@ -626,6 +676,16 @@ mod tests {
     fn a_watch_ends_well_only_where_it_was_asked_to_go() {
         assert!(over(&Read::Missing, To::Home).unwrap().is_ok());
         assert!(over(&Read::Missing, To::Chat).unwrap().is_err());
+        // Only this move's lines count.
+        let log = format!("earlier: {}\n", seat_move::NO_COORDINATOR);
+        assert_eq!(left_none(&log, log.len()), None);
+        let now = format!("{log}given up and {}\n", seat_move::NO_COORDINATOR);
+        assert_eq!(left_none(&now, log.len()).as_deref(), Some(""));
+        let why = format!(
+            "{log}given up and {}: look first\nmore\n",
+            seat_move::NO_COORDINATOR
+        );
+        assert_eq!(left_none(&why, log.len()).as_deref(), Some("look first"));
     }
 
     #[test]

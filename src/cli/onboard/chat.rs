@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::run;
+use super::stop::Halt;
+use crate::cli::coordinator_move::NoCoordinator;
 use crate::cli::ctx::Ctx;
 use crate::fleet_config::MuxKind;
 use crate::seat::{At, Read, Seat};
@@ -230,6 +232,12 @@ fn home(data: &Path) -> bool {
     )
 }
 
+const NONE_RUNS: &str = "the coordinator did not move into T3 Code, and none runs now";
+
+fn none_runs(why: &str) -> String {
+    format!("  ! {NONE_RUNS}: {why}")
+}
+
 /// A move that has not ended either way: the person may still be asked for their yes.
 fn still_moving(why: &str) -> String {
     format!(
@@ -251,6 +259,11 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
     println!();
     match crate::cli::coordinator_move::into_chat_for_setup(ctx).await {
         Ok(()) => Ok(false),
+        // The host gave it up where no coordinator may be left: the run fails.
+        Err(e) if e.is::<NoCoordinator>() => {
+            let why = e.downcast::<NoCoordinator>()?.0;
+            Err(Halt::told(NONE_RUNS, none_runs(&why)))
+        }
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
             Ok(true)
@@ -276,6 +289,17 @@ pub(super) fn seated(data: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_move_that_left_no_coordinator_does_not_say_one_stayed() {
+        let said = super::none_runs("look first with: claude agents");
+        assert_eq!(
+            said,
+            "  ! the coordinator did not move into T3 Code, and none runs now: \
+             look first with: claude agents"
+        );
+        assert!(!said.contains("runs all the same"));
+    }
+
     use super::*;
 
     fn command() -> String {

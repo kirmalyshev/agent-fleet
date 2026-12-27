@@ -1701,6 +1701,7 @@ mod tests {
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::InputRequired,
+                reason: None,
             }),
         )
         .task(TASK);
@@ -1793,6 +1794,7 @@ mod tests {
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task(TASK);
@@ -2421,6 +2423,7 @@ mod tests {
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::InputRequired,
+                reason: None,
             }),
         )
         .task(TASK);
@@ -2680,6 +2683,7 @@ mod tests {
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         );
         done.task = Some(TASK.into());
@@ -3525,6 +3529,7 @@ mod tests {
                     review: None,
                     mergeable: None,
                     ci: None,
+                    title: None,
                 }),
             ));
             assert_eq!(!fold(&l).review_trust.is_empty(), open, "{phase:?}");

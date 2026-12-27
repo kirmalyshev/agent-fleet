@@ -21,6 +21,57 @@ const SEEN: usize = 400;
 /// The end of the reference of the tell that says checks are slow: `<repo>@ci-time`.
 pub const CI_TELL: &str = "@ci-time";
 
+/// A red notice dismissed by hand: up to this run, this workflow of this repository is quiet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Dismissed {
+    pub run: u64,
+    pub by: String,
+    pub reason: String,
+}
+
+/// One entry for each repository and workflow: a later dismissal replaces it.
+fn dismissed_key(repo: &str, workflow: &str) -> String {
+    format!("{} {workflow}", repo.to_lowercase())
+}
+
+impl State {
+    /// The dismissal of `workflow`'s red in `repo`, if one was made.
+    pub fn dismissal(&self, repo: &str, workflow: &str) -> Option<&Dismissed> {
+        self.dismissed.get(&dismissed_key(repo, workflow))
+    }
+
+    /// The fold of the events only the watch of CI reads.
+    // `match`, not `if let`: the fold's own test reads an arm for each variant.
+    #[allow(clippy::single_match)]
+    pub(super) fn fold_ci(&mut self, e: &Event, k: &Known) {
+        match k {
+            Known::RedDismissed(d) => {
+                let who = e.actor.id.as_str();
+                // Those who are told of a red branch, and nobody else.
+                let may = self.coordinator() == Some(who)
+                    || self.roles.get(who).is_some_and(|r| {
+                        matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                            && self.leads_repo(who, &d.repo) != Some(false)
+                    });
+                if !may || d.reason.trim().is_empty() {
+                    return;
+                }
+                let key = dismissed_key(&d.repo, &d.workflow);
+                // An older run's dismissal that arrives late changes nothing.
+                if self.dismissed.get(&key).is_none_or(|was| was.run <= d.run) {
+                    let dismissed = Dismissed {
+                        run: d.run,
+                        by: who.to_string(),
+                        reason: d.reason.clone(),
+                    };
+                    self.dismissed.insert(key, dismissed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One head's checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CiRun {

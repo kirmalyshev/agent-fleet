@@ -116,6 +116,10 @@ pub(crate) struct Facts {
     pub opener: &'static str,
     /// The user's cache folder, under the home directory.
     pub caches: &'static str,
+    /// Caches under the home directory that the disk floor may delete whole (#2473): each tool
+    /// fetches or builds its own again with no command run for it. Not browsers, models or
+    /// anything a person installs by hand.
+    pub tool_caches: &'static [(&'static str, Held)],
     /// Every path `/tmp` may go by.
     pub tmp: &'static [&'static str],
     /// Whether `$TMPDIR` is a folder that other apps keep files in for days (macOS's
@@ -147,6 +151,48 @@ pub(crate) struct Facts {
 }
 
 pub(crate) const FACTS: Facts = os::FACTS;
+
+/// What keeps a tool cache in place while it runs, for a cache where "nothing has a file of it
+/// open" proves too little.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only a Mac's `FACTS` names a cache.
+#[allow(dead_code)]
+pub(crate) enum Held {
+    /// Only an open file.
+    OpenFile,
+    /// An Xcode build too: it opens its module cache's files for a moment each.
+    Build,
+    /// A booted simulator too, which runs from its caches, or an Xcode build.
+    BootedOrBuild,
+}
+
+/// What of Apple's tools runs now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Apple {
+    pub booted: bool,
+    pub building: bool,
+}
+
+/// [`Apple`] as `table` (`processes`) says it; `None` when it cannot be told, which an empty
+/// table means. A name counts in any word of a command line, as a path with a space in it is
+/// cut there: a false match only leaves a cache where it is.
+pub(crate) fn apple_running(table: &std::collections::HashMap<u32, Proc>) -> Option<Apple> {
+    let runs = |names: &[&str]| {
+        table.values().any(|p| {
+            names.contains(&p.name.as_str())
+                || p.args.as_deref().is_some_and(|a| {
+                    a.split_whitespace()
+                        .any(|w| names.contains(&w.rsplit('/').next().unwrap_or(w)))
+                })
+        })
+    };
+    (!table.is_empty()).then(|| Apple {
+        // One per booted device.
+        booted: runs(&["launchd_sim"]),
+        // The IDE and its build services stay up between builds: they count all the same.
+        building: runs(&["xcodebuild", "XCBBuildService", "SWBBuildService", "Xcode"]),
+    })
+}
 
 /// The user who holds the TCP connection from `peer` to `local`, both ends on this machine;
 /// `None` when this system does not say, or has no such connection.

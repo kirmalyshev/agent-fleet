@@ -77,7 +77,8 @@ impl At {
             (self, to),
             (Home, Agreed(_))
                 | (Agreed(_), OldEnded(_) | Home)
-                | (OldEnded(_), Starting { .. } | Returning { .. })
+                // `Home`: the old one runs again, so nothing is started beside it (#2409).
+                | (OldEnded(_), Starting { .. } | Returning { .. } | Home)
                 | (Starting { .. }, Seated { .. } | Returning { .. })
                 | (Seated { .. }, Returning { .. })
                 | (Returning { .. }, Home)
@@ -796,6 +797,7 @@ mod tests {
             (0, 1),
             (1, 0),
             (1, 2),
+            (2, 0),
             (2, 3),
             (2, 5),
             (3, 4),

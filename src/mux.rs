@@ -91,6 +91,11 @@ impl PartialEq for Mux {
     }
 }
 
+/// Why herdr refuses to start or name an agent `name`. The other multiplexers take any.
+pub(crate) fn herdr_name_problem(name: &str) -> Option<String> {
+    crate::state::name_problem(name)
+}
+
 /// Whether `pane` is the id of a chat: a seat or a taken one.
 pub(crate) fn chat_pane(pane: &str) -> bool {
     pane == joined::SEAT_PANE || pane.starts_with(taken::PANE)
@@ -123,6 +128,12 @@ impl Mux {
             Mux::Joined(j) => j.chat_messages(pane).await,
             _ => None,
         }
+    }
+
+    /// Why this multiplexer would refuse to start or name an agent `name`: asked before
+    /// anything is closed for a start (#2512).
+    pub(crate) fn agent_name_problem(&self, name: &str) -> Option<String> {
+        self.is_herdr().then(|| herdr_name_problem(name)).flatten()
     }
 
     pub(crate) fn is_herdr(&self) -> bool {
@@ -680,6 +691,48 @@ pub(crate) async fn main_checkout(tree: &str) -> Result<String> {
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .context("no main checkout")
+}
+
+/// The pane of the agent that is up under `name`, when it is proved to be the one of a request
+/// made at `since`: the agent came up after it (`up` is its life id and the pane it reports),
+/// the multiplexer shows one of that name, in that pane, and, for a tree the spawn was given,
+/// inside that tree. Else what is missing (#2437). An older agent of the name proves nothing.
+pub(crate) async fn proven_pane(
+    mux: &Mux,
+    name: &str,
+    tree: Option<&str>,
+    since: chrono::DateTime<chrono::Utc>,
+    up: Option<(&str, Option<&str>)>,
+) -> std::result::Result<String, &'static str> {
+    let (life, reported) = up.ok_or("no agent of that name is up")?;
+    let born = ulid::Ulid::from_string(life)
+        .map(|id| chrono::DateTime::<chrono::Utc>::from(id.datetime()));
+    if !born.is_ok_and(|at| at >= since) {
+        return Err("the agent that is up did not come up after the request");
+    }
+    let got = herdr_call(mux, "agent.get", json!({ "target": name }))
+        .await
+        .map_err(|_| "the multiplexer shows no agent of that name")?;
+    let agent = running_agent(&got)
+        .filter(|a| a["name"].as_str().is_none_or(|n| n == name))
+        .ok_or("the multiplexer shows no agent of that name")?;
+    let pane = agent["pane_id"]
+        .as_str()
+        .ok_or("the multiplexer names no pane for it")?;
+    if reported.is_some_and(|p| p != pane) {
+        return Err("its pane is not the one the agent reports");
+    }
+    if let Some(tree) = tree {
+        let tree = crate::scan::real(tree);
+        let inside = ["foreground_cwd", "cwd"]
+            .iter()
+            .filter_map(|k| agent[*k].as_str())
+            .any(|d| Path::new(&crate::scan::real(d)).starts_with(&tree));
+        if !inside {
+            return Err("its pane is not in the tree the spawn was given");
+        }
+    }
+    Ok(pane.to_string())
 }
 
 #[cfg(test)]

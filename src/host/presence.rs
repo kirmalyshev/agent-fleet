@@ -1197,6 +1197,7 @@ impl Host {
             self.adopt_taken(&pane).await;
             watch.push((pane, epoch));
         }
+        self.inventoried.store(true, Ordering::Release);
         let live: HashSet<String> = write.agents().into_iter().map(|(_, l)| l.agent).collect();
         let prefix = self.agent_id("");
         let at_shell = gone

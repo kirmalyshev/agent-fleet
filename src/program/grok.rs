@@ -57,6 +57,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         admin: &["whoami", "usage", "inspect", "about"],
         one_shot: OneShot::Option(&["-p", "--single", "--prompt-file", "--prompt-json"]),

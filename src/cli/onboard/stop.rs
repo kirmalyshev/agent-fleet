@@ -33,15 +33,20 @@ pub(super) struct Halt {
 }
 
 impl Halt {
-    /// The one stop before a new fleet: what needs the person, said as it stands.
-    pub(super) fn asks(said: String) -> anyhow::Error {
+    /// A failure said as it stands: `said` names what to do, and nothing is added to it.
+    pub(super) fn told(what: &str, said: String) -> anyhow::Error {
         anyhow::Error::new(Halt {
             person: true,
-            what: "setup waits for the person".into(),
+            what: what.into(),
             next: String::new(),
             then: Then::Nothing,
             whole: Some(said),
         })
+    }
+
+    /// The one stop before a new fleet: what needs the person, said as it stands.
+    pub(super) fn asks(said: String) -> anyhow::Error {
+        Self::told("setup waits for the person", said)
     }
 
     pub(super) fn failed(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {

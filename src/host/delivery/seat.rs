@@ -74,7 +74,9 @@ impl Host {
                     ring.apply(&d.id, Move::Block);
                     ring.skip(&d.id, &d.key.to, why);
                     if !seat {
-                        self.held_alert(ring, state, &d.key.to, &d.msg, why).await;
+                        let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                        self.held_alert(held, alerted, state, &d.key.to, &d.msg, why)
+                            .await;
                     }
                 }
             }

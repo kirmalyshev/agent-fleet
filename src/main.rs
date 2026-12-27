@@ -34,6 +34,7 @@ mod dev;
 mod devin;
 mod did;
 mod doctor;
+mod ended;
 mod event;
 mod files;
 mod fleet_config;
@@ -65,6 +66,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_input;
 mod pane_setup;
 mod pane_shell;
 mod platform;
@@ -406,6 +408,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                             format!("{out}\n").as_bytes(),
                         );
                     } else {
+                        if let Some(out) =
+                            signal::card_reminder(paths, hub, token, &host, &input, var).await
+                        {
+                            let _ = std::io::Write::write_all(
+                                &mut std::io::stdout().lock(),
+                                format!("{out}\n").as_bytes(),
+                            );
+                        }
                         signal::hook(paths, hub, token, &cli.project, &host, &input).await;
                     }
                 }
@@ -708,29 +718,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             )
             .await?;
         }
-        Cmd::Panes { cmd } => {
-            let Some(dir) = crate::fleet_config::machine_dir(&ctx.cli.instance) else {
-                bail!("this machine has no config folder");
-            };
-            let token_file = match cmd {
-                cli::PanesCmd::On { token_file } => Some(token_file.as_path()),
-                cli::PanesCmd::Off => None,
-            };
-            if token_file.is_some() {
-                println!(
-                    "{} `agent-fleet panes off` ends it.",
-                    remote_pane::WHO_READS
-                );
-            }
-            remote_pane::turn(&dir, token_file)?;
-            match token_file {
-                Some(_) => println!(
-                    "on: its running host connects by itself (`agent-fleet doctor` says if it \
-                     cannot)"
-                ),
-                None => println!("off: the board reads no pane of this machine"),
-            }
-        }
+        Cmd::Panes { cmd } => return cli::panes::run(&ctx, cmd),
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
             // The hub reads pane tokens at each connection, the others when it starts.
@@ -1307,6 +1295,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ) else {
                 bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH is unset");
             };
+            if let Some(why) = sock.agent_name_problem(name) {
+                bail!(why);
+            }
             let state = ctx.state().await?;
             let host_name = ctx.host_name();
             let plan = adopt::plan(&state, &host_name, &session, pane, name)
@@ -1444,7 +1435,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
-                let onedev = forge::onedev_findings(&d).await;
+                let onedev = forge::server_findings(&d).await;
                 f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
                     if broken {
                         doctor::Finding {
@@ -1494,10 +1485,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::fleet_config::mux_kind(&dir),
                     Ok(crate::fleet_config::MuxKind::Herdr)
                 )
-                && let Some(config) = scan::herdr_config()
             {
-                let on = crate::fleet_config::comeback_start(&dir);
-                f.extend(doctor::herdr_resume_finding(on, &config));
+                if let Some(config) = scan::herdr_config() {
+                    let on = crate::fleet_config::comeback_start(&dir);
+                    f.extend(doctor::herdr_resume_finding(on, &config));
+                }
+                f.extend(doctor::unusable_names(
+                    &state,
+                    &ctx.host_name(),
+                    mux::herdr_name_problem,
+                ));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
@@ -1508,6 +1505,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
+                f.extend(doctor::held_findings(&ctx.host_name(), &base));
                 let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
                 doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
                 found.extend(sweep::leftover::summed(&ctx.paths.dir).map(doctor::leftover_finding));
@@ -1753,6 +1751,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
@@ -2028,7 +2027,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
         Cmd::Read { .. } => return cli::tells::read(&ctx).await,
-        Cmd::Sent => return cli::tells::sent(&ctx).await,
+        Cmd::Sent { .. } => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
     }
