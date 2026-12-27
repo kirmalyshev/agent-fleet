@@ -92,6 +92,8 @@ struct NotedTask {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -300,6 +302,7 @@ pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
             task: e.task.as_ref().map(|id| NotedTask {
                 id: id.clone(),
                 title: state.tasks.get(id).map(|t| t.title.clone()),
+                url: state.tasks.get(id).and_then(|t| t.url.clone()),
             }),
             struck: match &e.standing {
                 Standing::Struck { strike, .. } => Some(strike.clone()),

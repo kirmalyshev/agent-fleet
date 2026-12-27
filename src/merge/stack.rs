@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -20,6 +21,7 @@ use crate::agent_id::agent_place;
 use crate::batch::{Batch, MemberState, Next};
 use crate::event::{BatchMember, BatchStep, Envelope, Known, MsgSent, TellKind};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::red_main::Cache;
 use crate::state::State;
 
 /// The most a `report` or a `why` holds: an event has a size limit (`event::MAX_EVENT_BYTES`),
@@ -76,24 +78,22 @@ const ALONE: [&str; 4] = [
     ".agent-fleet/rebuild.sh",
 ];
 
-/// The reducer's inputs, as `scripts/merge-gate.sh` names them for its replay.
-const REDUCER: [&str; 4] = [
-    "src/state.rs",
-    "src/state/",
-    "src/event.rs",
-    "src/idle_state.rs",
-];
+/// The reducer's inputs: the list `scripts/merge-gate.sh` replays for, as this program was built
+/// with it. It only shapes a batch; the gate reads the base tip's own.
+const REDUCER: &str = include_str!("../../scripts/replay-files.txt");
 
 fn in_reducer(file: &str) -> bool {
     REDUCER
-        .iter()
-        .any(|p| file == *p || (p.ends_with('/') && file.starts_with(p)))
+        .lines()
+        .filter(|p| !p.is_empty() && !p.starts_with('#'))
+        .any(|p| file == p || (p.ends_with('/') && file.starts_with(p)))
 }
 
 /// The trees of the stack on each side of one PR.
 pub(crate) struct Covered {
     pub before: String,
     pub after: String,
+    pub ci: Arc<Cache>,
 }
 
 impl Covered {
@@ -168,6 +168,8 @@ pub(crate) struct Setup<'a> {
     pub caller: &'a str,
     pub project: &'a str,
     pub machine: &'a Config,
+    /// The jobs of ended runs of the base, asked once for the whole batch.
+    pub ci: Arc<Cache>,
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
     pub hub_now: &'a HubNow,
     pub tick: std::time::Duration,
@@ -276,7 +278,7 @@ pub(crate) async fn gather(
     let Some(base) = ready.first().map(|c| c.base.clone()) else {
         return Ok(ready);
     };
-    let ci = crate::red_main::read(s.gh, s.repo, &base, &Default::default())
+    let ci = crate::red_main::read(s.gh, s.repo, &base, &s.ci)
         .await
         .with_context(|| format!("cannot tell whether {base} is red"))?;
     for note in &ci.unread {
@@ -693,6 +695,7 @@ impl<H: Hub> Runner<'_, H> {
                 Covered {
                     before: before.clone(),
                     after: tree.clone(),
+                    ci: self.s.ci.clone(),
                 },
             );
             before = tree;
@@ -1095,12 +1098,17 @@ case "$*" in
     $g show main:.agent-fleet/rebuild.sh 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
   "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
   "api repos/o/r/rules/branches/main") echo '[]' ;;
-  "run list -R o/r --limit 50 --event push "*) echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push 2>/dev/null || echo '[]' ;;
+  "api repos/o/r/actions/runs/9/jobs"*) echo '{"total_count":1,"jobs":[{"name":"build","conclusion":"failure"}]}' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{"workflowName":"ci"}]' ;;
   "pr merge "*)
     tree=$($g merge-tree --write-tree main $(cat $d/head$3)) || exit 1
     c=$($g commit-tree $tree -p main -m "squash $3") || exit 1
     $g update-ref refs/heads/main $c; echo $c > $d/merged$3
+    # A run of main turns red right after the merge named in `reds_after`.
+    if [ "$(cat $d/reds_after 2>/dev/null)" = "$3" ]; then
+      echo "[{\"workflowName\":\"ci\",\"conclusion\":\"failure\",\"status\":\"completed\",\"attempt\":1,\"headSha\":\"$c\",\"databaseId\":9,\"startedAt\":\"t\"}]" > $d/push
+    fi
     # Somebody else's push lands right after the merge named in `elsewhere`.
     if [ "$(cat $d/elsewhere 2>/dev/null)" = "$3" ]; then
       blob=$(echo x | $g hash-object -w --stdin)
@@ -1139,6 +1147,7 @@ esac
                 caller: ME,
                 project: "p",
                 machine: &machine,
+                ci: Default::default(),
                 checkout: &co,
                 hub_now: &hub_now,
                 tick: std::time::Duration::ZERO,
@@ -1351,6 +1360,17 @@ esac
     }
 
     #[tokio::test]
+    async fn a_run_that_turns_red_between_two_merges_stops_the_second() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("reds_after"), "1").unwrap();
+        let (ran, said) = f.run().await;
+        let e = format!("{:#}", ran.expect_err("main turned red"));
+        assert!(e.contains("is red"), "{e}: {said:?}");
+        assert!(f.dir.path().join("merged1").exists());
+        assert!(!f.dir.path().join("merged2").exists());
+    }
+
+    #[tokio::test]
     async fn a_merge_that_is_not_the_batchs_stops_it() {
         let f = Fleet::new(&[(1, "a"), (2, "b")]);
         std::fs::write(f.dir.path().join("elsewhere"), "1").unwrap();
@@ -1454,12 +1474,17 @@ esac
 
     #[test]
     fn the_reducer_paths_are_the_merge_gates() {
-        let names: Vec<String> = REDUCER
-            .iter()
-            .map(|p| p.trim_start_matches("src/").replace('.', "\\."))
-            .collect();
-        let line = format!("reducer='^src/({})'", names.join("|"));
         let gate = include_str!("../../scripts/merge-gate.sh");
-        assert!(gate.lines().any(|l| l == line), "{line}");
+        assert!(gate.contains("$base_tip:scripts/replay-files.txt"));
+        for listed in [
+            "src/state.rs",
+            "src/state/a.rs",
+            "src/handoff/x.rs",
+            "src/proof.rs",
+        ] {
+            assert!(in_reducer(listed), "{listed}");
+        }
+        assert!(!in_reducer("src/stateful.rs"));
+        assert!(!in_reducer("# A change of one of these"));
     }
 }

@@ -924,7 +924,8 @@ fn prune(root: &Path, now: i64) {
         }
     }
     for p in entries(&waiting_dir(root)) {
-        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
+        if seat(&p).is_none_or(|(pid, started, id)| crate::scan::gone(pid, started, id.as_deref()))
+        {
             // Counted from the waiter's last look, not from this pass: with nobody else
             // queued, this pass may come hours after it ended.
             let seen = mtime_secs(&p).filter(|t| now - t < PLACE_KEPT_S);
@@ -936,7 +937,8 @@ fn prune(root: &Path, now: i64) {
     }
     let rdir = dir(root).join("running");
     for p in entries(&rdir) {
-        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
+        if seat(&p).is_none_or(|(pid, started, id)| crate::scan::gone(pid, started, id.as_deref()))
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -978,28 +980,6 @@ fn seat(p: &Path) -> Option<(u32, Option<i64>, Option<String>)> {
     let pid = line(p, 0)?.parse().ok()?;
     let started = line(p, 3).and_then(|s| s.parse().ok());
     Some((pid, started, line(p, 6).filter(|s| !s.is_empty())))
-}
-
-/// `pid`'s start as `<boot id> <ticks since boot>`, which a stepped clock leaves alone; `None`
-/// off Linux.
-fn boot_identity(pid: u32) -> Option<String> {
-    let start = crate::platform::boot_start(pid)?;
-    Some(format!("{} {}", start.boot_id, start.ticks))
-}
-
-/// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark. The
-/// boot identity decides where the mark has one: the start as a time of day moves with the clock.
-fn gone(pid: u32, started: Option<i64>, identity: Option<&str>) -> bool {
-    if !crate::scan::alive(pid) {
-        return true;
-    }
-    if let (Some(was), Some(now)) = (identity, boot_identity(pid)) {
-        return was != now;
-    }
-    matches!(
-        (started, crate::scan::started_of(pid)),
-        (Some(was), Some(now)) if was != now.timestamp()
-    )
 }
 
 struct Ticket {
@@ -1100,7 +1080,9 @@ pub fn running_count(root: &Path) -> Option<u32> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         }
-        if seat(&path).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref())) {
+        if seat(&path)
+            .is_some_and(|(pid, started, id)| !crate::scan::gone(pid, started, id.as_deref()))
+        {
             n += 1;
         }
     }
@@ -1111,7 +1093,8 @@ pub fn running_count(root: &Path) -> Option<u32> {
 pub fn jobs(root: &Path) -> Vec<Job> {
     let alive = |pid: &u32| {
         let mark = dir(root).join("running").join(pid.to_string());
-        seat(&mark).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref()))
+        seat(&mark)
+            .is_some_and(|(pid, started, id)| !crate::scan::gone(pid, started, id.as_deref()))
     };
     running(root)
         .into_iter()
@@ -1132,7 +1115,7 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
             one_line(scope),
             one_line(cwd),
             started(pid),
-            boot_identity(pid).unwrap_or_default()
+            crate::scan::boot_identity(pid).unwrap_or_default()
         ),
     )?;
     stamp(&t, at.timestamp());
@@ -1158,7 +1141,7 @@ fn mark(pid: u32, scope: &str, cwd: &str, admitted: DateTime<Utc>, token: &str) 
         started(pid),
         admitted.timestamp(),
         one_line(token),
-        boot_identity(pid).unwrap_or_default()
+        crate::scan::boot_identity(pid).unwrap_or_default()
     )
 }
 
@@ -2275,11 +2258,15 @@ mod tests {
     #[test]
     fn a_stepped_clock_does_not_take_a_live_job_for_dead() {
         let job = Sleeper::new();
-        let id = boot_identity(job.pid()).unwrap();
-        assert!(!gone(job.pid(), Some(1), Some(&id)));
-        assert!(gone(job.pid(), Some(1), Some("another-boot 1")));
+        let id = crate::scan::boot_identity(job.pid()).unwrap();
+        assert!(!crate::scan::gone(job.pid(), Some(1), Some(&id)));
+        assert!(crate::scan::gone(
+            job.pid(),
+            Some(1),
+            Some("another-boot 1")
+        ));
         assert!(
-            gone(job.pid(), Some(1), None),
+            crate::scan::gone(job.pid(), Some(1), None),
             "an older mark has only the time"
         );
     }

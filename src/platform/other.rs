@@ -55,6 +55,10 @@ pub fn started_exact(_: u32) -> Option<DateTime<Utc>> {
     None
 }
 
+pub fn started_beside_files(_: u32) -> Option<DateTime<Utc>> {
+    None
+}
+
 pub fn memory_pressed() -> bool {
     false
 }

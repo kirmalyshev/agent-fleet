@@ -17,7 +17,11 @@ fn it_runs_daily_by_hand_and_when_started_never_on_a_push_or_a_pr() {
         assert!(on.contains(trigger), "{trigger}");
     }
     assert!(!on.contains("push:") && !on.contains("pull_request"));
-    assert_eq!(jobs.matches("runs-on: macos-26\n").count(), 2);
+    // The second try takes the other Mac: the two run short by turns.
+    let (first, again) = jobs.split_once("\n  again:\n").expect("the second try");
+    assert!(first.contains("runs-on: macos-15\n"));
+    assert!(again.contains("runs-on: macos-26\n"));
+    assert!(again.contains("needs.test.outputs.started != 'true'"));
     assert!(
         !jobs.contains("continue-on-error"),
         "it would hide a failure"

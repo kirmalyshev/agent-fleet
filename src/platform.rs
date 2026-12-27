@@ -207,6 +207,10 @@ pub(crate) use os::processes;
 /// tells.
 pub(crate) use os::{started, started_exact};
 
+/// When `pid` started, on the clock as it reads now and fine enough to set beside a file's
+/// time: `started_exact` may be a second early where the boot time is kept in whole seconds.
+pub(crate) use os::started_beside_files;
+
 /// `pid`'s start as a stepped clock leaves it alone.
 pub(crate) use os::boot_start;
 

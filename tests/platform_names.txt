@@ -7,5 +7,4 @@ merge 4
 mux/orca 1
 scan/open_files 20
 standin 2
-tui 1
 worktree 1

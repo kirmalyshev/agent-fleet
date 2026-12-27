@@ -222,7 +222,7 @@ impl Server {
 }
 
 /// A branch name as one part of a path.
-fn escaped(branch: &str) -> String {
+pub(super) fn escaped(branch: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
     branch
         .bytes()
