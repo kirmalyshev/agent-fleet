@@ -3262,3 +3262,56 @@ fn the_kill_guard_holds_in_a_marked_chat() {
     let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// #2501: work that belongs to no goal is not hung on one, and a task hung wrongly is taken off
+/// by whoever may hang it there.
+#[test]
+fn a_task_is_kept_off_a_goal_and_taken_off_one() {
+    const LEAD: &str = "agent:h/s/lead";
+    let fleet = ReviewHub::start(&[]);
+    let run = |me: &str, args: &[&str]| {
+        let out = fleet.cli().args(["--as", me]).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), format!("{said}{err}"))
+    };
+    let ok = |args: &[&str]| {
+        let (ok, said) = run(LEAD, args);
+        assert!(ok, "{args:?}: {said}");
+        said
+    };
+    let goal_of = |task: &str| fleet.state()["tasks"][task]["goal"]["goal"].clone();
+    ok(&[
+        "goal",
+        "add",
+        "ship",
+        "it ships",
+        "--project",
+        "s",
+        "--new-project",
+    ]);
+    ok(&["task", "add", "task:s/1", "--goal", "ship"]);
+    assert_eq!(goal_of("task:s/1"), "goal:ship");
+    // The writer's own open work hangs on a goal: the next task would inherit it.
+    ok(&["task", "add", "task:s/2", "--no-goal"]);
+    assert!(goal_of("task:s/2").is_null());
+    ok(&["task", "add", "task:s/3"]);
+    assert_eq!(goal_of("task:s/3"), "goal:ship");
+
+    let (done, said) = run("agent:h/s/other", &["task", "off-goal", "task:s/1"]);
+    assert!(!done && said.contains("takes it off"), "{said}");
+    assert_eq!(goal_of("task:s/1"), "goal:ship");
+    let said = ok(&["task", "off-goal", "task:s/1"]);
+    assert!(said.contains("is off goal:ship"), "{said}");
+    assert!(goal_of("task:s/1").is_null());
+    assert!(ok(&["task", "off-goal", "task:s/1"]).contains("on no goal"));
+    // `task add --no-goal` of a task that hangs takes it off too.
+    ok(&["task", "add", "task:s/3", "--no-goal"]);
+    assert!(goal_of("task:s/3").is_null());
+
+    let (done, said) = run(
+        LEAD,
+        &["task", "add", "task:s/4", "--no-goal", "--goal", "ship"],
+    );
+    assert!(!done && said.contains("cannot be used with"), "{said}");
+}
