@@ -385,14 +385,40 @@ fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
 }
 
 #[cfg(target_os = "ios")]
-const STRIP_TAG: isize = 0x4146;
-#[cfg(target_os = "ios")]
 const STRIP_HIGH: f64 = 32.0;
+
+/// The strip of this app's one window. Set and read on the main thread.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+struct Strip {
+    /// The UILabel and its height constraint, both held by the view hierarchy.
+    label: *mut objc2::runtime::AnyObject,
+    height: *mut objc2::runtime::AnyObject,
+    named: bool,
+    /// While one types the strip goes: every line counts.
+    keyboard: bool,
+}
+
 #[cfg(target_os = "ios")]
 thread_local! {
-    /// The strip's height, 0 while it is away. Set and read on the main thread.
-    static STRIP_HEIGHT: std::cell::Cell<*mut objc2::runtime::AnyObject> =
-        const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static STRIP: std::cell::Cell<Option<Strip>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+fn change_strip(change: impl FnOnce(&mut Strip)) {
+    use objc2::msg_send;
+
+    let Some(mut strip) = STRIP.get() else {
+        return;
+    };
+    change(&mut strip);
+    STRIP.set(Some(strip));
+    let shown = strip.named && !strip.keyboard;
+    // SAFETY: the pointers are the live views of `Strip`, used on the main thread.
+    unsafe {
+        let _: () = msg_send![strip.label, setHidden: !shown];
+        let _: () = msg_send![strip.height, setConstant: if shown { STRIP_HIGH } else { 0.0 }];
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -401,31 +427,49 @@ fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
     use objc2::{class, msg_send};
 
     let name = name.and_then(|name| std::ffi::CString::new(name).ok());
-    let _ = window.with_webview(move |webview| {
-        // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; the tagged view
-        // is the UILabel and the constraint the one `keep_inside_safe_area` made, both held by
-        // the view hierarchy.
-        unsafe {
-            let view = webview.inner().cast::<AnyObject>();
-            let parent: *mut AnyObject = msg_send![view, superview];
-            if parent.is_null() {
-                return;
-            }
-            let strip: *mut AnyObject = msg_send![parent, viewWithTag: STRIP_TAG];
-            let height = STRIP_HEIGHT.get();
-            if strip.is_null() || height.is_null() {
-                return;
-            }
-            if let Some(name) = &name {
+    // For the main thread, where `with_webview` runs.
+    let _ = window.with_webview(move |_| {
+        if let (Some(name), Some(strip)) = (&name, STRIP.get()) {
+            // SAFETY: the label is live, and this is the main thread.
+            unsafe {
                 let text: *mut AnyObject =
                     msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
-                let _: () = msg_send![strip, setText: text];
+                let _: () = msg_send![strip.label, setText: text];
             }
-            let _: () = msg_send![strip, setHidden: name.is_none()];
-            let _: () =
-                msg_send![height, setConstant: if name.is_some() { STRIP_HIGH } else { 0.0 }];
         }
+        change_strip(|strip| strip.named = name.is_some());
     });
+}
+
+/// Tells the strip when the keyboard comes and goes.
+#[cfg(target_os = "ios")]
+fn watch_keyboard() {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    for (event, up) in [
+        (c"UIKeyboardWillShowNotification", true),
+        (c"UIKeyboardWillHideNotification", false),
+    ] {
+        let heard =
+            RcBlock::new(move |_: *mut AnyObject| change_strip(|strip| strip.keyboard = up));
+        // SAFETY: NSNotificationCenter copies the block and keeps the observer it returns; on the
+        // main queue the block runs on the main thread.
+        unsafe {
+            let name: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: event.as_ptr()];
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
+            let _: *mut AnyObject = msg_send![
+                center,
+                addObserverForName: name,
+                object: std::ptr::null_mut::<AnyObject>(),
+                queue: queue,
+                usingBlock: &*heard
+            ];
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -464,7 +508,11 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
             let _: () = msg_send![&*label, setFont: font];
             // NSTextAlignmentCenter.
             let _: () = msg_send![&*label, setTextAlignment: 1isize];
-            let _: () = msg_send![&*label, setTag: STRIP_TAG];
+            // The system's colours follow light and dark by themselves.
+            let ink: *mut AnyObject = msg_send![class!(UIColor), labelColor];
+            let _: () = msg_send![&*label, setTextColor: ink];
+            let paper: *mut AnyObject = msg_send![class!(UIColor), secondarySystemBackgroundColor];
+            let _: () = msg_send![&*label, setBackgroundColor: paper];
             let _: () = msg_send![&*label, setHidden: true];
             let _: () = msg_send![parent, addSubview: &*label];
             let strip = Retained::as_ptr(&label).cast_mut();
@@ -477,7 +525,13 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
             let mine: *mut AnyObject = msg_send![strip, heightAnchor];
             let height: *mut AnyObject = msg_send![mine, constraintEqualToConstant: 0.0f64];
             let _: () = msg_send![height, setActive: true];
-            STRIP_HEIGHT.set(height);
+            STRIP.set(Some(Strip {
+                label: strip,
+                height,
+                named: false,
+                keyboard: false,
+            }));
+            watch_keyboard();
             pin!(view, topAnchor, strip, bottomAnchor);
             pin!(view, bottomAnchor, guide, bottomAnchor);
             pin!(view, leadingAnchor, guide, leadingAnchor);

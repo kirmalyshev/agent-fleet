@@ -129,6 +129,16 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
     assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high`);
     const page = await view.getLocation('y');
     assert.ok(Math.abs(page - (top + high)) <= 1, `the page begins at ${page}, the strip ends at ${top + high}`);
+    // While one types: no strip, and the page where the strip was.
+    const field = await driver.$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    await field.click();
+    await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
+    await driver.waitUntil(async () => !(await strip.isDisplayed().catch(() => false)) && Math.abs((await view.getLocation('y')) - top) <= 1, {timeout: 10000, timeoutMsg: 'the strip stayed with the keyboard up'});
+    await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
+    await inWeb();
+    await page('document.activeElement.blur()');
+    await driver.switchContext('NATIVE_APP');
+    await driver.waitUntil(async () => (await strip.isDisplayed().catch(() => false)) && Math.abs((await view.getLocation('y')) - (top + high)) <= 1, {timeout: 10000, timeoutMsg: 'the strip did not come back'});
     return `strip ${top}+${high}, page at ${page}`;
   } finally {
     await inWeb();

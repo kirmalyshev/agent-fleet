@@ -29,8 +29,6 @@ class MainActivity : TauriActivity() {
   override fun setContentView(view: View?) {
     super.setContentView(view)
     if (view !is WebView) return
-    val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-      Configuration.UI_MODE_NIGHT_YES
     val label = TextView(this)
     label.gravity = Gravity.CENTER
     label.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -38,13 +36,24 @@ class MainActivity : TauriActivity() {
     label.maxLines = 1
     label.ellipsize = TextUtils.TruncateAt.END
     label.setPadding(dp(16), 0, dp(16), 0)
-    label.setTextColor(Color.parseColor(if (night) "#ece8f4" else "#110f18"))
-    label.setBackgroundColor(Color.parseColor(if (night) "#1f1b2a" else "#fdfcff"))
+    colour(label, resources.configuration)
     (view.parent as ViewGroup).addView(
       label, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(32), Gravity.TOP))
     strip = label
     board = view
     place()
+  }
+
+  private fun colour(label: TextView, config: Configuration) {
+    val night = config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    label.setTextColor(Color.parseColor(if (night) "#ece8f4" else "#110f18"))
+    label.setBackgroundColor(Color.parseColor(if (night) "#1f1b2a" else "#fdfcff"))
+  }
+
+  // Light or dark may change while the app is open, and the activity is not made anew for it.
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    strip?.let { colour(it, newConfig) }
   }
 
   /** The app's Rust calls this: the hub whose board is up, or `null` for the app's own pages. */
