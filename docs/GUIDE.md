@@ -2046,9 +2046,21 @@ The board's Panes tab shows these agents' screens and only reads them: plain tex
 a second, with no colors, history or resize, and nothing typed there reaches the agent. Type in the
 app. A tell to an agent is not affected.
 
-Spawn, presence and `ps`, tells, screen reads, retire and the sweep's worktree labels work on
-Herdr App. Still herdr only, as on Orca and tmux: `hook` commands, `adopt`, `coordinator rotate`
-and `tui` focus; Core carries no agent session ids, so an agent is never resumed.
+What differs from a herdr machine, with Orca's and tmux's columns beside it:
+
+| Duty | Herdr App | Orca | tmux |
+|---|---|---|---|
+| Spawn, presence and `ps`, tells, screen reads, retire | yes | yes | yes |
+| Sweep's worktree labels | yes | no | no |
+| Programs a spawn takes | not `cursor`, `grok`, `omp`, `opencode`; `claude` from 2.1.295 | all | all |
+| Status of a program | its OSC 7501 report, else its screen | what Orca detects | its screen |
+| Panes tab | read only | read about once a second, and typed into | typed into |
+| `hook` commands, `adopt`, `tui` focus | no | no | no |
+| `restart` ([#2563](https://github.com/kirmalyshev/agent-fleet/issues/2563)) | no: retire and spawn again | no | no |
+| `coordinator rotate` (#2563) | no: a coordinator there cannot hand over when its context is full, so run it in herdr | no | no |
+| `setup` (#2563) | no: start the hub and the host yourself | no | yes |
+
+Core carries no agent session ids, so an agent there is never resumed.
 
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,

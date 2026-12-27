@@ -186,8 +186,7 @@ impl View {
             View::Tmux(v) => v.size().await,
             // Orca names no size: each frame carries the one it drew.
             View::Orca(_) => Ok(orca::SIZE),
-            // Asked now and then by the view, which this ends once the terminal is gone.
-            View::HerdrApp(v) => v.occupied().await.map(|()| herdr_app::SIZE),
+            View::HerdrApp(v) => v.size().await,
         }
     }
 
@@ -302,4 +301,14 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_character_takes_two_columns() {
+        assert_eq!(width("─漢a"), 4);
+    }
 }

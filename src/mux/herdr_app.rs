@@ -3069,6 +3069,15 @@ mod tests {
             panic!("no frame");
         };
         assert!(frame.contains("terminal.frame"), "{frame}");
+        // Core restarting: one list that cannot be read ends nothing.
+        core.state.lock().unwrap().raw_answer = Some((
+            "terminal.list".into(),
+            json!({"jsonrpc":"2.0","id":"fleet","result":{}}),
+        ));
+        assert!(view.size(|_| None).await.is_ok());
+        assert!(view.occupied(None).await.is_ok());
+        assert!(find("inst", "w-1").await.is_err(), "no proof, no view");
+        core.state.lock().unwrap().raw_answer = None;
         core.state.lock().unwrap().terminals.clear();
         assert!(view.size(|_| None).await.is_err());
     }

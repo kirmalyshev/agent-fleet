@@ -2,6 +2,7 @@
 //! config, before any context), `coordinator rotate` (hand the role to a fresh session) and
 //! `coordinator tick` (wake the coordinator only on change).
 
+use crate::fleet_config::MuxKind;
 use crate::*;
 use std::path::PathBuf;
 
@@ -140,6 +141,8 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
                 );
             }
+            let in_herdr = pane.is_some() || std::env::var_os("HERDR_SOCKET_PATH").is_some();
+            warn_no_handover(instance, in_herdr);
             // Only one in a herdr pane is an agent of the fleet.
             let here = pane.clone().or_else(|| std::env::var("HERDR_PANE_ID").ok());
             if here.is_some()
@@ -619,6 +622,39 @@ async fn rotation_start_or_report(
     started
 }
 
+/// What a root coordinator started on a machine of `mux` is told at once: in Herdr App it
+/// cannot hand over when its context is full (#2563). `in_herdr`: it is started in a herdr pane,
+/// where it can.
+pub(crate) fn no_handover(mux: Option<MuxKind>, in_herdr: bool) -> Option<&'static str> {
+    (mux == Some(MuxKind::HerdrApp) && !in_herdr).then_some(
+        "in Herdr App this coordinator cannot hand over when its context is full \
+         (`coordinator rotate` works on herdr only): run it in herdr to keep it going",
+    )
+}
+
+/// Says [`no_handover`] for this machine's multiplexer, where it applies.
+pub(crate) fn warn_no_handover(instance: &str, in_herdr: bool) {
+    let mux = crate::fleet_config::machine_dir(instance)
+        .and_then(|d| crate::fleet_config::mux_kind(&d).ok());
+    if let Some(warning) = no_handover(mux, in_herdr) {
+        eprintln!("agent-fleet: {warning}");
+    }
+}
+
+/// Why `coordinator rotate` has no herdr pane to work in, and what to do instead.
+fn not_in_herdr(mux: Option<MuxKind>) -> &'static str {
+    match mux {
+        None | Some(MuxKind::Herdr) => {
+            "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are \
+             unset"
+        }
+        Some(_) => {
+            "coordinator rotate works on herdr only (#2563): end this session and start a fresh \
+             one with `agent-fleet coordinator <program>`, or run the coordinator in herdr"
+        }
+    }
+}
+
 /// `coordinator rotate`'s acks: the ROTATE nudges to `me` still unread, which this session
 /// acted on by rotating.
 fn rotate_acks(
@@ -1036,9 +1072,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         std::env::var("HERDR_PANE_ID"),
         std::env::var_os("HERDR_SOCKET_PATH").map(mux::Mux::herdr),
     ) else {
-        bail!(
-            "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
-        );
+        bail!(not_in_herdr(crate::fleet_config::mux_kind(&dir).ok()));
     };
     let log_path = dir.join("coordinator-rotate.log");
     let me = ctx.me().await?;
@@ -2146,5 +2180,20 @@ mod tests {
             s.apply(&a.into_event());
         }
         assert!(s.unread().is_empty() && s.mail["ask"].ended().is_some());
+    }
+
+    #[test]
+    fn a_herdr_app_coordinator_is_told_it_cannot_hand_over() {
+        assert!(no_handover(Some(MuxKind::HerdrApp), false).is_some_and(|w| w.contains("herdr")));
+        for (mux, in_herdr) in [
+            (Some(MuxKind::HerdrApp), true),
+            (Some(MuxKind::Herdr), false),
+            (Some(MuxKind::Orca), false),
+            (None, false),
+        ] {
+            assert_eq!(no_handover(mux, in_herdr), None, "{mux:?} {in_herdr}");
+        }
+        assert!(not_in_herdr(Some(MuxKind::HerdrApp)).contains("start a fresh"));
+        assert!(not_in_herdr(None).contains("HERDR_PANE_ID"));
     }
 }

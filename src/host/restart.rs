@@ -405,7 +405,10 @@ impl Host {
         mcp: &[String],
     ) -> Result<Plan, Stop> {
         if !self.cfg.mux.is_herdr() {
-            return refuse("only herdr says how a program was started");
+            return refuse(
+                "only herdr says how a program was started, so restart works on a herdr machine \
+                 only: here, commit and push its work, retire the agent and spawn it again",
+            );
         }
         let got = self.restart_agent(pane).await?;
         let kind = got["agent"].as_str().unwrap_or_default().to_string();

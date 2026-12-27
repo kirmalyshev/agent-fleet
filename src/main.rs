@@ -1966,6 +1966,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     domain: domain.clone(),
                 }
             };
+            // A coordinator registering itself hears at once what it cannot do here.
+            if data.level == Some(Level::RootCoordinator) && data.agent == me.id {
+                let in_herdr = std::env::var_os("HERDR_SOCKET_PATH").is_some();
+                cli::coordinator::warn_no_handover(&ctx.cli.instance, in_herdr);
+            }
             ctx.write(Envelope::new(me, &ctx.cli.project, Known::AgentRole(data)))
                 .await?;
         }

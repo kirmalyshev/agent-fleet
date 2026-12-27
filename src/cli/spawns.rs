@@ -382,6 +382,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             let name = name.clone().unwrap_or_else(|| {
                 default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
             });
+            // A coordinator spawned on this machine: its spawner hears at once what it cannot do.
+            if d.level == Level::RootCoordinator && d.host == ctx.host_name() {
+                cli::coordinator::warn_no_handover(&ctx.cli.instance, false);
+            }
             let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
             if let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id) {
                 bail!("--reviews {slug}#{pr} refused: {why}");

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::time::{Interval, MissedTickBehavior, interval};
 
 use super::HerdrApp;
@@ -17,6 +18,7 @@ const EVERY: Duration = Duration::from_secs(1);
 const FAILED_READS: u8 = 3;
 /// The smallest screen drawn: the reads name no size.
 pub(crate) const SIZE: (u16, u16) = (80, 24);
+const NOT_LISTED: &str = "Herdr App's core did not list its terminals on this machine";
 /// What a key or a text meets.
 const NO_TYPING: &str = "a Herdr App pane is only read here: type in the app";
 
@@ -41,16 +43,27 @@ impl View {
             address: address.into(),
             name: name.into(),
         };
-        view.occupied().await?;
+        let terms = view.app.inventory().await.map_err(|_| NOT_LISTED)?;
+        view.still(&terms)?;
         Ok(view)
     }
 
+    /// What the view's checks ask each second. A list that cannot be read says nothing: Core
+    /// restarts, and the failed reads of the screen decide ([`FAILED_READS`]). Nothing is typed
+    /// here, so no write rests on this answer.
     pub(crate) async fn occupied(&self) -> Result<(), String> {
-        let terms = self
-            .app
-            .inventory()
-            .await
-            .map_err(|_| "Herdr App's core did not list its terminals on this machine")?;
+        match self.app.inventory().await {
+            Ok(terms) => self.still(&terms),
+            Err(_) => Ok(()),
+        }
+    }
+
+    pub(crate) async fn size(&self) -> Result<(u16, u16), String> {
+        self.occupied().await.map(|()| SIZE)
+    }
+
+    /// The terminal is still there, live, and this agent's.
+    fn still(&self, terms: &[Value]) -> Result<(), String> {
         let t = terms
             .iter()
             .find(|t| t["address"].as_str() == Some(&self.address))
