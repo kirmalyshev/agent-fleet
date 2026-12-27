@@ -2728,7 +2728,7 @@ is the only writer of the seat from then on:
 | --- | --- | --- |
 | `agreed` | checks T3 Code answers, waits for rest, keeps what tells its session apart, `/exit`; then watches the old one's pane until it has held nobody for 30 s and proves the session ended (below) | `old_ended`; `home` if T3 Code does not answer, it never rests or the proof fails, or, once asked, its exit dialog stays open or it rests 10 min more (a failed `/exit` call is watched like a sent one) |
 | `old_ended` | pane closed; writes the chat's folder and a one-time word, launches the chat (see below) | `starting`; `returning`; `home`, with no coordinator, where the old one runs again |
-| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 30 min |
+| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself, at once when it is seated (the command says done when it is listed, or after 40 s that it will be) | `seated`; `returning` after 30 min |
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
 
 **The old one has ended for good** before a chat starts, by the proof of `coordinator rotate`

@@ -173,7 +173,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
             println!(
                 "Approve its next commands of `{}` in the chat too.",
                 program()
-            )
+            );
+            println!("{}", listing(ctx, LISTED_WAIT).await);
         }
         // There is no coordinator to follow into a new pane.
         Err(e) if e.is::<NoCoordinator>() => {}
@@ -346,6 +347,25 @@ fn over(seat: &Read, to: To) -> Option<Result<()>> {
 }
 
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// A host that looks at once lists a seated chat in a moment; one that does not, within 30 s.
+const LISTED_WAIT: Duration = Duration::from_secs(40);
+
+/// Waits until the coordinator is listed in its chat, and says which it is: the move is done
+/// for a person only then (#2707).
+async fn listing(ctx: &Ctx, limit: Duration) -> &'static str {
+    let began = tokio::time::Instant::now();
+    loop {
+        if let Ok((state, _)) = ctx.snapshot_state().await
+            && state.coordinator_in(crate::mux::SEAT_PANE)
+        {
+            return "Done: the coordinator is listed in its chat.";
+        }
+        if began.elapsed() >= limit {
+            return "It sits in the chat and will be listed soon: `agent-fleet ps` shows it.";
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 /// The fleet's program as the chat is told to run it.
 fn program() -> String {
     crate::cmdline::this_exe().map_or_else(
