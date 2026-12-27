@@ -11,6 +11,10 @@ test('the coordinator is first and shown until another is asked for', () => {
   assert.equal(shownOf(slots, null)!.key, 'coordinator');
   assert.equal(shownOf(slots, 'agent:studio/acme/pay')!.seat.agent, 'agent:studio/acme/pay');
   assert.equal(shownOf(slots, 'gone'), undefined);
+  // A bare name is taken where one alone has it.
+  assert.equal(shownOf(slots, 'pay')!.seat.agent, 'agent:studio/acme/pay');
+  const twice = [...slots, {...shownOf(slots, 'pay')!, key: 'agent:attic/acme/pay', seat: {...shownOf(slots, 'pay')!.seat, agent: 'agent:attic/acme/pay'}}];
+  assert.equal(shownOf(twice, 'pay'), undefined);
 });
 
 test('two leads of one domain, or of none, are both there under their own names', () => {

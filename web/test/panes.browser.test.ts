@@ -82,8 +82,8 @@ for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
   test(`at ${width} px the address of an agent that is not listed opens nobody and says who (#2721)`, () =>
     hub.open('#tab=kanban&token=good', options, async page => {
       await live(page);
-      await page.evaluate(() => void (location.hash = 'panes/checkout-lead'));
-      await page.getByText('checkout-lead has no terminal here').waitFor();
+      await page.evaluate(() => void (location.hash = 'panes/stock-lead'));
+      await page.getByText('stock-lead has no terminal here').waitFor();
       assert.equal(await page.locator('[data-pane]').count(), 0);
       assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
     }));

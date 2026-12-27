@@ -27,7 +27,7 @@ import {PaneTerm} from '../PaneTerm.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {useKeptInSight, useSeen} from '../seen.ts';
 import {TitleStart} from '../StartNew.tsx';
-import {fill, keyOf, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
+import {fill, shortName, shownOf, type Seat, type Slot} from '../panes.ts';
 import {load, save, TALK_SEEN} from '../storage.ts';
 import {added, beside, MOST, shows, without} from '../splits.ts';
 import {nextWaiting, note, ordered, rowOf, talkKey, type Row, type Seen} from '../talk.ts';
@@ -218,7 +218,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   const shown = isPhone && asked === null ? undefined : shownOf(slots, asked);
   const shownKey = shown?.key ?? null;
   // Asked for by its address and not in the list: said, and nobody is opened in its place.
-  const missing = asked !== null && !shown && !!answer && !answer.panes.some(seat => keyOf(seat) === asked) ? `${shortName(asked)} has no terminal here` : null;
+  // Asked of the list as it is with the last answer, which the slots take a render later.
+  const missing = asked !== null && !shown && !!answer && !shownOf(fill(slots, answer.panes), asked) ? `${shortName(asked)} has no terminal here` : null;
   // No split below 900 px: the focused pane alone, and the others wait for a wider window.
   const canSplit = useMediaQuery('(min-width: 900px)') && !isPhone;
   const [split, setSplit] = useState(keptSplit);

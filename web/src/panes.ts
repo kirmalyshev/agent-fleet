@@ -23,7 +23,7 @@ export type Seat = {
 export type Slot = {key: string; seat: Seat; isGone: boolean; replaced: string | null};
 
 /** The coordinator by its place, so a new holder takes it over; a lead by its own id: two can own one domain. */
-export const keyOf = (seat: Seat) => (seat.role === 'root-coordinator' ? 'coordinator' : seat.agent);
+const keyOf = (seat: Seat) => (seat.role === 'root-coordinator' ? 'coordinator' : seat.agent);
 
 /** Where Panes shows `agent`, or `null`: it has no seat there, or a seat with no terminal. */
 export function paneAddress(roster: Seat[], agent: string): string | null {
@@ -46,9 +46,13 @@ export function fill(before: Slot[], roster: Seat[]): Slot[] {
   return [...kept, ...added].sort((a, b) => Number(b.key === 'coordinator') - Number(a.key === 'coordinator'));
 }
 
-/** The slot shown: the one asked for, or nobody where the list has it not, so that nothing typed
- *  reaches another agent; the first where none is asked for. */
-export const shownOf = (slots: Slot[], asked: string | null) => (asked === null ? slots[0] : slots.find(s => s.key === asked));
+/** The slot shown: the first where none is asked for; else the one with that key, or with that bare
+ *  name where one alone has it. Two or none: nobody, so that nothing typed reaches another agent. */
+export function shownOf(slots: Slot[], asked: string | null): Slot | undefined {
+  if (asked === null) return slots[0];
+  const named = slots.filter(s => shortName(s.seat.agent) === asked);
+  return slots.find(s => s.key === asked) ?? (named.length === 1 ? named[0] : undefined);
+}
 
 export const shortName = (agent: string) => agent.slice(agent.lastIndexOf('/') + 1);
 
