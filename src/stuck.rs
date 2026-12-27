@@ -2378,14 +2378,14 @@ pub(crate) async fn stuck(
         );
         // #2791: never a ring whose command the fleet would refuse; `doctor` says why. One
         // lead that cannot be handed over does not hold back the next.
+        let here = crate::handoff::Here {
+            host: &host.cfg.host,
+            session: &host.cfg.session,
+            checkouts: &checkouts,
+            config_dir: host.cfg.config_dir.as_deref(),
+        };
         for ask in due {
-            let Some(sp) = state.spawn_of(&ask.agent) else {
-                continue;
-            };
-            if host_handoff_request(host, state, sp, &sp.request.profile, "")
-                .await
-                .is_ok()
-            {
+            if here.own_handover_refusal(state, &ask.agent).is_none() {
                 let m = rotate_tell(state, &ask);
                 host.publish(host.presence(Known::MsgSent(m))).await;
                 break;
@@ -2573,6 +2573,13 @@ pub(crate) mod tests {
             };
             s.context.insert(id, size);
         }
+        // One nobody spawned, first in line: `handoff` would refuse it too.
+        let bare = "agent:h/s/0";
+        s.agents
+            .insert(bare.into(), crate::spawn::tests::live_agent());
+        s.roles.insert(bare.into(), s.roles["agent:h/s/a"].clone());
+        s.context
+            .insert(bare.into(), s.context["agent:h/s/a"].clone());
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let rung: Vec<String> = crate::spawn::tests::msgs(&host)
             .into_iter()
@@ -2581,9 +2588,11 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(rung, ["agent:h/s/b"]);
         let said = crate::rotate::refused_rotations(&s, "h", dir.path(), &machine, Utc::now());
-        let [(lead, why)] = said.as_slice() else {
-            panic!("one line, of the refused lead alone: {said:?}");
+        let [(unspawned, no_record), (lead, why)] = said.as_slice() else {
+            panic!("one line for each refused lead, none for the rung one: {said:?}");
         };
+        assert_eq!(unspawned, bare);
+        assert_eq!(no_record, "it has no spawn record");
         assert_eq!(lead, "agent:h/s/a");
         assert!(why.contains("no profile \"gone\""), "{why}");
     }

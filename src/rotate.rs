@@ -2146,10 +2146,12 @@ fn leads_due(
         {
             return None;
         }
-        let sp = state.spawn_of(id)?;
-        if !crate::handoff::may_request(&sp.handoff, Why::Worn)
-            || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
-            || (sp.request.replaces.is_some() && now - sp.since < LEAD_PAUSE)
+        // One without a spawn record is due too: no ring can name a command for it, and
+        // `doctor` says so (`Here::own_handover_refusal`).
+        if let Some(sp) = state.spawn_of(id)
+            && (!crate::handoff::may_request(&sp.handoff, Why::Worn)
+                || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+                || (sp.request.replaces.is_some() && now - sp.since < LEAD_PAUSE))
         {
             return None;
         }
@@ -2220,15 +2222,16 @@ pub(crate) fn refused_rotations(
     );
     due.into_iter()
         .filter_map(|ask| {
-            let sp = state.spawn_of(&ask.agent)?;
             let here = crate::handoff::Here {
                 host,
-                session: &sp.request.session,
+                session: state
+                    .spawn_of(&ask.agent)
+                    .map_or("", |sp| sp.request.session.as_str()),
                 checkouts: &checkouts,
                 config_dir: Some(machine_dir),
             };
-            let why = here.request(state, sp, &sp.request.profile, "", "").err()?;
-            Some((ask.agent, format!("{why:#}")))
+            let why = here.own_handover_refusal(state, &ask.agent)?;
+            Some((ask.agent, why))
         })
         .collect()
 }

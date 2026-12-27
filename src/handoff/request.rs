@@ -739,6 +739,17 @@ pub(crate) struct Here<'a> {
 }
 
 impl Here<'_> {
+    /// Why a handover of the lead `agent` to its own profile would be refused here: the one
+    /// check behind a `ROTATE` ring and `doctor`'s line (#2791). No task title: it only goes
+    /// into the brief, and the host asks this at every pass, so GitHub is not asked for it.
+    pub(crate) fn own_handover_refusal(&self, state: &State, agent: &str) -> Option<String> {
+        let Some(sp) = state.spawn_of(agent) else {
+            return Some("it has no spawn record".into());
+        };
+        let built = self.request(state, sp, &sp.request.profile, "", "");
+        built.err().map(|e| format!("{e:#}"))
+    }
+
     /// The request of a handoff of `sp` to `to` made on this machine, or why it is refused.
     /// `title` only goes into the brief.
     pub(crate) fn request(
