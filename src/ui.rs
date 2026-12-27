@@ -1,10 +1,13 @@
 //! Text views. Each is a pure function of the state and the current time.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
+use crate::broadcast::agent_at;
+use crate::event::AgentState;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
 
@@ -64,10 +67,96 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// The best place (1 first) a job of `agent`'s has in its machine's heavy queue, and how many
+/// wait there (#2598). A job is an agent's by the folder it was started in.
+pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
+    let queues = s.resources.values();
+    queues
+        .filter(|r| r.resource == crate::heavy::HEAVY)
+        .find_map(|r| {
+            let at = r.waiting.iter().position(|w| {
+                let cwd = w.cwd.as_deref();
+                cwd.and_then(|c| agent_at(s, &r.host, c))
+                    .is_some_and(|a| a == agent)
+            })?;
+            Some((at + 1, r.waiting.len()))
+        })
+}
+
+/// Each machine's heavy queue (#2598): how many run and wait, each by its agent, and what holds
+/// the next one. Empty when nothing runs or waits.
+pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
+    let mut out = String::new();
+    let hosts: BTreeSet<&str> = (s.hosts.keys().map(String::as_str))
+        .chain(s.resources.values().map(|r| r.host.as_str()))
+        .collect();
+    for host in hosts {
+        let said = s.hosts.get(host);
+        let queue =
+            (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
+        let jobs = said.and_then(|h| h.heavy.as_ref());
+        let oldest = queue.and_then(|r| r.holder.as_ref());
+        let waiting = queue.map_or(&[][..], |r| &r.waiting);
+        let running = match jobs {
+            Some(q) => q.running.len(),
+            // An older host counts them and names only the oldest.
+            None => said
+                .and_then(|h| h.heavy_running)
+                .map_or(usize::from(oldest.is_some()), |n| n as usize),
+        };
+        if running == 0 && waiting.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "\nHEAVY {host}: {running} run, {} wait", waiting.len());
+        let mut line = |what: &str, since, pid: u32, cwd: Option<&str>, scope: Option<&str>| {
+            let who = cwd
+                .and_then(|c| agent_at(s, host, c))
+                .map_or_else(|| format!("pid {pid}"), |a| short(a).to_string());
+            let _ = writeln!(
+                out,
+                "  {what:<14} {:>7}  {who:<20} {}",
+                ago(now, since),
+                scope.unwrap_or("?")
+            );
+        };
+        match jobs {
+            Some(q) => {
+                for j in &q.running {
+                    line("runs", j.since, j.pid, j.cwd.as_deref(), j.scope.as_deref());
+                }
+            }
+            None => {
+                if let Some(h) = oldest {
+                    line(
+                        "runs (oldest)",
+                        h.since,
+                        h.pid,
+                        h.cwd.as_deref(),
+                        h.scope.as_deref(),
+                    );
+                }
+            }
+        }
+        for (i, w) in waiting.iter().enumerate() {
+            let place = format!("waits {}/{}", i + 1, waiting.len());
+            line(&place, w.since, w.pid, w.cwd.as_deref(), w.scope.as_deref());
+        }
+        if jobs.is_none() && running > usize::from(oldest.is_some()) {
+            let _ = writeln!(out, "  this host names only the oldest running job");
+        }
+        if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
+            let _ = writeln!(out, "  next: {next}");
+        }
+    }
+    out
+}
+
 /// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    for (key, r) in &s.resources {
+    // The heavy queue has a part of its own (`heavy`).
+    let others = s.resources.iter();
+    for (key, r) in others.filter(|(_, r)| r.resource != crate::heavy::HEAVY) {
         let holder = r
             .holder
             .as_ref()
@@ -247,10 +336,12 @@ pub fn ps_in(
         let _ = writeln!(
             out,
             "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} {}",
-            if a.state == crate::event::AgentState::Done && a.bg_job {
-                "done (bg job)".to_string()
-            } else {
-                state_name(a.state)
+            match (a.state, heavy_place(s, id)) {
+                (AgentState::Done | AgentState::Idle, Some((n, of))) => {
+                    format!("waits for the machine, place {n} of {of}")
+                }
+                (AgentState::Done, None) if a.bg_job => "done (bg job)".to_string(),
+                _ => state_name(a.state),
             },
             s.episodes
                 .get(id)
@@ -362,6 +453,7 @@ HOSTS
             );
         }
     }
+    out.push_str(&heavy(s, now));
     let res = resources(s, now);
     if !res.is_empty() {
         let _ = write!(out, "\n{:<24} HOLDER / QUEUE\n{res}", "RESOURCE");
@@ -1439,6 +1531,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,

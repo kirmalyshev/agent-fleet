@@ -7008,6 +7008,7 @@ console.log("ok");
                 succeeds: true,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: Some(now),

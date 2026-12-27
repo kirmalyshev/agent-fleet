@@ -2205,6 +2205,7 @@ mod tests {
                     succeeds: false,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
