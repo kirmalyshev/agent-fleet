@@ -1597,10 +1597,7 @@ impl Host {
             let mut asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
             if !asked.is_empty() {
                 let slug = crate::fleet_config::slug_of(Path::new(repo));
-                let made_at = scan::worktree_gitdir(&t)
-                    .and_then(|g| std::fs::metadata(g.join("commondir")).ok())
-                    .and_then(|m| m.modified().ok())
-                    .map(chrono::DateTime::<chrono::Utc>::from);
+                let made_at = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
                 asked.retain(|s| {
                     slug.as_deref()
                         .is_some_and(|r| r.eq_ignore_ascii_case(&s.request.repo))
@@ -1675,6 +1672,19 @@ impl Host {
             }) {
                 continue;
             }
+            // A record names a path, not the tree that stands there now (#2795).
+            let orphaned = att.record.as_ref().and_then(|w| w.orphaned);
+            if let Some(why) = crate::retire::not_theirs(&state, &os, &t, orphaned) {
+                let lead = os
+                    .iter()
+                    .find_map(|o| {
+                        crate::state::find_spawn(&state, o)
+                            .map(|sp| crate::state::lead_now(&state, sp))
+                    })
+                    .unwrap_or_else(|| crate::event::COORDINATOR.into());
+                reps.entry(lead).or_default().keep(&t, 0, Keep::quiet(why));
+                continue;
+            }
             // The earliest moment the tree provably existed — the oldest claiming
             // spawn's landing (its request while in flight), or the spawn marker's
             // mtime when no spawn claims it.
@@ -1742,6 +1752,13 @@ impl Host {
                     })
                     .unwrap_or(crate::tree::Tree::Foreign),
                 _ => continue,
+            };
+            // No record's clock starts before the tree that stands there.
+            let state_of = match (state_of, crate::sweep::made_at(&t)) {
+                (crate::tree::Tree::Dead { since }, Some(made)) => crate::tree::Tree::Dead {
+                    since: since.max(made.into()),
+                },
+                (other, _) => other,
             };
             // The floor's 10 minutes and its unseen-process pass hold only for a tree whose own
             // filesystem is still short (#577): one with room keeps `dead_tree_after`.
@@ -4406,6 +4423,39 @@ mod tests {
         fake_host_fs(dir, "working", "claude", ("> ", true), None, fs)
             .await
             .0
+    }
+
+    /// #2795: a tree made by hand where a gone agent's once stood is not that agent's.
+    #[tokio::test]
+    async fn a_new_tree_at_a_gone_agents_path_is_left_alone_and_its_own_goes() {
+        for dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(&root, full_fs).await;
+            let (co, wt) = down_agents_tree(&host, &root, "gone", "gone from herdr", 25);
+            let made = [(co.clone(), wt.clone())];
+            // The tree that stands there now was made just now, long after the agent ended.
+            let gd = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+            std::fs::remove_file(gd.join("made-long-ago")).unwrap();
+            std::fs::remove_file(gd.join(scan::SPAWN_MARK)).unwrap();
+            if dirty {
+                std::fs::write(wt.join("work.rs"), "fn main() {}\n").unwrap();
+            }
+            let kept = dead_pass(&host, &made, false).await;
+            assert!(
+                wt.exists()
+                    && kept
+                        .iter()
+                        .any(|w| w.contains("made after its recorded owner")),
+                "dirty {dirty}: {kept:?}"
+            );
+            assert!(!dirty || wt.join("work.rs").exists());
+            if !dirty {
+                crate::sweep::made_long_ago(&wt);
+                let kept = dead_pass(&host, &made, false).await;
+                assert!(went(&wt, &kept), "its own old tree: {kept:?}");
+            }
+        }
     }
 
     #[tokio::test]

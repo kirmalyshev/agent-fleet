@@ -2553,6 +2553,15 @@ the host re-reads it each minute.
   pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
   each kept tree —
   with why — is a line in `sweep-last.json`; the INFO tell keeps only the one-line form below.
+- A record names a path, not the tree that stands there (#2795). A tree made after the last end
+  of every agent the records and the marker name for it, and after each one's last spawn answer
+  by ten minutes, is none of theirs: the sweep and `retire` leave it, the report saying `made
+  after its recorded owner had ended`. For an agent the log has no end of, the path's
+  agentless-since is a bound too; with no bound at all this says nothing. A birth that cannot be
+  read keeps the tree. It is the birth of the tree's git admin dir, else the mtime of its
+  `commondir`, and no dead tree's clock starts before it. A retire of a gone agent then closes
+  its pane and succeeds, the tree untouched; `retire --worktree` by path refuses. Such a tree is
+  its maker's to remove.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
   connected repo whose directory or branch names exactly one non-lead agent of this host

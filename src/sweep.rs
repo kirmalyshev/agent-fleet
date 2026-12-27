@@ -156,12 +156,26 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
 /// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
 pub fn made_at(tree: &str) -> Option<SystemTime> {
     let gd = crate::scan::worktree_gitdir(tree)?;
+    #[cfg(test)]
+    if gd.join(MADE_LONG_AGO).exists() {
+        return Some(SystemTime::now() - Duration::from_secs(30 * 24 * 3600));
+    }
     std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
         std::fs::metadata(gd.join("commondir"))
             .ok()?
             .modified()
             .ok()
     })
+}
+
+#[cfg(test)]
+const MADE_LONG_AGO: &str = "made-long-ago";
+
+/// For a fixture that writes its history in the past: a directory's birth cannot be set.
+#[cfg(test)]
+pub(crate) fn made_long_ago(tree: &std::path::Path) {
+    let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+    std::fs::write(gd.join(MADE_LONG_AGO), "").unwrap();
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
