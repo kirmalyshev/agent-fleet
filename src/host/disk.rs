@@ -1828,6 +1828,7 @@ impl Host {
                             let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
                                 answer: None,
                                 reason: "the repository's cleanup has been good for a week".into(),
+                                standing: None,
                             });
                             is_all &= self.publish(self.presence(body).re(id)).await;
                         }
