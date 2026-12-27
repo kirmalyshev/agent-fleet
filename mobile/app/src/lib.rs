@@ -195,11 +195,19 @@ async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubVi
 #[tauri::command]
 async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble> {
     let hubs = hubs_of(&app)?;
-    Ok(match tokio::time::timeout(ANSWERS, hubs.probe(&id)).await {
+    let answer = match tokio::time::timeout(ANSWERS, hubs.probe(&id)).await {
         Ok(Ok(Some(Ok(())))) => "ok",
         Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => "refused",
         _ => "away",
-    })
+    };
+    // Nothing of a refused hub's kept board can be sent: it is not kept, nor asked about.
+    if answer == "refused" {
+        let open = app.open.lock().await;
+        if open.as_ref().is_some_and(|open| open.id == id) {
+            lock(&app.way).release();
+        }
+    }
+    Ok(answer)
 }
 
 /// Goes back to the kept board of the hub `id`, over the same forwarder: nothing is cleared and
