@@ -6,7 +6,7 @@
 // change the words, which decision holds. The page draws it and works none of it out again.
 // Times are RFC 3339 on the hub's clock.
 
-// ---- With the board: `board.goals`. A hub that sends none has no Goals tab. ----
+// ---- With the board: `board.goals`. A hub that sends none is older than goals. ----
 
 export type GoalsBoard = {
   /** The hub's words on why the decisions cannot be read; absent else, also while they are being read. */
@@ -75,7 +75,12 @@ export type GoalProject = {
   decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};
   reached: number;
+  /** Absent from an older hub. */
+  dropped?: number;
 };
+
+/** Whether the fleet ever had a goal that still shows: open, proposed or ended. */
+export const hasGoals = (goals: GoalsBoard) => goals.rows.length > 0 || goals.projects.some(p => p.reached + (p.dropped ?? 0) > 0);
 
 export type InboxWait = {goal: GoalName} & (
   | {kind: 'close' | 'change'; by: string}

@@ -1433,9 +1433,11 @@ A run started by hand lifts the red too, once every failed job has passed in it 
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
+A red whose workflow file was removed by a commit after the failed one, with no workflow of that name left, holds
+nothing any more: the merge says by which commit.
 A scheduled run that fails there is told to the same agents and holds nothing.
 A notice whose workflow was removed or disabled by hand is taken back, once; one that GitHub disabled for inactivity
-is said, with the command that enables it. The hold on merges stays as above.
+is said, with the command that enables it. Neither moves the hold on merges.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1651,7 +1653,7 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
-**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+**A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
 
 ```sh
@@ -1675,8 +1677,27 @@ line in `pane-tokens` beside the hub's log. Screen bytes cross your network as t
 carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
 an `https` hub address with the public certificate authorities only, and these two sockets take no
 proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
-`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
-have a command of its own.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing has a
+command of its own.
+
+**Typing** is turned on apart, on the same machine, once reading is on:
+
+```sh
+agent-fleet panes typing on     # says who can then type, and asks for a yes
+agent-fleet panes typing off
+```
+
+What is typed there can run any command on that machine, as you. Whoever holds the hub's shared
+token or a paired phone can then type, every agent on the hub's machine among them, and so can
+whoever controls the hub's machine. Whoever holds that machine's pane token can pose as it and read
+what is typed. Over plain HTTP it crosses the network readable. Text, paste, the arrow keys and the
+composer's message can be typed; no file can be sent, and there is no history or *Fit to this
+screen*. `panes off` ends typing with reading.
+
+`panes on` and `panes typing on` are a person's: they refuse when an agent of the fleet runs them,
+and `typing on` wants a terminal and a `yes`. That stops a mistake and an agent that follows its
+rules. It does not stop one that clears its environment and leaves its process tree, or writes
+`panes.toml` itself: do not count it as a guard. Turning off is open to anyone.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
@@ -2426,7 +2447,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
 | `hook` | Hooks for agent harnesses |

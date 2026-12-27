@@ -33,7 +33,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
-test('a phone’s bar has Goals and the coordinator where the hub sends goals, and Agents is in More', () =>
+test('a phone’s bar has Goals and the coordinator, and Agents is in More', () =>
   at('goals', PHONE, async tab => {
     const bar = tab.getByRole('navigation', {name: 'Views'});
     for (const name of [/^Inbox/, 'Goals', 'Coordinator', 'Panes', 'More']) await bar.getByRole('link', {name}).waitFor();

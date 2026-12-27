@@ -191,10 +191,24 @@ async fn seat_in<I: Io>(
                 .pop()
                 .unwrap_or_default();
             let min = q.wait.as_secs() / 60;
-            if q.rule.builds_last() {
-                bail!("{NO_QUIET} in {min} min: a job ran or waited, or memory was short");
+            let prefix = match q.rule.builds_last() {
+                true => NO_QUIET,
+                false => NO_SEAT,
+            };
+            let m = (q.measure)();
+            // Named, so that `doctor`'s line says memory when that is what holds the update.
+            if !q.rule.build_fits(&m) {
+                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                bail!(
+                    "{prefix} in {min} min: memory: {:.1} GiB available, a build needs {:.1}",
+                    gib(m.memory_free.unwrap_or(0)),
+                    gib(q.rule.build_needs(&m))
+                );
             }
-            bail!("{NO_SEAT} in {min} min: {why}");
+            if q.rule.builds_last() {
+                bail!("{prefix} in {min} min: a job ran or waited");
+            }
+            bail!("{prefix} in {min} min: {why}");
         }
         tokio::time::sleep(q.poll).await;
     }
@@ -710,12 +724,19 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes)
                     None => bail!("origin has no release of a commit of main to take"),
                 },
             },
-            _ => newest_published(clone, running).await?.with_context(|| {
-                format!(
-                    "CI has published no build of a commit of main after {}: a macOS host takes only such a commit",
-                    short(running)
-                )
-            })?,
+            _ => match newest_published(clone, running).await? {
+                Some(commit) => commit,
+                // Nothing newer is no refusal (#2507).
+                None => match running {
+                    Some(running) if at_published(clone, running).await? => {
+                        return Ok(Look::Done(Outcome::Current(running.to_string())));
+                    }
+                    _ => bail!(
+                        "CI has published no build of a commit of main after {}: a macOS host takes only such a commit",
+                        short(running)
+                    ),
+                },
+            },
         };
     }
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
@@ -1055,6 +1076,8 @@ trait Io {
     fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
+    /// The new binary is in place: from here to the restart no new merge gate starts.
+    async fn installed(&self);
     /// The merge or gate running on this host now: a restart waits for it.
     async fn gate_running(&self) -> Option<String>;
     /// The machine's heavy queue, when it has one.
@@ -1087,6 +1110,13 @@ impl Io for HostIo {
             return;
         }
         self.0.order(event).await;
+    }
+
+    /// Also where builds go last, whose `order` held nothing while this one waited and built
+    /// (#2651). A hold that runs already is left as it is.
+    async fn installed(&self) {
+        let at = tokio::time::Instant::now();
+        self.0.order(OrderEvent::Due { at }).await;
     }
 
     /// Read each time, as `run --heavy` does; its place on disk is the one the host took at
@@ -1394,6 +1424,7 @@ async fn let_work_end<I: Io>(
     answer: Option<(&str, &UpdateResult)>,
     mut written: bool,
 ) -> bool {
+    io.installed().await;
     // A running gate is waited out while the host still serves, up to a bound in hours
     // (#1285); only then does the drain start.
     let bound = tokio::time::Instant::now() + c.gate_drain_max;
@@ -1702,6 +1733,16 @@ async fn main_commits(clone: &Path) -> Result<String> {
 }
 
 /// The newest commit of `origin/main` that has a published build and comes after `running`.
+/// Whether `running` is the newest published commit of main, or one past it.
+async fn at_published(clone: &Path, running: &str) -> Result<bool> {
+    let built = built_commits(clone).await?;
+    let main = main_commits(clone).await?;
+    let Some(newest) = main.lines().find(|c| built.contains(*c)) else {
+        return Ok(false);
+    };
+    Ok(running == newest || ancestor(clone, newest, running).await?)
+}
+
 async fn newest_published(clone: &Path, running: Option<&str>) -> Result<Option<String>> {
     let built = built_commits(clone).await?;
     let main = main_commits(clone).await?;
@@ -2040,12 +2081,21 @@ where
             let Some(r) = s.updates.get(id).and_then(|u| u.results.get(h)) else {
                 continue;
             };
-            let runs = s.hosts.get(h).and_then(|x| x.commit.as_deref());
+            let host = s.hosts.get(h);
+            let runs = host.and_then(|x| x.commit.as_deref());
+            // Answered with no build while main is ahead: nothing to take yet (#2507).
+            let held = matches!(r, HostUpdate::Current { .. })
+                && host.is_some_and(|x| x.behind_since.is_some());
             if !r.ok() {
                 println!("{h}  refused: {}", r.error().unwrap_or("?"));
                 done.insert(h, false);
             } else if runs == r.commit() {
-                println!("{h}  runs {}", short(runs));
+                let ahead = if held {
+                    ", the newest it can take; main is ahead"
+                } else {
+                    ""
+                };
+                println!("{h}  runs {}{ahead}", short(runs));
                 done.insert(h, true);
             }
         }
@@ -2262,6 +2312,7 @@ chmod +x "$root/bin/agent-fleet"
         let load = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let read = load.clone();
         let measure = move || heavy::Measure {
+            cores: 16,
             load_per_core: f64::from(read.load(std::sync::atomic::Ordering::SeqCst)) / 100.0,
             memory_free: None,
             memory_total: 0,
@@ -2934,6 +2985,9 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 OrderEvent::Expire { .. } => "expire",
             });
         }
+        async fn installed(&self) {
+            self.order.borrow_mut().push("installed");
+        }
         async fn gate_running(&self) -> Option<String> {
             self.gate.borrow().clone()
         }
@@ -3100,9 +3154,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             let done = update_waiting(&clone, &exe, running, LOCK_WAIT, Takes::Published).await;
             // A host that does not know its commit takes the newest published one.
             match (running, done) {
-                (Some(_), Err(e)) => {
-                    assert!(format!("{e:#}").contains("published no build"), "{e:#}")
-                }
+                // It runs the newest published build: up to date, not refused.
+                (Some(running), Ok(Outcome::Current(c))) => assert_eq!(c, running),
                 (None, Ok(Outcome::Replaced(commit))) => assert_eq!(commit, first),
                 (_, other) => panic!("{running:?}: {other:?}"),
             }
@@ -3114,6 +3167,15 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             update(&clone, &exe, Some(&first)).await.unwrap(),
             Outcome::Replaced(second)
         );
+    }
+
+    #[tokio::test]
+    async fn a_macos_host_with_no_published_build_at_all_is_refused() {
+        let (_t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let err = mac_update(&clone, &exe, &running).await.unwrap_err();
+        assert!(format!("{err:#}").contains("published no build"), "{err:#}");
     }
 
     #[tokio::test]
@@ -3129,8 +3191,16 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         );
         assert!(std::fs::read_to_string(&exe).unwrap().contains(&built));
         assert_eq!(sh(&clone, &["rev-parse", "HEAD"]), built);
-        let err = mac_update(&clone, &exe, &built).await.unwrap_err();
-        assert!(format!("{err:#}").contains("published no build"), "{err:#}");
+        assert_eq!(
+            mac_update(&clone, &exe, &built).await.unwrap(),
+            Outcome::Current(built.clone())
+        );
+        // Past the newest published build, by hand: up to date too, and never back.
+        let past = sh(&origin, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            mac_update(&clone, &exe, &past).await.unwrap(),
+            Outcome::Current(past.clone())
+        );
     }
 
     /// A fake `cargo` that notes what it was asked to build, and how.
@@ -3632,6 +3702,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         tick(&fake, &c, &mut HostUpdates::default()).await;
         assert_eq!(fake.log.borrow().last().unwrap(), "exit 75");
         assert!(!fake.order.borrow().contains(&"clear"), "held to the exit");
+        assert_eq!(fake.order.borrow().last(), Some(&"installed"));
         // The bound passes: let go. The same once the host is gone.
         tokio::time::pause();
         tokio::time::advance(HOLD_MAX).await;
@@ -3649,6 +3720,27 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         drop(io);
         drop(host);
         assert!(!taken(&next).await);
+    }
+
+    /// #2651: once the new binary is in place new gates wait, whatever `order` let through before.
+    #[tokio::test]
+    async fn an_installed_update_holds_new_gates_where_builds_go_last() {
+        let (_t, _origin, clone, _exe) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false);
+        cfg.checkouts = BTreeMap::from([("o/r".to_string(), clone.clone())]);
+        let host = Arc::new(Host::new(
+            cfg,
+            crate::client::Client::new(
+                "http://127.0.0.1:9",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let io = HostIo(host.clone());
+        io.installed().await;
+        assert!(host.holds_merges());
     }
 
     /// #1468: an overloaded host asks for no update, so it holds no merge gate.
@@ -4752,6 +4844,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                     succeeds: false,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: false,
                     ts,
                     started: None,
