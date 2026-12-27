@@ -50,3 +50,22 @@ pub(super) async fn app_file(
     );
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::FILES;
+
+    /// A chunk the build stops giving stays in the repository until someone removes it.
+    #[test]
+    fn the_built_directory_holds_the_embedded_files_and_no_other() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/board-app");
+        let mut held: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        held.sort();
+        let mut named: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        named.sort_unstable();
+        assert_eq!(held, named);
+    }
+}
