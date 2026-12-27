@@ -451,3 +451,70 @@ fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
     }
     assert!(!said.contains("Use another port"), "{said}");
 }
+
+#[test]
+fn zz_move_with_a_worker() {
+    let Some(mut home) = tmux_machine() else { return };
+    home.env.push(("AGENT_FLEET_TEST_HEALTH_S", "4"));
+    setup_home::git(&home.at("repo"), &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "one"]);
+    let bare = home.at("remote.git");
+    setup_home::git(&home.at("repo"), &["clone", "-q", "--bare", ".", &bare.display().to_string()]);
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let coordinator = said.split("the coordinator is up (").nth(1).and_then(|r| r.split(')').next()).unwrap().to_string();
+    let me = coordinator.replace("/coordinator", "/me");
+    std::fs::write(home.at("h/.gitconfig"), format!("[url \"{}\"]\n\tinsteadOf = https://github.com/o/r.git\n", bare.display())).unwrap();
+    std::fs::write(home.at("brief.md"), "stand by").unwrap();
+    let brief = home.at("brief.md").display().to_string();
+    let (ok, said) = home.agent_fleet(&["spawn", "o/r", "--title", "w", "--name", "w1", "--brief", &brief, "--as", &me, "--no-wait"]);
+    println!("spawn: {ok} {said}");
+    let worker = coordinator.replace("/coordinator", "/w1");
+    let up = (0..45).any(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        home.agent_fleet(&["ps"]).1.contains(&worker)
+    });
+    if !up {
+        let state: serde_json::Value = serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+        println!("spawns: {}", state["spawns"]);
+        let pane = home.command("tmux").args(["capture-pane", "-p", "-J", "-S", "-40", "-t", "fleet:fleet host"]).output().unwrap();
+        println!("host:\n{}", String::from_utf8_lossy(&pane.stdout).trim_end());
+        panic!("no worker");
+    }
+    let tmux = |home: &setup_home::Home, args: &[&str]| {
+        let out = home.command("tmux").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    std::fs::remove_file(home.at("h/.gitconfig")).unwrap();
+    println!("ps before:\n{}", home.agent_fleet(&["ps"]).1);
+    tmux(&home, &["kill-window", "-t", "fleet:fleet hub"]);
+    tmux(&home, &["send-keys", "-t", "fleet:fleet host", "C-c"]);
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    println!("host pane:\n{}", tmux(&home, &["capture-pane", "-p", "-J", "-t", "fleet:fleet host"]).trim_end());
+    println!("windows: {}", tmux(&home, &["list-windows", "-a", "-F", "#{window_name} #{pane_current_command}"]));
+    let old = home.port;
+    home.port = old - 1;
+    let out = home.setup(&[]);
+    println!("== {old} -> {}: {:?}\n{}", home.port, out.status, String::from_utf8_lossy(&out.stdout));
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    println!("hub file: {}", std::fs::read_to_string(home.at("data/hub")).unwrap_or_default());
+    println!("ps after:\n{}", home.agent_fleet(&["ps"]).1);
+    for (_name, id) in [("fleet:coordinator", &coordinator), ("fleet:w1", &worker)] {
+        let word = format!("PROBE-{}", &id[id.len() - 2..]);
+        let (ok, said) = home.agent_fleet(&["tell", id, "INFO", "o/r", &word, "--as", &me]);
+        println!("tell {id}: {ok} {said}");
+        std::thread::sleep(std::time::Duration::from_secs(12));
+    }
+    let panes = tmux(&home, &["list-panes", "-a", "-F", "#{pane_id} #{window_name} #{pane_pid}"]);
+    for pane in panes.lines() {
+        let mut p = pane.split(' ');
+        let id = p.next().unwrap();
+        println!("--- pane {pane}\n{}", tmux(&home, &["capture-pane", "-p", "-J", "-S", "-25", "-t", id]).trim_end());
+        let pid = pane.rsplit(' ').next().unwrap();
+        let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let env = String::from_utf8_lossy(&env);
+        println!("its AGENT_FLEET_*: {:?}", env.split('\0').filter(|v| v.starts_with("AGENT_FLEET") || v.starts_with("HOME=")).collect::<Vec<_>>());
+    }
+    println!("state:\n{}", serde_json::from_str::<serde_json::Value>(&home.agent_fleet(&["state", "--json"]).1).map(|s| format!("hosts {}\ntells {}", s["hosts"].as_object().map(|h| h.values().map(|h| h["ts"].to_string()).collect::<String>()).unwrap_or_default(), s["tells"])).unwrap_or_default());
+    println!("now {:?}", chrono::Utc::now());
+}
