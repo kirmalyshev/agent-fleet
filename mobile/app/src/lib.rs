@@ -26,7 +26,7 @@ const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
 /// How long a row of the list waits for its hub.
 const ANSWERS: Duration = Duration::from_secs(3);
-/// How long the way back waits to hear that the hub no longer lets the phone in.
+/// How long the way back waits to hear that the hub is away or no longer lets the phone in.
 const REFUSES: Duration = Duration::from_millis(500);
 /// The clearing of the web view's data is not waited for by the system's own call: this long at
 /// least, and then until no launch cookie is left.
@@ -178,9 +178,9 @@ async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble>
 }
 
 /// Goes back to the kept board of the hub `id`, over the same forwarder: nothing is cleared and
-/// no new secret made, so what its page kept is there: `went`. `no`: there is no such way, and
-/// the board is opened as usual. `lost`: the system took the forwarder's port, so opening it
-/// again clears what the board kept, and the person is told before that.
+/// no new secret made, so what its page kept is there: `went`. `away`: the hub does not answer,
+/// the board stays kept, and the caller asks again. `no`: there is no such way (the system took
+/// the forwarder's port, or the hub refuses the phone), and the board is opened as usual.
 #[tauri::command]
 async fn back<R: Runtime>(
     window: WebviewWindow<R>,
@@ -192,21 +192,16 @@ async fn back<R: Runtime>(
     let Some(open) = open.as_ref().filter(|open| open.id == id) else {
         return Ok("no");
     };
-    if !lock(&app.way).kept() {
-        return Ok("no");
-    }
     if !open.forwarder.alive().await {
-        // Said once: the next call opens it as usual.
-        lock(&app.way).release();
-        return Ok("lost");
-    }
-    // A phone removed on the hub is told so by `open`. A hub that is slow or away is not waited
-    // for: its board says so itself.
-    let hubs = hubs_of(&app)?;
-    if let Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) =
-        tokio::time::timeout(REFUSES, hubs.probe(&id)).await
-    {
         return Ok("no");
+    }
+    // A hub that is slow to answer is not waited for: its board says so itself. A phone removed
+    // on the hub is told so by `open`.
+    let hubs = hubs_of(&app)?;
+    match tokio::time::timeout(REFUSES, hubs.probe(&id)).await {
+        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => return Ok("no"),
+        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Unreachable)))) => return Ok("away"),
+        _ => {}
     }
     let Some(at) = lock(&app.way).back(turn) else {
         return Ok("no");

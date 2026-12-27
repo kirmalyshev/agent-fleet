@@ -208,6 +208,32 @@ await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
   hubs('start', 'a');
   await onBoard('it did not come back', 90000);
 });
+await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async () => {
+  const words = 'Kept while the hub is away';
+  await (await driver.$('textarea')).setValue(words);
+  const origin = await page('return location.origin');
+  await page('document.activeElement.blur()');
+  await toHubs();
+  hubs('stop', 'a');
+  try {
+    await click('#back');
+    await until(`return document.getElementById('wait-title')?.textContent === 'demo-a is not answering' && !!document.querySelector('#others li')`, 'no waiting screen');
+  } finally {
+    hubs('start', 'a');
+  }
+  await onBoard('it did not go back', 90000);
+  // The same port: gone back to, not opened anew.
+  assert.equal(await page('return location.origin'), origin);
+  assert.equal(await page(`return document.querySelector('textarea').value`), words);
+});
+await step('06c-a-lost-port-reopens-from-the-list', async () => {
+  const origin = await page('return location.origin');
+  await page(`location.assign('/__app/debug/lose-port')`);
+  await sleep(2000);
+  await toHubs();
+  await click('#back');
+  await until(`return location.hostname === '127.0.0.1' && location.origin !== ${JSON.stringify(origin)} && document.body.innerText.includes('Inbox')`, 'the board did not come back on a new port');
+});
 await step('07-after-the-background', async () => {
   await driver.switchContext('NATIVE_APP');
   await driver.execute('mobile: backgroundApp', {seconds: 30});
@@ -238,9 +264,6 @@ await step('09-a-lost-port-comes-back-after-the-background', async () => {
   await driver.execute('mobile: backgroundApp', {seconds: 5});
   await sleep(5000);
   await inWeb();
-  // The app says that the port was lost, and waits for the person.
-  await until(`return location.hostname !== '127.0.0.1' && document.getElementById('reopen')?.hidden === false`, 'the lost port was not said');
-  await click('#reopen');
   await until(`return location.hostname === '127.0.0.1' && location.origin !== ${JSON.stringify(before)} && document.body.innerText.includes('Inbox')`, 'the board did not come back on a new port');
 });
 await step('10-forget-drops-the-connection-and-the-cookie', async () => {

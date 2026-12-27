@@ -96,62 +96,54 @@ async function home() {
   list();
 }
 
+/** The waiting screen for `hub`, with the other hubs to go to. */
+function waitFor(hub) {
+  if ($('wait').hidden) show('wait');
+  $('wait-why').textContent = '';
+  $('wait-title').textContent = `Connecting to ${hub.name ?? hub.address}`;
+  $('wait-address').textContent = hub.name ? hub.address : '';
+  const others = known.filter(other => other.id !== hub.id);
+  $('others-box').hidden = !others.length;
+  $('others').replaceChildren(
+    ...others.map(other => {
+      const item = document.createElement('li');
+      item.append(row(other));
+      return item;
+    }),
+  );
+}
+
 /** Opens the board; a hub that is away is tried again, less and less often. */
 async function open(hub, delay = 1000) {
   const name = hub.name ?? hub.address;
+  // A retry keeps the words of the failure before it on the screen.
   const another = waiting?.id !== hub.id;
   waiting = hub;
   clearTimeout(retry);
-  $('reopen').hidden = true;
+  const failing = (title, why) => {
+    if (another || $('wait').hidden) waitFor(hub);
+    $('wait-title').textContent = title;
+    $('wait-why').textContent = why;
+    retry = setTimeout(() => open(hub, Math.min(delay * 2, 15000)), delay);
+  };
   // The board behind the list is gone back to as it was; else it is opened as any other.
   if (hub.open) {
     const went = await invoke('back', {id: hub.id}).catch(() => 'no');
     if (went === 'went' || waiting?.id !== hub.id) return;
+    // Away: the board stays kept, and is gone back to when the hub answers.
+    if (went === 'away') return failing(`${name} is not answering`, 'hub not reachable. Trying again.');
     hub.open = false;
-    if (went === 'lost') return lost(hub);
   }
-  if ($('wait').hidden) show('wait');
-  // A retry keeps the words of the failure before it on the screen.
-  if (another) {
-    $('wait-why').textContent = '';
-    $('wait-title').textContent = `Connecting to ${name}`;
-    $('wait-address').textContent = hub.name ? hub.address : '';
-    const others = known.filter(other => other.id !== hub.id);
-    $('others-box').hidden = !others.length;
-    $('others').replaceChildren(
-      ...others.map(other => {
-        const item = document.createElement('li');
-        item.append(row(other));
-        return item;
-      }),
-    );
-  }
+  if (another || $('wait').hidden) waitFor(hub);
   try {
     await invoke('open', {id: hub.id});
   } catch (trouble) {
     // Stale: a later call is under way, and a retry here would take over from it.
     if (waiting?.id !== hub.id || trouble?.kind === 'stale') return;
     if (trouble?.kind === 'damaged') return show('damaged');
-    const refused = trouble?.kind === 'refused';
-    $('wait-title').textContent = refused ? name : `${name} is not answering`;
-    $('wait-why').textContent = (refused ? `${trouble.message}. If it was removed there, forget it here and pair again.` : `${trouble?.message ?? trouble}. Trying again.`);
-    retry = setTimeout(() => open(hub, Math.min(delay * 2, 15000)), delay);
+    if (trouble?.kind === 'refused') failing(name, `${trouble.message}. If it was removed there, forget it here and pair again.`);
+    else failing(`${name} is not answering`, `${trouble?.message ?? trouble}. Trying again.`);
   }
-}
-
-/** Said before the board is loaded anew, which clears what it kept: the person goes on. */
-function lost(hub) {
-  const name = hub.name ?? hub.address;
-  // Nothing opens it by itself.
-  waiting = null;
-  show('wait');
-  $('wait-title').textContent = `The connection to ${name} was lost`;
-  $('wait-address').textContent = hub.name ? hub.address : '';
-  $('wait-why').textContent = 'The phone closed it. What was typed there and not sent is lost.';
-  $('others-box').hidden = true;
-  $('reopen').textContent = `Open ${name}`;
-  $('reopen').hidden = false;
-  $('reopen').onclick = () => open(hub);
 }
 
 // Back to the app, or a network again: try at once.
