@@ -34,6 +34,8 @@ const PASSED_OVER_S: i64 = 60;
 /// How far over `max_load_per_core` the merge gate still starts, in load per core: it holds up
 /// every merge behind it (#2224). The memory floor, the gap and one gate at a time stay.
 const GATE_OVER_LOAD: f64 = 1.0;
+/// Under this load per core a host's build long due starts beside one running job (#2374).
+const BESIDE_LOAD: f64 = 1.0;
 /// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
 /// stays short of memory still works through its queue.
 const RELEASE_AFTER_S: i64 = 15 * 60;
@@ -201,6 +203,8 @@ pub(crate) struct Waiter<'a> {
     /// Since when this waiter, the oldest, has had room and seen another picked ahead of it,
     /// and the last admission then: a new one starts the count anew.
     pub passed: std::cell::Cell<Option<(i64, Option<i64>)>>,
+    /// A host's build whose update is long due: it may start beside one running job (#2374).
+    pub overdue: bool,
 }
 
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
@@ -222,6 +226,7 @@ pub fn admit(
         cwd,
         token,
         passed: Default::default(),
+        overdue: false,
     };
     let mut told = false;
     loop {
@@ -285,41 +290,59 @@ pub(crate) fn take(
         &waiting_dir(root).join(format!("{}.{}", mine.at, mine.pid)),
         now.timestamp(),
     );
-    if !picked && oldest.is_none() {
-        return Ok(None);
-    }
-    let admit = if running(root).is_empty() {
-        !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
-    } else {
-        // The gate's ceiling is for the gate whose turn it is, not for one that only waited
-        // longest.
-        let ceiling = if picked {
-            ceiling
-        } else {
-            rule.max_load_per_core
-        };
-        !low && m.load_per_core < ceiling
-            && last_admission(root).is_none_or(|t| {
-                // A `last` in the future — the clock stepped back — reads as spaced, never
-                // as a wall the queue sits behind until real time catches up.
-                t > now.timestamp() || now.timestamp() - t >= m.gap()
-            })
+    let run = running(root);
+    let build = me.scope == BUILD_SCOPE;
+    let only_builds = run.iter().all(Job::is_build);
+    // A `last` in the future — the clock stepped back — reads as spaced, never as a wall
+    // the queue sits behind until real time catches up.
+    let spaced = || {
+        last_admission(root).is_none_or(|t| t > now.timestamp() || now.timestamp() - t >= m.gap())
     };
-    if !admit {
-        me.passed.set(None);
-        return Ok(None);
-    }
-    // The one picked may run a binary that goes by age alone, or be stopped: it would never
-    // take the turn, and this one, the oldest, would yield to it for good.
-    if !picked {
-        let last = last_admission(root);
-        let since = match me.passed.get() {
-            Some((since, then)) if then == last => since,
-            _ => now.timestamp(),
-        };
-        me.passed.set(Some((since, last)));
-        if now.timestamp() - since < PASSED_OVER_S {
+    // #2374: a build long due goes beside one job, ahead of its place and past the ceiling;
+    // never past the memory floor, ahead of a waiting gate, or beside a second build.
+    let beside = me.overdue
+        && !low
+        && matches!(&run[..], [one] if !one.is_build()
+            && (!one.scope.as_deref().is_some_and(is_gate)
+                || m.load_per_core < rule.max_load_per_core))
+        && m.load_per_core < BESIDE_LOAD
+        && !waiting.iter().any(|t| t.gate)
+        && spaced();
+    if !beside {
+        if !picked && oldest.is_none() {
             return Ok(None);
+        }
+        let admit = if run.is_empty() {
+            !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
+        } else if only_builds && !build {
+            // #1370: a running build is no seat another job waits for.
+            !low && spaced()
+        } else {
+            // The gate's ceiling is for the gate whose turn it is, not for one that only
+            // waited longest.
+            let ceiling = if picked {
+                ceiling
+            } else {
+                rule.max_load_per_core
+            };
+            !low && m.load_per_core < ceiling && spaced()
+        };
+        if !admit {
+            me.passed.set(None);
+            return Ok(None);
+        }
+        // The one picked may run a binary that goes by age alone, or be stopped: it would
+        // never take the turn, and this one, the oldest, would yield to it for good.
+        if !picked {
+            let last = last_admission(root);
+            let since = match me.passed.get() {
+                Some((since, then)) if then == last => since,
+                _ => now.timestamp(),
+            };
+            me.passed.set(Some((since, last)));
+            if now.timestamp() - since < PASSED_OVER_S {
+                return Ok(None);
+            }
         }
     }
     if low {
@@ -362,7 +385,7 @@ pub(crate) fn take(
     let turn = after_gate_path(root);
     if is_gate(me.scope) {
         let _ = std::fs::write(turn, "");
-    } else {
+    } else if !build {
         let _ = std::fs::remove_file(turn);
     }
     Ok(Some(job))
@@ -402,13 +425,15 @@ impl Seat {
     }
 
     /// One look at the queue (`take`): whether the job may run now.
-    pub fn try_take(&mut self, measure: &dyn Fn() -> Measure) -> Result<bool> {
+    /// `overdue`: the update is due long enough to go beside one job.
+    pub fn try_take(&mut self, measure: &dyn Fn() -> Measure, overdue: bool) -> Result<bool> {
         let me = Waiter {
             pid: std::process::id(),
             scope: BUILD_SCOPE,
             cwd: &self.cwd,
             token: &self.token,
             passed: std::cell::Cell::new(self.passed),
+            overdue,
         };
         let pid = me.pid;
         std::fs::create_dir_all(&self.root)
@@ -471,6 +496,9 @@ fn next<'a>(
     now: i64,
 ) -> (Option<&'a Ticket>, f64) {
     let usual = rule.max_load_per_core;
+    // A second build waits for the running one, so its turn holds nobody else.
+    let build_runs = running(root).iter().any(Job::is_build);
+    let turn = |t: &&Ticket| !(build_runs && t.scope.as_deref() == Some(BUILD_SCOPE));
     let gate_runs = running(root)
         .iter()
         .any(|r| r.scope.as_deref().is_some_and(is_gate));
@@ -478,6 +506,7 @@ fn next<'a>(
     let first = if after_gate_path(root).exists() {
         waiting
             .iter()
+            .filter(turn)
             .find(|t| !t.gate)
             .filter(|t| load < usual || now - t.at >= RELEASE_AFTER_S)
             .or(gate)
@@ -486,7 +515,7 @@ fn next<'a>(
     } else {
         gate
     };
-    let first = first.or_else(|| waiting.first());
+    let first = first.or_else(|| waiting.iter().find(turn));
     // No ceiling (0) is one job at a time, for the gate too.
     let raised = usual > 0.0 && !gate_runs && first.is_some_and(|t| t.gate);
     let ceiling = if raised {
@@ -540,7 +569,7 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
         format!("next is held by memory: {}", m.why(rule))
-    } else if !run.is_empty() && m.load_per_core >= ceiling {
+    } else if !run.iter().all(Job::is_build) && m.load_per_core >= ceiling {
         let whose = if ceiling > rule.max_load_per_core {
             " (the merge gate's)"
         } else {
@@ -745,6 +774,12 @@ pub struct Job {
     pub admitted: i64,
     pub scope: Option<String>,
     pub cwd: Option<String>,
+}
+
+impl Job {
+    fn is_build(&self) -> bool {
+        self.scope.as_deref() == Some(BUILD_SCOPE)
+    }
 }
 
 /// The running marks — post-prune, every one a live job — with the admission stamp the oldest
@@ -1025,6 +1060,7 @@ mod tests {
             cwd,
             token: "t",
             passed: Default::default(),
+            overdue: false,
         }
     }
 
@@ -1048,6 +1084,118 @@ mod tests {
         )
         .unwrap()
         .is_some()
+    }
+
+    const ONE_AT_A_TIME: Rule = Rule {
+        max_load_per_core: 0.0,
+        min_memory_free: 1,
+    };
+
+    /// One look of `scope` under `ONE_AT_A_TIME`, at second `s`.
+    fn looks(
+        root: &Path,
+        w: &Sleeper,
+        scope: &'static str,
+        overdue: bool,
+        m: Measure,
+        s: i64,
+    ) -> bool {
+        let me = Waiter {
+            overdue,
+            ..waiter(w.pid(), scope, "/w")
+        };
+        let pid = w.pid();
+        take(
+            root,
+            &ONE_AT_A_TIME,
+            &me,
+            &move || m,
+            &mut || Ok(pid),
+            &|| at(s),
+        )
+        .unwrap()
+        .is_some()
+    }
+
+    fn short_of_memory() -> Measure {
+        Measure {
+            memory_free: Some(0),
+            ..calm()
+        }
+    }
+
+    /// #1370: one job starts beside a running build, after the gap, and only one. Under the
+    /// memory floor the build counts as the running job it is.
+    #[test]
+    fn a_running_build_is_no_seat_for_one_other_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, a, b) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        assert!(looks(root, &build, BUILD_SCOPE, false, calm(), 100));
+        assert!(!looks(root, &a, "a", false, calm(), 110), "the gap stands");
+        assert!(!looks(root, &b, "b", false, calm(), 110));
+        let late = 110 + RELEASE_AFTER_S + 300;
+        assert!(!looks(root, &a, "a", false, short_of_memory(), late));
+        assert!(looks(root, &a, "a", false, calm(), late));
+        assert!(!looks(root, &b, "b", false, calm(), late + 100));
+    }
+
+    /// A second host's build waits for the first, and its turn holds no job up.
+    #[test]
+    fn a_waiting_second_build_holds_nobody_behind_a_running_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (first, second, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        assert!(looks(root, &first, BUILD_SCOPE, false, calm(), 100));
+        assert!(!looks(root, &second, BUILD_SCOPE, true, calm(), 200));
+        assert!(looks(root, &job, "a", false, calm(), 300));
+    }
+
+    /// #2374: an update long due starts beside one job, ahead of ordinary waiters, under a
+    /// load of 1.0 a core and over the memory floor.
+    #[test]
+    fn an_overdue_build_starts_beside_one_job_and_nothing_more() {
+        const GATE: &str = "agent-fleet merge x";
+        let load = |load_per_core| Measure {
+            load_per_core,
+            ..calm()
+        };
+        for running in ["a", GATE] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (job, older, build, second) = (
+                Sleeper::new(),
+                Sleeper::new(),
+                Sleeper::new(),
+                Sleeper::new(),
+            );
+            assert!(looks(root, &job, running, false, calm(), 100));
+            enqueue(root, older.pid(), "b", "/w", at(101)).unwrap();
+            let look = |overdue, m, s| looks(root, &build, BUILD_SCOPE, overdue, m, s);
+            if running == GATE {
+                assert!(
+                    !look(true, load(0.6), 200),
+                    "beside a gate over the ceiling"
+                );
+                continue;
+            }
+            assert!(!look(false, load(0.6), 200), "not due long enough");
+            assert!(!look(true, load(0.6), 110), "the gap stands");
+            assert!(!look(true, load(1.0), 200));
+            assert!(!look(true, short_of_memory(), 200));
+            assert!(look(true, load(0.6), 200));
+            assert!(!looks(root, &second, BUILD_SCOPE, true, load(0.6), 300));
+        }
+    }
+
+    #[test]
+    fn an_overdue_build_does_not_pass_a_waiting_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (job, gate, build) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        assert!(looks(root, &job, "a", false, calm(), 100));
+        enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(101)).unwrap();
+        assert!(!looks(root, &build, BUILD_SCOPE, true, calm(), 200));
     }
 
     #[test]
@@ -2076,6 +2224,7 @@ mod tests {
             cwd: "/w",
             token: "01JOB",
             passed: Default::default(),
+            overdue: false,
         };
         let r = take(root, &rule(), &me, &calm, &mut || Ok(j.pid()), &|| at(100));
         assert_eq!(r.unwrap(), Some(j.pid()));

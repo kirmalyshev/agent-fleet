@@ -3365,7 +3365,14 @@ before the tree goes. For an in-place agent a retire stops only the marked proce
 never an unmarked one in the shared checkout.
 
 A host's self-update compiles as a job of this queue (scope `agent-fleet self-update build`) on a
-machine with `[heavy]`: under the rule every ticket is, by age. A machine's fleet.toml that cannot
+machine with `[heavy]`: by age, as every ticket, but for two rules. A running build is no seat for
+one other job (#1370): beside a build alone, one job starts whatever the load ceiling, after the
+usual gap; the next meets the usual rule with the build counted. Under the memory floor the build
+counts, so nothing starts beside it. A build whose update has been due for 30 minutes starts beside
+one running job, ahead of the other waiters (#2374): over the memory floor, the load under 1.0 a
+core, after the gap, with no merge gate waiting, beside a running gate only under the usual ceiling,
+and never beside a second build. The build runs at the low priority of heavy jobs with 4 cargo jobs.
+An older binary sharing the queue counts a build's mark as any job's. A machine's fleet.toml that cannot
 be read is the one case it builds outside the queue, and the host's log says so: a broken file
 must not hold the update that may mend it. The host's timer asks for no update while the 5-minute load
 is over 2.0 a core; with the queue, once an update has been due for 30 minutes (the count does not

@@ -97,11 +97,17 @@ struct Queue {
 
 /// Waits for the build's seat. While it waits no merge gate is held for the update: one that has
 /// a seat in the queue would wait for the update, which waits for the queue.
-async fn seat_in<I: Io>(io: &I, q: Queue, clone: &Path) -> Result<heavy::Seat> {
+async fn seat_in<I: Io>(
+    io: &I,
+    q: Queue,
+    clone: &Path,
+    due: Option<chrono::DateTime<Utc>>,
+) -> Result<heavy::Seat> {
     let mut seat = heavy::Seat::new(&q.root, q.rule, clone);
     let until = tokio::time::Instant::now() + q.wait;
     let mut waited = false;
-    while !seat.try_take(&*q.measure)? {
+    let overdue = || due.is_some_and(|due| Utc::now() - due >= DUE_OVER_LOAD);
+    while !seat.try_take(&*q.measure, overdue())? {
         if !std::mem::replace(&mut waited, true) {
             io.note("update: the build queues behind the machine's heavy jobs".into());
             io.order(OrderEvent::Clear).await;
@@ -700,7 +706,10 @@ async fn build(
     release: Option<&str>,
     token: Option<&str>,
 ) -> Result<()> {
-    let mut build = tokio::process::Command::new(cargo);
+    // Below the person's own programs, as a heavy job runs (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut build =
+        tokio::process::Command::from(crate::platform::class_command(cargo.as_os_str(), lower));
     // A `run --heavy` inside the build must not queue behind the build.
     if let Some(token) = token {
         build.env(heavy::ENV, token);
@@ -726,7 +735,9 @@ async fn build(
         }
     };
     // In the source: rustup picks the toolchain by the current directory, and the clone pins it.
+    // Not the whole machine (#1370): a job may run beside this one.
     build
+        .env("CARGO_BUILD_JOBS", "4")
         .current_dir(&src)
         .args(["--locked", "--path"])
         .arg(&src)
@@ -1227,6 +1238,8 @@ struct Timer {
 /// What a tick runs against.
 struct Ctx<'a> {
     me: &'a str,
+    /// Since when there has been a commit to take (`Timer::due_since`).
+    due: Option<chrono::DateTime<Utc>>,
     clone: &'a Path,
     /// This binary's path; when it cannot be told, every request is answered with the error.
     exe: &'a Result<PathBuf>,
@@ -1373,6 +1386,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
     let exe = crate::cmdline::this_exe();
     let c = Ctx {
         me: &me,
+        due: None,
         clone: Path::new(CLONE),
         exe: &exe,
         running: COMMIT,
@@ -1453,7 +1467,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                 Ok(Outcome::Current(target.to_string()))
             }
             (_, Ok(exe)) => {
-                let seat = io.queue().map(|q| seat_in(io, q, c.clone));
+                let seat = io.queue().map(|q| seat_in(io, q, c.clone, c.due));
                 update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes, seat).await
             }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
@@ -1862,6 +1876,7 @@ pub async fn update_loop(host: Arc<Host>) {
         };
         let c = Ctx {
             me: &me,
+            due: timer_state.due_since,
             clone: Path::new(CLONE),
             exe: &exe,
             running: COMMIT,
@@ -2156,6 +2171,7 @@ chmod +x "$root/bin/agent-fleet"
             cwd: "/w",
             token: "other",
             passed: Default::default(),
+            overdue: false,
         };
         let mut register = || Ok(job);
         let got = heavy::take(&q.root, &q.rule, &me, &*q.measure, &mut register, &Utc::now);
@@ -2210,7 +2226,7 @@ chmod +x "$root/bin/agent-fleet"
             }
             at(&load, 150);
             let io = Fake::default();
-            let build = seat_in(&io, q.clone(), t.path());
+            let build = seat_in(&io, q.clone(), t.path(), None);
             let others = async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(*io.order.borrow(), ["clear"], "no gate is held meanwhile");
@@ -2231,6 +2247,24 @@ chmod +x "$root/bin/agent-fleet"
         }
     }
 
+    /// #2374: one job at a time, a job running at load 0.6: a build due over half an hour
+    /// goes beside it, a younger one waits.
+    #[tokio::test]
+    async fn an_update_due_long_enough_is_built_beside_a_running_job() {
+        for (minutes, goes) in [(29, false), (31, true)] {
+            let t = tempfile::tempdir().unwrap();
+            let (mut q, load) = queue(t.path(), Duration::ZERO);
+            q.rule.max_load_per_core = 0.0;
+            let job = Other::new();
+            assert!(other_takes(&q, job.0.id(), "cargo test"));
+            std::fs::write(q.root.join("heavy/last"), "0").unwrap();
+            load.store(60, std::sync::atomic::Ordering::SeqCst);
+            let due = Utc::now() - chrono::Duration::minutes(minutes);
+            let seat = seat_in(&Fake::default(), q.clone(), t.path(), Some(due)).await;
+            assert_eq!(seat.is_ok(), goes, "due {minutes} min");
+        }
+    }
+
     #[tokio::test]
     async fn a_build_that_gets_no_seat_says_why_and_keeps_its_place() {
         let t = tempfile::tempdir().unwrap();
@@ -2241,7 +2275,7 @@ chmod +x "$root/bin/agent-fleet"
         let io = Fake::default();
         let why = format!(
             "{:#}",
-            seat_in(&io, q.clone(), t.path()).await.err().unwrap()
+            seat_in(&io, q.clone(), t.path(), None).await.err().unwrap()
         );
         assert!(why.starts_with(NO_SEAT), "{why}");
         assert!(why.contains("held by load"), "{why}");
@@ -2292,7 +2326,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 drop(lock(&clone).await.unwrap());
                 commit_file(&origin, "src/lib.rs", "// three\n", "three");
                 *newest.borrow_mut() = sh(&origin, &["rev-parse", "HEAD"]);
-                seat_in(&io, q.clone(), &clone).await
+                seat_in(&io, q.clone(), &clone, None).await
             };
             let done = update_seated(&clone, &exe, None, LOCK_WAIT, Takes::Head, Some(seat)).await;
             match done {
@@ -2326,7 +2360,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let (q, _) = queue(&t.path().join("queue"), Duration::from_secs(30));
         let io = Fake::default();
         let seat = async {
-            let seat = seat_in(&io, q.clone(), &clone).await;
+            let seat = seat_in(&io, q.clone(), &clone, None).await;
             std::fs::write(clone.join("f"), "changed by hand").unwrap();
             seat
         };
@@ -2835,6 +2869,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     fn ctx<'a>(clone: &'a Path, exe: &'a Result<PathBuf>, running: Option<&'a str>) -> Ctx<'a> {
         Ctx {
             me: "h",
+            due: None,
             clone,
             exe,
             running,

@@ -368,6 +368,7 @@ mod tests {
             cwd: "/w",
             token: "job-token",
             passed: Default::default(),
+            overdue: false,
         };
         let idle = || crate::heavy::Measure {
             load_per_core: 0.0,
