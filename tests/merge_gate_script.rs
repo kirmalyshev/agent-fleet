@@ -97,7 +97,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in 'build -q') case $PWD in *merge-gate.replay) eval \"${FAKE_BASE-}\" ;; esac ;; clippy*) eval \"${FAKE_CLIPPY-}\" ;; esac\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in 'build -q') case $PWD in *merge-gate.replay) eval \"${FAKE_BASE-}\" ;; esac ;; clippy*) eval \"${FAKE_CLIPPY-}\" ;; 'test --no-run'*) eval \"${FAKE_COMPILE-}\" ;; esac\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -815,9 +815,12 @@ fn a_test_that_passes_on_its_second_run_is_named_last_and_listed_once() {
         r.cargo
     );
     assert!(r.err.contains("REPLAY SKIPPED"), "{}", r.err);
-    let last = "merge gate: passed on a second run: --bin agent-fleet merge::tests::a\n\
-                merge gate: passed on a second run: --bin agent-fleet hub::served_tests::b\n";
-    assert!(r.err.ends_with(last), "{}", r.err);
+    // The last two lines, each with its clock time in front.
+    let last: Vec<&str> = r.err.lines().rev().take(2).collect();
+    for (line, test) in last.iter().zip(["hub::served_tests::b", "merge::tests::a"]) {
+        let end = format!(" merge gate: passed on a second run: --bin agent-fleet {test}");
+        assert!(line.ends_with(&end), "{}", r.err);
+    }
     assert_eq!(
         r.gh.matches("issue comment 2536 --repo o/r").count(),
         1,
@@ -1298,7 +1301,10 @@ fn side_gate(leads: bool, env: &[(&str, &str)]) -> Sided {
     commit(&work, "web/package.json", package);
     git(&work, &["push", "-q", "origin", "main"]);
     let base = git(&work, &["rev-parse", "HEAD"]);
-    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    // From `pr`, whose `pr.txt` maps to no test, the whole suite runs; from `main`, the named tests.
+    let short = env.iter().any(|(k, _)| *k == "FROM_MAIN");
+    let from = if short { "main" } else { "pr" };
+    git(&work, &["checkout", "-q", "-b", "red", from]);
     std::fs::create_dir_all(work.join("src")).unwrap();
     commit(&work, "src/state.rs", "x");
     std::fs::create_dir_all(work.join("web")).unwrap();
@@ -1308,7 +1314,7 @@ fn side_gate(leads: bool, env: &[(&str, &str)]) -> Sided {
     git(&work, &["checkout", "-q", "main"]);
     // A stand-in container runs until it is removed.
     let docker = "[ \"$1\" != rm ] || kill \"$(cat \"$FAKE_CARGO_LOG.pid\")\"\n\
-                  [ \"$1\" != run ] || { echo $$ >\"$FAKE_CARGO_LOG.pid\"; exec sleep 60; }";
+                  [ \"$1\" != run ] || { echo $$ >\"$FAKE_CARGO_LOG.pid\"; echo 'ℹ pass 1'; exec sleep ${FAKE_CONTAINER:-60}; }";
     for (name, body) in [
         ("bun", "[ \"$1\" != --version ] || echo 0.0.0"),
         ("docker", docker),
@@ -1401,6 +1407,68 @@ fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
         "{out}{err}"
     );
     assert!(!runs_still(&pid.unwrap()), "{out}{err}");
+}
+
+/// The fold starts beside the compile where the memory is there, else after it: on the named
+/// tests and on the whole suite.
+#[test]
+fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
+    for whole in [false, true] {
+        for (min, said, early) in [
+            ("0", "the fold runs beside the compile", true),
+            ("999999999", "the fold starts after the compile", false),
+        ] {
+            let mut env = vec![
+                ("AGENT_FLEET_GATE_FOLD_MIN_MB", min),
+                ("FAKE_CONTAINER", "0"),
+            ];
+            if !whole {
+                env.push(("FROM_MAIN", "1"));
+            }
+            let (code, out, err, _, _) = side_gate(false, &env);
+            assert_eq!(code, Some(0), "{whole} {min}: {out}{err}");
+            assert_eq!(out.contains("whole suite: "), whole, "{out}");
+            assert!(out.contains(said), "{out}");
+            let at = |line: &str| out.find(line).unwrap_or_else(|| panic!("{line}: {out}"));
+            let compile = at("merge gate: cargo test --no-run");
+            assert_eq!(at("replay: the fold starts") < compile, early, "{out}");
+            at("replay: building the merged program took");
+            at("replay: folding the log both ways took");
+        }
+    }
+}
+
+/// Started beside the compile, a fold is stopped by a red step after it, and still refuses on a
+/// difference.
+#[test]
+fn a_fold_beside_the_compile_is_stopped_by_a_red_step_and_still_refuses() {
+    let beside = ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0");
+    let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
+    for red in [
+        ("FAKE_COMPILE", waits),
+        ("FAKE_CARGO_FAIL", "test --no-fail-fast"),
+    ] {
+        let env = [beside, red, ("FAKE_REPLAY_SAYS", "$(sleep 60)")];
+        let from = std::time::Instant::now();
+        let (code, out, err, _, _) = side_gate(false, &env);
+        assert_eq!(code, Some(1), "{red:?}: {out}{err}");
+        assert!(err.contains("failed on the merge result"), "{err}");
+        assert!(out.contains("stopped: the fold step"), "{out}{err}");
+        assert!(from.elapsed().as_secs() < 40, "it waited for the fold");
+    }
+    let differs = "replay: 1 places differ in 1 shapes\\n  1 x /tasks";
+    let env = [
+        beside,
+        ("FAKE_REPLAY_SAYS", differs),
+        ("FAKE_REPLAY_EXIT", "1"),
+        ("FAKE_CONTAINER", "0"),
+    ];
+    let (code, out, err, _, _) = side_gate(false, &env);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("the fold of the event log changed"),
+        "{out}{err}"
+    );
 }
 
 /// A TERM sent to the gate alone, as `agent-fleet kill` sends it, is answered at once and not

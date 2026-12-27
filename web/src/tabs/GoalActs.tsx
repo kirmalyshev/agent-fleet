@@ -17,6 +17,7 @@ import {useToast} from '@astryxdesign/core/Toast';
 import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
+import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
 import {answered, postPress, pressed, type Answered, type PressBody, type Pressing} from '../goalsPress.ts';
 import {ago, dayTime, plural, short} from '../goalsView.ts';
@@ -31,9 +32,12 @@ export function usePress(token: string) {
     held.current = next;
     setState(next);
   };
+  // Kept for `retry`: what follows a press follows its repeat too.
+  const then = useRef<(reply: Extract<Answered, {ok: true}>) => void>(undefined);
   const send = async (body: PressBody, onDone?: (reply: Extract<Answered, {ok: true}>) => void) => {
     const sending = pressed(held.current, body, pressId);
     if (!sending) return;
+    then.current = onDone;
     put(sending);
     const reply = await postPress(token, {...body, press: sending.press} as GoalPress);
     const after = answered(held.current, sending.press, reply);
@@ -48,7 +52,7 @@ export function usePress(token: string) {
   return {
     state,
     send,
-    retry: () => void (held.current.at === 'failed' && send(held.current.body)),
+    retry: () => void (held.current.at === 'failed' && send(held.current.body, then.current)),
     /** Nothing more to press: on its way, or taken and the page not yet told. */
     isOff: state.at === 'sending' || state.at === 'done',
     isSending: state.at === 'sending',
@@ -106,24 +110,47 @@ export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version
  *  and only a refusal that showed the newest words moves it on to them. */
 export function Reword({goal, token, onClose}: {goal: Wording; token: string; onClose: () => void}) {
   const [opened] = useState(goal.words);
-  const [text, setText] = useState(opened.text);
-  const [known, setKnown] = useState(opened.known ?? '');
-  const [why, setWhy] = useState('');
+  // What was typed before is there again, on the version it was written on (#2724).
+  const place = wordsPlace('reword', goal.id);
+  const typed = useKept().cards[place];
+  const text = typed?.draft ?? opened.text;
+  const known = typed?.known ?? opened.known ?? '';
+  const why = typed?.why ?? '';
+  // Opened on words typed before: they look like the goal's own unless said.
+  const [isFromBefore] = useState(() => !!cardOf(place).base);
   const press = usePress(token);
   // Who writes a proposed goal's words wants the goal: one press does both.
   const isProposed = goal.phase === 'proposed';
   const refused = press.state.at === 'failed' ? press.state.newest : undefined;
-  const [base, setBase] = useState<{version: number; text: string; known?: string}>(opened);
+  const [base, setBase] = useState<{version: number; text: string; known?: string}>(() => cardOf(place).base ?? opened);
   if (refused && refused.version > base.version) setBase(refused);
   const newer = goal.words.version > base.version ? goal.words : undefined;
   const isSame = text.trim() === base.text && known.trim() === (base.known ?? '');
   const on = base.version;
+  const change = (next: {draft?: string; known?: string; why?: string}) => {
+    const all = {draft: text, known, why, ...next};
+    const isAsOpened = all.draft === opened.text && all.known === (opened.known ?? '') && !all.why;
+    keepWords(place, isAsOpened ? null : {...all, base: {version: base.version, text: base.text, known: base.known}});
+  };
+  const save = () => {
+    const sent = cardOf(place);
+    void press.send({do: 'reword', goal: goal.id, on, text: text.trim(), known: known.trim(), why: why.trim() || undefined, accept: isProposed || undefined}, () => {
+      wordsArrived(place, sent);
+      onClose();
+    });
+  };
+  // Cancel forgets the words; a window closed by Escape or beside it keeps them.
+  const cancel = () => {
+    keepWords(place, null);
+    onClose();
+  };
   return (
-    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={() => void press.send({do: 'reword', goal: goal.id, on, text: text.trim(), known: known.trim(), why: why.trim() || undefined, accept: isProposed || undefined}, onClose)} /></>}>
+    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={cancel} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={save} /></>}>
       {newer && <Banner status="warning" title={`New words came while you wrote: version ${newer.version}`} description={`“${newer.text}”${newer.known ? ` Reached when: ${newer.known}` : ''}`} />}
-      <TextArea label="What should be true in the end" value={text} onChange={setText} rows={3} maxLength={MAX_CHARS.text} />
-      <TextArea label="How we will know it" value={known} onChange={setKnown} rows={3} maxLength={MAX_CHARS.known} />
-      <TextArea label="Why (you can leave it empty)" value={why} onChange={setWhy} rows={1} maxLength={MAX_CHARS.why} />
+      <TextArea label="What should be true in the end" value={text} onChange={draft => change({draft})} rows={3} maxLength={MAX_CHARS.text} />
+      {isFromBefore && typed && <Note>Your words from before, not saved</Note>}
+      <TextArea label="How we will know it" value={known} onChange={known => change({known})} rows={3} maxLength={MAX_CHARS.known} />
+      <TextArea label="Why (you can leave it empty)" value={why} onChange={why => change({why})} rows={1} maxLength={MAX_CHARS.why} />
       <Note>{`This makes version ${on + 1}${isProposed ? ' and accepts the goal' : ''}. It counts at once${isProposed ? ', and the work goes by these words' : hasLead(goal) ? ', and the lead is told' : ''}. The old words stay in the history.`}</Note>
     </Window>
   );
@@ -318,10 +345,16 @@ export function CompareWords({diff, labels}: {diff: Compare; labels: [string, st
 
 /** A lead's change to the person's words. Nothing changes until they say yes. */
 export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change: NonNullable<GoalPage['change']>; token: string; now: number}) {
-  const [isNo, setNo] = useState(false);
-  const [words, setWords] = useState('');
+  const place = wordsPlace('no', goal.id, change.proposal);
+  const words = useKept().cards[place]?.draft ?? '';
+  // Open where words wait in it.
+  const [isNo, setNo] = useState(() => !!words);
   const press = usePress(token);
   const answer = {goal: goal.id, proposal: change.proposal};
+  const send = (body: PressBody) => {
+    const sent = cardOf(place);
+    void press.send(body, () => wordsArrived(place, sent));
+  };
   return (
     <Card padding={5}>
       <VStack gap={4}>
@@ -334,16 +367,16 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
         <Failed press={press} />
         {isNo ? (
           <VStack gap={2}>
-            <TextArea label="Why not?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
+            <TextArea label="Why not?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
             <HStack gap={2} wrap="wrap">
-              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'change-no', ...answer, words: words.trim()})} />
-              <Button label="Keep it without a reason" variant="secondary" isDisabled={press.isOff} onClick={() => void press.send({do: 'change-no', ...answer})} />
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => send({do: 'change-no', ...answer, words: words.trim()})} />
+              <Button label="Keep it without a reason" variant="secondary" isDisabled={press.isOff} onClick={() => send({do: 'change-no', ...answer})} />
               <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
             </HStack>
           </VStack>
         ) : (
           <HStack gap={2} wrap="wrap">
-            <Button label="Yes, change the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'change-yes', ...answer})} />
+            <Button label="Yes, change the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => send({do: 'change-yes', ...answer})} />
             <Button label="No, keep it…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
           </HStack>
         )}
@@ -356,10 +389,15 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
 /** The lead's proposal to close a goal, to accept or to send back. */
 export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing: NonNullable<GoalPage['closing']>; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
-  const [isNo, setNo] = useState(false);
-  const [words, setWords] = useState('');
+  const place = wordsPlace('missing', goal.id, closing.proposal);
+  const words = useKept().cards[place]?.draft ?? '';
+  const [isNo, setNo] = useState(() => !!words);
   const press = usePress(token);
   const {left} = closing;
+  const send = (body: PressBody) => {
+    const sent = cardOf(place);
+    void press.send(body, () => wordsArrived(place, sent));
+  };
   return (
     <Card padding={5}>
       <VStack gap={4}>
@@ -390,15 +428,15 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
         <Failed press={press} />
         {isNo ? (
           <VStack gap={2}>
-            <TextArea label="What is missing?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />
+            <TextArea label="What is missing?" value={words} onChange={draft => keepWords(place, draft ? {draft} : null)} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />
             <HStack gap={2} wrap="wrap">
-              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'not-yet', goal: goal.id, proposal: closing.proposal, words: words.trim()})} />
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => send({do: 'not-yet', goal: goal.id, proposal: closing.proposal, words: words.trim()})} />
               <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
             </HStack>
           </VStack>
         ) : (
           <HStack gap={2} wrap="wrap">
-            <Button label="Yes, close the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'close', goal: goal.id, outcome: 'reached', proposal: closing.proposal})} />
+            <Button label="Yes, close the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => send({do: 'close', goal: goal.id, outcome: 'reached', proposal: closing.proposal})} />
             <Button label="Not yet…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
           </HStack>
         )}
