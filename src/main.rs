@@ -1,6 +1,11 @@
 // First: its macro is for every module after it.
 #[macro_use]
 mod said;
+/// The watcher of tests/common, for the crate's own tests that start a tmux server.
+#[cfg(all(test, unix))]
+#[path = "../tests/common/watch.rs"]
+#[allow(dead_code)] // The unit tests name less than the binaries of tests/.
+mod test_watch;
 
 mod adopt;
 mod agent_id;
@@ -54,6 +59,7 @@ mod lead_watch;
 mod lean;
 mod leftovers;
 mod limits;
+mod load_watch;
 mod lock;
 mod merge;
 mod mux;
@@ -535,6 +541,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         port,
         agreed,
         service,
+        test,
+        again,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -546,6 +554,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             port: *port,
             agreed: agreed.clone(),
             service: *service,
+            test: *test,
+            again: *again,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
@@ -781,13 +791,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 scratch,
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
-            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
-                .await
-                .inspect_err(|e| {
-                    eprintln!(
-                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
-                    )
-                });
+            let every = std::time::Duration::from_secs(5);
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -1818,6 +1823,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 unseat(pid);
                 bail!("the detached job's start time could not be read; it was stopped");
             };
+            limits::note_job(&ctx.paths.dir, pid, started, &actor.id);
             let body = Known::ProcessDetached(ProcessDetached {
                 host: ctx.host_name(),
                 pid,

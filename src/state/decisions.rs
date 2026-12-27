@@ -131,6 +131,7 @@ pub struct Entry {
     pub standing: Standing,
     pub mark: Mark,
     /// Who last marked it a decision or a comment.
+    #[serde(default)]
     pub marked_by: Option<String>,
     /// What it is one line with, named by the first of it: an answer with the newer answers of
     /// its question, and every note that names one of the line in `changes`.

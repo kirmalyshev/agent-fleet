@@ -54,7 +54,9 @@ fn version_names_the_commit_the_binary_was_built_from() {
     let says = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let words: Vec<&str> = says.split_whitespace().collect();
     assert_eq!(words[0], "agent-fleet", "{says}");
-    assert_eq!(words[1], env!("CARGO_PKG_VERSION"), "{says}");
+    // What `build.rs` named: at a tagged commit the tag, not `Cargo.toml`. A tag added later
+    // does not run it again, so both still say the same.
+    assert_eq!(words[1], env!("AGENT_FLEET_VERSION_NAME"), "{says}");
     match git_head() {
         // Built in a checkout: the last word is the commit the hub's follow check reads.
         Some(_) => {

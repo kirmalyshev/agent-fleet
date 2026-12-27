@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use crate::cmdline::sh_quote;
 use crate::fleet_config::{Profile, load_in, profile_env_value};
 use crate::program::start::{Setup, claude_setup, setup_of};
 
@@ -23,15 +24,25 @@ pub(crate) fn root_would_ask_trust(dir: &Path) -> bool {
     root_config().is_ok_and(|config| claude_trusts_tree(&config, dir, dir) == Some(false))
 }
 
-/// The config file the root coordinator's claude reads, started from here.
-fn root_config() -> Result<PathBuf> {
+fn root_home() -> Result<PathBuf> {
     // A test never reads the operator's own configs.
-    let home = if cfg!(test) {
+    if cfg!(test) {
         crate::tmpdir::base()
     } else {
         crate::tmpdir::home()
     }
-    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
+    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))
+}
+
+/// `root_would_ask_trust`, and also where claude has not written its config yet: a claude
+/// that never ran here asks.
+pub(crate) fn root_has_not_trusted(dir: &Path) -> bool {
+    root_config().is_ok_and(|c| !c.exists()) || root_would_ask_trust(dir)
+}
+
+/// The config file the root coordinator's claude reads, started from here.
+fn root_config() -> Result<PathBuf> {
+    let home = root_home()?;
     agent_config("claude", &[], &Default::default(), &home, |v| {
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
@@ -120,7 +131,7 @@ fn status_line(theirs: &Value) -> Value {
     let own = theirs["command"]
         .as_str()
         .filter(|c| theirs["type"] == "command" && !c.trim().is_empty() && !c.contains('\0'));
-    let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", crate::cmdline::sh_quote(c)));
+    let wrapped = own.map(|c| format!(" -- /bin/sh -c {}", sh_quote(c)));
     let command = format!(
         "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook statusline --line{}",
         wrapped.unwrap_or_default()
@@ -268,8 +279,9 @@ pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
 }
 
 /// Whether Claude Code reading `config` starts in the worktree `wt` of `checkout` without asking
-/// "Is this a project you trust?" (#489): the checkout's own key is trusted, or `wt` or a folder
-/// above it is (raw or real path; Claude Code 2.1.346 walks up from its working directory).
+/// "Is this a project you trust?" (#489). Claude keeps trust per repository (seen with 2.1.346
+/// and 2.1.358, #2151): the checkout's own key counts, and `wt` or a folder above it, but no
+/// folder above the root of `wt`'s repository. Above a plain folder, any trusted folder counts.
 /// `None` when the config cannot be read: nothing is known, and the screen stays the guard.
 pub(crate) fn claude_trusts_tree(config: &Path, checkout: &Path, wt: &Path) -> Option<bool> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
@@ -280,7 +292,70 @@ pub(crate) fn claude_trusts_tree(config: &Path, checkout: &Path, wt: &Path) -> O
             .flatten()
             .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
     };
-    Some(trusted(checkout) || wt.ancestors().any(trusted))
+    let above = wt.ancestors().any(trusted);
+    let Some(repo) = repo_root(checkout) else {
+        return Some(trusted(checkout) || above);
+    };
+    // A tree not made yet has no root to walk up to.
+    let root = wt.is_dir().then(|| repo_root(wt)).flatten();
+    let inside = match root {
+        Some(root) => wt
+            .ancestors()
+            .take_while(|d| d.starts_with(root))
+            .any(trusted),
+        None => trusted(wt),
+    };
+    // A linked worktree goes by its main checkout. Asked only where a folder above was enough
+    // before, so that nothing untrusted until now becomes trusted here.
+    let main = || main_of(root.unwrap_or(repo)).is_some_and(|m| trusted(&m));
+    Some(trusted(checkout) || inside || above && main())
+}
+
+/// The nearest folder at or above `dir` that holds a `.git`.
+fn repo_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|d| d.join(".git").exists())
+}
+
+/// The repository a linked worktree at `root` belongs to: the main checkout, or the bare
+/// repository itself. `None` for any other root, a submodule's too.
+fn main_of(root: &Path) -> Option<PathBuf> {
+    let link = std::fs::read_to_string(root.join(".git")).ok()?;
+    let gitdir = root.join(link.trim().strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
+    match common.file_name()? == ".git" {
+        true => common.parent().map(Path::to_path_buf),
+        false => Some(common),
+    }
+}
+
+/// The command a person runs once to answer Claude's question about `dir`'s repository, so
+/// that the answer lands in `config`, the `.claude.json` that was read: a config outside `home`
+/// is named, and a profile that unsets `CLAUDE_CONFIG_DIR` does not take the shell's.
+pub(crate) fn trust_command(
+    dir: &Path,
+    config: &Path,
+    home: &Path,
+    unset_env: &[String],
+) -> String {
+    let env = match config.parent() {
+        Some(own) if own != home => {
+            format!("CLAUDE_CONFIG_DIR={} ", sh_quote(&own.to_string_lossy()))
+        }
+        _ if unset_env.iter().any(|v| v == "CLAUDE_CONFIG_DIR") => {
+            "env -u CLAUDE_CONFIG_DIR ".to_string()
+        }
+        _ => String::new(),
+    };
+    format!("cd {} && {env}claude", sh_quote(&dir.to_string_lossy()))
+}
+
+/// `trust_command` for the config a root's claude reads (`root_would_ask_trust`).
+pub(crate) fn root_trust_command(dir: &Path) -> String {
+    match (root_config(), root_home()) {
+        (Ok(config), Ok(home)) => trust_command(dir, &config, &home, &[]),
+        _ => format!("cd {} && claude", sh_quote(&dir.to_string_lossy())),
+    }
 }
 
 /// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
@@ -1289,6 +1364,126 @@ mod tests {
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
         trust(&[&t.path().join("trees")]);
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #2151: the trust is written where the check read: a profile's own config is named.
+    #[test]
+    fn the_trust_command_reaches_the_config_that_was_read() {
+        let (home, dir) = (Path::new("/h"), Path::new("/co"));
+        let said = |unset: &[&str], env: &[(&str, &str)]| {
+            let unset: Vec<String> = unset.iter().map(|v| v.to_string()).collect();
+            let env = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            // The operator's shell points elsewhere.
+            let shell = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| "/shell".into());
+            let config = agent_config("claude", &unset, &env, home, shell).unwrap();
+            trust_command(dir, &config, home, &unset)
+        };
+        assert_eq!(
+            said(&[], &[("CLAUDE_CONFIG_DIR", "/own")]),
+            "cd /co && CLAUDE_CONFIG_DIR=/own claude"
+        );
+        assert_eq!(
+            said(&["CLAUDE_CONFIG_DIR"], &[]),
+            "cd /co && env -u CLAUDE_CONFIG_DIR claude"
+        );
+        assert_eq!(said(&[], &[]), "cd /co && CLAUDE_CONFIG_DIR=/shell claude");
+    }
+
+    /// #2151: in a repository no folder above its root counts. The rows are what Claude Code
+    /// 2.1.346 and 2.1.358 did in a clean container.
+    #[test]
+    fn a_folder_above_the_repository_does_not_make_it_trusted() {
+        let t = tempfile::tempdir().unwrap();
+        // A Mac's temporary folder is reached through a symlink; a linked worktree names real paths.
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let at = |p: &str| base.join(p);
+        let dir = |p: &str| std::fs::create_dir_all(at(p)).unwrap();
+        let file = |p: &str, text: &str| std::fs::write(at(p), text).unwrap();
+        let link = |tree: &str, gitdir: &str, common: &str| {
+            dir(tree);
+            dir(gitdir);
+            file(
+                &format!("{tree}/.git"),
+                &format!("gitdir: {}\n", at(gitdir).display()),
+            );
+            file(&format!("{gitdir}/commondir"), common);
+        };
+        dir("work/repo/.git");
+        dir("work/repo/sub/deeper");
+        dir("work/repo/nested/.git");
+        dir("work/plain/sub");
+        link("trees/a", "work/repo/.git/worktrees/a", "../..\n");
+        link(
+            "work/repo/inside",
+            "work/repo/.git/worktrees/inside",
+            "../..\n",
+        );
+        link("trees/bare", "work/bare.git/worktrees/bare", "../..\n");
+        dir("work/repo/sm");
+        dir("work/repo/.git/modules/sm");
+        file("work/repo/sm/.git", "gitdir: ../.git/modules/sm\n");
+        dir("trees/a/sub");
+        let cfg = at(".claude.json");
+        // (folder Claude starts in, checkout, trusted folders, starts without the question)
+        let rows: &[(&str, &str, &[&str], bool)] = &[
+            ("work/repo", "work/repo", &[], false),
+            ("work/repo", "work/repo", &["work/repo"], true),
+            ("work/repo", "work/repo", &["work"], false),
+            ("work/repo", "work/repo", &["work/repo/sub"], false),
+            ("work/repo/sub", "work/repo/sub", &["work/repo"], true),
+            ("work/repo/sub", "work/repo/sub", &["work"], false),
+            (
+                "work/repo/sub/deeper",
+                "work/repo/sub/deeper",
+                &["work/repo/sub"],
+                true,
+            ),
+            ("trees/a", "work/repo", &["work/repo"], true),
+            ("trees/a", "work/repo", &["work"], false),
+            ("trees/a", "work/repo", &["trees"], false),
+            ("trees/a", "work/repo", &["trees/a"], true),
+            ("trees/a/sub", "work/repo", &["trees/a"], true),
+            ("trees/unmade", "work/repo", &["trees"], false),
+            ("work/repo/inside", "work/repo", &["work/repo"], true),
+            (
+                "work/repo/nested",
+                "work/repo/nested",
+                &["work/repo"],
+                false,
+            ),
+            ("work/repo/sm", "work/repo/sm", &["work/repo"], false),
+            ("work/repo/sm", "work/repo/sm", &["work/repo/sm"], true),
+            ("trees/bare", "trees/bare", &["work"], false),
+            (
+                "trees/bare",
+                "trees/bare",
+                &["work/bare.git", "trees"],
+                true,
+            ),
+            ("work/plain/sub", "work/plain/sub", &["work"], true),
+            // A linked worktree as the checkout, its main one and a folder above trusted: as before.
+            ("trees/a", "trees/a", &["work/repo", "trees"], true),
+        ];
+        for (wt, co, trusted, starts) in rows {
+            let projects: serde_json::Map<String, Value> = trusted
+                .iter()
+                .map(|d| {
+                    (
+                        at(d).to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": true }),
+                    )
+                })
+                .collect();
+            std::fs::write(&cfg, json!({ "projects": projects }).to_string()).unwrap();
+            assert_eq!(
+                claude_trusts_tree(&cfg, &at(co), &at(wt)),
+                Some(*starts),
+                "{wt} of {co}, trusted: {trusted:?}"
+            );
+        }
     }
 
     /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
