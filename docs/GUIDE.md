@@ -674,6 +674,10 @@ on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordina
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
 
+A saved patch begins with a line naming the tree it came from (`git apply` skips it). A retire
+that finds the tree already gone names the patches with its line, written since the spawn, and a
+commits patch under the tree's or branch's name.
+
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
 long and not come back, with no commit on no remote — or its tip the head of a merged or
