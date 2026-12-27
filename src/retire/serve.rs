@@ -686,7 +686,15 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     data_dir: &host.cfg.data_dir,
                     sock: Some(host.cfg.mux.clone()),
                 };
-                (run_here(&here).await, req.project.clone())
+                // The processes that name the scratchpads end with the close.
+                let pads = pads_left(host, &sp.request.agent).await;
+                let mut done = run_here(&here).await;
+                if done.ok
+                    && let Some(left) = left_behind(host, state, sp, pads).await
+                {
+                    done.text.push_str(&left);
+                }
+                (done, req.project.clone())
             }
         };
         let mut send = Vec::new();
@@ -899,6 +907,41 @@ pub(crate) async fn retire_in(
         }
         None => Ok(()),
     }
+}
+
+/// The scratchpads the sessions of `agent` record, asked while they run.
+async fn pads_left(host: &crate::host::Host, agent: &str) -> std::collections::BTreeSet<PathBuf> {
+    let checkouts = host.cfg.checkouts_now();
+    let configs = crate::transcripts::config_dirs_here(
+        checkouts
+            .map(|c| c.into_values().collect())
+            .map_err(|e| format!("connected repos: {e:#}")),
+        host.cfg.config_dir.as_deref(),
+    )
+    .unwrap_or_default();
+    crate::sweep::proof::pads_of(agent, configs).await
+}
+
+/// #2567: what the retired agent leaves outside its tree, in the retire's own words.
+async fn left_behind(
+    host: &crate::host::Host,
+    state: &crate::state::State,
+    sp: &crate::state::Spawn,
+    pads: std::collections::BTreeSet<PathBuf>,
+) -> Option<String> {
+    let checkouts: Vec<PathBuf> = host.cfg.checkouts_now().ok()?.into_values().collect();
+    let agent = &sp.request.agent;
+    let own = state.retire_target(agent, &host.cfg.host).map(|t| t.1);
+    crate::sweep::proof::left(
+        agent,
+        own.as_deref(),
+        &host.cfg.data_dir,
+        crate::tmpdir::dir(agent),
+        pads,
+        &checkouts,
+        crate::sweep::real_pr_head,
+    )
+    .await
 }
 
 #[cfg(test)]

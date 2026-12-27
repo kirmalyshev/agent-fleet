@@ -70,6 +70,11 @@ impl State {
             if self.answerer(a).is_some() || self.current(&a.by) == self.current(root) {
                 continue;
             }
+            // The card about a held box (#2566) is about the coordinator's own terminal, where a
+            // tell of it would wait behind what it tells of.
+            if a.cause.as_deref().is_some_and(|c| c.starts_with("box:")) {
+                continue;
+            }
             match self.cards.get(id) {
                 Some(seen) if seen == life => {}
                 Some(_) => again.push((id, a)),

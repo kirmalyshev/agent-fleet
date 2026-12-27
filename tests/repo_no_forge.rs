@@ -1,6 +1,9 @@
 //! `repo add --no-forge`, then what a later command reads of it: `repo add`, `coordinator` and
 //! `setup` return before the context is made, and must read `[forge]` all the same (#2141).
 
+#[allow(dead_code)]
+mod common;
+use common::ClosedHome as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -10,7 +13,7 @@ fn run(t: &Path, program: &str, args: &[&str]) -> String {
         .current_dir(t.join("co"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))
         .env("AGENT_FLEET_HOME", t.join("data"))
-        .env("HOME", t)
+        .closed_home(t)
         .output()
         .unwrap();
     assert!(
@@ -41,7 +44,7 @@ fn a_repository_added_with_no_forge_is_said_so() {
         .current_dir(t.join("co"))
         .env("AGENT_FLEET_CONFIG_DIR", t.join("cfg"))
         .env("AGENT_FLEET_HOME", t.join("data"))
-        .env("HOME", t)
+        .closed_home(t)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&check.stdout);

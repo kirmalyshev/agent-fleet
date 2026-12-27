@@ -24,6 +24,7 @@ pub(crate) mod deletions;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
+pub(crate) mod proof;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
@@ -3363,6 +3364,58 @@ fn stop_leaked_in(
     }
 }
 
+async fn relieve_holders(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let holders = probe(dir).await?.holders;
+    // Only what started before the agent went away is its leak.
+    stop(
+        holders
+            .into_iter()
+            .filter(|&h| since.is_some_and(|t| crate::scan::started_of(h).is_some_and(|s| s <= t)))
+            .collect(),
+    );
+    Ok(probe(dir).await?.holders.is_empty())
+}
+
+/// Whether the retired agent's scratch `dir` was moved aside: it holds a repository that may be
+/// somebody's work. A process still in it keeps it where it is.
+async fn aside_first(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let temp = crate::tmpdir::repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir));
+    // A scratch can hold hundreds of thousands of files: walked off the runtime.
+    let (at, roots) = (dir.to_path_buf(), temp.clone());
+    let work = tokio::task::spawn_blocking(move || {
+        let repos = crate::tmpdir::repos::find(&at);
+        !repos.unread.is_empty()
+            || repos
+                .found
+                .iter()
+                .any(|r| crate::tmpdir::repos::could_be_work(r, &roots))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !work {
+        return Ok(false);
+    }
+    if !relieve_holders(dir, probe, stop, since).await? {
+        return Err("a process is in it".into());
+    }
+    let at = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::repos::set_aside(&at, &temp))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|held| held.is_some())
+        .map_err(|e| e.to_string())
+}
+
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
 /// open: no age, grace or person waited for. A retired agent's dir goes only while
@@ -3394,6 +3447,25 @@ pub async fn relieve(
             None => {
                 rep.keep(path, 0, Keep::problem(Phrase::FreeSpace.text()));
                 continue;
+            }
+        }
+        // #2567: a retired agent's scratch with a repository in it that may be work is never
+        // removed whole: it is moved aside and proved, as at the pane's close.
+        if c.class == Regen::Retired {
+            match aside_first(&c.path, probe, &stop, since).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    rep.keep(
+                        path,
+                        0,
+                        Keep::quiet("moved aside to prove its repositories"),
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    rep.keep(path, measured_size(&c.path).await, Keep::unproven(why));
+                    continue;
+                }
             }
         }
         let mut got = crate::cache::remove_unused_with(&c.path, probe).await;
@@ -7416,6 +7488,41 @@ mod tests {
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
     /// the dir, so one no longer retired stays.
+    #[tokio::test]
+    async fn the_floor_pass_moves_a_repository_that_may_be_work_aside_and_takes_the_rest() {
+        let root = tmp("t2567f");
+        let (work, plain) = (root.join("sess/work"), root.join("sess/plain"));
+        std::fs::create_dir_all(work.join("repo/.git")).unwrap();
+        std::fs::write(
+            work.join("repo/.git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/thing.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("f"), "x").unwrap();
+        let retired = [work.clone(), plain.clone()];
+        let cands = floor_candidates(None, None, &retired, &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_| {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(!work.exists() && !plain.exists(), "{rep:?}");
+        let held = root.join(".held/sess");
+        let moved: Vec<PathBuf> = std::fs::read_dir(held)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
     #[tokio::test]
     async fn a_dir_no_longer_retired_stays() {
         let root = tmp("t577r");

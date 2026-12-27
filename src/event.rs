@@ -1781,6 +1781,9 @@ pub struct TaskUnassigned {
 #[serde(deny_unknown_fields)]
 pub struct TaskStateChanged {
     pub state: TaskState,
+    /// Why, when the writer is not the one whose work it is (#2576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record

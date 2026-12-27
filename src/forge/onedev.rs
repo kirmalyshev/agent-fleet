@@ -5,7 +5,7 @@
 pub(crate) mod pulls;
 mod writes;
 #[cfg(test)]
-use writes::Opened;
+use super::Opened;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
