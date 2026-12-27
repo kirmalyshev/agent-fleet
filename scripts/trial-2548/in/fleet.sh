@@ -44,5 +44,7 @@ while [ $i -le ${AGENTS:-10} ]; do
     agent-fleet spawn t/co --title "a$i" --name "t-a$i" --host-name rig --host rig --as agent:rig/$SESSION/trial --no-queue 2>&1 | tail -1 | tee -a $HOME/spawned
     i=$((i + 1))
 done
-up=$(grep -c ' is up ' $HOME/spawned || :)
+sleep 5
+# The programs themselves: a spawn's lines come in no one order.
+up=$(pgrep -f '^/usr/local/lib/standin/node /usr/local/lib/standin/claude' | grep -c . || :)
 [ "$up" = "${AGENTS:-10}" ] || { echo "only $up of ${AGENTS:-10} agents came up: not a result" >&2; exit 1; }

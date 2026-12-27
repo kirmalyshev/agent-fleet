@@ -10,6 +10,10 @@ check "the move" adopt
 into_unit
 probe_to /tmp/unit
 r 'diff -y -W 200 /tmp/today /tmp/unit' | sed 's/^/ROW  pane today vs unit | /'
+names() { r "grep -E '^[A-Z_]+( |\$)' $1 | tail -1 | tr ' ' '\n' | grep . | sort >$1.env"; }
+names /tmp/today; names /tmp/unit
+row "variables only today's pane has" "$(r 'comm -23 /tmp/today.env /tmp/unit.env' | tr '\n' ' ')"
+row "variables only the unit's pane has" "$(r 'comm -13 /tmp/today.env /tmp/unit.env' | tr '\n' ' ')"
 soft_n() { r "awk '/^-n /{print \$3}' $1"; }
 check "open files not fewer" test "$(soft_n /tmp/unit)" -ge "$(soft_n /tmp/today)"
 r "systemctl mask --runtime user@1000.service; systemctl stop user@1000.service"
