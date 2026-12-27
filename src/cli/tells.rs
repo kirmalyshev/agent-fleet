@@ -227,6 +227,18 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     for (id, m) in &mail {
         println!("{}", crate::tell::mail_line(id, m));
     }
+    let mine = state.current(&me.id);
+    let waiting_there: Vec<_> = state
+        .across()
+        .into_iter()
+        .filter(|(_, p)| p.outgoing() && p.unanswered() && state.current(&p.from) == mine)
+        .collect();
+    if !waiting_there.is_empty() {
+        println!("asked of another hub, not answered:");
+        for (id, p) in waiting_there {
+            print!("{}", ui::peer_line(id, p, now));
+        }
+    }
     // One whose file is still to come stays unread: its ring brings the path.
     let mut marked = Vec::new();
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
@@ -250,12 +262,18 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
 }
 
 pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
-    let Cmd::Sent = &ctx.cli.cmd else {
+    let Cmd::Sent { across } = &ctx.cli.cmd else {
         unreachable!()
     };
+    let now = chrono::Utc::now();
+    if *across {
+        // Everyone's: it needs no agent to ask as.
+        print!("{}", ui::across(&ctx.state_to_show().await?, now));
+        return Ok(());
+    }
     let me = ctx.me().await?;
     let state = ctx.state_to_show().await?;
-    print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
+    print!("{}", ui::outbox(&state, &me.id, now));
     Ok(())
 }
 
@@ -376,16 +394,21 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
         Some((name, n.parse::<u64>().ok()?))
     });
     let own = repo.and_then(|r| Some((r, r.split_once('/')?.1)));
+    // Where `#<n>` is an issue, the form to use is `#pr<n>`.
+    let mark = match own.and_then(|(slug, _)| crate::forge::onedev_of(slug)) {
+        Some(_) => "#pr",
+        None => "#",
+    };
     let form = match (named, own) {
         (Some((name, n)), Some((slug, short)))
             if name.is_empty()
                 || name.eq_ignore_ascii_case(short)
                 || state::names_a_task(name, slug) =>
         {
-            format!("{slug}#{n}")
+            format!("{slug}{mark}{n}")
         }
-        (Some((_, n)), _) => format!("<owner/repo>#{n}"),
-        (None, _) => "<owner/repo>#<pr>".into(),
+        (Some((_, n)), _) => format!("<owner/repo>{mark}{n}"),
+        (None, _) => format!("<owner/repo>{mark}<pr>"),
     };
     format!(
         "READY refused: `{reference}` names no pull request, so no review would start; use `{form}` as the reference (work without a pull request: tell DONE)"
@@ -399,10 +422,15 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
 /// is `None` when GitHub did not answer: any full sha passes, and the host checks it.
 fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<String, String> {
     let last = state::sha_of(said);
+    let name = crate::forge::pr_name(slug, pr);
+    let place = match crate::forge::onedev_of(slug) {
+        Some(_) => "the server",
+        None => "GitHub",
+    };
     let Some(head) = head.map(str::to_ascii_lowercase) else {
         return last.map(|_| said.to_string()).ok_or_else(|| {
             format!(
-                "READY refused: its text holds no full commit sha (40 hex digits), so no review would start; tell `READY {slug}#{pr} <what is done> <full head sha>`"
+                "READY refused: its text holds no full commit sha (40 hex digits), so no review would start; tell `READY {name} <what is done> <full head sha>`"
             )
         });
     };
@@ -417,7 +445,7 @@ fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<Str
         return Ok(format!("{said} (head: {head})"));
     }
     Err(format!(
-        "READY refused: its text does not name the PR's head, so the review would start at a wrong commit or at none. The head on GitHub now is {head}: check that it is the commit you mean, then tell `READY {slug}#{pr} <what is done> {head}`"
+        "READY refused: its text does not name the PR's head, so the review would start at a wrong commit or at none. The head on {place} now is {head}: check that it is the commit you mean, then tell `READY {name} <what is done> {head}`"
     ))
 }
 
@@ -582,13 +610,18 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)));
         // With no forge there is no pull request to name: say what to tell instead.
         if let Some(of) = named.as_ref().map(|(slug, _)| slug.as_str()).or(repo) {
-            crate::forge::require_github(of)?;
+            crate::forge::require_pulls(of)?;
         }
         let Some((slug, n)) = named else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
         let gh = crate::forge::program();
         match crate::forge::not_a_pr(&gh, &slug, n).await {
+            Some(crate::forge::NotAPr::Number) if crate::forge::onedev_of(&slug).is_some() => {
+                anyhow::bail!(
+                    "READY refused: the server shows no pull request {slug}#pr{n}: there is none, or the token the settings name may not read that project's code"
+                )
+            }
             Some(crate::forge::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
             }
@@ -597,7 +630,14 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             ),
             None => {}
         }
-        let head = crate::merge::live_head(&gh, &slug, n).await.ok();
+        let head = match crate::merge::live_head(&gh, &slug, n).await {
+            Ok(head) => Some(head),
+            // Nothing else there tells a head from one a force push threw away.
+            Err(why) if crate::forge::onedev_of(&slug).is_some() => {
+                anyhow::bail!("READY refused: the head of {slug}#pr{n} cannot be read: {why}")
+            }
+            Err(_) => None,
+        };
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
         // #2252: a lead that tells a worker's READY before the worker did becomes the author.
         if replica.is_none()

@@ -1,4 +1,5 @@
-//! `agent-fleet goal` and `goals`, and `--goal` on `task add`, `spawn` and a `GO` (#2130).
+//! `agent-fleet goal` and `goals`, `--goal` on `task add`, `spawn` and a `GO` (#2130), and taking a
+//! task off its goal (#2501).
 //!
 //! The fold drops a goal event its writer may not write, in silence. So each is folded on the
 //! hub's state first, and written only if it changes what it is about.
@@ -149,7 +150,9 @@ pub(crate) fn brief_head(state: &State, goal: &str, lead: bool) -> Result<String
         head += &format!(
             "Confirm the words you work to (`agent-fleet goal confirm {goal} {v}`) and write \
              `agent-fleet goal said {goal} \"...\"` when its state changes, not at each turn. When it is \
-             reached, ask with `agent-fleet goal close`; what waits on someone is `goal wait`.\n"
+             reached, ask with `agent-fleet goal close`; what waits on someone is `goal wait`.\n\
+             What the person says in a chat about it, write down in their words: `agent-fleet goal \
+             decide {goal} \"...\"`. A note is no approval.\n"
         );
     }
     Ok(head + "\n")
@@ -379,6 +382,36 @@ fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
             stands(g)
         ),
     }
+}
+
+/// The goal `task` can be taken off by `me`; `None`: it hangs on none. The hub takes a
+/// `task.goal` of anyone and the fold drops it unsaid, so who may is asked here.
+pub(crate) fn hung(state: &State, me: &Actor, task: &str) -> Result<Option<String>> {
+    let Some(t) = state.tasks.get(task) else {
+        bail!("no {task}");
+    };
+    let Some(goal) = t.goal.as_ref().map(|g| g.goal.clone()) else {
+        return Ok(None);
+    };
+    if !state.may_set_goal(me, t) {
+        bail!(
+            "{task} hangs on {goal}: only its owner, who made it, a lead above either, the \
+             coordinator or the person takes it off"
+        );
+    }
+    Ok(Some(goal))
+}
+
+/// Takes `task` off the goal it hangs on; the goal it was, if any.
+pub(crate) async fn take_off(ctx: &Ctx, me: &Actor, task: &str) -> Result<Option<String>> {
+    let client = ctx.client()?;
+    let goal = hung(&client.state().await?, me, task)?;
+    if goal.is_some() {
+        let body = Known::TaskGoalSet(TaskGoalSet { goal: None });
+        let e = Envelope::new(me.clone(), ctx.project_of(task), body).task(task);
+        client.write_exclusive(&e).await?;
+    }
+    Ok(goal)
 }
 
 /// Hangs `task` on `goal`. `false`: it hung there already.

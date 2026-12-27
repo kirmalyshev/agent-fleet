@@ -848,12 +848,10 @@ async fn run_spawn(
                     .unwrap_or_default();
                 fetch_remote(origin.trim(), slug)
             };
-            git(
-                &checkout,
-                &["fetch", "-q", &remote, &format!("pull/{pr}/head")],
-            )
-            .await
-            .with_context(|| format!("fetching pull/{pr}/head of {slug}"))?;
+            let head = crate::forge::pr_ref(slug, *pr);
+            git(&checkout, &["fetch", "-q", &remote, &head])
+                .await
+                .with_context(|| format!("fetching {head} of {slug}"))?;
         }
         if git(&checkout, &["rev-parse", "--verify", "-q", &object])
             .await
@@ -1205,7 +1203,7 @@ async fn declared_role(host: &Host, agent: &str, since: DateTime<Utc>) -> bool {
 /// overlapping host process inside that hook — nothing stops two host processes running at
 /// once — and undoing it would tear down a spawn in flight. Past it, every step the dead
 /// run could still be in is over, so the leavings really are a dead run's.
-const CUTOFF_MIN_AGE: chrono::Duration = chrono::Duration::minutes(20);
+pub(crate) const CUTOFF_MIN_AGE: chrono::Duration = chrono::Duration::minutes(20);
 
 /// The tree of a cut-off start, with the branch it is on (`<branch>-N` when the name was taken,
 /// none when detached), when it is proved the attempt's own: the one tree whose spawn marker
@@ -8688,6 +8686,7 @@ profile = "devin"
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task(task)

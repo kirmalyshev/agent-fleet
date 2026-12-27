@@ -193,7 +193,7 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
 
 /// The PR `--reviews` names.
 fn reviewed_pr(target: &str) -> Result<(String, u64)> {
-    match spawn::parse_target(target)? {
+    match spawn::parse_pr_target(target)? {
         (slug, Some(pr)) => Ok((slug, pr)),
         _ => bail!("--reviews takes <owner/repo>#<pr>, not {target}"),
     }
@@ -296,6 +296,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         set,
         dry_run,
         goal,
+        no_goal,
         no_wait,
         mcp,
         no_queue,
@@ -330,7 +331,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
     if let Some((slug, _)) = &reviews {
-        crate::forge::require_github(slug)?;
+        crate::forge::require_pulls(slug)?;
     }
     let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
@@ -553,6 +554,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {
             format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
         }
+        _ if crate::forge::onedev_of(&repo).is_some() => {
+            format!("{brief}\n\n{}", crate::brief::onedev(&repo))
+        }
         _ => brief,
     };
     if brief.trim().is_empty() {
@@ -575,8 +579,16 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         .or_else(|| {
             me.as_ref()
                 .ok()
+                .filter(|_| !*no_goal)
                 .and_then(|a| super::goals::inherited(&state, &a.id))
         });
+    // Who may not take the task off its goal hears it before anything is started.
+    if *no_goal
+        && state.tasks.contains_key(&task)
+        && let Ok(a) = me.as_ref()
+    {
+        super::goals::hung(&state, a, &task)?;
+    }
     let brief = match &work_goal {
         Some(g) => {
             let lead = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
@@ -738,6 +750,14 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         );
     }
     waited?;
+    if *no_goal {
+        // A task the spawn has yet to make hangs on none.
+        match super::goals::take_off(ctx, &me, &task).await {
+            Ok(Some(g)) => println!("{task} is off {g}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("warning: {task} is not taken off its goal: {e:#}"),
+        }
+    }
     // The host assigns the task on an ok `spawn.result`, issue or not (#376).
     if !no_wait {
         // The host only logs a failed assignment: say it here, where someone reads it.

@@ -176,6 +176,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   const noBox = useRef<HTMLDivElement>(null);
   /** Raised by "Try again" after a final end: a new terminal and socket. */
   const [tries, setTries] = useState(0);
+  // Somebody has it scrolled back in herdr, so the screen shown is an old one.
+  const [isScrolledBack, setScrolledBack] = useState(false);
   // This pane's own files on their way: up to three terminals are drawn at once.
   const [files, setFiles] = useState<Attached[]>([]);
   const waiting = useRef<Attached[]>([]);
@@ -393,6 +395,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         lose();
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
+        if (next.state === 'connecting') setScrolledBack(false);
         isNew = true;
         if (next.state === 'connecting') saidComposes = saidReads = saidAnswers = saidTypes = false;
         // The hub releases a held size with its socket.
@@ -425,6 +428,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           saidReads = true;
           setOnlyReads(true);
         } else if (message.type === 'answers') saidAnswers = true;
+        else if (message.type === 'scrolled') setScrolledBack(message.isBack);
         else if (message.type === 'newline') newline.current = message.text;
         else if (message.type === 'composes') {
           saidComposes = true;
@@ -640,6 +644,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           </StackItem>
         )}
       </HStack>
+      {isScrolledBack && <Text type="supporting" role="status">Scrolled back in Herdr. Typing goes to the end.</Text>}
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
       {unsent.length > 0 && (
         <HStack gap={2} vAlign="center" data-unsent role="status">

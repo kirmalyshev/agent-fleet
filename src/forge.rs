@@ -15,9 +15,11 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod github;
+pub mod gitlab;
 pub mod onedev;
 mod open;
 mod reads;
+mod server;
 mod writes;
 
 pub use github::orphans::{
@@ -66,7 +68,10 @@ pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
         Forge::None => Ok(Vec::new()),
         Forge::Elsewhere => match sources().onedev(repo)? {
             Some(server) => server.open_prs(mine).await,
-            None => Ok(Vec::new()),
+            None => match sources().gitlab(repo)? {
+                Some(server) => server.open_prs(mine).await,
+                None => Ok(Vec::new()),
+            },
         },
     }
 }
@@ -94,6 +99,48 @@ pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
 /// The head branches of the open PRs of `repo`, anyone's, at most `limit`.
 pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>> {
     github::open_heads(gh, repo, limit).await
+}
+
+/// The state and the file of CI workflow `id`; [`NotFound`] when the forge knows none.
+pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)> {
+    github::workflow(gh, repo, id).await
+}
+
+/// Whether the forge answers for `repo` at all.
+pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
+    github::answers_for(gh, repo).await
+}
+
+/// The names in folder `dir` of `branch`, `""` the root; [`NotFound`] when there is none.
+pub async fn names_in(gh: &str, repo: &str, branch: &str, dir: &str) -> Result<Vec<String>> {
+    github::names_in(gh, repo, branch, dir).await
+}
+
+/// The newest commit of `branch` that touched `path`, if any did.
+pub async fn last_commit_of(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    github::last_commit_of(gh, repo, branch, path).await
+}
+
+/// The newest `limit` CI runs of `repo`'s `branch` that `event` started, each with `fields`.
+pub async fn runs_started_by(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    event: &str,
+    fields: &str,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>> {
+    github::runs_started_by(gh, repo, branch, event, fields, limit).await
+}
+
+/// How the commit `head` stands to `base`: `ahead`, `behind`, `identical` or `diverged`.
+pub async fn compare_status(gh: &str, repo: &str, base: &str, head: &str) -> Result<String> {
+    github::compare_status(gh, repo, base, head).await
 }
 
 /// The program a repository's forge is asked through, for a caller that hands it on:
@@ -163,7 +210,82 @@ pub fn open_heads_now(
 /// How a PR that left the open list ended: `None` while it is still open. A number that is no
 /// pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
-    github::ended_pr(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(15, server.ended_pr(repo, pr)).await,
+        None => github::ended_pr(gh, repo, pr).await,
+    }
+}
+
+/// The OneDev server the settings name for `repo`, if they do. An entry that cannot be read
+/// names none.
+pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
+    sources().onedev(repo).ok().flatten()
+}
+
+/// The jobs the settings name for merges of `repo`; empty when they name none.
+pub fn required_jobs(repo: &str) -> Result<Vec<String>> {
+    let Some(dir) = sources().config_dir else {
+        return Ok(Vec::new());
+    };
+    let entries = crate::fleet_config::forge_entries(&dir, "onedev")?;
+    let entry = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo));
+    Ok(entry
+        .and_then(|(_, e)| e.required_jobs.clone())
+        .unwrap_or_default())
+}
+
+/// The machine's fleet.toml, as a refusal names it.
+pub fn settings_file() -> String {
+    match sources().config_dir {
+        Some(dir) => dir.join("fleet.toml").display().to_string(),
+        None => "the machine's fleet.toml".into(),
+    }
+}
+
+/// Refuses a repository whose pull requests the fleet cannot read: one on neither GitHub nor a
+/// OneDev server the settings name.
+pub fn require_pulls(repo: &str) -> Result<()> {
+    match sources().onedev(repo)? {
+        Some(_) => Ok(()),
+        None => require_github(repo),
+    }
+}
+
+/// The page of the pull request `<repo>#<n>`.
+pub fn pr_url(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(server) => server.pr_url(n),
+        None => format!("https://github.com/{repo}/pull/{n}"),
+    }
+}
+
+/// The ref a fetch of the head of the pull request `n` of `repo` asks for.
+pub fn pr_ref(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("refs/pulls/{n}/head"),
+        None => format!("pull/{n}/head"),
+    }
+}
+
+/// How a tell writes the pull request `n` of `repo`: `#pr<n>` where `#<n>` is an issue.
+pub fn pr_name(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("{repo}#pr{n}"),
+        None => format!("{repo}#{n}"),
+    }
+}
+
+/// Of `repos`, those that number issues and pull requests apart; `None` when the settings
+/// cannot be read, so nothing is said of any.
+pub fn numbered_apart(repos: &[String]) -> Option<Vec<String>> {
+    let s = sources();
+    let mut apart = Vec::new();
+    for repo in repos {
+        if s.onedev(repo).ok()?.is_some() {
+            apart.push(repo.clone());
+        }
+    }
+    Some(apart)
 }
 
 /// What a forge says of an issue. A caller that needs one field leaves the others.
@@ -335,19 +457,31 @@ pub fn no_connected_repo_on_github() -> bool {
     !sources().connected().is_empty() && !any_connected_on_github()
 }
 
-/// What `doctor` says of each repository of this machine whose `[forge]` entry names a OneDev
-/// server: `(broken, repository, what)`, `broken` when a person has something to put right. It
-/// reads, and writes nothing.
-pub async fn onedev_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
-    let entries = match crate::fleet_config::onedev_entries(config_dir) {
-        Ok(e) => e,
-        Err(e) => return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))],
+/// What `doctor` says of each repository of this machine whose `[forge]` entry names a server:
+/// `(broken, repository, what)`, `broken` when a person has something to put right. It reads,
+/// and writes nothing.
+pub async fn server_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
+    let entries = |kind| crate::fleet_config::forge_entries(config_dir, kind);
+    let (onedev, gitlab) = match (entries("onedev"), entries("gitlab")) {
+        (Ok(o), Ok(g)) => (o, g),
+        (Err(e), _) | (_, Err(e)) => {
+            return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))];
+        }
     };
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let looked = entries
+    let onedev = onedev
         .into_iter()
         .map(|(repo, entry)| onedev_looked(repo, entry, home.as_deref()));
-    futures_util::future::join_all(looked).await.concat()
+    let gitlab = gitlab
+        .into_iter()
+        .map(|(repo, entry)| gitlab_looked(repo, entry, home.as_deref()));
+    let (mut out, more) = futures_util::future::join(
+        futures_util::future::join_all(onedev),
+        futures_util::future::join_all(gitlab),
+    )
+    .await;
+    out.extend(more);
+    out.concat()
 }
 
 /// The lines of one repository, within [`onedev::LIMIT`] for all its calls together.
@@ -365,11 +499,19 @@ async fn onedev_looked(
         ))
     });
     let mut out = Vec::new();
+    // Said once per repository, here: the list is not compared with the server's.
+    let jobs = match entry.required_jobs.as_deref() {
+        Some(jobs) if !jobs.is_empty() => format!(
+            "A merge wants a green build of {} (required_jobs, a person's word: it is not compared with the server's) and of every other job of the commit",
+            jobs.join(", ")
+        ),
+        _ => "No required_jobs is named, so `agent-fleet merge` merges nothing there".into(),
+    };
     let (broken, what) = match checked {
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests and `pr open` makes one; the fleet reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. The fleet merges only with a merge commit: a pull request set to squash or rebase is merged by a person. OneDev has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }
@@ -389,20 +531,83 @@ fn onedev_server(
     onedev::Server::new(url, token_file, home)
 }
 
+/// The warning for a token's file that others on this computer can read.
+fn open_to_others(file: &Path) -> Option<String> {
+    std::fs::metadata(file)
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0)
+        .then(|| {
+            format!(
+                "others on this computer can read {}: chmod 600 it",
+                file.display()
+            )
+        })
+}
+
+fn gitlab_server(
+    entry: &crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Result<gitlab::Server> {
+    let (Some(url), Some(token_file)) = (&entry.url, &entry.token_file) else {
+        bail!("its [forge] entry needs url (server and project) and token_file");
+    };
+    gitlab::Server::new(url, token_file, home)
+}
+
+/// The lines of one repository on GitLab.
+async fn gitlab_looked(
+    repo: String,
+    entry: crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Vec<(bool, String, String)> {
+    let checked = match gitlab_server(&entry, home) {
+        Ok(server) => {
+            let found = tokio::time::timeout(onedev::LIMIT, server.check()).await;
+            let found = found.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "the server did not answer within {} s",
+                    onedev::LIMIT.as_secs()
+                ))
+            });
+            found.map(|f| (f, open_to_others(server.token_file())))
+        }
+        Err(e) => Err(e),
+    };
+    let (found, warning) = match checked {
+        Ok(c) => c,
+        Err(e) => return vec![(true, repo, format!("{e:#}"))],
+    };
+    let mut out: Vec<_> = warning
+        .map(|w| (true, repo.clone(), w))
+        .into_iter()
+        .collect();
+    let branch = found
+        .default_branch
+        .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
+    let cannot = match found.cannot.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". The fleet will not merge this project as it is set: {}",
+            found.cannot.join(", ")
+        ),
+    };
+    out.push((
+        false,
+        repo,
+        format!(
+            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests. Agents do not open, review or merge them yet{cannot}",
+            found.user
+        ),
+    ));
+    out
+}
+
 async fn onedev_checked(
     entry: &crate::fleet_config::ForgeServer,
     home: Option<&Path>,
 ) -> Result<(String, Option<String>)> {
     let server = onedev_server(entry, home)?;
     let found = server.check().await?;
-    let open_to_others = std::fs::metadata(server.token_file())
-        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
-    let warning = open_to_others.then(|| {
-        format!(
-            "others on this computer can read {}: chmod 600 it",
-            server.token_file().display()
-        )
-    });
+    let warning = open_to_others(server.token_file());
     let branch = found
         .default_branch
         .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
@@ -434,12 +639,25 @@ impl Sources {
         let Some(dir) = self.config_dir.as_deref() else {
             return Ok(None);
         };
-        let entries = crate::fleet_config::onedev_entries(dir)?;
+        let entries = crate::fleet_config::forge_entries(dir, "onedev")?;
         let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
             return Ok(None);
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         onedev_server(entry, home.as_deref()).map(Some)
+    }
+
+    /// The server of `repo`'s entry of kind `gitlab`, when it has one.
+    fn gitlab(&self, repo: &str) -> Result<Option<gitlab::Server>> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(None);
+        };
+        let entries = crate::fleet_config::forge_entries(dir, "gitlab")?;
+        let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
+            return Ok(None);
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        gitlab_server(entry, home.as_deref()).map(Some)
     }
 
     fn connected(&self) -> BTreeMap<String, PathBuf> {

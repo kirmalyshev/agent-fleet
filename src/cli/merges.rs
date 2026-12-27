@@ -145,7 +145,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let v = match verdict.to_ascii_lowercase().as_str() {
@@ -156,7 +156,18 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
+    // OneDev's verdicts bind to the head it has now: a head a force push threw away is named by
+    // nothing else there.
+    if crate::forge::onedev_of(&repo).is_some() {
+        let gh = crate::forge::program();
+        let head = merge::live_head(&gh, &repo, pr)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if !head.eq_ignore_ascii_case(sha) {
+            bail!("{sha} is not the head of {repo}#pr{pr} now: it is {head}. Read that one");
+        }
+    }
     let me = ctx.pane_pinned_me().await?;
     ctx.write_unspooled(&Envelope::new(
         me.clone(),
@@ -230,6 +241,13 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
     );
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
+    if v == event::Verdict::Ready && crate::forge::onedev_of(&repo).is_some() {
+        println!(
+            "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
+            crate::forge::pr_name(&repo, pr),
+            crate::forge::pr_url(&repo, pr)
+        );
+    }
     Ok(())
 }
 
@@ -252,10 +270,10 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let Cmd::Reviewer { target, agent } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
     write_naming(ctx, me, &repo, pr, reviewer).await
@@ -341,13 +359,13 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
     let me = ctx.pane_pinned_me().await?;
     ctx.write(Envelope::new(
         me.clone(),
@@ -497,9 +515,15 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
         };
+        if let Some(server) = crate::forge::onedev_of(&repo) {
+            bail!(
+                "no batch on OneDev: merge {repo}'s pull requests one at a time, {}",
+                server.pulls_url()
+            );
+        }
         return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let sha = sha.as_deref().context("the approved head sha")?;
@@ -527,7 +551,15 @@ async fn merge_one(
     let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
-    let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
+    let cfg = match crate::forge::onedev_of(&repo) {
+        Some(server) => {
+            merge::onedev::required(&repo, pr)?;
+            let here = git_toplevel().ok().map(PathBuf::from);
+            let co = merge::checkout(&repo, machine.as_deref(), here)?;
+            merge::onedev::plan(&server, &repo, pr, &co, &machine_cfg).await?
+        }
+        None => merge::plan(&gh, &repo, pr, &machine_cfg).await?,
+    };
     let host = ctx.host_name();
     if let Some(there) = cfg.host.filter(|h| *h != host) {
         let body = Known::MergeRequested(event::MergeRequested {

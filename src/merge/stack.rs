@@ -272,6 +272,9 @@ pub(crate) async fn gather(
     for note in &ci.unread {
         say(format!("CI of {base}: {note}"));
     }
+    for lifted in &ci.lifted {
+        say(format!("{base}: {}", lifted.says()));
+    }
     let reds = ci.red;
     if !reds.is_empty() {
         for c in &mut ready {

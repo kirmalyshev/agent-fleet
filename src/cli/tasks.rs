@@ -114,6 +114,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
                 project.clone(),
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Canceled,
+                    reason: None,
                 }),
             )
             .task(task.clone());
@@ -208,6 +209,7 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
             project.clone(),
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task(task.clone());
@@ -434,7 +436,10 @@ async fn migrate_tasks(
         let mut end = Envelope::new(
             me.clone(),
             project.clone(),
-            Known::TaskState(TaskStateChanged { state: *outcome }),
+            Known::TaskState(TaskStateChanged {
+                state: *outcome,
+                reason: None,
+            }),
         )
         .task(task.clone());
         if let Some(attempt) = attempt {
@@ -543,6 +548,17 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// What `task add` asked about the task's goal, once the task is as asked.
+async fn on_goal(ctx: &Ctx, me: &Actor, task: &str, goal: Option<&str>, off: bool) -> Result<()> {
+    if let Some(g) = goal {
+        cli::goals::hang(ctx, me, task, g).await?;
+    }
+    if off && let Some(g) = cli::goals::take_off(ctx, me, task).await? {
+        println!("{task} is off {g}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::Task { cmd } = &ctx.cli.cmd else {
         unreachable!()
@@ -557,6 +573,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             queued,
             after,
             goal,
+            no_goal,
         } => {
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
@@ -575,8 +592,10 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             // Asked for: refused before anything is written. Inherited: only for new work.
             let goal = match goal {
                 Some(g) => Some(cli::goals::goal_id(g)),
+                None if *no_goal => None,
                 None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
             };
+            let off = *no_goal && !new && cli::goals::hung(&known, &me, &task)?.is_some();
             if let Some(g) = &goal {
                 cli::goals::open_goal(&known, g)?;
             }
@@ -605,18 +624,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     );
                 }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
-                if let Some(g) = &goal {
-                    cli::goals::hang(ctx, &me, &task, g).await?;
-                }
+                on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
                 println!("{task} queued, no owner");
                 return Ok(());
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
-                if let Some(g) = &goal {
-                    cli::goals::hang(ctx, &me, &task, g).await?;
-                }
+                on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
                 return Ok(());
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
@@ -624,8 +639,23 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             client.write_exclusive(&assigned).await?;
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
-            if let Some(g) = &goal {
-                cli::goals::hang(ctx, &me, &task, g).await?;
+            on_goal(ctx, &me, &task, goal.as_deref(), off).await?;
+        }
+        TaskCmd::OffGoal { task } => {
+            let task = ctx.task_id(task);
+            let me = ctx.me().await?;
+            let state = ctx.client()?.state().await?;
+            if let Some(t) = state.tasks.get(&task)
+                && t.state().is_terminal()
+            {
+                bail!(
+                    "{task} is {:?}: a finished task stays on its goal",
+                    t.state()
+                );
+            }
+            match cli::goals::take_off(ctx, &me, &task).await? {
+                Some(g) => println!("{task} is off {g}"),
+                None => println!("{task} hangs on no goal"),
             }
         }
         TaskCmd::Rm { orphaned: true, .. } => {
@@ -648,6 +678,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 task,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Canceled,
+                    reason: None,
                 }),
             )
             .await?;
@@ -661,8 +692,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             } else {
                 TaskState::Completed
             };
-            ctx.task_event(task, Known::TaskState(TaskStateChanged { state }))
-                .await?;
+            ctx.task_event(
+                task,
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
+            )
+            .await?;
         }
         TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
@@ -2522,6 +2559,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")

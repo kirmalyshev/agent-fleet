@@ -1,9 +1,9 @@
 //! A red night (#2254): the scheduled runs of a gated repository's default branch. The leads are
 //! told; nothing here holds a merge, for `agent-fleet merge` reads push runs only.
 
-use super::{Cache, LISTED, checks, failed, id_of, listed, name_of, no_job_failed, short, told};
+use super::{Cache, checks, failed, id_of, listed, name_of, no_job_failed, short, told};
 use crate::event::MsgSent;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -14,6 +14,8 @@ const DARK: usize = 3;
 #[derive(Debug, PartialEq)]
 pub struct Night {
     pub workflow: String,
+    /// GitHub's id of the workflow of `run`; 0 when the list did not say.
+    pub workflow_id: u64,
     /// The newest failed run, or the newest without an answer.
     pub run: u64,
     pub sha: String,
@@ -24,16 +26,9 @@ pub struct Night {
 }
 
 pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Vec<Night>> {
-    let list = |event: &'static str| async move {
-        let limit = LISTED.to_string();
-        let fields = "workflowName,conclusion,status,attempt,headSha,databaseId";
-        let args = [
-            "run", "list", "-R", repo, "--limit", &limit, "--event", event, "--branch", branch,
-            "--json", fields,
-        ];
-        let out = crate::forge::github::text(bin, &args).await?;
-        serde_json::from_str::<Vec<Value>>(&out).context("gh run list: bad JSON")
-    };
+    let fields = "workflowName,workflowDatabaseId,conclusion,status,attempt,headSha,databaseId";
+    let list =
+        |event| crate::forge::runs_started_by(bin, repo, branch, event, fields, super::LISTED);
     let scheduled = list("schedule").await?;
     let finished = |r: &&Value| !matches!(r["conclusion"].as_str(), Some("" | "skipped"));
     let open: BTreeSet<&str> = scheduled
@@ -80,6 +75,7 @@ pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> 
         };
         out.push(Night {
             workflow: workflow.to_string(),
+            workflow_id: r["workflowDatabaseId"].as_u64().unwrap_or_default(),
             run: id_of(r),
             sha: r["headSha"].as_str().unwrap_or_default().to_string(),
             green: green.map(|at| id_of(runs[at])),
@@ -213,6 +209,7 @@ mod tests {
         }
         let night = |run, green| Night {
             workflow: "night".into(),
+            workflow_id: 0,
             run,
             sha: "abcdef0123".into(),
             green: Some(green),
