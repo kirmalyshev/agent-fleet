@@ -2903,6 +2903,12 @@ calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0),
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.
 
+The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
+`free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
+owner (#2576). It is said once per free stretch of the lead; `lead_offers.json` in the host's
+data dir keeps what was said, and an entry goes once something has waited on the lead again or
+the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
 400000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the

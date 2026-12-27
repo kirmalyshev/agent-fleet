@@ -2431,6 +2431,19 @@ Two hosts declaring the same repository: the first keeps it until it has been si
 the second starts none and says so. Add the table only once the host runs a build that knows it:
 an older one refuses the whole fleet.toml.
 
+### Work for a free lead
+
+When a domain or implementation lead has been free for 30 minutes (nothing waits for it, and it is
+under its limit of reports, as `leads` says) and its repositories hold a task nobody has, the
+coordinator's host asks the coordinator once whether to give it, naming the task and why that one:
+one on an open goal first, then one that matches the lead's domain or areas, then the newest. It
+asks again only after something has waited on that lead and it is free again. While no host has
+room it asks nothing, and the question stays for when one has. A task counts as
+nobody's when it is `submitted`, or `working` with an owner that is down for an hour or retired;
+not while it has a blocker, an unfinished dependency, an open question or a spawn under way, or its
+goal is closing or ended. `agent-fleet doctor` shows the same as `free-lead`. A task nobody has
+moved for 14 days is offered to no lead: `doctor` counts those as `old-tasks`, to give or close.
+
 ## Glossary
 
 | Term | Meaning |
