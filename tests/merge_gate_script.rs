@@ -1248,8 +1248,9 @@ fn a_tree_github_already_passed_is_not_built_again() {
 
 /// The gate on a change of the reducer and of the board page, so that WebKit runs beside the
 /// builds and the fold beside the tests; as `agent-fleet merge` starts it (`leads`: the leader of
-/// its process group) or not. Returns (exit code, stdout, stderr, the pid a stand-in wrote).
-fn side_gate(leads: bool, env: &[(&str, &str)]) -> (Option<i32>, String, String, Option<String>) {
+/// its process group) or not. Returns (exit code, stdout, stderr, the pid the stand-in container
+/// wrote, the pid a step in front wrote).
+fn side_gate(leads: bool, env: &[(&str, &str)]) -> Sided {
     use std::os::unix::process::CommandExt;
     let t = tempfile::tempdir().unwrap();
     let (work, _) = setup(t.path());
@@ -1313,8 +1314,11 @@ fn side_gate(leads: bool, env: &[(&str, &str)]) -> (Option<i32>, String, String,
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
         std::fs::read_to_string(t.path().join("cargo.log.pid")).ok(),
+        std::fs::read_to_string(t.path().join("cargo.log.front")).ok(),
     )
 }
+
+type Sided = (Option<i32>, String, String, Option<String>, Option<String>);
 
 fn runs_still(pid: &str) -> bool {
     Command::new("kill")
@@ -1336,7 +1340,7 @@ fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
         ("FAKE_BASE", "cannot build the base tip"),
     ] {
         for leads in [false, true] {
-            let (code, out, err, pid) = side_gate(leads, &[(var, waits)]);
+            let (code, out, err, pid, _) = side_gate(leads, &[(var, waits)]);
             assert_eq!(code, Some(1), "{var} {leads}: {out}{err}");
             assert!(err.contains(said), "{out}{err}");
             assert!(out.contains("stopped: the webkit step"), "{out}{err}");
@@ -1351,11 +1355,29 @@ fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
     // A step killed before it could say how it ended is a refusal, not a pass. Here the fold,
     // while WebKit still runs beside it.
     let env = [("FAKE_REPLAY_SAYS", "$(kill -9 $PPID)")];
-    let (code, out, err, pid) = side_gate(false, &env);
+    let (code, out, err, pid, _) = side_gate(false, &env);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(
         err.contains("the fold step ended with no result"),
         "{out}{err}"
     );
     assert!(!runs_still(&pid.unwrap()), "{out}{err}");
+}
+
+/// A TERM sent to the gate alone, as `agent-fleet kill` sends it, is answered at once and not
+/// when the step in front ends; that step and the one beside it are stopped.
+#[test]
+fn a_term_to_the_gate_alone_ends_it_at_once_with_its_steps() {
+    let term = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; \
+                echo $$ >\"$FAKE_CARGO_LOG.front\"; kill -TERM $PPID; exec sleep 60";
+    let from = std::time::Instant::now();
+    let (code, out, err, container, front) = side_gate(false, &[("FAKE_CLIPPY", term)]);
+    assert_eq!(code, Some(143), "{out}{err}");
+    assert!(
+        from.elapsed().as_secs() < 40,
+        "it waited for the step: {out}{err}"
+    );
+    for pid in [container, front] {
+        assert!(!runs_still(&pid.unwrap()), "{out}{err}");
+    }
 }

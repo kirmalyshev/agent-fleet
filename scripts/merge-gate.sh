@@ -59,15 +59,28 @@ build() {
     step "cargo $what"
     : >"$log"
     from=$(now)
-    cargo "$@" >"$log" 2>&1 || {
+    front cargo "$@" >"$log" 2>&1 || {
         "$here/gate-report.sh" "$log" >&2
         echo "the whole output: $log" >&2
         fail "cargo $what failed on the merge result"
     }
     step "cargo $what took $(($(now) - from))s"
 }
-# Steps beside the others (#2696): the board's WebKit tests and the fold of the replay. Each writes `$logs/$n.<step>.side.log`, and `<exit> <seconds>` to `.rc` when it ends.
+# Steps beside the others (#2696): the board's WebKit tests and the fold
+# of the replay. Each writes `$logs/$n.<step>.side.log`, and
+# `<exit> <seconds>` to `.rc` when it ends.
 sides=
+# The long steps in front, by pid: they run in the background too, as sh answers a TERM sent to
+# it alone only once the command it waits for in front has ended.
+fronts=
+front() {
+    "$@" &
+    fronts=$!
+    front_rc=0
+    wait "$fronts" || front_rc=$?
+    fronts=
+    return "$front_rc"
+}
 # side <step> <program> <args>...: the program is the step's own process, so a TERM reaches it.
 side() {
     s=$1
@@ -102,10 +115,11 @@ await_side() {
 # No step is left running when the gate ends, whatever ends it. The steps not judged yet are
 # said as stopped, never as failed: a batch blames by the words of a failure.
 stop_sides() {
-    [ -n "$sides" ] || return 0
+    [ -n "$sides$fronts" ] || return 0
     # Not to end by our own signal: the gate keeps the exit code of its refusal.
     trap '' TERM
-    pids=
+    pids=$fronts
+    for p in $fronts; do kill "$p" 2>/dev/null || :; done
     for s in $sides; do
         [ -f "$logs/$n.$s.rc" ] || echo "merge gate: stopped: the $s step"
         eval "p=\$pid_$s"
@@ -126,6 +140,7 @@ stop_sides() {
     for p in ${running:-}; do kill -9 "$p" 2>/dev/null || :; done
     wait 2>/dev/null || :
     sides=
+    fronts=
 }
 # The copy of the merge result's program goes too: it is large, and can be built again.
 trap 'stop_sides; rm -f "$logs/$n.merged"' EXIT
@@ -269,7 +284,7 @@ second_run() {
         again="$logs/$n.again"
         # shellcheck disable=SC2086
         { [ "$left" -gt 0 ] &&
-            timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
+            front timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
             grep -q "^test result: ok\. $want passed;" "$again"; } || result=failed
         [ ! -f "$again" ] || cat "$again" >>"$log"
         rm -f "$again"
@@ -323,10 +338,14 @@ test_step() {
     fi
     failed=
     # shellcheck disable=SC2086
-    cargo test --no-fail-fast $1 >"$log" 2>&1 || failed=$log
+    cargo test --no-fail-fast $1 >"$log" 2>&1 &
+    main=$!
+    fronts="$pid $main"
+    wait "$main" || failed=$log
     if [ -n "$pid" ]; then
         wait "$pid" || failed="$failed $beside"
     fi
+    fronts=
     if [ -n "$failed" ]; then
         # Read before the second run adds to the log.
         report=$(for out in $failed; do "$here/gate-report.sh" "$out"; done)
@@ -605,12 +624,16 @@ prepare_old() {
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd) ||
         fail "cannot build the base tip for the replay"
 }
+build_base() {
+    front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
+        fail "cannot build the base tip for the replay"
+}
 # Once, after the compile of the tests: the fold starts beside the tests, on a copy of the merge
 # result's program that no later build touches.
 start_fold() {
     [ -n "$based" ] || return 0
     based=
-    cargo build -q || fail "cannot build the merge result for the replay"
+    front cargo build -q || fail "cannot build the merge result for the replay"
     cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
     side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
         --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
@@ -623,6 +646,8 @@ done < "$here/merge-gate.known-failures"
 
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
+# What a killed gate left: the copy of a program is large.
+find "$logs" -type f \( -name '*.merged' -o -name '*.rc' \) -mtime +0 -delete
 # AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
 # result's diff against the base tip is the PR's change. Always: GitHub ran the PR's own script.
 step "lint-agents"
@@ -651,7 +676,7 @@ else
     if replay_wanted; then
         prepare_old
         from=$(now)
-        (cd "$old" && cargo build -q) || fail "cannot build the base tip for the replay"
+        build_base
         step "replay: building the base tip took $(($(now) - from))s"
         based=1
     fi
@@ -685,7 +710,7 @@ case " $sides " in *" webkit "*)
     else
         # Beside the compile and the tests it may miss a time limit: its word counts alone.
         step "WebKit was red beside the other steps: one run by itself"
-        sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
+        front sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
     fi
     ;;
 esac
@@ -709,8 +734,8 @@ if replay_wanted; then
     if [ -z "$folded" ]; then
         prepare_old
         from=$(now)
-        cargo build -q || fail "cannot build the merge result for the replay"
-        (cd "$old" && cargo build -q) || fail "cannot build the base tip for the replay"
+        front cargo build -q || fail "cannot build the merge result for the replay"
+        build_base
         step "replay: building the base tip took $(($(now) - from))s"
         from=$(now)
         folded=0
