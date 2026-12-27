@@ -658,6 +658,8 @@ pub struct Seen {
     /// Held by the records check while it runs: a hung `gh` must not stack passes — or hold
     /// the host's loop, which is why the pass runs detached like the sweep.
     checking: Arc<std::sync::atomic::AtomicBool>,
+    /// The closed tasks the records check asked about.
+    lately: Arc<Lately>,
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
@@ -1043,6 +1045,28 @@ fn record_owed(
     (new.may_follow(stands) && stands != Some(&new)).then_some(new)
 }
 
+/// When the records check last asked about each closed task. A restart forgets, and asks again.
+type Lately = std::sync::Mutex<HashMap<String, Asked>>;
+
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    at: DateTime<Utc>,
+    /// The forge did not answer for this record, or gave its end no readable date.
+    unread: bool,
+}
+
+/// The `free` closed tasks to ask about now: the never asked first, the newest closed first,
+/// then the one asked longest ago. One that could not be read waits a day.
+fn in_line<T>(
+    mut closed: Vec<(T, DateTime<Utc>, Option<Asked>)>,
+    now: DateTime<Utc>,
+    free: usize,
+) -> Vec<T> {
+    closed.retain(|(_, _, a)| !a.is_some_and(|a| a.unread && now - a.at < Duration::days(1)));
+    closed.sort_by_key(|(_, since, a)| (a.map(|a| a.at), std::cmp::Reverse(*since)));
+    closed.into_iter().take(free).map(|c| c.0).collect()
+}
+
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
@@ -1051,12 +1075,17 @@ fn record_owed(
 /// reassigned meanwhile is left alone. A
 /// task the hub would refuse the close of is left untouched — its blockers and people
 /// hear of an end that stands, never of a write that failed.
+///
+/// A query holds [`crate::forge::RECORDS_A_QUERY`] records; what the open tasks leave free is
+/// filled with closed tasks whose record has no end, which get a `task.record` and nothing
+/// else. No query is sent for them alone.
 async fn close_ended(
     host: &Arc<Host>,
     s: &State,
     checkouts: &BTreeMap<String, PathBuf>,
     gh: &str,
     now: DateTime<Utc>,
+    lately: &Lately,
 ) {
     let mut by_repo: BTreeMap<String, Vec<(&String, &crate::state::Task, Record)>> =
         BTreeMap::new();
@@ -1080,7 +1109,24 @@ async fn close_ended(
     // (task id, project, end state, owner, lead) of every task this pass ended.
     type Ended = (String, String, TaskState, Option<String>, Option<String>);
     let mut ended: Vec<Ended> = Vec::new();
-    for (repo, want) in by_repo {
+    for (repo, mut want) in by_repo {
+        let free = want.len().next_multiple_of(crate::forge::RECORDS_A_QUERY) - want.len();
+        let asked = lately.lock().map(|m| m.clone()).unwrap_or_default();
+        let closed = s
+            .tasks
+            .iter()
+            .filter(|(_, t)| {
+                t.state().is_terminal()
+                    && t.record
+                        .as_ref()
+                        .is_none_or(|r| r.state == RecordState::Open)
+            })
+            .filter_map(|(id, t)| {
+                let rec = record_of(id, t.url.as_deref(), checkouts)?;
+                (rec.repo == repo).then(|| ((id, t, rec), t.since, asked.get(id).copied()))
+            })
+            .collect();
+        want.extend(in_line(closed, now, free));
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(g) => g,
@@ -1089,11 +1135,22 @@ async fn close_ended(
                 continue;
             }
         };
+        if let Ok(mut m) = lately.lock() {
+            for (id, t, rec) in &want {
+                if t.state().is_terminal() {
+                    let unread = got
+                        .get(&rec.n)
+                        .is_none_or(|told| told.task_end().is_some() && told.at.is_none());
+                    m.insert((*id).clone(), Asked { at: now, unread });
+                }
+            }
+        }
         // A task's link may have changed while the forge was asked: the answer is then about
         // another record. The hub is read again only where there is something to write.
         let writes = want.iter().any(|(_, t, rec)| {
             got.get(&rec.n).is_some_and(|told| {
-                told.task_end().is_some() || record_owed(*told, t.record.as_ref(), now).is_some()
+                (!t.state().is_terminal() && told.task_end().is_some())
+                    || record_owed(*told, t.record.as_ref(), now).is_some()
             })
         });
         if !writes {
@@ -1120,7 +1177,7 @@ async fn close_ended(
                 let e = Envelope::new(host.actor(), t.project.clone(), Known::TaskRecord(record));
                 host.publish(e.task(id.clone())).await;
             }
-            let Some(state) = told.task_end() else {
+            let Some(state) = told.task_end().filter(|_| !t.state().is_terminal()) else {
                 continue;
             };
             let mut e = Envelope::new(
@@ -1262,8 +1319,9 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
         let gh = crate::forge::program();
+        let lately = seen.lately.clone();
         tokio::spawn(async move {
-            close_ended(&h, &s2, &co, &gh, now).await;
+            close_ended(&h, &s2, &co, &gh, now, &lately).await;
             flag.store(false, Ordering::SeqCst);
         });
     }
@@ -2223,7 +2281,8 @@ mod tests {
                 ),
             );
             let gh = gh.to_str().unwrap();
-            close_ended(&self.host, s, &self.checkouts, gh, Utc::now()).await;
+            let lately = Lately::default();
+            close_ended(&self.host, s, &self.checkouts, gh, Utc::now(), &lately).await;
             self.seed.state().await.unwrap()
         }
     }
@@ -2280,6 +2339,62 @@ mod tests {
         }
         assert_eq!(s.blockers.len(), 1);
         e.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_task_its_agent_closed_gets_a_record_and_nothing_else() {
+        let e = three_tasks().await;
+        let s = e.seed.state().await.unwrap();
+        let close = Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: AGENT.into(),
+            },
+            "p",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+                reason: None,
+            }),
+        )
+        .task("task:p/3")
+        .re(s.tasks["task:p/3"].attempt().unwrap());
+        e.seed.write_exclusive(&close).await.unwrap();
+        let s = e.seed.state().await.unwrap();
+        let open = r#"{"issueState":"OPEN","stateReason":null,"closedAt":null}"#;
+        // The closed one is asked in the slot the two open ones leave free.
+        let s = e.pass(&s, [open, open, DONE]).await;
+        let task = &s.tasks["task:p/3"];
+        assert_eq!(
+            task.record.as_ref().map(|r| r.state),
+            Some(RecordState::Completed)
+        );
+        assert_eq!(task.state(), TaskState::Canceled);
+        assert_eq!(s.blockers.len(), 1);
+        assert!(s.msgs().is_empty(), "no end to tell of");
+        e.server.abort();
+    }
+
+    #[test]
+    fn closed_tasks_take_their_turn() {
+        let asked = |at, unread| Some(Asked { at: t(at), unread });
+        let closed = vec![
+            ("old", t(1), None),
+            ("asked lately", t(9), asked(200, false)),
+            ("new", t(5), None),
+            ("asked long ago", t(2), asked(100, false)),
+            ("unread", t(8), asked(100, true)),
+        ];
+        assert_eq!(
+            in_line(closed.clone(), t(300), 9),
+            ["new", "old", "asked long ago", "asked lately"]
+        );
+        assert_eq!(in_line(closed.clone(), t(300), 2), ["new", "old"]);
+        assert_eq!(in_line(closed.clone(), t(300), 0), [""; 0]);
+        let next_day = t(100) + Duration::days(1);
+        assert_eq!(
+            in_line(closed, next_day, 9),
+            ["new", "old", "unread", "asked long ago", "asked lately"]
+        );
     }
 
     #[test]

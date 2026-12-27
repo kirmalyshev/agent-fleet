@@ -189,6 +189,9 @@ impl Told {
     }
 }
 
+/// How many records one query of [`record_states`] asks about.
+pub const RECORDS_A_QUERY: usize = 50;
+
 /// Where `repo`'s records (issues or pull requests) stand. One the forge did not answer for is
 /// not in the map, and a read that failed is an `Err`.
 pub async fn record_states(gh: &str, repo: &str, recs: &[u64]) -> Result<BTreeMap<u64, Told>> {

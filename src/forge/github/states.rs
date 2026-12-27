@@ -54,7 +54,7 @@ pub(in crate::forge) async fn record_states(
 ) -> Result<BTreeMap<u64, Told>> {
     let (o, n) = repo.split_once('/').context("repo is owner/name")?;
     let mut out = BTreeMap::new();
-    for chunk in recs.chunks(50) {
+    for chunk in recs.chunks(crate::forge::RECORDS_A_QUERY) {
         let owner = format!("owner={o}");
         let name = format!("name={n}");
         let query = format!("query={}", records_query(chunk));
