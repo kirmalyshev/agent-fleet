@@ -86,16 +86,19 @@ async function confirm(link) {
   $('pair').onclick = async () => {
     $('pair').disabled = true;
     say('Pairing');
+    let left = false;
     try {
       const paired = await invoke('pair', {link, device: $('device').value});
       $('link').value = '';
       await open(paired.id, titled(paired));
     } catch (trouble) {
       // Left by "Cancel": the list, if it is what is shown, may have the hub by now.
-      if (trouble?.kind === 'stale') return $('home').hidden || home();
+      left = trouble?.kind === 'stale';
+      if (left) return $('home').hidden || home();
       failed(trouble);
     } finally {
-      $('pair').disabled = false;
+      // The button may be a later pairing's by now.
+      if (!left) $('pair').disabled = false;
     }
   };
 }
