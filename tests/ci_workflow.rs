@@ -1565,20 +1565,26 @@ fn a_run_that_only_checks_a_release_never_reaches_the_taps_key() {
     for secret in ["secrets.", "environment:", "secrets: inherit"] {
         assert!(!rest.contains(secret), "{secret} outside the homebrew job");
     }
-    let proof = job(&text, "homebrew-proof");
-    assert!(
-        proof.contains("(inputs.version || (needs.homebrew.result == 'success'"),
-        "{proof}"
-    );
-    assert!(
-        proof.contains("VERSION: ${{ inputs.version || github.ref_name }}"),
-        "{proof}"
-    );
-    // It is checked before anything uses it.
-    let check = proof
-        .find("[[ $VERSION =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]")
-        .unwrap();
-    assert!(check < proof.find("brew install").unwrap(), "{proof}");
+    for name in [
+        "homebrew-proof",
+        "homebrew-proof-mac",
+        "homebrew-proof-mac-again",
+    ] {
+        let proof = job(&text, name);
+        assert!(
+            proof.contains("(inputs.version || (needs.homebrew.result == 'success'"),
+            "{proof}"
+        );
+        assert!(
+            proof.contains("VERSION: ${{ inputs.version || github.ref_name }}"),
+            "{proof}"
+        );
+        // It is checked before anything uses it.
+        let check = proof
+            .find("[[ $VERSION =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]")
+            .unwrap();
+        assert!(check < proof.find("brew install").unwrap(), "{proof}");
+    }
     // What was typed reaches a shell through the environment alone.
-    assert_eq!(text.matches("inputs.version").count(), 3, "{text}");
+    assert_eq!(text.matches("inputs.version").count(), 7, "{text}");
 }

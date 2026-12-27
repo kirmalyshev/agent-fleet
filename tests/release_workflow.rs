@@ -410,6 +410,26 @@ fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
     }
 }
 
+/// No machine for the Mac's proof: the other Mac is asked, once. A proof that ran is not tried again.
+#[test]
+fn the_homebrew_proof_that_no_mac_took_is_tried_on_the_other_one() {
+    let homebrew = workflow("homebrew");
+    let (first, again) = (
+        job(&homebrew, "homebrew-proof-mac"),
+        job(&homebrew, "homebrew-proof-mac-again"),
+    );
+    assert!(first.contains("runs-on: macos-26\n"));
+    assert!(again.contains("runs-on: macos-15\n"));
+    assert!(again.contains("needs.homebrew-proof-mac.outputs.started != 'true'"));
+    assert!(again.contains("needs.homebrew.outputs.current == 'true'"));
+    let steps = |job: &str| {
+        let (_, steps) = job.split_once("    steps:\n").expect("steps");
+        let steps = steps.split("\n  #").next().unwrap();
+        steps.trim_end().to_string()
+    };
+    assert_eq!(steps(first), steps(again));
+}
+
 /// The call comes from a run dispatched on the tag: the text read is `main`'s all the same (#2221).
 #[test]
 fn a_release_reads_start_md_of_main_against_its_program() {

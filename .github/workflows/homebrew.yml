@@ -82,14 +82,9 @@ jobs:
   # What a person would type, on a clean machine of each system Homebrew serves. No secret here.
   homebrew-proof:
     if: >-
-      !cancelled() &&
-      (inputs.version || (needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'))
+      !cancelled() && (inputs.version || (needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'))
     needs: [homebrew]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       VERSION: ${{ inputs.version || github.ref_name }}
@@ -107,13 +102,74 @@ jobs:
         brew install kirmalyshev/tap/agent-fleet
         brew test kirmalyshev/tap/agent-fleet
         agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $VERSION "
+
+  homebrew-proof-mac:
+    if: >-
+      !cancelled() && (inputs.version || (needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'))
+    needs: [homebrew]
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    # What was typed goes on only as a plain version.
+    - name: The version is one
+      timeout-minutes: 1
+      run: |
+        [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version, like 0.1.6"; exit 1; }
+    - name: brew install by the full name, then the formula's test
+      timeout-minutes: 25
+      run: |
+        brew install kirmalyshev/tap/agent-fleet
+        brew test kirmalyshev/tap/agent-fleet
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $VERSION "
     # The release is out by now: a red here holds nothing up, it says the upgrade is broken.
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      if: runner.os == 'macOS'
       timeout-minutes: 3
       with:
         persist-credentials: false
     - name: brew upgrade from the release before, with hub and host running
-      if: runner.os == 'macOS'
+      timeout-minutes: 12
+      run: scripts/homebrew-upgrade-proof.sh "$VERSION"
+
+  # The one retry, when no machine took the first, on the other Mac: the two run short by turns.
+  # The run then ends red for the dropped job all the same. A proof that failed is not tried again.
+  homebrew-proof-mac-again:
+    if: >-
+      !cancelled() && (inputs.version || (needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true')) &&
+      needs.homebrew-proof-mac.outputs.started != 'true'
+    needs: [homebrew, homebrew-proof-mac]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    # What was typed goes on only as a plain version.
+    - name: The version is one
+      timeout-minutes: 1
+      run: |
+        [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version, like 0.1.6"; exit 1; }
+    - name: brew install by the full name, then the formula's test
+      timeout-minutes: 25
+      run: |
+        brew install kirmalyshev/tap/agent-fleet
+        brew test kirmalyshev/tap/agent-fleet
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $VERSION "
+    # The release is out by now: a red here holds nothing up, it says the upgrade is broken.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: brew upgrade from the release before, with hub and host running
       timeout-minutes: 12
       run: scripts/homebrew-upgrade-proof.sh "$VERSION"
