@@ -1,7 +1,7 @@
 // `/stats` and `/flow` read the hub's whole log. Nothing waits for them, each is asked only while
 // a tab that shows it is open, never twice at once, and no more often than `everyMs`.
 import {useEffect, useState} from 'react';
-import {load, save} from './storage.ts';
+import {ANSWER, TOKEN, load, save} from './storage.ts';
 
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
@@ -9,12 +9,17 @@ const ANSWER_MS = 120_000;
 type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; isOld?: boolean; error?: string; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
-const storedAs = (path: string) => `agent-fleet-answer ${path}`;
+const storedAs = (path: string) => ANSWER + path;
 
-/** The answer a load before left in this browser, and when it was asked for. */
+/** The answer a load before left in this browser, and when it was asked for. It is taken out: one
+ * of an older hub whose shape this page cannot draw must not break every load. The hub's next
+ * answer puts it back. */
 function stored(path: string): Pick<Kept, 'data' | 'readAt' | 'isOld'> | null {
+  const text = load(storedAs(path));
+  if (text === null) return null;
+  save(storedAs(path), null);
   try {
-    const {data, at} = JSON.parse(load(storedAs(path)) ?? '') as {data: unknown; at: number};
+    const {data, at} = JSON.parse(text) as {data: unknown; at: number};
     return {data, readAt: at, isOld: true};
   } catch {
     return null;
@@ -53,7 +58,8 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
         mine.data = await reply.json();
         mine.readAt = asked;
         mine.isOld = false;
-        if (isStored) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
+        // Not after a sign-out that came while the hub was answering.
+        if (isStored && load(TOKEN) === token) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
       } catch {
         // Asked again at the next tick; what was there stays.
         mine.at = 0;

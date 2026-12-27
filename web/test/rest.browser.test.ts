@@ -382,6 +382,46 @@ test('each card is drawn when its own answer is there, and a reload starts from 
     await tab.getByText(/^Numbers of .+, reading the new ones…$/).first().waitFor();
   }));
 
+const keptAnswers = (tab: Page) => tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('agent-fleet-answer ')));
+const keep = (tab: Page) => tab.evaluate(() => localStorage.setItem('agent-fleet-answer /x', '{}'));
+
+test('signing out, a refused token and a sign-out in another tab remove every kept answer', () =>
+  open('#tab=stats&token=good', {}, async tab => {
+    await card(tab).waitFor();
+    assert.ok((await keptAnswers(tab)).includes('agent-fleet-answer /disk'));
+    await tab.getByRole('button', {name: 'Sign out'}).click();
+    await tab.getByLabel('Hub token').waitFor();
+    assert.deepEqual(await keptAnswers(tab), []);
+
+    await keep(tab);
+    // This hub takes any token, so it is told to refuse one.
+    await tab.route('**/*', route => (route.request().headers().authorization === 'Bearer bad' ? route.fulfill({status: 401}) : route.fallback()));
+    await tab.getByLabel('Hub token').fill('bad');
+    await tab.getByLabel('Hub token').press('Enter');
+    await tab.getByText('The hub refused this token.').first().waitFor();
+    assert.deepEqual(await keptAnswers(tab), []);
+
+    await tab.getByLabel('Hub token').fill('good');
+    await tab.getByRole('button', {name: 'Open the board'}).click();
+    await card(tab).waitFor();
+    const other = await tab.context().newPage();
+    await other.goto(tab.url());
+    await other.getByRole('button', {name: 'Sign out'}).click();
+    await tab.getByLabel('Hub token').waitFor();
+    assert.deepEqual(await keptAnswers(tab), []);
+  }, /401/));
+
+test('a kept answer that this page cannot draw breaks one load, not the next', () =>
+  open('#tab=stats&token=good', {}, async tab => {
+    await card(tab).waitFor();
+    await tab.evaluate(() => localStorage.setItem('agent-fleet-answer /did', '{"data":{},"at":1}'));
+    const broke = tab.waitForEvent('pageerror');
+    await tab.reload();
+    await broke;
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+  }, /./));
+
 test('a period says its length only once all of it is measured', () =>
   // The fixture's log is measured since 16 days ago.
   open('#tab=stats&token=good', {}, async tab => {
