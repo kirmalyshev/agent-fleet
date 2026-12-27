@@ -107,6 +107,10 @@ struct Made {
     workspace: Option<String>,
     worktree: Option<String>,
     branch: String,
+    /// Where `branch` was when its tree was made: it is deleted only while still there.
+    sha: Option<String>,
+    /// The commit a reviewer's tree was detached at.
+    detached: Option<String>,
     /// The worktree was created for this spawn (vs. `worktree` set on the request).
     fresh: bool,
     /// How the agent was started is recorded (`starts`).
@@ -796,6 +800,13 @@ async fn run_spawn(
     made.pane = Some(pane);
     made.workspace = Some(ws);
     made.worktree = Some(wt.clone());
+    // Read before anything runs in the tree.
+    if !made.branch.is_empty() {
+        made.sha = git(Path::new(&wt), &["rev-parse", "HEAD"])
+            .await
+            .ok()
+            .map(|h| h.trim().to_string());
+    }
     // The durable "the fleet made this tree": a marker in git's admin dir outlives the spawn
     // record's pruning and even an rm -rf of the tree — the sweep's orphan proofs and a
     // retire-by-path trust it where a record's 24 h would run out, and while the spawn is
@@ -853,6 +864,7 @@ async fn run_spawn(
         git(Path::new(&wt), &["checkout", "-q", "--detach", sha])
             .await
             .with_context(|| format!("detaching the review tree at {sha}"))?;
+        made.detached = Some(sha.clone());
         // The tree was made at the branch tip: a submodule pointer the reviewed commit moves
         // is stale under the detached HEAD. No-op where the commit moves none.
         git(Path::new(&wt), &["submodule", "update", "-q", "--init"])
@@ -1350,6 +1362,30 @@ async fn undo_cutoff(
     }
 }
 
+/// Removes the tree a failed spawn made, while nothing in it is uncommitted
+/// (`sweep::remove_tree`, #902) and no commit of it would be left without a name: it is on the
+/// spawn's branch, or detached where the spawn put it. A tree already gone is done.
+async fn remove_made(tree: &Path, made: &Made) -> Result<()> {
+    if !tree.exists() {
+        return Ok(());
+    }
+    let on = git(tree, &["branch", "--show-current"]).await?;
+    let on = on.trim();
+    let head = git(tree, &["rev-parse", "HEAD"]).await?;
+    let head = head.trim();
+    let named = if on.is_empty() {
+        made.detached.as_deref() == Some(head)
+    } else {
+        made.branch.is_empty() || on == made.branch
+    };
+    if !named {
+        bail!("{} is not as this spawn made it", tree.display());
+    }
+    crate::sweep::remove_tree(tree, head)
+        .await
+        .map_err(|why| anyhow::anyhow!("{why}"))
+}
+
 async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
@@ -1377,7 +1413,8 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .ok()
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
-        // The multiplexer removes the tree it made; when it cannot, git does.
+        // The multiplexer removes the tree it made; when it cannot, git does, and only on proof:
+        // a multiplexer that refused may be keeping work.
         let _lock = made
             .worktree
             .as_deref()
@@ -1392,12 +1429,36 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .is_ok(),
             None => false,
         };
-        if !removed && let Some(wt) = &made.worktree {
-            let _ = git(&checkout, &["worktree", "remove", "--force", wt]).await;
+        if !removed
+            && let Some(wt) = &made.worktree
+            && let Err(why) = remove_made(Path::new(wt), made).await
+        {
+            host.retire_refused(&r.agent, &r.repo, r.issue, wt, &why)
+                .await;
+            return;
         }
         let _ = git(&checkout, &["worktree", "prune"]).await;
         if !made.branch.is_empty() {
-            let _ = git(&checkout, &["branch", "-D", &made.branch]).await;
+            let name = format!("refs/heads/{}", made.branch);
+            let at = git(&checkout, &["rev-parse", "--verify", "-q", &name]).await;
+            match at {
+                // Gone already.
+                Err(_) => {}
+                Ok(at) if made.sha.as_deref() == Some(at.trim()) => {
+                    // `-D` still refuses a branch some tree has checked out.
+                    let _ = git(&checkout, &["branch", "-D", &made.branch]).await;
+                }
+                Ok(at) => {
+                    let why = anyhow::anyhow!(
+                        "branch {} stays at {}: it is no longer where this spawn made it",
+                        made.branch,
+                        at.trim()
+                    );
+                    let wt = made.worktree.as_deref().unwrap_or_default();
+                    host.retire_refused(&r.agent, &r.repo, r.issue, wt, &why)
+                        .await;
+                }
+            }
         }
     } else if let Some(ws) = &made.workspace {
         let _ = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await;
@@ -4454,6 +4515,65 @@ profile = "devin"
             work,
             "local dv-7 starts at origin's"
         );
+    }
+
+    /// `undo` of a spawn whose multiplexer cannot take its tree: what was made goes, what
+    /// was added since stays.
+    #[tokio::test]
+    async fn a_failed_spawn_keeps_what_was_added_to_its_tree_and_branch() {
+        for case in ["untouched", "reviewer", "committed", "dirty", "elsewhere"] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[("worktree.remove", vec![err("busy")])]).await;
+            let tree = dir.path().join("tree");
+            let at = |dir: &Path, args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            at(
+                &co,
+                &["worktree", "add", "-b", "dv-7", tree.to_str().unwrap()],
+            );
+            let sha = at(&tree, &["rev-parse", "HEAD"]);
+            let mut made = Made {
+                workspace: Some("ws1".into()),
+                worktree: Some(tree.to_string_lossy().into_owned()),
+                branch: "dv-7".into(),
+                sha: Some(sha.clone()),
+                fresh: true,
+                ..Made::default()
+            };
+            match case {
+                "reviewer" => {
+                    at(&tree, &["checkout", "-q", "--detach"]);
+                    made.detached = Some(sha);
+                }
+                "committed" => {
+                    at(&tree, &["commit", "--allow-empty", "-m", "work"]);
+                }
+                "dirty" => std::fs::write(tree.join("work"), "w").unwrap(),
+                "elsewhere" => {
+                    at(&tree, &["checkout", "-q", "-b", "other"]);
+                }
+                _ => {}
+            }
+            undo(&host, &req(None), &made).await;
+            let tree_stays = matches!(case, "dirty" | "elsewhere");
+            let branch_stays = tree_stays || case == "committed";
+            assert_eq!(tree.exists(), tree_stays, "{case}: the tree");
+            assert_eq!(
+                !at(&co, &["branch", "--list", "dv-7"]).is_empty(),
+                branch_stays,
+                "{case}: the branch"
+            );
+        }
     }
 
     /// #779, seen live: herdr answered a fresh handoff's `worktree.create` with the replaced
