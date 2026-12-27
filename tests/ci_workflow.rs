@@ -49,12 +49,21 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
-    assert!(
-        macos.contains(
-            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
-        ),
-        "main's macOS jobs run one at a time, and a running one finishes"
+    // #1563: two slots on main, the second for a push whose run number is odd; a PR keeps one.
+    // Emptying '-second' is the way back to one.
+    let odd = [1, 3, 5, 7, 9]
+        .map(|n| format!("endsWith(github.run_number, '{n}')"))
+        .join(" || ");
+    let group = format!(
+        "    concurrency:\n      group: build-macos-${{{{ github.event.pull_request.number || github.ref }}}}${{{{ github.event_name == 'push' && ({odd}) && '-second' || '' }}}}\n      cancel-in-progress: false\n"
     );
+    assert!(
+        macos.contains(&group),
+        "main's macOS jobs run two at a time at most, and a running one finishes"
+    );
+    // Two may end in either order, and the older one's cache is then the newest: without
+    // incremental results it holds the same dependencies, so a restore of it costs nothing.
+    assert!(macos.contains("      CARGO_INCREMENTAL: \"0\"\n"));
     let runner = macos
         .lines()
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
@@ -680,6 +689,59 @@ fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
         "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
     ] {
         assert!(publish.contains(part), "{part}");
+    }
+}
+
+/// #1563: with two Mac jobs on main an older commit's build may be published last, and two
+/// publishes may clean up at once. A release's `createdAt` is its commit's date, so the newest
+/// commits stay whatever ended last, and a build the other one already deleted fails nothing.
+#[test]
+fn the_cleanup_of_builds_goes_by_the_commit_not_by_what_ended_last() {
+    let text = workflow();
+    let (_, step) = job(&text, "publish")
+        .split_once("    - name: Keep the newest 20\n")
+        .expect("the cleanup step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    // Commit 1 is the oldest, and its build was published last.
+    let list: Vec<String> = (1..=22)
+        .map(|n| {
+            format!(
+                r#"{{"tagName":"build-c{n:02}","createdAt":"2026-01-01T00:{n:02}:00Z","publishedAt":"2026-01-02T00:{:02}:00Z"}}"#,
+                30 - n
+            )
+        })
+        .collect();
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "api "*) ;;
+        "release list") while [ "$1" != --jq ]; do shift; done; echo "$LIST" | jq -r "$2" ;;
+        "release delete") echo "gone $3"; return "$DELETE" ;;
+      esac
+    }
+    "#;
+    for delete in ["0", "1"] {
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", &format!("{gh}{script}")])
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("LIST", format!("[{}]", list.join(",")))
+            .env("DELETE", delete)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        for tag in ["build-c02", "build-c01"] {
+            assert!(said.contains(&format!("gone {tag}\n")), "{said}");
+        }
+        assert_eq!(said.matches("gone ").count(), 2, "{said}");
+        assert_eq!(
+            said.matches("::warning::").count(),
+            2 * usize::from(delete == "1")
+        );
     }
 }
 
