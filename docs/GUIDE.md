@@ -517,10 +517,14 @@ agent program runs, a herdr pane and your own shell are never stopped: one of th
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every
 worktree is kept. It never unlocks a worktree: a lock whose pid is gone is called stale, with its
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
-services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
-retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
-submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
+services. A worktree goes as the TUI's `x` removes it: by the repository's retire script, the one
+`agent-fleet retire` runs (the `retire` key, else `.agent-fleet/retire.sh`); with neither, by
+`.agent-fleet/hook retire <path>`; with none, by `git worktree remove`, forced only for a tree
+with submodules that are clean and pushed. A script runs for at most 5 minutes and gets no
+`--decide`; only it removes the tree, and one that fails, runs too long, may not run or leaves the
+tree keeps it and its branch, and one line says why (#2034). Without a script `clean` runs
+`dev down --release` for a worktree before it removes it; with one the slot is freed once the
+tree is gone. An idle tree (below) goes the same way, in the disk sweep too. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, two `gh pr list` per repository: yours, and the open ones of anyone.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,

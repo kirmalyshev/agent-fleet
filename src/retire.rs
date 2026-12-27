@@ -1095,7 +1095,7 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
+    let out = crate::kill::limited_in_group(cmd, script_limit())
         .await
         .with_context(|| format!("{what} did not start or finish; nothing removed"))?;
     if !out.status.success() {
@@ -1123,8 +1123,74 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
-/// The script of a removal that stays its caller's own (`hold`).
-const CALLER_HOOK: &str = ".agent-fleet/hook";
+/// The `hook` of a checkout as `caller_script` runs it, when there is no retire script.
+const CALLER_HOOK: &str = ".agent-fleet/hook retire";
+
+/// How long a repository's script may run before its group is ended.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own limit, so that one that hangs a script does not take five minutes.
+    pub(crate) static SCRIPT_LIMIT_HERE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn script_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = SCRIPT_LIMIT_HERE.get() {
+        return limit;
+    }
+    SCRIPT_LIMIT
+}
+
+/// What of the repository's own removes a tree for a caller's own removal (`dev clean`, the
+/// idle sweep, the TUI `x`): the script `agent-fleet retire` picks (`script_of`), else an
+/// executable `.agent-fleet/hook`, run as `hook retire`. `None`: the caller removes the tree.
+/// Err: a fleet.toml that cannot be read, so the tree is kept.
+pub fn caller_script(
+    checkout: &Path,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let configured = checkout.join(".agent-fleet/fleet.toml").exists()
+        || machine.is_some_and(|m| m.join("fleet.toml").exists());
+    let cfg = configured
+        .then(|| crate::fleet_config::load_in(checkout, machine))
+        .transpose()
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    let hooked = || {
+        std::fs::metadata(checkout.join(".agent-fleet/hook"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    Ok(script_of(cfg.as_ref().map(|c| &c.0), checkout)
+        .map(str::to_string)
+        .or_else(|| hooked().then(|| CALLER_HOOK.to_string())))
+}
+
+/// Runs `script` (`caller_script`) on `wt` as `agent-fleet retire` does, under the retire locks
+/// `held`. Ok only once the tree is gone; then its dev slot is freed, and the line says what
+/// could not be. The fleet removes nothing here itself.
+pub async fn run_caller_script(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    held: &(Held, Held),
+) -> std::result::Result<Option<String>, Keep> {
+    // A gone tree no longer resolves to the path its dev slot is claimed by.
+    let real = crate::scan::real(wt);
+    run_hook(checkout, wt, Some(script), &[], &held.1, false, &[])
+        .await
+        .map_err(|e| Keep::of_error(&e))?;
+    if Path::new(wt).try_exists().ok() != Some(false) {
+        return Err(Keep::plain(format!(
+            "tree still on disk after its removal: {wt}"
+        )));
+    }
+    Ok(crate::dev::release(Path::new(&real))
+        .err()
+        .map(|e| format!("dev slot not freed yet: {e:#}")))
+}
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -3087,13 +3153,13 @@ async fn guarded_leaving(
 
 /// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
 /// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
-/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
-/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+/// uncommitted change. `Ok(None)`: the tree is already gone. `script` (`caller_script`) judges
+/// the tree as it does for `read`. Err is the line to show (#120).
 pub async fn hold(
     checkout: &Path,
     wt: &str,
     base: &str,
-    hook: bool,
+    script: Option<&str>,
     wait: Duration,
 ) -> std::result::Result<Option<(Held, Held)>, String> {
     let tree = Path::new(wt);
@@ -3103,7 +3169,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(CALLER_HOOK),
+        script,
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",

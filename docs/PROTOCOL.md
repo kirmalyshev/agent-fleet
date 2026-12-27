@@ -5026,9 +5026,15 @@ Two actions are local to the machine: removing a worktree no agent works in, and
 processes left in one (only those still running there, so a reused pid is never hit).
 
 **Repository hook.** A repository knows what fleet cannot: which database, caches and
-simulators a worktree holds, and how its stack stops. If its main checkout has an executable
-`.agent-fleet/hook`, removing a worktree runs `.agent-fleet/hook retire <path>` instead of
-`git worktree remove`; the hook does the repository's own teardown and exits non-zero to refuse. Before either runs, the removal takes the retire locks and refuses a tree with real uncommitted changes, as `agent-fleet retire` does; the pre-spawn stale sweep does the same.
+simulators a worktree holds, and how its stack stops. The TUI's `x`, `dev clean` and the idle
+sweep remove a worktree by the script `agent-fleet retire` would run (the `retire` key, else
+`.agent-fleet/retire.sh`); with neither, by an executable `.agent-fleet/hook` of the main
+checkout, as `hook retire <path>`; with none, by `git worktree remove` (#2034). A script runs as
+in a retire: from the checkout, for at most 5 minutes in a process group of its own, and only the
+script removes the tree. One that exits non-zero, runs too long, may not run or leaves the tree
+keeps it and its branch. No `--decide` is ever passed. Before any of them the removal takes the
+retire locks and refuses a tree with real uncommitted changes, as `agent-fleet retire` does; the
+pre-spawn stale sweep does the same and runs no script.
 
 **Cleaning worktrees.** `agent-fleet dev ls|clean [--repo owner/repo]` reads the
 worktrees and local branches of the machine's `[repos]`, of the main checkouts the host reports

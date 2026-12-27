@@ -1538,8 +1538,10 @@ impl Host {
                         return;
                     };
                     let now = Utc::now();
-                    let reaped =
-                        crate::worktree::reap_idle(repo, at, &own, host, now, probe, pr_head);
+                    let machine = self.cfg.config_dir.as_deref();
+                    let reaped = crate::worktree::reap_idle(
+                        repo, at, &own, host, now, probe, pr_head, machine,
+                    );
                     (reaped.await, size)
                 }
                 kept => (Err(kept), crate::sweep::measured_sizes(tree).await),
