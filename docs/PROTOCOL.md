@@ -650,7 +650,17 @@ are of the project the goal is in now.
   the tell names it and the replaced agent stays up. One released before that window is
   provably earlier same-id work: it neither moves nor keeps the replaced agent up. If the
   host cannot read the task list or the handoff state proving its
-  success, no task moves and the tell says so. The replaced agent's pane and workspace are
+  success, no task moves and the tell says so. Where the old agent's program can move a session away from its
+  pane (Claude Code, `ended.rs`, #2506), on herdr and tmux, the host asks twice. Before the
+  replacement starts it refuses, with a failed `spawn.result`, a handoff beside a session that is
+  not the old one's and writes under its name: nothing was started, and the handoff can be asked
+  again. Before the old pane closes, and before its name is taken, what the program moved out of
+  the pane is ended; without proof of that the pane stays open, the name is not taken (it is asked
+  again), the tell says why, and the host closes the pane on a later pass, once the proof holds (a
+  host restart forgets that: then `retire --pane-only`). Records that cannot be read refuse only
+  where a name goes over (the coordinator's, a lead's, `takes_name`): a plain agent is handed off
+  as before, and the tell names what was not proved and why. A session that did not move ends with
+  its pane. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent. A pane or workspace already gone counts closed — herdr removes a
   workspace when its last pane goes, so its `*_not_found` answer is the goal met (#699). Only

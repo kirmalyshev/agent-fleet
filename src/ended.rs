@@ -200,6 +200,74 @@ pub(crate) fn elsewhere(held: &Held) -> Result<bool> {
     }
 }
 
+/// [`capture`], where a pane that is gone holds no session.
+async fn held_in(sock: &Mux, pane: &str) -> Result<Option<Held>> {
+    match capture(sock, pane).await {
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => Ok(None),
+        held => held,
+    }
+}
+
+/// Why the end of a session that is to be replaced is not proved.
+#[derive(Debug)]
+pub(crate) enum NotProved {
+    /// A session is seen to run on.
+    Stands(anyhow::Error),
+    /// Nothing could be told: a record, or the pane's processes, cannot be read.
+    Unread(anyhow::Error),
+}
+
+impl NotProved {
+    pub(crate) fn why(self) -> anyhow::Error {
+        match self {
+            NotProved::Stands(why) | NotProved::Unread(why) => why,
+        }
+    }
+}
+
+/// Before the session in `pane` is replaced: what would refuse its end and does not pass by
+/// itself, as a turn or a shell does. That is a session which is not the pane's own and writes
+/// under its name, or records that cannot be read. Only looks.
+pub(crate) async fn in_the_way(sock: &Mux, pane: &str) -> Result<(), NotProved> {
+    let held = held_in(sock, pane).await.map_err(NotProved::Unread)?;
+    let Some(held) = held else {
+        return Ok(());
+    };
+    match ask(&held, false) {
+        Answer::Still { elsewhere, .. } => {
+            let strangers: Vec<_> = elsewhere.into_iter().filter(|o| o.stranger).collect();
+            may_end(&strangers, &[], SystemTime::now()).map_err(NotProved::Stands)
+        }
+        Answer::Ended => Ok(()),
+        Answer::Unknown(why) => Err(NotProved::Unread(anyhow::anyhow!(why))),
+    }
+}
+
+/// Ends what the program moved out of `pane`, waiting `turn` for one that is in a turn. A
+/// session still in its pane is left alone: closing the pane ends it.
+pub(crate) async fn end_moved(
+    sock: &Mux,
+    pane: &str,
+    turn: Duration,
+) -> Result<Vec<String>, NotProved> {
+    let held = held_in(sock, pane).await.map_err(NotProved::Unread)?;
+    let Some(held) = held else {
+        return Ok(Vec::new());
+    };
+    if !elsewhere(&held).map_err(NotProved::Unread)? {
+        return Ok(Vec::new());
+    }
+    let ended = async {
+        let left = finish_off(&held, false, turn, Duration::from_secs(1)).await?;
+        // Asked of a pane that still runs, `finish_off` leaves the last word to its caller.
+        if elsewhere(&held)? {
+            bail!("it still runs outside its pane");
+        }
+        Ok(left)
+    };
+    ended.await.map_err(NotProved::Stands)
+}
+
 /// Ends what the program moved on, waiting `turn` for one that is in a turn, and proves that
 /// nothing holds the conversation. `Err` says why it may still run.
 pub(crate) async fn finish_off(
