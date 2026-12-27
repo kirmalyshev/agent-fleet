@@ -1084,6 +1084,23 @@ pub fn dropped_rings(
         .collect()
 }
 
+const YOURS: &str = "It is yours";
+const TAKEN: &str = "has taken it";
+const NOBODY: &str = ". No one lead has it now";
+
+/// The one up lead of domain `ci`, in any case, among `to`; none, or several: nobody.
+fn owner<'a>(s: &crate::state::State, to: &BTreeSet<&'a str>) -> Option<&'a str> {
+    let mut ci = to.iter().copied().filter(|id| {
+        s.roles.get(*id).is_some_and(|r| {
+            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                && r.domain
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("ci"))
+        })
+    });
+    ci.next().filter(|_| ci.next().is_none())
+}
+
 /// The tells one tick owes for a red branch: one per workflow to the coordinator and each up
 /// lead that may work for `repo`, and none while the same one (the same last green run) is in
 /// its mail or in `spooled`.
@@ -1096,6 +1113,7 @@ pub fn rings(
 ) -> Vec<MsgSent> {
     let reference = format!("{repo}@{branch}");
     let to = recipients(s, repo);
+    let owner = owner(s, &to);
     let mut out = Vec::new();
     for red in reds {
         let text = format!(
@@ -1105,9 +1123,37 @@ pub fn rings(
         );
         let workflow = format!(" {} failed at ", red.workflow);
         let (first, since) = (red.first(), red.since());
-        for to in &to {
-            if !told(s, spooled, to, &reference, &[&workflow, &first, &since]) {
-                out.push(checks(to, &reference, text.clone()));
+        let marks = [workflow.as_str(), &first, &since];
+        for &to in &to {
+            // #2713: the owner hears that it is theirs, also after a plain tell or another
+            // owner's; with none, who was told of one hears once that nobody has it.
+            let (due, text) = match owner {
+                Some(owner) if owner == to => {
+                    let mine = [marks[0], marks[1], marks[2], YOURS];
+                    let due = !told(s, spooled, to, &reference, &mine);
+                    (due, format!("{text}. {YOURS}: your domain is ci, mend it"))
+                }
+                Some(owner) => (
+                    !told(s, spooled, to, &reference, &marks),
+                    format!("{text}. {owner} (domain ci) {TAKEN}: nothing for you to do"),
+                ),
+                None => {
+                    let ever = |mark| {
+                        let marks = [marks[0], marks[1], marks[2], mark];
+                        told(s, spooled, to, &reference, &marks)
+                    };
+                    let had_owner = ever(TAKEN) || ever(YOURS);
+                    let due = if had_owner {
+                        !ever(NOBODY)
+                    } else {
+                        !told(s, spooled, to, &reference, &marks)
+                    };
+                    let nobody = if had_owner { NOBODY } else { "" };
+                    (due, format!("{text}{nobody}"))
+                }
+            };
+            if due {
+                out.push(checks(to, &reference, text));
             }
         }
     }
@@ -1360,6 +1406,65 @@ mod tests {
         }
         let t = texts("uses: ./.github/workflows/gone.yml", "run: x");
         assert!(why(&t, "src/x.rs").ends_with("cannot be read"));
+    }
+
+    #[test]
+    fn a_red_has_one_owner_the_up_lead_of_domain_ci() {
+        let mut s = crate::state::State::default();
+        let mut apply = |id: &str, body: Known| {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            s.apply(&Envelope::new(by, "p", body).into_event());
+            s.clone()
+        };
+        let (root, ci, other, second) = (
+            "agent:h/s/root",
+            "agent:h/s/ci",
+            "agent:h/s/other",
+            "agent:h/s/ci2",
+        );
+        let mut up = |id: &str, level: &str, domain: &str| {
+            let up = json!({"agent": id, "host": "host:h", "state": "idle"});
+            apply(id, Known::AgentUp(serde_json::from_value(up).unwrap()));
+            let role = json!({"agent": id, "level": level, "domain": domain});
+            apply(id, Known::AgentRole(serde_json::from_value(role).unwrap()))
+        };
+        up(root, "root-coordinator", "");
+        let without = up(other, "domain-lead", "docs");
+        let with = up(ci, "domain-lead", "CI");
+        let two = up(second, "domain-lead", "ci");
+        let reds = reds();
+        let tell =
+            |s: &crate::state::State, spooled: &[MsgSent]| rings(s, "o/r", "main", &reds, spooled);
+        let text = |out: &[MsgSent], to: &str| {
+            let found = out.iter().find(|m| m.to == to);
+            found.map(|m| m.text.clone()).unwrap_or_default()
+        };
+        let mut sent = tell(&with, &[]);
+        assert!(text(&sent, ci).ends_with("mend it"), "{sent:?}");
+        for to in [root, other] {
+            assert!(text(&sent, to).contains("agent:h/s/ci (domain ci) has taken it"));
+        }
+        assert!(tell(&with, &sent).is_empty());
+        // The owner gone, or two of them: who heard of one is told once that nobody has it.
+        for now in [&without, &two] {
+            let next = tell(now, &sent);
+            assert!(
+                text(&next, root).ends_with("No one lead has it now"),
+                "{next:?}"
+            );
+            let mut all = sent.clone();
+            all.extend(next);
+            assert!(tell(now, &all).is_empty());
+        }
+        // An owner that comes later is told it is theirs, after the plain tell.
+        sent = tell(&without, &[]);
+        assert!(!text(&sent, root).contains("taken"));
+        let next = tell(&with, &sent);
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert!(text(&next, ci).contains("It is yours"));
     }
 
     #[test]
