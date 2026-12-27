@@ -6,6 +6,7 @@
 //! A commit that fails closes the list: every write is refused until one of the committer's
 //! own goes through.
 
+use std::collections::HashSet;
 use std::fmt::Arguments;
 use std::io::Write as _;
 use std::path::Path;
@@ -20,7 +21,7 @@ use axum::response::Response;
 use tokio::sync::watch;
 
 use super::{Hub, Shared, book, error};
-use crate::store::{Deferred, Held, Store};
+use crate::store::{Deferred, Held, Said, Store};
 
 /// How far the committer got. `done`: every ticket up to it is committed or dropped.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -86,6 +87,24 @@ impl Committer {
         let through = batch.last()?.0;
         let went = (self.before)(true).and_then(|()| writer.commit(&batch));
         Some((through, went))
+    }
+
+    /// Forgets the texts `which` picks, committed and waiting, and says how many. Under the
+    /// writer's lock no batch is on its way, so none brings one back.
+    pub(super) fn forget_said(&self, which: &Said) -> Result<usize> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // A committed text stays in the list until the hub's lock is taken: counted once.
+        let mut gone: HashSet<String> = self.waiting.forget_said(which).into_iter().collect();
+        gone.extend(writer.forget_said(which)?);
+        Ok(gone.len())
+    }
+
+    /// [`Store::clear_wal`] on the connection that writes.
+    pub(super) fn clear_wal(&self) -> Result<bool> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_wal()
     }
 
     /// A commit of the committer's own, of a value that changes: whether the log takes writes.
@@ -397,6 +416,63 @@ pub(super) mod tests {
         while bed.hub.lock().unwrap().store.closed_since().is_some() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn a_text_waits_with_its_event_and_can_be_forgotten_before_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let mut hub = Hub::new(Store::open(&db).unwrap()).unwrap();
+        // No thread: the test commits.
+        let waiting = hub.store.defer();
+        let committer = Committer {
+            waiting: waiting.clone(),
+            writer: Mutex::new(Store::open(&db).unwrap()),
+            before: Box::new(|_| Ok(())),
+        };
+        let say = |hub: &mut Hub, text: &str| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            let body = Known::SaidKept(crate::event::SaidKept {
+                speaker: crate::event::Speaker::Person,
+                chars: 0,
+                text: Some(text.into()),
+            });
+            let raw = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            hub.submit_as(&raw, &Scope::Shared(Arc::default()))
+        };
+        say(&mut hub, "one").unwrap();
+        say(&mut hub, "two").unwrap();
+        let rows = waiting.batch(Duration::ZERO);
+        assert_eq!(rows.len(), 4, "each text beside its event");
+        let Held::Event(first) = &rows[0].1 else {
+            panic!("the event comes first");
+        };
+        let one = Said {
+            id: Some(first.0.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(committer.forget_said(&one).unwrap(), 1);
+        assert_eq!(committer.forget_said(&one).unwrap(), 0);
+        let (through, went) = committer.write(Duration::ZERO).unwrap();
+        went.unwrap();
+        assert_eq!(through, waiting.last(), "nobody is left waiting");
+        let read = Store::open_readonly(&db).unwrap();
+        let texts: Vec<_> = read.said(&Said::default(), 10).unwrap();
+        let texts: Vec<_> = texts.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, [None, Some("two".to_string())]);
+        // Committed and still in the list: counted once.
+        let day = Said {
+            agent: Some("agent:h/s/a".into()),
+            ..Default::default()
+        };
+        assert_eq!(committer.forget_said(&day).unwrap(), 1);
+        waiting.take_through(through);
+        waiting.close();
+        assert!(say(&mut hub, "three").is_err());
+        assert!(waiting.batch(Duration::ZERO).is_empty(), "both or neither");
     }
 
     fn logged(bed: &Bed) -> usize {

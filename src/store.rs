@@ -16,6 +16,9 @@ use crate::event::{Body, Event};
 pub enum Held {
     Event(Arc<(Event, String)>),
     Meta(String, String),
+    /// The text of a `said.kept`, in one unit with its event; `None` once forgotten. The row
+    /// stays, so that whoever waits for its ticket is answered.
+    Said(Arc<(Event, String)>, Option<String>),
 }
 
 /// The writes of a [`Store`] turned to deferred, each with its ticket: a number that only grows.
@@ -107,6 +110,20 @@ impl Deferred {
         }
     }
 
+    /// Forgets the waiting texts of what `which` picks, and returns their ids.
+    pub fn forget_said(&self, which: &Said) -> Vec<String> {
+        let mut gone = Vec::new();
+        for (_, held) in &mut self.lock().rows {
+            if let Held::Said(e, text) = held
+                && which.picks(&e.1)
+                && text.take().is_some()
+            {
+                gone.push(e.0.id.clone());
+            }
+        }
+        gone
+    }
+
     fn refuse_closed(&self) -> Result<()> {
         if let Some(since) = self.closed_since() {
             anyhow::bail!(
@@ -121,7 +138,7 @@ impl Deferred {
         let list = self.lock();
         let events = list.rows.iter().filter_map(|(_, h)| match h {
             Held::Event(e) => Some(e),
-            Held::Meta(..) => None,
+            Held::Meta(..) | Held::Said(..) => None,
         });
         events.map(find).find(Option::is_some).flatten()
     }
@@ -216,6 +233,19 @@ pub struct Said {
     pub agent: Option<String>,
     /// `2026-01-31`, in UTC.
     pub day: Option<String>,
+}
+
+impl Said {
+    /// As [`SAID`] does, for an event that is not in the log yet, by its JSON.
+    fn picks(&self, json: &str) -> bool {
+        let e: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let is = |want: &Option<String>, got: Option<&str>| {
+            want.as_deref().is_none_or(|w| got == Some(w))
+        };
+        is(&self.id, e["id"].as_str())
+            && is(&self.agent, e["actor"]["id"].as_str())
+            && is(&self.day, e["ts"].as_str().and_then(|t| t.get(..10)))
+    }
 }
 
 /// [`Said`] as SQL over `events e`, its fields bound as `?1` to `?3`.
@@ -386,6 +416,8 @@ impl Store {
                     self.insert(&e.0, Standing::Accepted)?;
                 }
                 Held::Meta(key, value) => self.set_meta(key, value)?,
+                Held::Said(e, Some(text)) => self.keep_text(&e.0.id, text)?,
+                Held::Said(_, None) => {}
             }
         }
         tx.commit()?;
@@ -433,17 +465,34 @@ impl Store {
 
     /// Appends a `said.kept` and keeps its `text` beside the log (#2509), both or neither.
     pub fn append_said(&self, e: &Event, text: &str) -> Result<bool> {
+        if let Some(deferred) = &self.deferred {
+            if self.contains(&e.id)? {
+                return Ok(false);
+            }
+            deferred.refuse_closed()?;
+            let held = Arc::new((e.clone(), serde_json::to_string(e)?));
+            deferred.push([
+                Held::Event(held.clone()),
+                Held::Said(held, Some(text.into())),
+            ]);
+            return Ok(true);
+        }
         // Dropped without a commit, it rolls back.
         let tx = self.conn.unchecked_transaction()?;
         let new = self.append(e)?;
         if new {
-            tx.execute(
-                "INSERT INTO said (id, text) VALUES (?1, ?2)",
-                params![e.id, text],
-            )?;
+            self.keep_text(&e.id, text)?;
         }
         tx.commit()?;
         Ok(new)
+    }
+
+    fn keep_text(&self, id: &str, text: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO said (id, text) VALUES (?1, ?2)",
+            params![id, text],
+        )?;
+        Ok(())
     }
 
     /// The `said.kept` events `which` picks, the oldest first, the newest `limit` of them; each
@@ -468,18 +517,20 @@ impl Store {
     }
 
     /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
-    /// stay. Returns how many. The pages from before are still in the write-ahead file until
+    /// stay. Returns their ids. The pages from before are still in the write-ahead file until
     /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.
-    pub fn forget_said(&self, which: &Said) -> Result<usize> {
+    pub fn forget_said(&self, which: &Said) -> Result<Vec<String>> {
         self.conn.execute_batch("PRAGMA secure_delete = ON")?;
-        let sql = format!("DELETE FROM said WHERE id IN (SELECT e.id FROM events e WHERE {SAID})");
-        Ok(self
-            .conn
-            .execute(&sql, params![which.id, which.agent, which.day])?)
+        let sql = format!(
+            "DELETE FROM said WHERE id IN (SELECT e.id FROM events e WHERE {SAID}) RETURNING id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let gone = stmt.query_map(params![which.id, which.agent, which.day], |r| r.get(0))?;
+        Ok(gone.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Writes the write-ahead file into the log and empties it; `false` when a reader or a
-    /// writer stood in the way. It does not wait for them: the caller holds the hub's lock.
+    /// writer stood in the way. It does not wait for them: the caller tries again.
     pub fn clear_wal(&self) -> Result<bool> {
         self.conn.busy_timeout(std::time::Duration::ZERO)?;
         let busy = self

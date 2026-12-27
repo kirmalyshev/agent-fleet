@@ -8,7 +8,7 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Accepted, Hub, Reject, Scope, Shared, operator_only, reject};
+use super::{Accepted, Hub, Reject, Scope, Shared, commit, operator_only, reject};
 use crate::event::{self, Known, Speaker};
 use crate::mask::mask;
 use crate::store;
@@ -144,6 +144,46 @@ pub(super) async fn get_said(
 const CLEARS: usize = 5;
 const APART: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Runs `work` on the connection that writes: the committer's, off the async threads, as it
+/// may wait out a commit; the hub's own where no committer runs.
+async fn on_writer<T: Send + 'static>(
+    hub: &Shared,
+    work: impl FnOnce(Writer<'_>) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Reject> {
+    let hub = hub.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let committer = hub.lock().unwrap().committer.clone();
+        match committer {
+            Some(c) => work(Writer::Committer(&c)),
+            None => work(Writer::Hub(&hub.lock().unwrap().store)),
+        }
+    });
+    done.await
+        .map_err(|e| Reject::Internal(e.to_string()))?
+        .map_err(|e| Reject::Internal(e.to_string()))
+}
+
+enum Writer<'a> {
+    Committer(&'a commit::Committer),
+    Hub(&'a store::Store),
+}
+
+impl Writer<'_> {
+    fn forget_said(&self, which: &store::Said) -> anyhow::Result<usize> {
+        match self {
+            Writer::Committer(c) => c.forget_said(which),
+            Writer::Hub(s) => Ok(s.forget_said(which)?.len()),
+        }
+    }
+
+    fn clear_wal(&self) -> anyhow::Result<bool> {
+        match self {
+            Writer::Committer(c) => c.clear_wal(),
+            Writer::Hub(s) => s.clear_wal(),
+        }
+    }
+}
+
 /// Empties the write-ahead file of the pages from before a delete; `false` when a reader stood
 /// in the way every time. The hub's lock is free between the tries.
 async fn clear_wal(hub: &Shared) -> Result<bool, Reject> {
@@ -151,8 +191,7 @@ async fn clear_wal(hub: &Shared) -> Result<bool, Reject> {
         if again > 0 {
             tokio::time::sleep(APART).await;
         }
-        let cleared = hub.lock().unwrap().store.clear_wal();
-        if cleared.map_err(|e| Reject::Internal(e.to_string()))? {
+        if on_writer(hub, |w| w.clear_wal()).await? {
             return Ok(true);
         }
     }
@@ -164,18 +203,18 @@ pub(super) async fn post_forget(
     Extension(scope): Extension<Scope>,
     Json(which): Json<Which>,
 ) -> Response {
-    let gone = operator_only(&scope).and_then(|()| {
+    let named = operator_only(&scope).and_then(|()| {
         if which.id.is_none() && which.agent.is_none() && which.day.is_none() {
             return Err(Reject::BadRequest(
                 "name what to forget: an id, a day or an agent".into(),
             ));
         }
-        hub.lock()
-            .unwrap()
-            .store
-            .forget_said(&which.into())
-            .map_err(|e| Reject::Internal(e.to_string()))
+        Ok(store::Said::from(which))
     });
+    let gone = match named {
+        Ok(which) => on_writer(&hub, move |w| w.forget_said(&which)).await,
+        Err(r) => Err(r),
+    };
     let done = match gone {
         Ok(forgotten) => clear_wal(&hub).await.map(|cleared| (forgotten, cleared)),
         Err(r) => Err(r),

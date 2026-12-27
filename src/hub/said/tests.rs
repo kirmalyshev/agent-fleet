@@ -60,12 +60,12 @@ fn forgetting_takes_one_record_a_day_or_an_agent_and_leaves_the_event() {
         id: Some(first),
         ..Default::default()
     };
-    assert_eq!(h.store.forget_said(&by_id).unwrap(), 1);
+    assert_eq!(h.store.forget_said(&by_id).unwrap().len(), 1);
     let of_a = store::Said {
         agent: Some(A.into()),
         ..Default::default()
     };
-    assert_eq!(h.store.forget_said(&of_a).unwrap(), 1);
+    assert_eq!(h.store.forget_said(&of_a).unwrap().len(), 1);
     assert_eq!(
         texts(&h, store::Said::default()),
         [None, None, Some("three".into())]
@@ -74,7 +74,7 @@ fn forgetting_takes_one_record_a_day_or_an_agent_and_leaves_the_event() {
         day: Some(chrono::Utc::now().format("%Y-%m-%d").to_string()),
         ..Default::default()
     };
-    assert_eq!(h.store.forget_said(&today).unwrap(), 1);
+    assert_eq!(h.store.forget_said(&today).unwrap().len(), 1);
     assert_eq!(h.store.after(None, 10).unwrap().len(), 3);
 }
 
@@ -128,7 +128,7 @@ fn a_reader_in_the_way_of_the_write_ahead_file_is_said() {
         agent: Some(A.into()),
         ..Default::default()
     };
-    assert_eq!(h.store.forget_said(&all).unwrap(), 2);
+    assert_eq!(h.store.forget_said(&all).unwrap().len(), 2);
     assert!(!h.store.clear_wal().unwrap());
     reader.execute_batch("COMMIT").unwrap();
     assert!(h.store.clear_wal().unwrap());
