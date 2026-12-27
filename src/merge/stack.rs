@@ -213,9 +213,11 @@ pub(crate) struct Candidate {
 pub(crate) struct Gathered {
     /// The batch, in merge order.
     pub members: Vec<Candidate>,
-    /// The PR with built files to rebuild on the base, left out of this batch: with a number,
-    /// once that PR of the batch has merged; without, now.
-    pub next: Option<(Candidate, Option<u64>)>,
+    /// PRs with built files left out of this batch, to rebuild on their base: in order, until
+    /// one is pushed.
+    pub next: Vec<Candidate>,
+    /// The batch's PR with built files that `next` waits for; without one, rebuilt now.
+    pub after: Option<u64>,
 }
 
 /// What a PR does to the reducer, under a gate that replays the log for one.
@@ -282,7 +284,8 @@ pub(crate) async fn gather(
     let Some(base) = ready.first().map(|c| c.base.clone()) else {
         return Ok(Gathered {
             members: ready,
-            next: None,
+            next: Vec::new(),
+            after: None,
         });
     };
     let ci = crate::red_main::read(s.gh, s.repo, &base, &Default::default())
@@ -307,21 +310,27 @@ pub(crate) async fn gather(
     let stale = behind(s, &base, &built, &mut ready, say).await?;
     let (ready, rebuild) = one_page(ready, &built, &stale, say);
     let mut taken = order(ready, max, &built, say);
-    if let Some(c) = rebuild {
+    let mut queue = rebuild;
+    for c in &queue {
         say(format!(
             "#{} left out: {base} changed the built files after its head",
             c.pr
         ));
-        let mut members = taken.members.iter();
-        let first = members.find(|m| changes_built(m, &built)).map(|m| m.pr);
-        taken.next = Some((c, first));
     }
-    if let Some((c, first)) = &taken.next {
-        let when = match first {
+    let mut members = taken.members.iter();
+    taken.after = members.find(|m| changes_built(m, &built)).map(|m| m.pr);
+    queue.append(&mut taken.next);
+    taken.next = queue;
+    if !taken.next.is_empty() {
+        let prs: Vec<String> = taken.next.iter().map(|c| format!("#{}", c.pr)).collect();
+        let when = match taken.after {
             Some(_) => "once this batch's built files have merged",
             None => "now",
         };
-        say(format!("#{}: rebuilt on {} {when}", c.pr, c.base));
+        say(format!(
+            "rebuilt {when}: the first of {} that can be",
+            prs.join(", ")
+        ));
     }
     Ok(taken)
 }
@@ -361,40 +370,26 @@ async fn behind(
     let required = crate::red_main::required_names(s.gh, s.repo, base)
         .await
         .with_context(|| format!("what {base} requires is unreadable"))?;
-    let mut stuck = BTreeSet::new();
     for c in ready.iter_mut().filter(|c| pages.contains(&c.pr)) {
         let holds = ["merge-base", "--is-ancestor", last.as_str(), c.sha.as_str()];
-        if last.is_empty() || git(&co, &holds).await.is_ok() {
-            let unlisted: Vec<&str> = required
-                .iter()
-                .filter(|n| !c.listed.contains(n))
-                .map(String::as_str)
-                .collect();
-            if c.updated && c.waits.is_none() && !unlisted.is_empty() {
-                c.waits = Some(format!("checks not listed yet: {}", unlisted.join(", ")));
-            }
+        if !last.is_empty() && git(&co, &holds).await.is_err() {
+            stale.insert(c.pr);
             continue;
         }
-        let (_, conflicts) = rebuild::git_merge_tree(&co, &c.sha, &tip)
-            .await
-            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
-        if conflicts.iter().all(|f| built.contains(f)) {
-            stale.insert(c.pr);
-        } else {
-            let in_files = conflicts.join(", ");
-            say(format!(
-                "#{} left out: CONFLICTS with {base} in {in_files}",
-                c.pr
-            ));
-            stuck.insert(c.pr);
+        let unlisted: Vec<&str> = required
+            .iter()
+            .filter(|n| !c.listed.contains(n))
+            .map(String::as_str)
+            .collect();
+        if c.updated && c.waits.is_none() && !unlisted.is_empty() {
+            c.waits = Some(format!("checks not listed yet: {}", unlisted.join(", ")));
         }
     }
-    ready.retain(|c| !stuck.contains(&c.pr));
     Ok(stale)
 }
 
 /// Leaves out the PRs whose checks do not count yet, and of those with built files each that must
-/// not be taken now. Also the one to rebuild, the first behind in order. While the checks of an
+/// not be taken now. Also those behind, to rebuild, in order. While the checks of an
 /// updated one run, no other is taken or rebuilt, but a fix of main; one whose checks failed is
 /// no candidate, so it holds nothing back.
 fn one_page(
@@ -402,7 +397,7 @@ fn one_page(
     built: &[String],
     stale: &BTreeSet<u64>,
     say: &(dyn Fn(String) + Sync),
-) -> (Vec<Candidate>, Option<Candidate>) {
+) -> (Vec<Candidate>, Vec<Candidate>) {
     ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
     let flight = ready
         .iter()
@@ -410,7 +405,7 @@ fn one_page(
             changes_built(c, built) && !stale.contains(&c.pr) && c.updated && c.waits.is_some()
         })
         .map(|c| c.pr);
-    let mut rebuild: Option<Candidate> = None;
+    let mut rebuild = Vec::new();
     ready.retain(|c| {
         // A red main holds it: `order` says so, and it gets no push.
         let page = changes_built(c, built) && (c.fixes_main || !c.held);
@@ -418,11 +413,8 @@ fn one_page(
             let f = flight.unwrap_or_default();
             format!("#{f} is updated and its checks run: one PR with built files at a time")
         } else if page && stale.contains(&c.pr) {
-            if rebuild.is_none() {
-                rebuild = Some(c.clone());
-                return false;
-            }
-            "behind the built files of its base: one rebuild at a time".to_string()
+            rebuild.push(c.clone());
+            return false;
         } else if let Some(why) = &c.waits {
             why.clone()
         } else {
@@ -432,7 +424,7 @@ fn one_page(
         false
     });
     // A fix of main is rebuilt before another's built files go in and put it behind again.
-    if let Some(fix) = rebuild.as_ref().filter(|c| c.fixes_main) {
+    if let Some(fix) = rebuild.first().filter(|c| c.fixes_main) {
         ready.retain(|c| {
             let keep = c.fixes_main || !changes_built(c, built);
             if !keep {
@@ -444,36 +436,70 @@ fn one_page(
     (ready, rebuild)
 }
 
-/// Rebuilds `next` on its base, also where git merges it clean: its checks run while other
-/// batches go on, and it merges in a later one.
-/// Nothing waits here, and nothing fails: what goes wrong is said, and the PR stays as it was.
+/// Rebuilds the first of `next` that can be on its base, also where git merges it clean: its
+/// checks run while other batches go on, and it merges in a later one. Nothing waits here, and
+/// nothing fails: what goes wrong is said, on the PR too, and the next one is tried.
 pub(crate) async fn rebuild_next(
     s: &Setup<'_>,
     state: &State,
-    next: &Candidate,
+    next: &[Candidate],
     say: &(dyn Fn(String) + Sync),
 ) {
-    let n = next.pr;
-    // A READY that was taken back meanwhile gets no push.
-    if let Err(e) = super::verdict(s.repo, n, Some(state)) {
-        return say(format!("#{n} not rebuilt: {e}"));
+    for c in next {
+        let n = c.pr;
+        // A READY that was taken back meanwhile gets no push.
+        if let Err(e) = super::verdict(s.repo, n, Some(state)) {
+            say(format!("#{n} not rebuilt: {e}"));
+            continue;
+        }
+        let a = s.ask(n, &c.sha, state);
+        match rebuild::push(&a, &c.base, &c.sha, true, say).await {
+            Ok(new) => {
+                let text = format!(
+                    "agent-fleet merge: pushed {new}, `{}` merged into {} with the built files \
+                     built from both, since `{0}` changed them after your head. The READY carries \
+                     to it; it merges in a later batch, once its checks pass. A push of yours on \
+                     top needs a new READY.",
+                    c.base, c.sha
+                );
+                let via = super::forge_of(s.gh);
+                if let Err(e) = crate::forge::post_comment(via, s.repo, n, &text).await {
+                    say(format!("#{n}: rebuilt, but the PR was not told: {e:#}"));
+                }
+                return;
+            }
+            Err(why) => {
+                say(format!("#{n} not rebuilt: {why}"));
+                if let Err(e) = tell_unbuilt(s, c, &why).await {
+                    say(format!("#{n}: the PR was not told: {e:#}"));
+                }
+            }
+        }
     }
-    let a = s.ask(n, &next.sha, state);
-    let pushed = rebuild::push(&a, &next.base, &next.sha, true, say).await;
-    let new = match pushed {
-        Ok(new) => new,
-        Err(e) => return say(format!("#{n} not rebuilt: {e}")),
-    };
+}
+
+/// Says on the PR, once a head, why it cannot be rebuilt. Paths of this machine stay here.
+async fn tell_unbuilt(s: &Setup<'_>, c: &Candidate, why: &str) -> Result<()> {
+    let start = format!("agent-fleet merge: could not rebuild {} ", c.sha);
+    if crate::forge::has_comment(super::forge_of(s.gh), s.repo, c.pr, &start).await? {
+        return Ok(());
+    }
+    let why: Vec<&str> = why
+        .split_whitespace()
+        .map(
+            |w| match w.trim_start_matches(['\'', '"', '(']).starts_with('/') {
+                true => "<path>",
+                false => w,
+            },
+        )
+        .collect();
     let text = format!(
-        "agent-fleet merge: pushed {new}, `{}` merged into {} with the built files built from \
-         both, since `{0}` changed them after your head. The READY carries to it; it merges \
-         in a later batch, once its checks pass. A push of yours on top needs a new READY.",
-        next.base, next.sha
+        "{start}on `{}`: {}. It merges in no batch until it is rebuilt: a conflict or a broken \
+         build is its author's to mend.",
+        c.base,
+        why.join(" ")
     );
-    let posted = crate::forge::post_comment(super::forge_of(s.gh), s.repo, n, &text).await;
-    if let Err(e) = posted {
-        say(format!("#{n}: rebuilt, but the PR was not told: {e:#}"));
-    }
+    crate::forge::post_comment(super::forge_of(s.gh), s.repo, c.pr, &text).await
 }
 
 /// What the base's rebuild script builds; none when it has no such script.
@@ -499,7 +525,8 @@ fn order(
 ) -> Gathered {
     let none = |members| Gathered {
         members,
-        next: None,
+        next: Vec::new(),
+        after: None,
     };
     ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
     // While main is red: one fix of it, and what no red of it concerns.
@@ -545,7 +572,7 @@ fn order(
             .or_else(|| can().find(|c| c.updated));
         building = chosen.map(|c| c.pr);
     }
-    let mut next: Option<(Candidate, Option<u64>)> = None;
+    let mut next = Vec::new();
     let mut reducing: Option<(u64, Reducer)> = None;
     ready.retain(|c| {
         let file = c.files.iter().find(|f| built.contains(f));
@@ -554,7 +581,7 @@ fn order(
         } else if c.base != first.base {
             format!("its base is {}, not {}", c.base, first.base)
         } else if let (Some(f), Some(m)) = (file, building.filter(|m| *m != c.pr)) {
-            next = next.take().or_else(|| Some((c.clone(), Some(m))));
+            next.push(c.clone());
             format!("changes the built file {f}, and so does #{m}: one such PR a batch")
         } else if let Some((m, first)) = reducing
             && c.reducer != Reducer::Untouched
@@ -580,7 +607,11 @@ fn order(
     }
     ready.truncate(max);
     // Only behind a batch that takes one: `--max` may have cut it.
-    let next = next.filter(|(_, m)| ready.iter().any(|c| Some(c.pr) == *m));
+    // Only behind a batch that takes one: `--max` may have cut it.
+    let after = ready.iter().find(|c| changes_built(c, built)).map(|c| c.pr);
+    if after.is_none() {
+        next.clear();
+    }
     let reducing: Vec<String> = ready
         .iter()
         .filter(|c| c.reducer != Reducer::Untouched)
@@ -595,6 +626,7 @@ fn order(
     Gathered {
         members: ready,
         next,
+        after,
     }
 }
 
@@ -1299,7 +1331,10 @@ case "$*" in
     st=OPEN; mc=null; [ -f $d/merged$3 ] && { st=MERGED; mc="{\"oid\":\"$(cat $d/merged$3)\"}"; }
     echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}" ;;
   "pr view "*" --json isDraft") echo '{"isDraft":false}' ;;
-  "api -X POST repos/o/r/issues/"*) ;;
+  "api -X POST repos/o/r/issues/"*)
+    n=${4#repos/o/r/issues/}
+    for arg; do case $arg in body=*) echo "\"${arg#body=}\"" >> $d/comments${n%/comments} ;; esac; done ;;
+  "api --paginate repos/o/r/issues/"*) n=${3#repos/o/r/issues/}; cat $d/comments${n%/comments} 2>/dev/null; true ;;
   "pr view "*" --json body") echo "{\"body\":\"$(cat $d/body$3 2>/dev/null)\"}" ;;
   "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
@@ -1361,21 +1396,25 @@ esac
             let said = std::sync::Mutex::new(Vec::new());
             let say = |l| said.lock().unwrap().push(l);
             let state = self.hub.state().await.unwrap();
-            let Gathered { members, next } = gather(&setup, &state, &[], 4, &say).await.unwrap();
+            let Gathered {
+                members,
+                next,
+                after,
+            } = gather(&setup, &state, &[], 4, &say).await.unwrap();
             // As the command does.
-            if let Some((next, None)) = &next {
+            if after.is_none() {
                 let state = self.hub.state().await.unwrap();
-                rebuild_next(&setup, &state, next, &say).await;
+                rebuild_next(&setup, &state, &next, &say).await;
             }
-            let ran = match members.is_empty() && next.is_some() {
+            let ran = match members.is_empty() && !next.is_empty() {
                 true => Ok(Ran::default()),
                 false => run(&setup, &self.hub, &members, &say).await,
             };
-            if let (Ok(ran), Some((next, Some(first)))) = (&ran, &next)
-                && ran.merged.contains(first)
+            if let (Ok(ran), Some(first)) = (&ran, after)
+                && ran.merged.contains(&first)
             {
                 let state = self.hub.state().await.unwrap();
-                rebuild_next(&setup, &state, next, &say).await;
+                rebuild_next(&setup, &state, &next, &say).await;
             }
             (ran, said.into_inner().unwrap())
         }
@@ -1486,6 +1525,28 @@ esac
         assert_eq!(sh(&origin, &["show", "pr2:built"]), "a\nb\nc\nz");
     }
 
+    #[tokio::test]
+    async fn a_pr_that_cannot_be_rebuilt_is_told_once_and_the_next_one_is_rebuilt() {
+        let f = Fleet::with(&[(1, "a"), (2, "b")], true);
+        // Main has its own `src/a`: #1 conflicts in a source.
+        std::fs::write(f.work.join("src/a"), "main's\n").unwrap();
+        std::fs::write(f.work.join("built"), "a\nz\n").unwrap();
+        sh(&f.work, &["add", "-A"]);
+        sh(&f.work, &["commit", "-qm", "a"]);
+        sh(&f.work, &["push", "-q", "origin", "main"]);
+        let origin = f.dir.path().join("origin.git");
+        let (ran, said) = f.run().await;
+        ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!(sh(&origin, &["show", "pr2:built"]), "a\nb\nz", "{said:?}");
+
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!(ran.merged, vec![2], "{said:?}");
+        let told = std::fs::read_to_string(f.dir.path().join("comments1")).unwrap();
+        assert_eq!(told.matches("could not rebuild").count(), 1, "{told}");
+        assert!(told.contains("conflicts in src/a"), "{told}");
+    }
+
     /// While an updated PR's checks run, no other with built files is taken or rebuilt, but a
     /// fix of main.
     #[test]
@@ -1517,20 +1578,20 @@ esac
         ];
         let (ready, rebuild) = one_page(all.clone(), &built, &stale, &quiet);
         assert_eq!(prs(&ready), [4]);
-        assert!(rebuild.is_none());
+        assert!(rebuild.is_empty());
 
         let mut fixed = all.clone();
         fixed[2].fixes_main = true;
         let (ready, rebuild) = one_page(fixed, &built, &stale, &quiet);
         assert_eq!(prs(&ready), [4]);
-        assert_eq!(rebuild.map(|c| c.pr), Some(3));
+        assert_eq!(prs(&rebuild), [3]);
 
         // One whose checks run at the head its READY named holds nobody back.
         let mut own = all;
         own[1].updated = false;
         let (ready, rebuild) = one_page(own, &built, &stale, &quiet);
         assert_eq!(prs(&ready), [1, 4]);
-        assert_eq!(rebuild.map(|c| c.pr), Some(3));
+        assert_eq!(prs(&rebuild), [3]);
     }
 
     /// A built file both PRs change the same way: git merges it clean, and it matches neither
@@ -1778,8 +1839,10 @@ esac
         let Gathered {
             members: taken,
             next,
+            after,
         } = order(all, 4, &built, &say);
-        assert_eq!(next.map(|(c, m)| (c.pr, m)), Some((4, Some(2))));
+        assert_eq!(next.iter().map(|c| c.pr).collect::<Vec<_>>(), [4]);
+        assert_eq!(after, Some(2));
         // #3 and #5 both change the reducer: one batch takes both.
         assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [2, 3, 1, 5]);
         assert_eq!(

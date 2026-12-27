@@ -4614,8 +4614,9 @@ dir).
   commit that changed one. A batch never rebuilds one and waits for it: the first that is behind,
   in order, is built on the base, also where git merges them clean, pushed as step 7 does, told
   in a comment, and left to a later batch, once its checks pass; the READY carries over the push
-  (step 4). That is done at once, or, when the batch takes another PR with built files, once that
-  one has merged, then for the next in order. While a PR with built files whose head is past its
+  (step 4). One that cannot be built (a conflict in a source, a broken build) is told why in a
+  comment, once a head, and the next one behind is tried, until one is pushed or none is left. That is done at once, or, when the batch takes another PR with built files, once that
+  one has merged. While a PR with built files whose head is past its
   READY has required checks running or not yet listed, no other is taken or rebuilt, but a
   `Fixes-main` one; one whose checks failed holds nothing back. A push of its implementer's in
   between refuses the runner's (a plain push), and then needs a new READY as any push does.

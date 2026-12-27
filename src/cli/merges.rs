@@ -467,8 +467,11 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
-    let merge::stack::Gathered { members, next } =
-        merge::stack::gather(&setup, &state, only, max, &say).await?;
+    let merge::stack::Gathered {
+        members,
+        next,
+        after,
+    } = merge::stack::gather(&setup, &state, only, max, &say).await?;
     let listed: Vec<String> = members
         .iter()
         .map(|m| format!("#{} {}", m.pr, m.sha))
@@ -477,18 +480,16 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     if dry_run {
         return Ok(());
     }
-    if let Some((next, None)) = &next {
-        merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
+    if after.is_none() && !next.is_empty() {
+        merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
     }
     match members.as_slice() {
         [] => Ok(()),
         // One approved PR is the plain merge, at the same cost.
         [one] => {
             merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
-            if let Some((next, Some(first))) = &next
-                && *first == one.pr
-            {
-                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
+            if after == Some(one.pr) && !next.is_empty() {
+                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
             }
             Ok(())
         }
@@ -501,10 +502,10 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             for flake in &ran.flakes {
                 println!("flake: the stack of {flake:?} was red once and green on the same tree");
             }
-            if let Some((next, Some(first))) = &next
-                && ran.merged.contains(first)
+            if let Some(first) = after
+                && ran.merged.contains(&first)
             {
-                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
+                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
             }
             if !ran.broke.is_empty() {
                 std::process::exit(1);
