@@ -1,13 +1,31 @@
-//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr,
-//! herdr writes into another agent's pane and — in an agent pane whose cwd is a repository's own
-//! checkout — commands that move that checkout's HEAD. A process is killed only when it
-//! is the caller's own, an orphan doctor proved, or a process the watch reported hung and `kill`'s
-//! own sample finds idle; never an agent, a multiplexer pane, the fleet's own daemons, or anything
-//! above one of them.
+//! `agent-fleet kill`: the process table it judges and its kill policy. `hook bash` is in
+//! `kill/hook.rs`, the timed runner `limited` in `kill/limited.rs`. A process is killed only when
+//! it is the caller's own, an orphan doctor proved, or a process the watch reported hung and
+//! `kill`'s own sample finds idle; never an agent, a multiplexer pane, a registered instance's
+//! daemons, or anything above one of them. A provable test daemon (`test_daemon`: an
+//! `agent-fleet hub`/`host` on an instance and data dir no registered instance owns) loses the
+//! daemon refusal and is judged like anything else.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+
+#[cfg(target_os = "linux")]
+mod hidden;
+mod hook;
+mod limited;
+mod queue;
+
+#[cfg(target_os = "linux")]
+pub(crate) use hidden::{hides, own_hidden_host};
+pub(crate) use hook::{
+    GROK_UNKNOWN_CALL, checkout_guard, from_grok, herdr_hook, hook, pane_refusal, session_socket,
+};
+pub(crate) use limited::{
+    TimedOut, limited, limited_cap, limited_filed, limited_in_group, limited_sync,
+};
+pub(crate) use queue::heavy_guard;
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -58,17 +76,342 @@ pub fn stray_host(t: &Table, pid: u32) -> bool {
     fleet_subcommand(args) == Some("host") && (built || agent_of(t, pid).is_some())
 }
 
+/// `flag`'s value in a space-joined `args` (`--flag v` or `--flag=v`; the last wins). Values
+/// are positional: a `--flag` followed by nothing or by another flag reads it as the value —
+/// the data-dir check in `test_daemon` bounds what a misread name can prove.
+fn flag_value<'a>(args: &'a str, flag: &str) -> Option<&'a str> {
+    let mut out = None;
+    let mut words = args.split_whitespace().skip(1);
+    while let Some(w) = words.next() {
+        if w == flag {
+            out = words.next().or(out);
+        } else if let Some(v) = w.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            out = Some(v);
+        }
+    }
+    out
+}
+
+/// The directories a throwaway data root provably lives under: the fixed temp roots
+/// (resolved — callers compare against resolved paths). The caller's `$TMPDIR` counts only
+/// when it is itself disposable space — strictly inside a fixed root or the fleet's per-agent
+/// scratch root (`tmpdir`), never a bare `/`, a dir elsewhere in `HOME` (which may hold the
+/// platform data dir) or a shared dir a stray `TMPDIR=/srv` would smuggle in. Callers add the
+/// trees they hold: a daemon's data dir inside a worktree the caller owns is as disposable as
+/// the tree itself.
+pub fn temp_roots() -> Vec<String> {
+    temp_roots_in(
+        &std::env::temp_dir(),
+        crate::tmpdir::cache_base().as_deref(),
+    )
+}
+
+/// The fleet scratch dirs of `agents` under the scratch root `base` (`tmpdir::dir_in`),
+/// resolved: an agent's own disposable space, which the sweep deletes once it is retired, so a
+/// daemon's data dir there is as throwaway as one in its worktree (#891).
+pub fn scratch_grounds<'a>(
+    base: Option<&Path>,
+    agents: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    agents
+        .into_iter()
+        .filter_map(|a| crate::tmpdir::dir_in(base, a))
+        .map(|d| crate::scan::real(&d.to_string_lossy()))
+        .collect()
+}
+
+/// The scratch dir of `agent` alone, on positive proof (#1440): `base/<session>/<name>` with
+/// `base` resolved. `None` when anything below `base` is a link, which would make another
+/// folder's processes the agent's.
+pub fn scratch_ground(base: &Path, agent: &str) -> Option<String> {
+    let base = crate::scan::real(&base.to_string_lossy());
+    let dir = crate::tmpdir::dir_in(Path::new(&base), agent)?;
+    let dir = dir.to_str()?;
+    (crate::scan::real(dir) == dir).then(|| dir.to_string())
+}
+
+/// `scratch_ground` with the spelling its agent was given, which differs where the cache folder
+/// lies behind a symlink (#2456). Both are taken from the root before the folder is deleted.
+pub struct ScratchDir {
+    /// As the agent's `TMPDIR` names it.
+    given: String,
+    pub real: String,
+}
+
+impl ScratchDir {
+    pub fn of(base: &Path, agent: &str) -> Option<Self> {
+        let real = scratch_ground(base, agent)?;
+        let given = crate::tmpdir::dir_in(base, agent)?.to_str()?.to_string();
+        Some(Self { given, real })
+    }
+
+    /// Where `path` lies in the folder, as its resolved name: `path` is the folder or under it,
+    /// by whole parts, in one of the two spellings. What is still on disk can only refuse: a
+    /// link that leads out by now, or nowhere, proves nothing.
+    pub fn place(&self, path: &str) -> Option<String> {
+        let at = Path::new(path);
+        let rest = self.rest(at)?;
+        // The deepest part that is there, a link included, says where the path leads.
+        let there = at.ancestors().find(|a| a.symlink_metadata().is_ok())?;
+        let led = std::fs::canonicalize(there).ok()?;
+        let led = Path::new(&crate::scan::real(&led.to_string_lossy()))
+            .join(at.strip_prefix(there).ok()?);
+        if !led.starts_with(&self.real) {
+            return None;
+        }
+        // Never `join("")`: it ends in a slash, which `scan::inside` would not match.
+        let mut out = PathBuf::from(&self.real);
+        if !rest.as_os_str().is_empty() {
+            out.push(rest);
+        }
+        Some(out.to_string_lossy().into_owned())
+    }
+
+    /// What follows the folder in `path`, in either spelling, with no `..` in it.
+    fn rest<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let rest = path
+            .strip_prefix(&self.given)
+            .or_else(|_| path.strip_prefix(&self.real))
+            .ok()?;
+        rest.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            .then_some(rest)
+    }
+
+    /// `scan::real` for `test_daemon_by`: a path in neither spelling as ever, one in them only
+    /// as `place` proves it, else empty, which lies in no folder.
+    pub fn resolve(&self, path: &str) -> String {
+        match self.rest(Path::new(path)) {
+            Some(_) => self.place(path).unwrap_or_default(),
+            None => crate::scan::real(path),
+        }
+    }
+}
+
+/// `temp_roots` for a given `$TMPDIR` and scratch root.
+fn temp_roots_in(tmp: &Path, scratch: Option<&Path>) -> Vec<String> {
+    let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
+    let mut out: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+        .into_iter()
+        .map(|p| real(Path::new(p)))
+        .collect();
+    let tmp = real(tmp);
+    let under = |root: &str| tmp != root && crate::scan::inside(&tmp, root);
+    if out.iter().any(|r| under(r)) || scratch.map(real).is_some_and(|s| under(&s)) {
+        out.push(tmp);
+    }
+    out
+}
+
+/// The data dir `Paths::from_env(instance)` would take under the environment `env` reads, and
+/// the data root above it: `AGENT_FLEET_HOME` outright when set (root and dir are one), else
+/// the platform data dir `XDG_DATA_HOME`/`HOME` spell, and `instances/<instance>` under it for
+/// a named instance. A relative path resolves against the daemon's own cwd, which `kill`
+/// cannot know, and `None` proves nothing: the dir cannot be compared, so the daemon stays
+/// refused.
+fn data_dir_of(env: &dyn Fn(&str) -> Option<String>, instance: &str) -> Option<(PathBuf, PathBuf)> {
+    let both = |base: PathBuf| Some((base.clone(), crate::client::instance_dir(&base, instance)));
+    if let Some(home) = env("AGENT_FLEET_HOME") {
+        let home = PathBuf::from(home);
+        return home.is_absolute().then_some((home.clone(), home));
+    }
+    both(crate::platform::data_dir(env)?)
+}
+
+/// Whether an `agent-fleet` process proves a test daemon — a `hub` or `host` nobody could
+/// mistake for a registered instance's: its instance (argv `--instance`, else
+/// `AGENT_FLEET_INSTANCE` in its environment) is none `registered` names, its data dir
+/// (`AGENT_FLEET_HOME`, else the platform dir its environment spells) is none of the
+/// registered dirs and none another instance under the daemon's own data root owns either,
+/// and — positive evidence, not absence — its data dir sits under one of `grounds` (the
+/// machine's temp roots, a tree the caller holds) or `own`. `own` are the per-agent grounds (a
+/// retired agent's worktree and fleet scratch, the caller's own tree, a led agent's scratch):
+/// only there may a daemon of the default instance name count, never under a bare temp root
+/// (#891). The dir check still refuses one whose data dir is a registered instance's, the
+/// default's included. `registered` pairs each listed instance's
+/// name with its resolved data dir (`client::Paths::instance_dirs`: the platform base, which
+/// ignores `AGENT_FLEET_HOME` but on Linux follows the caller's `XDG_DATA_HOME`, so absence
+/// from it is never evidence). An argv or environment `kill` cannot read proves
+/// nothing: the process stays a daemon.
+pub fn test_daemon(
+    name: &str,
+    args: Option<&str>,
+    registered: &[(String, String)],
+    env: &dyn Fn(&str) -> Option<String>,
+    grounds: &[String],
+    own: &[String],
+) -> bool {
+    let real = crate::scan::real;
+    test_daemon_by(name, args, registered, env, grounds, own, &real)
+}
+
+/// `test_daemon` with the caller's `real`, which every path of the daemon and every registered
+/// one goes through before it is compared (`ScratchDir::resolve`).
+pub fn test_daemon_by(
+    name: &str,
+    args: Option<&str>,
+    registered: &[(String, String)],
+    env: &dyn Fn(&str) -> Option<String>,
+    grounds: &[String],
+    own: &[String],
+    real: &dyn Fn(&str) -> String,
+) -> bool {
+    if name != "agent-fleet" {
+        return false;
+    }
+    let Some(args) = args else {
+        return false;
+    };
+    if !matches!(fleet_subcommand(args), Some("hub" | "host")) {
+        return false;
+    }
+    // #800: a hub on its own `--db` inside a per-agent ground serves no instance's hub file
+    // (`hub_file_for`), whatever data dir its environment spells: it is that agent's throwaway.
+    // Only an absolute db outside every registered data dir proves it.
+    if fleet_subcommand(args) == Some("hub")
+        && let Some(db) = flag_value(args, "--db").filter(|d| Path::new(d).is_absolute())
+    {
+        let db = real(db);
+        if own.iter().any(|g| crate::scan::inside(&db, g))
+            && !registered
+                .iter()
+                .any(|(_, d)| crate::scan::inside(&db, d) || crate::scan::inside(&db, &real(d)))
+        {
+            return true;
+        }
+    }
+    let instance = flag_value(args, "--instance")
+        .map(str::to_string)
+        .or_else(|| env("AGENT_FLEET_INSTANCE"))
+        .unwrap_or_else(|| crate::client::DEFAULT_INSTANCE.to_string());
+    if !crate::client::valid_instance_name(&instance) {
+        return false;
+    }
+    let Some((base, dir)) = data_dir_of(env, &instance) else {
+        return false;
+    };
+    let (base, dir) = (real(&base.to_string_lossy()), real(&dir.to_string_lossy()));
+    // Absence from the list is never evidence of a test: the data dir must sit somewhere
+    // provably disposable.
+    let under = |gs: &[String]| gs.iter().any(|g| crate::scan::inside(&dir, g));
+    let in_own = under(own);
+    if !in_own && !under(grounds) {
+        return false;
+    }
+    let by_name = |n: &str| n == instance && !(in_own && n == crate::client::DEFAULT_INSTANCE);
+    if registered
+        .iter()
+        .any(|(n, d)| by_name(n) || d == &dir || real(d) == dir)
+    {
+        return false;
+    }
+    // The daemon's own data root may be a deployment the caller's list never saw: every
+    // other instance under it registers — the daemon's own entry proves nothing, and the
+    // root itself (`dir == base`, an `AGENT_FLEET_HOME`) is no instance's dir. A root that
+    // cannot be listed whole proves nothing either.
+    let Some(own) = crate::client::Paths::instance_dirs_in(Path::new(&base)) else {
+        return false;
+    };
+    !own.iter()
+        .any(|(n, d)| d != &base && (n == &instance || d == &dir) && !(n == &instance && d == &dir))
+}
+
+/// Why the hub `args` runs is not the throwaway of the session that records the scratchpads
+/// `pads` (#2033): its `--db` and `--token-file` both lie in them and in no registered
+/// instance's data dir, and no agent (`clients`: the `AGENT_FLEET_HUB` of each) talks to it.
+pub fn scratchpad_hub(
+    args: &str,
+    pads: &[String],
+    registered: &[(String, String)],
+    clients: &[String],
+) -> std::result::Result<(), String> {
+    for flag in ["--db", "--token-file"] {
+        let Some(file) = flag_value(args, flag).filter(|f| Path::new(f).is_absolute()) else {
+            return Err(format!("it names no absolute {flag}"));
+        };
+        let file = crate::scan::real(file);
+        if !pads.iter().any(|p| crate::scan::inside(&file, p)) {
+            return Err(format!("its {flag} is not in your session's scratchpad"));
+        }
+        if let Some((name, _)) = registered
+            .iter()
+            .find(|(_, d)| crate::scan::inside(&file, d))
+        {
+            return Err(format!("its {flag} is instance {name}'s"));
+        }
+    }
+    // `--listen` is repeatable: an agent on any of its addresses is served.
+    let mut words = args.split_whitespace();
+    let mut ports = Vec::new();
+    while let Some(w) = words.next() {
+        let value = match w.strip_prefix("--listen") {
+            Some("") => words.next(),
+            rest => rest.and_then(|r| r.strip_prefix('=')),
+        };
+        if let Some((_, port)) = value.and_then(|v| v.rsplit_once(':')) {
+            ports.push(format!(":{port}"));
+        }
+    }
+    if ports.is_empty() {
+        return Err("it names no --listen port".into());
+    }
+    let talks = |urls: &String| {
+        urls.split(',')
+            .any(|u| ports.iter().any(|p| u.trim_end_matches('/').ends_with(p)))
+    };
+    if clients.iter().any(talks) {
+        return Err("an agent talks to it".into());
+    }
+    Ok(())
+}
+
+/// `scratchpad_hub` of each hub among `pids`. One that passes is a test daemon (`is_test`) of
+/// the caller's own (`marked`); the answers say why the others are not.
+pub fn admit_scratchpad_hubs(
+    t: &Table,
+    pids: &[u32],
+    pads: &[String],
+    registered: &[(String, String)],
+    clients: &[String],
+    marked: &mut std::collections::HashSet<u32>,
+    is_test: &mut HashMap<u32, bool>,
+) -> HashMap<u32, std::result::Result<(), String>> {
+    let mut said = HashMap::new();
+    for &pid in pids {
+        let Some(args) = t
+            .get(&pid)
+            .filter(|p| p.name == "agent-fleet")
+            .and_then(|p| p.args.as_deref())
+            .filter(|a| fleet_subcommand(a) == Some("hub"))
+        else {
+            continue;
+        };
+        let why = scratchpad_hub(args, pads, registered, clients);
+        if why.is_ok() {
+            marked.insert(pid);
+            is_test.insert(pid, true);
+        }
+        said.insert(pid, why);
+    }
+    said
+}
+
 /// Every process on this machine: pid → parent and name.
 pub type Table = HashMap<u32, Proc>;
 
-/// Programs that are agents wherever they run.
-/// The agent programs: anything running one of these outside a herdr pane is unmanaged.
-pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy", "omp"];
+/// The agent programs, wherever they run: anything running one of these outside a herdr pane is
+/// unmanaged.
+pub(crate) use crate::program::{CURSOR, GROK, processes as agents};
 /// Terminal multiplexers whose panes hold agents.
 const MUX: &[&str] = &["herdr"];
 
-/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike.
-pub fn table() -> Result<Table> {
+/// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike: who runs under whom, by
+/// name. Two processes at most, so a key typed into a pane can wait for it (#1748); `table`
+/// also asks for each process's service and the fleet's own argv.
+pub fn names() -> Result<Table> {
     let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
         .output()
@@ -77,33 +420,26 @@ pub fn table() -> Result<Table> {
         bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let mut t = parse_ps(&String::from_utf8_lossy(&out.stdout));
-    #[cfg(target_os = "linux")]
-    {
-        // The unit this command itself runs in never exempts a pid from refusal's
-        // mirror image: the host's own service must not shield a leftover.
-        let own = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|s| crate::scan::service_unit(&s));
-        for (&pid, p) in t.iter_mut() {
-            p.service = crate::scan::unless_own(
-                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                    .ok()
-                    .and_then(|s| crate::scan::service_unit(&s)),
-                own.as_deref(),
-            );
+    let candidates: Vec<u32> = t
+        .iter()
+        .filter(|(_, p)| may_be_renamed(&p.name))
+        .map(|(&pid, _)| pid)
+        .collect();
+    for (pid, argv) in crate::scan::argvs_of(&candidates) {
+        if let Some(p) = t.get_mut(&pid) {
+            name_program(pid, &mut p.name, || argv);
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let units = std::process::Command::new("launchctl")
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| crate::scan::launchd_units(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        for (&pid, p) in t.iter_mut() {
-            p.service = units.get(&pid).cloned();
+    Ok(t)
+}
+
+/// `names`, with what a refusal to kill reads besides.
+pub fn table() -> Result<Table> {
+    let mut t = names()?;
+    let pids: Vec<u32> = t.keys().copied().collect();
+    for (pid, unit) in crate::platform::services(&pids) {
+        if let Some(p) = t.get_mut(&pid) {
+            p.service = Some(unit);
         }
     }
     for (&pid, p) in t.iter_mut() {
@@ -114,103 +450,66 @@ pub fn table() -> Result<Table> {
     Ok(t)
 }
 
-/// `cmd` run to the end, or its whole process group killed after `limit`: the direct child
-/// alone is never the whole story — a script's children outlive it and reparent to init, the
-/// orphan a timed-out tool call used to leave (#230). `cmd` gets `kill_on_drop` and its own
-/// process group (`process_group(0)`), and whatever stdio `.output()` would set.
-pub async fn limited(
-    mut cmd: tokio::process::Command,
-    limit: std::time::Duration,
-) -> Result<std::process::Output> {
-    cmd.process_group(0);
-    run(cmd, limit, true).await
+/// The names that do not say which program runs: only such a process has its argv read.
+fn may_be_renamed(name: &str) -> bool {
+    matches!(name, "MainThread" | "node" | "agent") || name.starts_with(GROK_BINARY)
 }
 
-/// `limited`, but each of the child's stdout and stderr is truncated at `cap` bytes: a
-/// runaway writer cannot fill the host's memory.
-pub async fn limited_cap(
-    mut cmd: tokio::process::Command,
-    limit: std::time::Duration,
-    cap: u64,
-) -> Result<std::process::Output> {
-    use tokio::io::AsyncReadExt;
-    cmd.process_group(0);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
-    let mut child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
-    let collect = async {
-        let mut stdout = child.stdout.take().unwrap().take(cap);
-        let mut stderr = child.stderr.take().unwrap().take(cap);
-        let (mut o, mut e) = (Vec::new(), Vec::new());
-        let (ro, re) = tokio::join!(stdout.read_to_end(&mut o), stderr.read_to_end(&mut e));
-        ro.context("stdout")?;
-        re.context("stderr")?;
-        let status = child.wait().await.context("wait")?;
-        Ok(std::process::Output {
-            status,
-            stdout: o,
-            stderr: e,
-        })
-    };
-    match tokio::time::timeout(limit, collect).await {
-        Ok(out) => out,
-        Err(_) => {
-            if let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
-            bail!(
-                "timed out after {}s, its process group killed",
-                limit.as_secs()
-            )
+/// What Grok Build's file is called, whatever link started it (`agent-host-<version>-<os>`).
+/// `comm` cuts it to 15 characters on Linux.
+const GROK_BINARY: &str = "agent-host";
+
+/// Names a process by the agent program it runs, where its own name does not.
+pub(crate) fn name_program<S: AsRef<str>>(
+    pid: u32,
+    name: &mut String,
+    argv: impl FnOnce() -> Vec<S>,
+) {
+    if !may_be_renamed(name) {
+        return;
+    }
+    if name.starts_with(GROK_BINARY) {
+        *name = GROK.to_string();
+        return;
+    }
+    let argv = argv();
+    // `agent` is Cursor's and Grok's alike: the file behind it tells them apart.
+    if name == "agent" {
+        let file = crate::scan::exe_of(pid)
+            .map(|(exe, _)| std::path::PathBuf::from(exe))
+            .or_else(|| {
+                let argv0 = std::path::Path::new(argv.first()?.as_ref());
+                argv0.is_absolute().then(|| argv0.canonicalize().ok())?
+            });
+        if file.is_some_and(|f| {
+            f.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(GROK_BINARY))
+        }) {
+            *name = GROK.to_string();
+            return;
         }
     }
+    name_cursor(name, || argv);
 }
 
-/// `limited`, but the child shares the caller's process group — the `retire` hook, which
-/// holds the retire lock's fd: in its own group a signal sent to the caller's group (a
-/// Ctrl-C, a group kill) would leave it running and holding the lock. A timeout then kills
-/// the child alone — `kill_on_drop` — since there is no group of its own to killpg.
-pub async fn limited_in_group(
-    cmd: tokio::process::Command,
-    limit: std::time::Duration,
-) -> Result<std::process::Output> {
-    run(cmd, limit, false).await
-}
-
-async fn run(
-    mut cmd: tokio::process::Command,
-    limit: std::time::Duration,
-    grouped: bool,
-) -> Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
-    let child = cmd.spawn().context("spawn")?;
-    let pid = child.id();
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(out) => Ok(out.context("wait")?),
-        Err(_) => {
-            if grouped && let Some(pid) = pid {
-                // SAFETY: kill only sends a signal; the negative pid is the child's own
-                // process group, never another tree's.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
-            bail!(
-                "timed out after {}s, {} killed",
-                limit.as_secs(),
-                if grouped {
-                    "its process group"
-                } else {
-                    "the child"
-                }
-            )
-        }
+/// Names a process `cursor-agent` when it is Cursor's CLI. Its launcher is a shell script that
+/// `exec -a`s the bundled node on `<install>/index.js`, so the process is called `MainThread`
+/// on Linux (`node` on an older node), and `agent` on macOS when started by that other name.
+/// The proof is the script node runs, never the process name: a plain node or the Cursor
+/// desktop app stays what it was. Its `worker-server` child is not the agent: it may outlive
+/// one, so it must stay a process the fleet can stop.
+fn name_cursor<S: AsRef<str>>(name: &mut String, argv: impl FnOnce() -> Vec<S>) {
+    let argv = argv();
+    let mut words = argv.iter().map(AsRef::as_ref);
+    let Some(argv0) = words.next() else { return };
+    let Some(script) = words.find(|w| !w.starts_with('-')) else {
+        return;
+    };
+    if script.ends_with("/index.js")
+        && (script.contains("/cursor-agent/versions/") || argv0.rsplit('/').next() == Some(CURSOR))
+        && words.next() != Some("worker-server")
+    {
+        *name = CURSOR.to_string();
     }
 }
 
@@ -267,13 +566,18 @@ fn is_pane(t: &Table, pid: u32) -> bool {
     parent(t, pid).is_some_and(|p| is_mux(t, p))
 }
 
+/// Whether `pid` goes by an agent program's name.
+pub fn is_agent_program(t: &Table, pid: u32) -> bool {
+    agents().contains(&name(t, pid))
+}
+
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
-    AGENTS.contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
+    agents().contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
 }
 
 /// The agent whose process tree holds `pid`: its nearest agent ancestor.
-fn agent_of(t: &Table, pid: u32) -> Option<u32> {
+pub(crate) fn agent_of(t: &Table, pid: u32) -> Option<u32> {
     ancestors(t, pid).into_iter().find(|&a| is_agent(t, a))
 }
 
@@ -285,13 +589,92 @@ pub fn command_of(t: &Table, pid: u32) -> Option<u32> {
         .find(|&p| parent(t, p).is_some_and(|a| is_agent(t, a)))
 }
 
+/// Whether `pid` was started from the caller's own pane (#1241): its environment carries the
+/// pane pair (`HERDR_SESSION` + `HERDR_PANE_ID`) that the caller's agent process `agent` was
+/// launched with, and it started after that agent did, so an earlier incarnation's leftovers in
+/// the same pane are not the caller's. The pair is read from the agent process, never from the
+/// caller's own environment, which a `kill` call could set. An unreadable environment or start
+/// proves nothing. Wherever its cwd: the session scratch, a clone in a cache dir, a test's
+/// temp dir.
+pub(crate) fn from_own_pane(
+    pid: u32,
+    agent: u32,
+    marks: &dyn Fn(u32) -> Option<crate::scan::Marks>,
+    started: &dyn Fn(u32) -> Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let Some(pane) = marks(agent).and_then(|m| m.pane) else {
+        return false;
+    };
+    marks(pid).and_then(|m| m.pane).as_ref() == Some(&pane)
+        && matches!((started(pid), started(agent)), (Some(p), Some(a)) if p >= a)
+}
+
+/// Whether `p` is an `agent-fleet` command, not a daemon (#1241): its argv reads and names a
+/// subcommand other than `hub` or `host` (a test's `dev clean`, a `tell`). An unread argv
+/// proves nothing.
+pub fn fleet_cli(p: &Proc) -> bool {
+    p.name == "agent-fleet"
+        && p.args
+            .as_deref()
+            .and_then(fleet_subcommand)
+            .is_some_and(|c| c != "hub" && c != "host")
+}
+
+/// No process hides its environment here (`kill/hidden.rs` is Linux's).
+#[cfg(not(target_os = "linux"))]
+pub fn hides(_: u32) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_hidden_host(
+    _: u32,
+    _: &Proc,
+    _: &[(String, String)],
+    _: &[String],
+    _: &[String],
+) -> bool {
+    false
+}
+
+/// What a refusal of a process that hides its environment adds: the way to stop the next one.
+pub fn hidden_hint(t: &Table, pid: u32) -> Option<&'static str> {
+    let p = t.get(&pid)?;
+    if p.name == "agent-fleet" {
+        return (p.args.as_deref().and_then(fleet_subcommand) == Some("host")).then_some(
+            "it hides its environment, and no database in your worktree or fleet scratch folder \
+             (its AGENT_FLEET_HOME) proves it your scratch host",
+        );
+    }
+    (agent_of(t, pid).is_none() && never_killable(t, pid).is_none()).then_some(
+        "it hides its environment, so nothing proves it yours: start such a program with \
+         `agent-fleet run --detach`, which records it",
+    )
+}
+
+/// What a refusal of a hub or host adds: who stops one, and how to start the next (#1440).
+pub fn daemon_hint(t: &Table, pid: u32) -> Option<&'static str> {
+    let p = t.get(&pid).filter(|p| p.name == "agent-fleet")?;
+    matches!(
+        p.args.as_deref().and_then(fleet_subcommand),
+        Some("hub" | "host")
+    )
+    .then_some(
+        "if it is a test one from `./dev up`, run `./dev down --release` in the checkout that \
+         started it; start the next one with `./dev up hub host`, never by hand",
+    )
+}
+
 /// Why no caller may ever signal `pid`: an agent, a pane, a multiplexer or daemon, or anything
 /// above one. What the watch reports hung must pass this, or its own `kill` line is refused.
+/// Every `agent-fleet` process counts a daemon here: a test daemon is only the named caller's
+/// own (`judge_in` proves whose), and the watch and the sweep never signal one either.
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
-    protected(t, 0, pid)
+    protected(t, 0, pid, &|_| false)
 }
-/// Why `pid` must never be signalled by `me`, if it must not.
-fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
+/// Why `pid` must never be signalled by `me`, if it must not. `test_daemon` exempts a provable
+/// test daemon from the daemon refusal; the judge's ownership rules still decide whose it is.
+fn protected(t: &Table, me: u32, pid: u32, test_daemon: &dyn Fn(u32) -> bool) -> Option<String> {
     let what = |p: u32| -> Option<&'static str> {
         if is_mux(t, p) {
             Some("a terminal multiplexer")
@@ -299,7 +682,7 @@ fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
             Some("a multiplexer pane's shell")
         } else if is_agent(t, p) {
             Some("an agent")
-        } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) {
+        } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) && !test_daemon(p) {
             Some("an agent-fleet daemon")
         } else {
             None
@@ -358,7 +741,7 @@ fn judge(
     pid: u32,
     proved: impl Fn(bool) -> bool,
 ) -> std::result::Result<(), String> {
-    judge_in(t, me, pid, proved, &Homes::default(), &|_| None)
+    judge_in(t, me, pid, proved, &Homes::default(), &|_| None, &|_| false)
 }
 
 /// Why `pid` is never signalled when it or an ancestor is an ssh ControlMaster: the master and
@@ -427,6 +810,42 @@ pub struct Homes {
     /// The caller's declared role: a domain-lead or the root-coordinator may kill a proven
     /// orphan whose cwd is in no worktree recorded for another agent, as `keep` already allows.
     pub level: Option<crate::event::Level>,
+}
+
+/// Whether `pid`, started at `started`, is a leftover of a tree `agent` itself killed (#143): the
+/// `proc.killed` record names this attempt and this agent.
+pub fn killed_by(
+    killed: &std::collections::BTreeMap<String, crate::state::KilledProc>,
+    host: &str,
+    agent: &str,
+    pid: u32,
+    started: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    killed
+        .get(&format!("{host}:{pid}"))
+        .is_some_and(|k| k.agent == agent && Some(k.started) == started)
+}
+
+/// The processes `table` shows at or under `roots`, each with the start the table read: what a
+/// kill of `roots` records (`proc.killed`). A zombie or one with no start proves nothing and is left out.
+pub fn killed_tree(
+    table: &crate::scan::Procs,
+    roots: &std::collections::HashSet<u32>,
+) -> Vec<crate::event::KilledPid> {
+    let mut out: Vec<_> = table
+        .0
+        .iter()
+        .filter(|(pid, p)| !p.zombie && table.under_any(**pid, roots))
+        .filter_map(|(pid, p)| {
+            Some(crate::event::KilledPid {
+                pid: *pid,
+                started: p.started?,
+            })
+        })
+        .collect();
+    out.sort_unstable_by_key(|k| k.pid);
+    out.truncate(crate::event::MAX_KILLED_PIDS);
+    out
 }
 
 /// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
@@ -690,12 +1109,15 @@ pub fn keep_owner(
 
 /// Whether the orphan tree rooted at `proof` belongs in the caller's recorded worktree.
 /// `pid` is the process the caller named; the proof may be that pid or one of its ancestors.
+/// `test` is a provable test daemon: for it a lead's anywhere-in-an-unclaimed-tree rule does
+/// not hold — only a worktree the caller owns proves the daemon the caller's.
 fn orphan_in_worktree(
     t: &Table,
     pid: u32,
     proof: u32,
     homes: &Homes,
     cwd: &dyn Fn(u32) -> Option<String>,
+    test: bool,
 ) -> std::result::Result<(), String> {
     let at = cwd(proof);
     let relation = if proof == pid {
@@ -730,7 +1152,7 @@ fn orphan_in_worktree(
         homes.level,
         Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
     );
-    if lead && at.is_some() {
+    if lead && at.is_some() && !test {
         return Ok(());
     }
     if at.is_none() {
@@ -768,6 +1190,8 @@ fn orphan_in_worktree(
 /// `judge`, plus the caller's recorded worktree (`homes`) and a working-directory lookup: a dev server the
 /// agent backgrounded outlives its Bash shell and is adopted by init, so no ancestry ties it to
 /// the agent any more; an orphan tree whose root's cwd is inside `tree` still is the caller's.
+/// `test_daemon` exempts a provable test daemon (`test_daemon`) from the daemon refusal — the
+/// same orphan/ownership rules then decide whether the caller may take it.
 pub fn judge_in(
     t: &Table,
     me: u32,
@@ -775,11 +1199,12 @@ pub fn judge_in(
     proved: impl Fn(bool) -> bool,
     homes: &Homes,
     cwd: &dyn Fn(u32) -> Option<String>,
+    test_daemon: &dyn Fn(u32) -> bool,
 ) -> std::result::Result<(), String> {
     if !t.contains_key(&pid) {
         return Err(format!("pid {pid}: {GONE}"));
     }
-    if let Some(why) = protected(t, me, pid) {
+    if let Some(why) = protected(t, me, pid, test_daemon) {
         return Err(why);
     }
     let mine = agent_of(t, me);
@@ -794,7 +1219,9 @@ pub fn judge_in(
             name(t, a)
         )),
         None if shell.is_some_and(|sh| ancestors(t, pid).contains(&sh)) => Ok(()),
-        None if proved(false) => Ok(()),
+        // A doctor proof takes any caller's orphan in an unowned tree — a test daemon
+        // still needs a worktree the caller owns (orphan_in_worktree decides).
+        None if proved(false) && !test_daemon(pid) => Ok(()),
         None if !interactive(t, pid, &homes.sessions)
             && (held_in(homes, cwd(pid).as_deref()).is_some() || homes.marked.contains(&pid)) =>
         {
@@ -811,842 +1238,160 @@ pub fn judge_in(
                     name(t, pid)
                 ));
             };
-            orphan_in_worktree(t, pid, proof, homes, cwd)
+            orphan_in_worktree(t, pid, proof, homes, cwd, test_daemon(pid))
         }
     }
-}
-
-/// The words of each simple command in a shell line, roughly: quotes group words, separators
-/// (`;` `&` `|` newline, parentheses, backticks) split commands.
-/// The `EOF` of `<<EOF`, `<<-EOF`, `<< EOF` or `cat<<EOF` — the word is already unquoted.
-/// `<<<` (here-string) has no body, and `<<` inside a quoted word is not a redirect.
-fn heredoc_marker(w: &str) -> Option<Option<String>> {
-    let i = w.find("<<")?;
-    let rest = &w[i + 2..];
-    if rest.starts_with('<') || rest.starts_with(' ') {
-        return None;
-    }
-    let rest = rest.strip_prefix('-').unwrap_or(rest);
-    if rest.is_empty() {
-        Some(None) // `<< EOF`: the delimiter is the next word
-    } else if rest
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'|'))
-    {
-        Some(Some(rest.to_string()))
-    } else {
-        None
-    }
-}
-
-fn commands(line: &str) -> Vec<Vec<String>> {
-    let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
-    let mut quoted = false;
-    // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
-    let mut heredoc: std::collections::VecDeque<String> = Default::default();
-    let mut chars = line.chars().peekable();
-    let end_word = |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool| {
-        if !word.is_empty() || *quoted {
-            cmd.push(std::mem::take(word));
-        }
-        *quoted = false;
-    };
-    loop {
-        if let Some(d) = heredoc.front() {
-            // The whole line is heredoc body (or the delimiter that ends it).
-            let mut l = String::new();
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    break;
-                }
-                l.push(c);
-            }
-            if l.trim_start_matches('\t') == *d {
-                heredoc.pop_front();
-            }
-            continue;
-        }
-        let Some(c) = chars.next() else {
-            break;
-        };
-        match c {
-            '\'' => {
-                quoted = true;
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    word.push(c);
-                }
-            }
-            '"' => {
-                quoted = true;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        _ => word.push(c),
-                    }
-                }
-            }
-            '\\' => word.extend(chars.next()),
-            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted),
-            ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
-                if c == '(' && word == "$" {
-                    word.clear();
-                }
-                end_word(&mut cmd, &mut word, &mut quoted);
-                if !cmd.is_empty() {
-                    let mut it = cmd
-                        .iter()
-                        .skip_while(|w| !matches!(heredoc_marker(w), Some(Some(_)) | Some(None)));
-                    while let Some(w) = it.next() {
-                        match heredoc_marker(w) {
-                            Some(Some(d)) => heredoc.push_back(d),
-                            Some(None) => {
-                                if let Some(n) = it.next() {
-                                    heredoc.push_back(n.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    cmds.push(std::mem::take(&mut cmd));
-                }
-            }
-            _ => word.push(c),
-        }
-    }
-    end_word(&mut cmd, &mut word, &mut quoted);
-    if !cmd.is_empty() {
-        cmds.push(cmd);
-    }
-    cmds
-}
-
-const KILLERS: &[&str] = &["kill", "pkill", "killall"];
-/// Wrapper options that take the next word as their value, per wrapper (`sudo -n` is a flag,
-/// `nice -n 5` takes one).
-fn value_opts(wrapper: &str) -> &'static [&'static str] {
-    match wrapper {
-        "timeout" => &["-k", "-s"],
-        "nice" => &["-n"],
-        "exec" => &["-a"],
-        "sudo" | "doas" => &["-u", "-g", "-h", "-p", "-C"],
-        "env" => &["-u", "-S", "-C"],
-        "stdbuf" => &["-i", "-o", "-e"],
-        "xargs" => &["-n", "-s", "-P", "-I", "-i", "-L", "-d"],
-        _ => &[],
-    }
-}
-
-/// `timeout`'s duration: `10`, `10.5s`, `2m`, `1h`, `1d`.
-fn is_duration(w: &str) -> bool {
-    let (num, unit) = w
-        .find(|c: char| c.is_ascii_alphabetic())
-        .map_or((w, ""), |i| w.split_at(i));
-    !num.is_empty() && num.parse::<f64>().is_ok() && matches!(unit, "" | "s" | "m" | "h" | "d")
-}
-/// Words that run the command after them.
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "nohup", "command", "builtin", "exec", "env", "nice", "setsid", "time",
-    "timeout", "xargs", "stdbuf", "then", "do", "else", "if", "elif", "while", "until", "!",
-];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
-
-fn base(w: &str) -> &str {
-    w.rsplit('/').next().unwrap_or(w)
-}
-
-fn is_assignment(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(k, _)| {
-        !k.is_empty()
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !k.starts_with(|c: char| c.is_ascii_digit())
-    })
-}
-
-/// Each simple command in `line` gets `hit` on its argv stripped of assignments and wrappers, and
-/// whether it runs on another machine (inside `ssh <host>`);
-/// `hit` also sees what `sh -c`, `eval`, `ssh <host>` and `find -exec` hide inside, recursed 4
-/// deep. Best effort, not a sandbox: it guards against a slip.
-fn scan_cmds<T>(
-    line: &str,
-    depth: u32,
-    remote: bool,
-    hit: &impl Fn(&[String], bool) -> Option<T>,
-) -> Option<T> {
-    scan_cmds_full(line, depth, remote, &|_, w, remote| hit(w, remote))
-}
-
-/// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
-/// wrapper like `env`) each command carried, for a guard whose answer they change.
-fn scan_cmds_full<T>(
-    line: &str,
-    depth: u32,
-    remote: bool,
-    hit: &impl Fn(&[String], &[String], bool) -> Option<T>,
-) -> Option<T> {
-    if depth > 4 {
-        return None;
-    }
-    for words in commands(line) {
-        let mut w: &[String] = &words;
-        let mut assigns: Vec<String> = Vec::new();
-        loop {
-            match w.first().map(|s| base(s)) {
-                Some(f) if is_assignment(f) => {
-                    assigns.push(w[0].clone());
-                    w = &w[1..];
-                }
-                // `command -v|-V` asks where a program lives; it runs nothing.
-                Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
-                    break;
-                }
-                Some(f) if WRAPPERS.contains(&f) => {
-                    let opts = value_opts(f);
-                    w = &w[1..];
-                    while let Some(a) = w.first() {
-                        if a.starts_with('-') {
-                            // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
-                            // `env -u FOO`, `timeout -k 2`.
-                            w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
-                        } else {
-                            if is_assignment(a) {
-                                assigns.push(a.clone());
-                            } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
-                                break;
-                            }
-                            w = &w[1..];
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-        let Some(first) = w.first().map(|s| base(s)) else {
-            continue;
-        };
-        if let Some(found) = hit(assigns.as_slice(), w, remote) {
-            return Some(found);
-        }
-        let inner: Vec<String> = if SHELLS.contains(&first) {
-            w.iter()
-                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-                .and_then(|i| w.get(i + 1))
-                .into_iter()
-                .cloned()
-                .collect()
-        } else if first == "eval" {
-            vec![w[1..].join(" ")]
-        } else if first == "ssh" {
-            let mut i = 1;
-            while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
-                let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
-                i += if takes { 2 } else { 1 };
-            }
-            vec![w.get(i + 1..).unwrap_or_default().join(" ")]
-        } else {
-            w.iter()
-                .enumerate()
-                .filter(|(_, a)| matches!(a.as_str(), "-exec" | "-execdir" | "-ok"))
-                .map(|(i, _)| w[i + 1..].join(" "))
-                .collect()
-        };
-        let remote = remote || first == "ssh";
-        if let Some(found) = inner
-            .iter()
-            .find_map(|s| scan_cmds_full(s, depth + 1, remote, hit))
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// The first raw kill in a shell line: `kill`, `pkill` or `killall` run as a command, also behind
-/// `sudo`/`xargs`/`timeout`…, inside `sh -c`, `eval`, `find -exec` and `ssh <host> …`. `kill -0`
-/// and `kill -l` signal nothing and pass.
-pub fn raw_kill(line: &str) -> Option<String> {
-    scan_cmds(line, 0, false, &|w: &[String], _| {
-        let first = base(&w[0]);
-        let harmless = first == "kill"
-            && w.get(1)
-                .is_some_and(|a| matches!(a.as_str(), "-0" | "-l" | "-L"));
-        (KILLERS.contains(&first) && !harmless).then(|| w.join(" "))
-    })
-}
-
-/// The read-only and admin forms of an agent program — anything else starts a session.
-fn agent_admin(args: &[String]) -> bool {
-    match args {
-        [] => false,
-        [f] => matches!(
-            f.as_str(),
-            "--version" | "-V" | "-v" | "version" | "--help" | "-h" | "help" | "doctor" | "models"
-        ),
-        [f, r, ..] => match f.as_str() {
-            "doctor" | "models" => true,
-            "auth" => r == "status",
-            "mcp" => r == "list" || r == "get",
-            "update" => r == "--check",
-            _ => false,
-        },
-    }
-}
-
-/// A one-shot run that answers and exits: `claude -p|--print …`, `codex exec …`, `agy -p|--print|--prompt …`.
-fn agent_oneshot(w: &[String]) -> bool {
-    match base(&w[0]) {
-        "claude" => w[1..].iter().any(|a| a == "-p" || a == "--print"),
-        "codex" => first_arg(&w[1..]).is_some_and(|a| a == "exec"),
-        "agy" => w[1..]
-            .iter()
-            .any(|a| matches!(a.as_str(), "-p" | "--print" | "--prompt")),
-        _ => false,
-    }
-}
-
-/// `npx`/`bunx`/`pnpm|bun|yarn dlx` running an agent package still starts it outside herdr.
-fn agent_pkg(w: &[String]) -> bool {
-    let known = |pkg: Option<&String>| {
-        pkg.is_some_and(|p| {
-            let name = match p.rfind('@') {
-                Some(i) if i > 0 => &p[..i],
-                _ => p.as_str(),
-            };
-            matches!(name, "@anthropic-ai/claude-code" | "@openai/codex")
-        })
-    };
-    match base(&w[0]) {
-        "npx" | "bunx" | "pnpx" => known(first_arg(&w[1..])),
-        "pnpm" | "bun" | "yarn" => {
-            w.get(1).is_some_and(|s| s == "dlx") && known(first_arg(&w[2..]))
-        }
-        _ => false,
-    }
-}
-
-/// The first word that is not an option.
-fn first_arg(w: &[String]) -> Option<&String> {
-    w.iter().find(|a| !a.starts_with('-'))
-}
-
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex`, `agy` or `omp` run for a
-/// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
-/// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
-pub fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
-    scan_cmds(line, 0, false, &|w: &[String], _| {
-        let program = AGENTS.contains(&base(&w[0]))
-            && !agent_admin(&w[1..])
-            && !(in_herdr && agent_oneshot(w));
-        (program || agent_pkg(w)).then(|| w.join(" "))
-    })
-}
-
-pub const HOOK_REFUSAL: &str = "agent-fleet: raw kill, pkill and killall are blocked for fleet agents. \
-Use `agent-fleet kill <pid>...` (find pids with pgrep): it refuses agents, their panes and \
-everything above them, your own ancestors and other agents' processes, and kills your own \
-processes, the orphans `agent-fleet doctor` proved and the processes the watch reported hung, TERM then KILL. `kill -0` passes.";
-
-pub const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in herdr. Spawn one with \
-`agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
-`herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
-(--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
-do one-shot `claude -p`, `codex exec` and `agy -p` from an agent that is itself in herdr.";
-
-/// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
-/// refused with exit 2 when it is a shell command running a raw kill or starting an agent
-/// program outside herdr. Anything it cannot read passes.
-pub fn hook(stdin: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
-    // Claude Code's shell tool is `Bash`, Devin CLI's is `exec`; both put the line in `command`.
-    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
-        return None;
-    }
-    let line = v["tool_input"]["command"].as_str()?;
-    if let Some(hit) = raw_kill(line) {
-        return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
-    }
-    let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
-    Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
-}
-
-/// A shell command that moves the branch or commit a checkout's HEAD is on: the directories
-/// a `cd`/`pushd` or `git -C` aims it at (each relative to the one before it; empty means the
-/// pane's own cwd), the bare word the refusal hinges on when one does, and the argv as written.
-#[derive(Debug, PartialEq)]
-pub struct CheckoutMove {
-    pub dir: Vec<String>,
-    /// A `checkout`'s or `reset`'s first bare word: a ref to move to — or a pathspec, when it
-    /// names a path that exists under the target dir.
-    pub word: Option<String>,
-    pub cmd: String,
-}
-
-/// A path the hook can resolve as written: no `~` expansion, no `$VAR`.
-fn literal(d: &str) -> bool {
-    !d.starts_with('~') && !d.contains('$')
-}
-
-/// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
-/// `git checkout [--] <path>` or `git checkout <ref> -- <path>`), `git checkout -b/-B`,
-/// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
-/// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
-/// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
-/// repository is redirected (`GIT_DIR`/`GIT_WORK_TREE` on the command) or whose target is not
-/// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
-pub fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
-    let found = std::cell::RefCell::new(Vec::new());
-    let led = std::cell::RefCell::new(Vec::<String>::new());
-    let lost = std::cell::RefCell::new(false);
-    scan_cmds_full(
-        line,
-        0,
-        false,
-        &|assigns: &[String], w: &[String], remote| {
-            if remote {
-                return None;
-            }
-            match base(&w[0]) {
-                "cd" | "pushd" if w.len() == 2 && !w[1].starts_with('-') && literal(&w[1]) => {
-                    led.borrow_mut().push(w[1].clone());
-                }
-                "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
-                _ => {
-                    let redirected = assigns
-                        .iter()
-                        .any(|a| a.starts_with("GIT_DIR=") || a.starts_with("GIT_WORK_TREE="));
-                    if let Some(mut mv) = head_move(w)
-                        && !*lost.borrow()
-                        && !redirected
-                    {
-                        mv.dir = led.borrow().iter().cloned().chain(mv.dir).collect();
-                        found.borrow_mut().push(mv);
-                    }
-                }
-            }
-            None::<()>
-        },
-    );
-    found.into_inner()
-}
-
-/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
-/// including one whose repository the argv redirects (`--git-dir`, a `GIT_DIR`/`GIT_WORK_TREE`
-/// assignment the parser stripped): where it aims is not cheaply knowable, so it passes.
-/// git's own options sit before the subcommand; `-C` names where it runs.
-fn head_move(w: &[String]) -> Option<CheckoutMove> {
-    match base(&w[0]) {
-        "gh" => {
-            let mut i = 1;
-            while let Some(a) = w.get(i) {
-                match a.as_str() {
-                    "-R" | "--repo" => i += 2,
-                    a if a.starts_with('-') => i += 1,
-                    _ => break,
-                }
-            }
-            matches!(
-                (
-                    w.get(i).map(String::as_str),
-                    w.get(i + 1).map(String::as_str)
-                ),
-                (Some("pr"), Some("checkout"))
-            )
-            .then(|| CheckoutMove {
-                dir: Vec::new(),
-                word: None,
-                cmd: w.join(" "),
-            })
-        }
-        "git" => {
-            let mut dir = Vec::new();
-            let mut i = 1;
-            while let Some(a) = w.get(i) {
-                match a.as_str() {
-                    "-C" => {
-                        dir.push(w.get(i + 1)?.clone());
-                        i += 2;
-                    }
-                    "--git-dir" => return None,
-                    a if a.starts_with("--git-dir=") => return None,
-                    "-c" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
-                    _ if a.starts_with('-') => i += 1,
-                    _ => break,
-                }
-            }
-            let sub = w.get(i)?;
-            let (moves, word) = match sub.as_str() {
-                "switch" => (true, None),
-                // `--abort` and its kin recover or read a rebase; the rest move HEAD.
-                "rebase" => (
-                    !w[i + 1..].iter().any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "--abort"
-                                | "--continue"
-                                | "--skip"
-                                | "--quit"
-                                | "--edit-todo"
-                                | "--show-current-patch"
-                        )
-                    }),
-                    None,
-                ),
-                // Words before `--` are flags or a ref: a switching flag always moves HEAD,
-                // and a bare word does too — unless a `--` follows and makes it the tree-ish
-                // of a pathspec restore. What follows `--` never moves it.
-                "checkout" => {
-                    let rest = &w[i + 1..];
-                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-                    let mut mv = (false, None);
-                    let mut j = 0;
-                    while j < boundary {
-                        match rest[j].as_str() {
-                            "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
-                                mv = (true, None);
-                                break;
-                            }
-                            a if a.starts_with("-b") || a.starts_with("-B") => {
-                                mv = (true, None);
-                                break;
-                            }
-                            "--conflict" | "--pathspec-from-file" => j += 1,
-                            a if !a.starts_with('-') => {
-                                mv = (boundary == rest.len(), Some(a.to_string()));
-                                break;
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                    mv
-                }
-                // `git reset <commit>` moves the tip, with or without a mode; `HEAD`/`@`
-                // reset to where it already is, and a `--` makes the whole form pathspecs.
-                "reset" => {
-                    let rest = &w[i + 1..];
-                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
-                    if boundary < rest.len() {
-                        (false, None)
-                    } else {
-                        match rest
-                            .iter()
-                            .find(|a| !a.starts_with('-'))
-                            .map(String::as_str)
-                        {
-                            None | Some("HEAD") | Some("@") => (false, None),
-                            Some(a) => (true, Some(a.to_string())),
-                        }
-                    }
-                }
-                _ => (false, None),
-            };
-            moves.then(|| CheckoutMove {
-                dir,
-                word,
-                cmd: w.join(" "),
-            })
-        }
-        _ => None,
-    }
-}
-
-/// `dir`'s enclosing checkout is a repository's own: the first `.git` walking up is a directory,
-/// where a linked worktree's is a file.
-fn main_checkout(dir: &std::path::Path) -> bool {
-    dir.ancestors()
-        .find_map(|d| std::fs::metadata(d.join(".git")).ok())
-        .is_some_and(|m| m.is_dir())
-}
-
-pub const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
-moves its HEAD — the deployed binary and every in-place agent share it. Work in a worktree \
-(`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
-`git checkout -- <path>` and the reads pass.";
-
-/// Whether the pane the hook runs in is an agent's, decided as `herdr_hook` decides a
-/// target's holder: herdr answers `agent.get` for the caller's own pane (`HERDR_PANE_ID` on
-/// `HERDR_SOCKET_PATH`'s session) with a running agent — a pane it names none for, or will
-/// not answer for, is a shell and passes. The answer does not tell a fleet agent from one a
-/// person started by hand; both are guarded. With no socket the marks `spawn` gave an Orca
-/// pane decide (`AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`, both).
-async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
-    if let (Some(sock), Some(pane)) = (env("HERDR_SOCKET_PATH"), env("HERDR_PANE_ID")) {
-        return pane_is_agents(&std::path::PathBuf::from(sock), &pane).await;
-    }
-    env("AGENT_FLEET_AGENT").is_some() && env("AGENT_FLEET_INSTANCE").is_some()
-}
-
-/// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
-async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
-    let mux = crate::mux::Mux::herdr(sock.to_path_buf());
-    let call = crate::host::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
-    let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
-        return false;
-    };
-    crate::host::running_agent(&got).is_some()
-}
-
-/// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
-/// repository's own checkout — the payload's `cwd`, else the hook's own, folded with the
-/// line's literal `cd`/`pushd` and `git -C` dirs. Pure: no pane check, no socket — a dir
-/// that does not exist or cannot be spelled out, a bare word naming `.`/`..` or an existing
-/// file (a pathspec, not a ref), a linked worktree's `.git` (a file), and anything the guard
-/// cannot read pass.
-fn main_checkout_move(stdin: &str) -> Option<CheckoutMove> {
-    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
-    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
-        return None;
-    }
-    let cwd: std::path::PathBuf = v["cwd"]
-        .as_str()
-        .map(Into::into)
-        .or_else(|| std::env::current_dir().ok())?;
-    checkout_moves(v["tool_input"]["command"].as_str()?)
-        .into_iter()
-        .find(|mv| {
-            let mut d = cwd.clone();
-            for c in &mv.dir {
-                if !literal(c) {
-                    return false;
-                }
-                d = d.join(c);
-            }
-            if !d.exists() {
-                return false;
-            }
-            if mv
-                .word
-                .as_deref()
-                .is_some_and(|w| matches!(w, "." | "..") || d.join(w).is_file())
-            {
-                return false;
-            }
-            main_checkout(&d)
-        })
-}
-
-/// The `hook bash` shared-checkout guard: a `command` that moves the HEAD of the repository's
-/// own checkout — refused (the message names the worktree and `gh pr diff` way) when the
-/// caller's pane holds an agent (`agent_pane_env`). The pure part runs first, so a line with
-/// no move asks herdr nothing.
-pub async fn checkout_guard(stdin: &str) -> Option<String> {
-    checkout_guard_env(stdin, &|k| std::env::var(k).ok()).await
-}
-
-async fn checkout_guard_env(stdin: &str, env: &impl Fn(&str) -> Option<String>) -> Option<String> {
-    let mv = main_checkout_move(stdin)?;
-    agent_pane_env(env)
-        .await
-        .then(|| format!("{CHECKOUT_REFUSAL}\nBlocked: {}", mv.cmd))
-}
-
-/// A herdr command that types into a pane: `pane send-text|send-keys|run` or
-/// `agent prompt|send-keys`, with its `--session` and target as written, and its argv joined.
-#[derive(Debug, PartialEq)]
-pub struct HerdrWrite {
-    pub session: Option<String>,
-    pub target: String,
-    pub cmd: String,
-}
-
-/// Every herdr write in a shell line, in order, wherever it hides (as `raw_kill` finds kills).
-/// A write to `--current` is the caller's own pane, and one sent to another machine
-/// (`--machine`, `--remote`, `ssh <host> herdr …`) is out of this hook's reach: both pass.
-pub fn herdr_writes(line: &str) -> Vec<HerdrWrite> {
-    let found = std::cell::RefCell::new(Vec::new());
-    scan_cmds(line, 0, false, &|w: &[String], remote| {
-        if let Some(hit) = (!remote).then(|| herdr_argv(w)).flatten() {
-            found.borrow_mut().push(hit);
-        }
-        None::<()>
-    });
-    found.into_inner()
-}
-
-/// The keys `send-keys` may press in another agent's pane: they repair its input, typing nothing.
-const REPAIR_KEYS: &[&str] = &[
-    "enter",
-    "return",
-    "esc",
-    "escape",
-    "tab",
-    "backspace",
-    "up",
-    "down",
-    "left",
-    "right",
-];
-
-fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
-    if base(&w[0]) != "herdr" {
-        return None;
-    }
-    let mut session = None;
-    let mut i = 1;
-    while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
-        if let Some(v) = a.strip_prefix("--session=") {
-            session = Some(v.to_string());
-        } else if a == "--session" {
-            session = w.get(i + 1).cloned();
-            i += 1;
-        } else if a.starts_with("--machine") || a.starts_with("--remote") {
-            return None;
-        }
-        i += 1;
-    }
-    let verb = (w.get(i)?.as_str(), w.get(i + 1)?.as_str());
-    if !matches!(
-        verb,
-        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
-    ) {
-        return None;
-    }
-    // herdr takes these global options after the verb too: `pane send-text p1 x --session s1`.
-    let mut tail = Vec::new();
-    let mut it = w[i + 2..].iter();
-    while let Some(a) = it.next() {
-        if let Some(v) = a.strip_prefix("--session=") {
-            session = Some(v.to_string());
-        } else if a == "--session" {
-            session = it.next().cloned();
-        } else if a.starts_with("--machine") || a.starts_with("--remote") {
-            return None;
-        } else {
-            tail.push(a);
-        }
-    }
-    let mut rest = tail.into_iter();
-    let target = loop {
-        let a = rest.next()?;
-        match a.as_str() {
-            "--current" => return None,
-            // The options of these verbs that take a value.
-            "--timeout" | "--until" => {
-                rest.next();
-            }
-            _ if !a.starts_with('-') => break a.clone(),
-            _ => {}
-        }
-    };
-    // Repairing a terminal's input (a queued message's Enter, a stray dialog's Esc) sends keys
-    // and no text: it passes.
-    let mut keys = rest.filter(|a| !a.starts_with('-')).peekable();
-    if verb.1 == "send-keys"
-        && keys.peek().is_some()
-        && keys.all(|k| REPAIR_KEYS.contains(&k.to_ascii_lowercase().as_str()))
-    {
-        return None;
-    }
-    Some(HerdrWrite {
-        session,
-        target,
-        cmd: w.join(" "),
-    })
-}
-
-/// The socket of herdr session `target`, from the caller's own: the default session's sits at
-/// `<root>/herdr.sock`, a named one's at `<root>/sessions/<name>/herdr.sock`.
-pub fn session_socket(
-    own: &std::path::Path,
-    own_session: &str,
-    target: &str,
-) -> Option<std::path::PathBuf> {
-    if target == own_session {
-        return Some(own.to_path_buf());
-    }
-    let dir = own.parent()?;
-    let root = if own_session == "default" {
-        dir
-    } else {
-        dir.parent()?.parent()?
-    };
-    Some(if target == "default" {
-        root.join("herdr.sock")
-    } else {
-        root.join("sessions").join(target).join("herdr.sock")
-    })
-}
-
-/// The agent and pane `w` would type into, from herdr's `agent.get` answer for its target, when
-/// that pane is not the caller's own (`me`: its session and pane). A pane no agent holds passes.
-pub fn pane_holder(
-    me: Option<(&str, &str)>,
-    w: &HerdrWrite,
-    got: &serde_json::Value,
-) -> Option<(String, String)> {
-    let a = crate::host::running_agent(got)?;
-    let pane = a["pane_id"].as_str()?;
-    let mine = me.is_some_and(|(session, own)| {
-        own == pane && w.session.as_deref().is_none_or(|s| s == session)
-    });
-    (!mine).then(|| {
-        (
-            a["name"].as_str().unwrap_or("<agent>").to_string(),
-            pane.to_string(),
-        )
-    })
-}
-
-pub fn pane_refusal(w: &HerdrWrite, agent: &str, pane: &str) -> String {
-    format!(
-        "agent-fleet: typing into another agent's pane is blocked. Tell it instead: \
-`agent-fleet tell {agent} TYPE ref \"…\"` (queued, rung on its doorbell and acked when read). \
-Your own pane (`--current`) passes, and so does `send-keys` of named keys only, to repair its \
-input (`herdr agent send-keys {agent} enter`: {}); a spawn's first prompt comes from the host.\n\
-Blocked: {} (agent {agent} holds pane {pane})",
-        REPAIR_KEYS.join(" "),
-        w.cmd
-    )
-}
-
-/// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
-/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). A caller
-/// without `HERDR_SESSION` is in herdr's default session. No socket, no answer, or no agent
-/// there: the write passes; every lookup together gets a second.
-pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
-    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
-    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
-        return None;
-    }
-    let writes = herdr_writes(v["tool_input"]["command"].as_str()?);
-    if writes.is_empty() {
-        return None;
-    }
-    let env = |k: &str| std::env::var(k).ok();
-    let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
-    let session = env("HERDR_SESSION").unwrap_or_else(|| "default".into());
-    let pane = env("HERDR_PANE_ID");
-    let me = pane.as_deref().map(|p| (session.as_str(), p));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        for w in writes {
-            let target = w.session.as_deref().unwrap_or(&session);
-            let Some(sock) = session_socket(&sock, &session, target) else {
-                continue;
-            };
-            let params = serde_json::json!({ "target": w.target });
-            let Ok(got) =
-                crate::host::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
-            else {
-                continue;
-            };
-            if let Some((agent, pane)) = pane_holder(me, &w, &got) {
-                return Some((w, agent, pane));
-            }
-        }
-        None
-    })
-    .await
-    .ok()?
 }
 
 #[cfg(test)]
 mod tests {
+    use super::hook::agent_start;
     use super::*;
     use crate::event::Level;
-    use serde_json::json;
+
+    /// #2456: a path counts by whole parts in one of the two spellings, a link turned since
+    /// proves nothing, and a registered instance's data dir is no test's in either.
+    #[test]
+    fn a_scratch_is_matched_by_whole_parts_in_both_spellings() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let dir = ScratchDir::of(&root.join("link"), "agent:h/s/me").unwrap();
+        let path = |p: &str| root.join(p).to_str().unwrap().to_string();
+        assert_eq!(dir.real, path("real/s/me"));
+        // The folder is not there: as after its deletion.
+        for (spelled, is) in [
+            ("link/s/me", Some("real/s/me")),
+            ("link/s/me/data", Some("real/s/me/data")),
+            ("real/s/me/data", Some("real/s/me/data")),
+            ("link/s/me-too", None),
+            ("real/s/me-too", None),
+            ("link/s", None),
+            ("gone/s/me", None),
+            ("link/s/me/../me", None),
+        ] {
+            assert_eq!(dir.place(&path(spelled)), is.map(path), "{spelled}");
+        }
+        let own = [dir.real.clone()];
+        let resolve = |p: &str| dir.resolve(p);
+        let test = |home: &str, registered: &[(String, String)]| {
+            let env = |k: &str| (k == "AGENT_FLEET_HOME").then(|| path(home));
+            let args = Some("agent-fleet hub");
+            test_daemon_by("agent-fleet", args, registered, &env, &[], &own, &resolve)
+        };
+        assert!(test("link/s/me/data", &[]));
+        // A person's own, and a neighbour whose name begins the same.
+        assert!(!test("person/data", &[]));
+        assert!(!test("link/s/me-too/data", &[]));
+        for spelled in ["link/s/me/data", "real/s/me/data"] {
+            let registered = [("kept".to_string(), path(spelled))];
+            for home in ["link/s/me/data", "real/s/me/data"] {
+                assert!(!test(home, &registered), "{home} registered as {spelled}");
+            }
+        }
+        // The link is turned to another folder in between.
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("link")).unwrap();
+        assert_eq!(dir.place(&path("link/s/me/data")), None);
+        assert!(!test("link/s/me/data", &[]));
+        // Or leads nowhere.
+        std::fs::remove_dir_all(root.join("other")).unwrap();
+        assert!(!test("link/s/me/data", &[]));
+    }
+
+    /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
+    /// link in its place, another agent's, a shared temp root and an unread cwd are not.
+    #[test]
+    fn a_process_in_the_callers_own_scratch_is_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().join("tmp");
+        std::fs::create_dir_all(base.join("s/me")).unwrap();
+        std::fs::create_dir_all(base.join("s/other")).unwrap();
+        std::os::unix::fs::symlink(t.path(), base.join("s/linked")).unwrap();
+        assert_eq!(scratch_ground(&base, "agent:h/s/linked"), None);
+        let mine = scratch_ground(&base, "agent:h/s/me").unwrap();
+        let other = scratch_ground(&base, "agent:h/s/other").unwrap();
+        let proc = |ppid| Proc {
+            ppid,
+            name: "server".into(),
+            args: None,
+            service: None,
+        };
+        let table: Table = [(10, proc(1))].into();
+        let homes = Homes {
+            held: vec![mine.clone()],
+            ..Homes::default()
+        };
+        let judged = |cwd: Option<String>| {
+            judge_in(&table, 99, 10, |_| false, &homes, &|_| cwd.clone(), &|_| {
+                false
+            })
+        };
+        assert_eq!(judged(Some(format!("{mine}/data"))), Ok(()));
+        for refused in [Some(other), Some(base.display().to_string()), None] {
+            assert!(judged(refused.clone()).is_err(), "{refused:?}");
+        }
+    }
+
+    /// #1241: what the caller's pane started after its agent is the caller's, wherever its cwd;
+    /// another pane's, an earlier incarnation's and an unreadable one are not.
+    #[test]
+    fn a_process_from_the_callers_own_pane_is_its_own() {
+        use chrono::{TimeZone, Utc};
+        let pane = |p: &str| crate::scan::Marks {
+            agent: None,
+            pane: Some(("eait".into(), p.into())),
+        };
+        let marks = |pid: u32| match pid {
+            10 => Some(pane("w1:p1")),                 // the caller's agent
+            20 | 21 => Some(pane("w1:p1")),            // started from its pane
+            30 => Some(pane("w2:p1")),                 // another pane
+            40 => Some(crate::scan::Marks::default()), // no pane mark
+            _ => None,                                 // unreadable
+        };
+        let at = |m: u32| Some(Utc.timestamp_opt(1_000 + i64::from(m), 0).unwrap());
+        let started = |pid: u32| match pid {
+            10 => at(10),
+            20 => at(20),
+            21 => at(5), // before the agent: an earlier incarnation's
+            30 | 40 | 50 => at(30),
+            _ => None,
+        };
+        assert!(from_own_pane(20, 10, &marks, &started));
+        assert!(
+            !from_own_pane(21, 10, &marks, &started),
+            "older than the agent"
+        );
+        assert!(!from_own_pane(30, 10, &marks, &started), "another pane");
+        assert!(!from_own_pane(40, 10, &marks, &started), "no mark");
+        assert!(!from_own_pane(50, 10, &marks, &started), "unreadable");
+        assert!(
+            !from_own_pane(20, 50, &marks, &started),
+            "caller's pane unknown"
+        );
+    }
+
+    /// #1241: a test's `agent-fleet … dev clean` child is a command, not a daemon; `hub`,
+    /// `host` and an unread argv stay daemons.
+    #[test]
+    fn an_agent_fleet_command_is_no_daemon_but_hub_and_host_are() {
+        let p = |args: Option<&str>| Proc {
+            ppid: 1,
+            name: "agent-fleet".into(),
+            args: args.map(str::to_string),
+            service: None,
+        };
+        assert!(fleet_cli(&p(Some(
+            "target/debug/agent-fleet --hub http://127.0.0.1:1 --host-name h dev clean"
+        ))));
+        assert!(!fleet_cli(&p(Some(
+            "agent-fleet --instance x host --stuck-act"
+        ))));
+        assert!(!fleet_cli(&p(Some("agent-fleet hub"))));
+        assert!(!fleet_cli(&p(None)));
+    }
 
     #[test]
     fn an_ssh_control_master_and_its_proxy_are_never_killable() {
@@ -1733,6 +1478,36 @@ mod tests {
         )
     }
 
+    /// #143: a kill records the signalled roots and what ran under them, with starts; a zombie,
+    /// a process with no start and an unrelated process stay out.
+    #[test]
+    fn a_killed_tree_is_the_roots_and_their_live_descendants() {
+        use crate::scan::{Proc, Procs};
+        let t0 = chrono::Utc::now();
+        let p = |ppid, started, zombie| Proc {
+            ppid,
+            started,
+            zombie,
+            ..Default::default()
+        };
+        let table = Procs(
+            [
+                (10, p(1, Some(t0), false)),
+                (11, p(10, Some(t0), false)),
+                (12, p(11, Some(t0), false)),
+                (13, p(10, None, false)),
+                (14, p(10, Some(t0), true)),
+                (20, p(1, Some(t0), false)),
+            ]
+            .into(),
+        );
+        let got: Vec<u32> = killed_tree(&table, &[10].into())
+            .iter()
+            .map(|k| k.pid)
+            .collect();
+        assert_eq!(got, [10, 11, 12]);
+    }
+
     const ME: u32 = 105;
 
     #[test]
@@ -1807,6 +1582,417 @@ mod tests {
         assert_eq!(
             fleet_subcommand("agent-fleet --as=a:b/c/d --hub x host"),
             Some("host")
+        );
+    }
+
+    /// #840: an isolated test daemon — a `hub`/`host` on an instance no `agent-fleet
+    /// instances` names, with a data dir none of them owns — orphaned in the caller's
+    /// worktree is the caller's own. A registered instance's daemon, a "test" name pointed
+    /// at a registered data dir, and an unreadable environment all stay refused.
+    #[test]
+    fn a_test_daemon_is_the_callers_but_a_real_hub_stays_refused() {
+        let mut t = fleet();
+        for (pid, args) in [
+            (
+                601,
+                "agent-fleet --instance bench hub --listen 127.0.0.1:7715",
+            ),
+            (602, "/u/.cargo/bin/agent-fleet hub"),
+            (603, "agent-fleet host --repo o/r=/w"),
+            (604, "agent-fleet --instance bogus hub"),
+            (605, "agent-fleet --instance zzz host --repo o/r=/w"),
+            (606, "agent-fleet --instance zzz hub"),
+            (607, "agent-fleet --instance bench hub"),
+            (608, "agent-fleet --instance bench hub"),
+            (609, "agent-fleet --instance bench hub"),
+            (610, "agent-fleet --instance tmpi hub"),
+            (611, "agent-fleet --instance bench hub"),
+        ] {
+            t.insert(
+                pid,
+                Proc {
+                    ppid: 1,
+                    name: "agent-fleet".into(),
+                    args: Some(args.into()),
+                    service: None,
+                },
+            );
+        }
+        let registered: Vec<(String, String)> = [
+            ("default", "/data/agent-fleet"),
+            ("web", "/data/agent-fleet/instances/web"),
+            ("tmpi", "/tmp/x/agent-fleet/instances/tmpi"),
+        ]
+        .into_iter()
+        .map(|(n, d)| (n.to_string(), d.to_string()))
+        .collect();
+        // `HOME`, not `XDG_DATA_HOME`, puts the data root under /tmp on every platform:
+        // the XDG spell is Linux-only.
+        let envs = |pid: u32, k: &str| match pid {
+            601 => match k {
+                "XDG_DATA_HOME" => Some("/tmp/t1".into()),
+                "HOME" => Some("/tmp/t1".into()),
+                _ => None,
+            },
+            // Isolated by XDG_DATA_HOME alone: a Linux spelling, which macOS ignores.
+            603 => match k {
+                "AGENT_FLEET_INSTANCE" => Some("throw".into()),
+                "XDG_DATA_HOME" => Some("/tmp/h3".into()),
+                "HOME" => Some("/u".into()),
+                _ => None,
+            },
+            604 => match k {
+                "AGENT_FLEET_HOME" => Some("/data/agent-fleet".into()),
+                _ => None,
+            },
+            // A throwaway name on a data dir a registered instance owns.
+            606 => match k {
+                "AGENT_FLEET_HOME" => Some("/tmp/x/agent-fleet/instances/tmpi".into()),
+                _ => None,
+            },
+            // An environment whose HOME cannot spell a home.
+            607 => match k {
+                "HOME" => Some("u".into()),
+                _ => None,
+            },
+            // A data dir nowhere disposable: no evidence of a test.
+            608 => match k {
+                "XDG_DATA_HOME" => Some("/srv".into()),
+                "HOME" => Some("/srv".into()),
+                _ => None,
+            },
+            // A throwaway fleet home (`AGENT_FLEET_HOME` under a temp root) is a test too.
+            609 => match k {
+                "AGENT_FLEET_HOME" => Some("/tmp/h9".into()),
+                _ => None,
+            },
+            // A registered name on a throwaway dir: only the name refuses it.
+            610 => match k {
+                "HOME" => Some("/tmp/a1".into()),
+                _ => None,
+            },
+            // On Linux XDG_DATA_HOME, not HOME, spells the data dir: here a real one.
+            611 => match k {
+                "XDG_DATA_HOME" => Some("/srv".into()),
+                "HOME" => Some("/tmp/e1".into()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let grounds: Vec<String> = vec!["/tmp".into(), "/w".into()];
+        let test = |pid: u32| {
+            let p = t.get(&pid).unwrap();
+            test_daemon(
+                &p.name,
+                p.args.as_deref(),
+                &registered,
+                &|k| envs(pid, k),
+                &grounds,
+                &[],
+            )
+        };
+        // A throwaway instance on a throwaway data root: a test hub (601), named only in
+        // its environment a test host (603), and a throwaway `AGENT_FLEET_HOME` (609).
+        // On macOS 603's XDG_DATA_HOME spells nothing: its data dir is the real platform
+        // base's, and it stays refused (fails closed); 611's HOME is what macOS reads.
+        assert!(test(601));
+        assert_eq!(test(603), !cfg!(target_os = "macos"));
+        assert!(test(609));
+        assert_eq!(test(611), cfg!(target_os = "macos"));
+        // The default instance's own hub, a dir a registered instance owns, an environment
+        // that spells no home and a dir under no temp root or held tree: daemons still.
+        assert!(!test(602));
+        assert!(!test(604));
+        assert!(!test(605));
+        assert!(!test(606));
+        assert!(!test(607));
+        assert!(!test(608));
+        assert!(!test(610));
+        let homes = Homes {
+            mine: Some("/w".into()),
+            ..Homes::default()
+        };
+        let cwd = |p: u32| match p {
+            601 | 603 => Some("/w".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test),
+            Ok(())
+        );
+        assert_eq!(
+            judge_in(&t, ME, 603, |_| false, &homes, &cwd, &test).is_ok(),
+            !cfg!(target_os = "macos")
+        );
+        for pid in [602, 604, 605, 606, 607, 608, 610] {
+            let why = judge_in(&t, ME, pid, |_| false, &homes, &cwd, &test).unwrap_err();
+            assert!(why.contains("agent-fleet daemon"), "{pid}: {why}");
+        }
+        // In a worktree recorded for another agent the test hub is still refused.
+        let homes = Homes {
+            mine: Some("/w".into()),
+            others: vec!["/o".into()],
+            ..Homes::default()
+        };
+        let cwd = |_: u32| Some("/o/x".to_string());
+        let why = judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test).unwrap_err();
+        assert!(why.contains("another agent"), "{why}");
+        // And the watch and the sweep still never signal one.
+        assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #2033: what `kill` asks of an orphaned hub in the caller's scratchpad lets it go, and
+    /// without that it is a daemon.
+    #[test]
+    fn admitting_a_scratchpad_hub_is_what_lets_it_be_killed() {
+        let pads = ["/nx/s/1/scratchpad".to_string()];
+        let args = "agent-fleet hub --db /nx/s/1/scratchpad/hub.db --listen 127.0.0.1:7791 \
+                    --token-file /nx/s/1/scratchpad/token";
+        let proc = |ppid, name: &str, args: Option<&str>| Proc {
+            ppid,
+            name: name.into(),
+            args: args.map(Into::into),
+            service: None,
+        };
+        let t: Table = [
+            (10, proc(1, agents()[0], None)),
+            (11, proc(10, "agent-fleet", Some("agent-fleet kill 20"))),
+            (20, proc(1, "agent-fleet", Some(args))),
+        ]
+        .into();
+        let mut homes = Homes::default();
+        let mut is_test = HashMap::new();
+        let judge = |homes: &Homes, is_test: &HashMap<u32, bool>| {
+            let cwd = |_: u32| Some("/nx/s/1/scratchpad".to_string());
+            let test = |pid| is_test.get(&pid).copied().unwrap_or(false);
+            judge_in(&t, 11, 20, |_| false, homes, &cwd, &test)
+        };
+        assert!(judge(&homes, &is_test).unwrap_err().contains("daemon"));
+        let said =
+            admit_scratchpad_hubs(&t, &[20], &pads, &[], &[], &mut homes.marked, &mut is_test);
+        assert_eq!(said[&20], Ok(()));
+        assert_eq!(judge(&homes, &is_test), Ok(()));
+    }
+
+    /// #2033: a hub on a database and a token in the caller's session scratchpad is its own
+    /// throwaway; one condition failing names itself.
+    #[test]
+    fn a_hub_in_the_callers_scratchpad_is_its_throwaway() {
+        let pads = ["/nx/s/1/scratchpad".to_string()];
+        let registered = [("default".to_string(), "/nx/data".to_string())];
+        let hub = |db: &str, token: &str| {
+            format!("agent-fleet hub --db {db} --listen 127.0.0.1:7791 --token-file {token}")
+        };
+        let mine = hub("/nx/s/1/scratchpad/a/hub.db", "/nx/s/1/scratchpad/token");
+        let why = |args: &str, clients: &[&str]| {
+            let clients: Vec<String> = clients.iter().map(|c| c.to_string()).collect();
+            scratchpad_hub(args, &pads, &registered, &clients).err()
+        };
+        assert_eq!(why(&mine, &["http://127.0.0.1:7710"]), None);
+        let talked = why(&mine, &["http://h:1,http://127.0.0.1:7791/"]).unwrap();
+        assert!(talked.contains("an agent talks to it"), "{talked}");
+        let two = format!("{mine} --listen=127.0.0.1:7792");
+        for port in [7791, 7792] {
+            let talked = why(&two, &[&format!("http://127.0.0.1:{port}")]);
+            assert!(talked.unwrap().contains("an agent talks to it"), "{port}");
+        }
+        let real = [("default".to_string(), "/nx/s/1/scratchpad/real".to_string())];
+        let theirs = hub("/nx/s/1/scratchpad/real/hub.db", "/nx/s/1/scratchpad/token");
+        let no = scratchpad_hub(&theirs, &pads, &real, &[]).unwrap_err();
+        assert!(no.contains("--db is instance default's"), "{no}");
+        let db = hub("/nx/s/2/scratchpad/hub.db", "/nx/s/1/scratchpad/token");
+        assert!(why(&db, &[]).unwrap().contains("--db is not in"));
+        let token = hub("/nx/s/1/scratchpad/hub.db", "/nx/data/token");
+        assert!(why(&token, &[]).unwrap().contains("--token-file is not in"));
+        assert!(
+            why("agent-fleet hub", &[])
+                .unwrap()
+                .contains("no absolute --db")
+        );
+    }
+
+    /// #800: a hub on its own `--db` inside a per-agent ground is that agent's throwaway even
+    /// when its data dir is the default's; a db outside every ground or inside a registered
+    /// data dir, a relative db, and the instance's own hub stay refused.
+    #[test]
+    fn a_hub_on_a_db_in_the_callers_ground_is_a_test_daemon() {
+        let registered = vec![("default".to_string(), "/srv/af".to_string())];
+        let env = |k: &str| (k == "AGENT_FLEET_HOME").then(|| "/srv/af".to_string());
+        let own = vec!["/cache/dv-1".to_string()];
+        let test =
+            |args: &str| test_daemon("agent-fleet", Some(args), &registered, &env, &[], &own);
+        assert!(test(
+            "agent-fleet hub --db /cache/dv-1/bench/hub.db --listen 127.0.0.1:8871"
+        ));
+        assert!(test("agent-fleet hub --db=/cache/dv-1/bench/hub.db"));
+        assert!(!test("agent-fleet hub"));
+        assert!(!test("agent-fleet hub --db /cache/dv-2/hub.db"));
+        assert!(!test("agent-fleet hub --db bench/hub.db"));
+        assert!(!test("agent-fleet host --db /cache/dv-1/hub.db"));
+        let inside = vec![("default".to_string(), "/cache/dv-1".to_string())];
+        assert!(!test_daemon(
+            "agent-fleet",
+            Some("agent-fleet hub --db /cache/dv-1/hub.db"),
+            &inside,
+            &env,
+            &[],
+            &own
+        ));
+    }
+
+    /// #840: the proof reads real paths. A temp path that is a symlink to a registered dir
+    /// is that dir, and a real `instances/<name>` tree under the daemon's own data root
+    /// refuses a daemon on that name, though the caller's list never saw it.
+    #[test]
+    fn a_test_daemon_proof_resolves_links_and_reads_its_own_root() {
+        let t = tempfile::Builder::new()
+            .prefix("af-proof-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = t.path();
+        let real = root.join("platform");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let own = root.join("own");
+        std::fs::create_dir_all(own.join("instances/bench")).unwrap();
+        let registered = vec![(
+            "default".to_string(),
+            crate::scan::real(&real.to_string_lossy()),
+        )];
+        // Lexical and resolved: on macOS /tmp is /private/tmp.
+        let grounds = vec!["/tmp".to_string(), crate::scan::real("/tmp")];
+        let test = |home: &Path| {
+            let home = home.to_string_lossy().to_string();
+            test_daemon(
+                "agent-fleet",
+                Some("agent-fleet --instance bench hub"),
+                &registered,
+                &|k| (k == "AGENT_FLEET_HOME").then(|| home.clone()),
+                &grounds,
+                &[],
+            )
+        };
+        // A plain throwaway fleet home is a test daemon; the link to the registered dir,
+        // and the root that holds a real `bench`, are not.
+        assert!(test(&root.join("plain")));
+        assert!(!test(&link));
+        assert!(!test(&own));
+    }
+
+    /// #840: a relative data root resolves against the daemon's own cwd, which `kill` cannot
+    /// read: it proves no dir at all, whatever `kill`'s own cwd would make of it.
+    #[test]
+    fn a_relative_data_root_proves_no_dir() {
+        for (k, v) in [
+            ("HOME", "u"),
+            ("AGENT_FLEET_HOME", "fleet"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            let env = |q: &str| (q == k).then(|| v.to_string());
+            assert_eq!(data_dir_of(&env, "bench"), None, "{k}={v}");
+        }
+        // A relative XDG_DATA_HOME falls back to an absolute HOME, as `directories` does.
+        let env = |q: &str| match q {
+            "XDG_DATA_HOME" => Some("data".into()),
+            "HOME" => Some("/h".into()),
+            _ => None,
+        };
+        assert!(data_dir_of(&env, "bench").is_some_and(|(b, _)| b.starts_with("/h")));
+    }
+
+    /// #840: `$TMPDIR` is a ground only strictly inside a fixed temp root or the fleet's
+    /// scratch root; a fixed root itself, `/`, a dir elsewhere in a home (where the platform
+    /// data dir lives) and a shared dir are not.
+    #[test]
+    fn a_tmpdir_is_a_ground_only_inside_disposable_space() {
+        let t = tempfile::Builder::new()
+            .prefix("af-roots-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let fixed: Vec<String> = ["/tmp", "/var/tmp", "/var/folders"]
+            .into_iter()
+            .map(crate::scan::real)
+            .collect();
+        let extra = |tmp: &str, scratch: Option<&str>| {
+            let mut out = temp_roots_in(Path::new(tmp), scratch.map(Path::new));
+            assert_eq!(out[..3], fixed[..], "{tmp}");
+            out.drain(..3);
+            out
+        };
+        // Strictly inside a fixed root (resolved: on macOS /tmp is /private/tmp).
+        let inside = t.path().to_string_lossy().to_string();
+        assert_eq!(extra(&inside, None), [crate::scan::real(&inside)]);
+        // Strictly inside the scratch root (paths that do not exist resolve as given).
+        let scratch = "/af-none/u/.cache/agent-fleet/tmp";
+        let agent = "/af-none/u/.cache/agent-fleet/tmp/s/a";
+        assert_eq!(extra(agent, Some(scratch)), [agent]);
+        // A fixed root or the scratch root itself, `/`, a shared dir, and a dir elsewhere
+        // in the home — `.local` holds the platform data dir — are no ground.
+        for tmp in [
+            "/tmp",
+            "/",
+            "/srv",
+            scratch,
+            "/af-none/u/.local",
+            "/af-none/u",
+        ] {
+            assert!(extra(tmp, Some(scratch)).is_empty(), "{tmp}");
+        }
+        assert!(extra(agent, None).is_empty());
+    }
+
+    /// #840: a lead's anywhere-in-an-unclaimed-tree orphan rule never applies to a test
+    /// daemon — only a worktree the caller owns or holds makes it the caller's.
+    #[test]
+    fn a_lead_cannot_take_a_test_daemon_outside_its_own_tree() {
+        let mut t = fleet();
+        t.insert(
+            601,
+            Proc {
+                ppid: 1,
+                name: "agent-fleet".into(),
+                args: Some("agent-fleet --instance bench hub".into()),
+                service: None,
+            },
+        );
+        let registered: Vec<(String, String)> =
+            vec![("default".into(), "/data/agent-fleet".into())];
+        // `HOME` must root the data dir under /tmp: the XDG spell is Linux-only.
+        let envs = |_: u32, k: &str| match k {
+            "XDG_DATA_HOME" => Some("/tmp/t1".into()),
+            "HOME" => Some("/tmp/t1".into()),
+            _ => None,
+        };
+        let grounds: Vec<String> = vec!["/tmp".into()];
+        let test = |pid: u32| {
+            let p = t.get(&pid).unwrap();
+            test_daemon(
+                &p.name,
+                p.args.as_deref(),
+                &registered,
+                &|k| envs(pid, k),
+                &grounds,
+                &[],
+            )
+        };
+        assert!(test(601));
+        let homes = Homes {
+            mine: Some("/w".into()),
+            level: Some(Level::DomainLead),
+            ..Homes::default()
+        };
+        // A stray cwd far outside the lead's tree: for anything else the lead rule allows
+        // it; a test daemon stays refused.
+        let cwd = |_: u32| Some("/elsewhere".to_string());
+        let why = judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test).unwrap_err();
+        assert!(!why.is_empty(), "{why}");
+        // Nor does a doctor orphan proof, which covers any unowned tree, widen it.
+        assert!(judge_in(&t, ME, 601, |_| true, &homes, &cwd, &test).is_err());
+        let cwd = |_: u32| Some("/w".to_string());
+        assert_eq!(
+            judge_in(&t, ME, 601, |_| false, &homes, &cwd, &test),
+            Ok(())
         );
     }
 
@@ -2125,7 +2311,7 @@ mod tests {
             700 => Some("/r/web".to_string()),
             _ => Some("/r-wt/hand/web".to_string()),
         };
-        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd);
+        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
         let main = go(700, "a:main").unwrap_err();
         assert!(main.contains("records no worktree for you"), "{main}");
         assert!(go(700, "a:hand").is_err(), "not in the caller's worktree");
@@ -2168,7 +2354,7 @@ mod tests {
             701 => Some("/repo/other/gate".to_string()),
             _ => None,
         };
-        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd);
+        let go = |pid, me| judge_in(&t, ME, pid, |_| false, &h(me), &cwd, &|_| false);
         assert_eq!(go(700, "a:in-place"), Ok(()));
         let other = go(701, "a:in-place").unwrap_err();
         assert!(other.contains("recorded for another agent"), "{other}");
@@ -2212,7 +2398,10 @@ mod tests {
         let cwd = |_: u32| Some("/repo/demo/backend".to_string());
         let mut h = homes("a:lead", &[ag("a:hand", "/repo/web", false)], &wts, &mains);
         h.level = Some(Level::RootCoordinator);
-        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false),
+            Ok(())
+        );
     }
 
     /// #469: a pid `kill` marks as the caller's job (`Homes::marked`, from its own
@@ -2242,19 +2431,89 @@ mod tests {
             sessions: vec![600],
             ..Homes::default()
         };
-        let why = judge_in(&t, ME, 700, |_| false, &unmarked, &cwd).unwrap_err();
+        let why = judge_in(&t, ME, 700, |_| false, &unmarked, &cwd, &|_| false).unwrap_err();
         assert!(why.contains("working directory is unknown"), "{why}");
         let h = Homes {
             marked: [700, 601, 702].into(),
             ..unmarked
         };
-        assert_eq!(judge_in(&t, ME, 700, |_| false, &h, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, ME, 700, |_| false, &h, &cwd, &|_| false),
+            Ok(())
+        );
         assert!(
-            judge_in(&t, ME, 601, |_| false, &h, &cwd).is_err(),
+            judge_in(&t, ME, 601, |_| false, &h, &cwd, &|_| false).is_err(),
             "a person's session"
         );
-        let why = judge_in(&t, ME, 702, |_| false, &h, &cwd).unwrap_err();
+        let why = judge_in(&t, ME, 702, |_| false, &h, &cwd, &|_| false).unwrap_err();
         assert!(why.contains("another agent"), "{why}");
+    }
+
+    /// #1589: what its database proves takes away the daemon refusal and gives the owner, no more.
+    #[test]
+    fn a_proven_hidden_host_is_killable_and_every_other_refusal_stands() {
+        let mut t = fleet();
+        let host = |ppid, service: Option<&str>| Proc {
+            ppid,
+            name: "agent-fleet".into(),
+            args: Some("agent-fleet host".into()),
+            service: service.map(Into::into),
+        };
+        t.insert(700, host(1, None));
+        t.insert(701, host(1, Some("agent-fleet-host.service")));
+        t.insert(702, host(202, None));
+        t.insert(703, host(1, None));
+        t.insert(704, host(600, None));
+        t.insert(600, proc_named(1, "-bash"));
+        let h = Homes {
+            marked: [700, 701, 702, 704].into(),
+            sessions: vec![600],
+            ..Homes::default()
+        };
+        let judged = |pid| judge_in(&t, ME, pid, |_| false, &h, &|_| None, &|p| p != 703);
+        assert_eq!(judged(700), Ok(()));
+        assert!(judged(701).unwrap_err().contains("service-managed"));
+        assert!(judged(702).unwrap_err().contains("another agent"));
+        assert!(
+            judged(703).unwrap_err().contains("agent-fleet daemon"),
+            "unproven"
+        );
+        assert!(judged(704).is_err(), "a person's session");
+    }
+
+    #[test]
+    fn a_refused_hidden_process_is_told_the_way_that_works() {
+        let mut t = fleet();
+        t.insert(700, proc_named(1, "server"));
+        t.insert(701, proc_named(202, "server"));
+        assert!(hidden_hint(&t, 700).unwrap().contains("run --detach"));
+        assert_eq!(hidden_hint(&t, 701), None, "another agent's");
+        let mut fleet = proc_named(1, "agent-fleet");
+        fleet.args = Some("agent-fleet host".into());
+        t.insert(702, fleet.clone());
+        assert!(hidden_hint(&t, 702).unwrap().contains("AGENT_FLEET_HOME"));
+        fleet.args = None;
+        t.insert(703, fleet);
+        assert_eq!(hidden_hint(&t, 703), None, "an unknown command");
+        assert_eq!(hidden_hint(&t, 999), None, "gone");
+        // #1440: the refusal of a hub or host names the way out, and only theirs.
+        assert!(
+            daemon_hint(&t, 702)
+                .unwrap()
+                .contains("./dev down --release")
+        );
+        for other in [700, 703, 999] {
+            assert_eq!(daemon_hint(&t, other), None, "{other}");
+        }
+    }
+
+    fn proc_named(ppid: u32, name: &str) -> Proc {
+        Proc {
+            ppid,
+            name: name.into(),
+            args: None,
+            service: None,
+        }
     }
 
     #[test]
@@ -2281,8 +2540,11 @@ mod tests {
                 level: Some(level),
                 ..Default::default()
             };
-            assert_eq!(judge_in(&t, ME, 700, |_| false, &homes, &cwd), Ok(()));
-            let other = judge_in(&t, ME, 701, |_| false, &homes, &cwd).unwrap_err();
+            assert_eq!(
+                judge_in(&t, ME, 700, |_| false, &homes, &cwd, &|_| false),
+                Ok(())
+            );
+            let other = judge_in(&t, ME, 701, |_| false, &homes, &cwd, &|_| false).unwrap_err();
             assert!(other.contains("recorded for another agent"), "{other}");
         }
         for level in [Level::Implementer, Level::ImplementationLead] {
@@ -2290,7 +2552,7 @@ mod tests {
                 level: Some(level),
                 ..Default::default()
             };
-            let why = judge_in(&t, ME, 700, |_| false, &homes, &cwd).unwrap_err();
+            let why = judge_in(&t, ME, 700, |_| false, &homes, &cwd, &|_| false).unwrap_err();
             assert!(why.contains("records no worktree"), "{level:?}: {why}");
         }
     }
@@ -2324,25 +2586,28 @@ mod tests {
             marked: Default::default(),
             level: None,
         };
-        assert_eq!(judge_in(&t, 22, 32, |_| false, &homes, &cwd), Ok(()));
+        assert_eq!(
+            judge_in(&t, 22, 32, |_| false, &homes, &cwd, &|_| false),
+            Ok(())
+        );
         assert_eq!(
             held_in(&homes, Some("/wt/repo/dv-1-check/sub")).as_deref(),
             Some("/wt/repo/dv-1-check")
         );
-        let other = judge_in(&t, 22, 42, |_| false, &homes, &cwd).unwrap_err();
+        let other = judge_in(&t, 22, 42, |_| false, &homes, &cwd, &|_| false).unwrap_err();
         assert!(other.contains("is not yours"), "{other}");
         // Another agent's recorded tree nested inside still wins.
         let nested = Homes {
             others: vec!["/wt/repo/dv-1-check/sub".into()],
             ..homes.clone()
         };
-        assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd).is_err());
+        assert!(judge_in(&t, 22, 32, |_| false, &nested, &cwd, &|_| false).is_err());
         // Another agent recorded at the very same tree wins too.
         let same = Homes {
             others: vec!["/wt/repo/dv-1-check".into()],
             ..nested.clone()
         };
-        assert!(judge_in(&t, 22, 32, |_| false, &same, &cwd).is_err());
+        assert!(judge_in(&t, 22, 32, |_| false, &same, &cwd, &|_| false).is_err());
         // A person's session in the tree (a login shell, a tmux server) is never held ground.
         let human = parse_ps(
             "1 0 /sbin/init
@@ -2359,15 +2624,21 @@ mod tests {
         let at = |_: u32| Some("/wt/repo/dv-1-check".to_string());
         for pid in [51, 52, 60, 61] {
             assert!(
-                judge_in(&human, 22, pid, |_| false, &homes, &at).is_err(),
+                judge_in(&human, 22, pid, |_| false, &homes, &at, &|_| false).is_err(),
                 "{pid}"
             );
         }
         // A fleet daemon stays refused wherever it runs.
         assert!(
-            judge_in(&t, 22, 10, |_| false, &nested, &|_| Some(
-                "/wt/repo/dv-1-check".into()
-            ))
+            judge_in(
+                &t,
+                22,
+                10,
+                |_| false,
+                &nested,
+                &|_| Some("/wt/repo/dv-1-check".into()),
+                &|_| false
+            )
             .is_err()
         );
     }
@@ -2415,7 +2686,7 @@ mod tests {
             };
             for pid in [33, 34] {
                 assert_eq!(
-                    judge_in(&t, 22, pid, |_| false, &homes, &cwd).is_ok(),
+                    judge_in(&t, 22, pid, |_| false, &homes, &cwd, &|_| false).is_ok(),
                     ok,
                     "{me} {pid}"
                 );
@@ -2535,7 +2806,7 @@ mod tests {
             701 => Some("/w/other/web".to_string()),
             _ => Some("/w/elsewhere".to_string()),
         };
-        let go = |pid, h: &Homes| judge_in(&t, ME, pid, |_| false, h, &cwd);
+        let go = |pid, h: &Homes| judge_in(&t, ME, pid, |_| false, h, &cwd, &|_| false);
         assert_eq!(go(700, &mine()), Ok(()));
         let none = go(700, &Homes::default()).unwrap_err();
         assert!(
@@ -2629,7 +2900,7 @@ mod tests {
             606 => Some("/w/mine/web".to_string()),
             _ => None,
         };
-        let go = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &cwd);
+        let go = |pid| judge_in(&t, ME, pid, |_| false, &mine(), &cwd, &|_| false);
         assert_eq!(go(600), Ok(()), "orphan, cwd in my worktree");
         assert_eq!(go(601), Ok(()), "parent is a user systemd");
         assert_eq!(
@@ -2647,7 +2918,7 @@ mod tests {
             "the other tree's child is not yours even when its own cwd is in your worktree"
         );
         assert!(
-            judge_in(&t, ME, 600, |_| false, &Homes::default(), &cwd).is_err(),
+            judge_in(&t, ME, 600, |_| false, &Homes::default(), &cwd, &|_| false).is_err(),
             "no worktree known"
         );
         // `/w/mine-two` is not inside `/w/mine`.
@@ -2661,7 +2932,7 @@ mod tests {
             },
         );
         let cwd2 = |_| Some("/w/mine-two".to_string());
-        assert!(judge_in(&t, ME, 604, |_| false, &mine(), &cwd2).is_err());
+        assert!(judge_in(&t, ME, 604, |_| false, &mine(), &cwd2, &|_| false).is_err());
     }
 
     #[test]
@@ -2687,133 +2958,106 @@ mod tests {
         );
     }
 
+    /// `/proc/<pid>/cmdline` of a signed-out `cursor-agent` 2026.10.01 on Linux, whose `comm`
+    /// was `MainThread`; the home is made up.
     #[test]
-    fn raw_kills_are_found_where_they_hide() {
-        for line in [
-            "kill -9 $PP $P",
-            "kill 123",
-            "pkill -f metro",
-            "/usr/bin/killall node",
-            "cd /x && kill $(cat pid)",
-            "pgrep -f expo | xargs kill",
-            "pgrep -f expo | xargs -r kill -TERM",
-            "sudo -n kill 1",
-            "FOO=1 timeout 5 kill 3",
-            "sh -c 'kill 5'",
-            "bash -lc \"pkill node\"",
-            "eval kill 4",
-            "find /proc -name x -exec kill {} \\;",
-            "ssh box 'kill -9 123'",
-            "ssh -o BatchMode=yes box pkill -f server",
-            "if true; then kill 1; fi",
-            "echo $(kill 2)",
-            "(kill 3)",
+    fn cursors_node_is_named_cursor_agent_by_the_script_it_runs() {
+        let bin = "/h/.local/bin/cursor-agent";
+        let dir = "/h/.local/share/cursor-agent/versions/2026.10.01-e373342";
+        let js = format!("{dir}/index.js");
+        let node = format!("{dir}/node");
+        let named = |comm: &str, argv: &[&str]| {
+            let mut name = comm.to_string();
+            name_program(u32::MAX, &mut name, || argv.to_vec());
+            name
+        };
+        for (comm, argv) in [
+            ("MainThread", vec![bin, &js]),
+            ("MainThread", vec![bin, "--use-system-ca", &js, "--resume"]),
+            ("node", vec![bin, &js]),
+            // Its other name, `agent`, and an install whose folders are named otherwise.
+            ("MainThread", vec!["/h/.local/bin/agent", &js]),
+            ("agent", vec!["agent", &js]),
+            ("MainThread", vec![bin, "/opt/x/dist-package/index.js"]),
         ] {
-            assert!(raw_kill(line).is_some(), "missed: {line}");
+            assert_eq!(named(comm, &argv), CURSOR, "{comm} {argv:?}");
         }
-        for line in [
-            "kill -0 123",
-            "kill -l",
-            "agent-fleet kill 123",
-            "git commit -m 'kill the flaky test'",
-            "echo kill",
-            "rg -n 'pkill' scripts/",
-            "pgrep -fl metro",
-            "ssh box 'pgrep -f server'",
-            "cargo test kill",
-            "ls skill/",
+        for (comm, argv) in [
+            ("MainThread", vec!["node", "server.js"]),
+            ("MainThread", vec!["/usr/bin/node", "/h/app/dist/index.js"]),
+            ("MainThread", vec!["node", "x.js", &js]),
+            ("node", vec![&node, &js, "worker-server"]),
+            ("cursor", vec!["/usr/share/cursor/cursor", &js]),
+            ("vim", vec!["vim", &js]),
+            ("MainThread", vec![]),
         ] {
-            assert_eq!(raw_kill(line), None, "false alarm: {line}");
+            assert_eq!(named(comm, &argv), comm, "{argv:?}");
         }
     }
 
+    /// Grok Build 2.0.25's `comm` is the link it was started by; its `agent` link and its file
+    /// started by path are renamed here.
     #[test]
-    fn an_agent_started_outside_herdr_is_blocked() {
-        for line in [
-            "claude",
-            "claude -p 'fix it'",
-            "devin -p 'do x'",
-            "codex exec 'y'",
-            "/usr/local/bin/claude -p x",
-            "nohup devin -p x &",
-            "bash -c \"claude -p x\"",
-            "sudo claude",
-            "timeout 10 codex exec go",
-            "agy -p x",
-            "FOO=1 claude -p x",
-            "eval claude -p x",
-            "echo hi | xargs devin -p",
-            "claude --dangerously-skip-permissions",
-            "claude mcp serve",
-            "timeout 10s claude",
-            "sudo -u bob claude",
-            "env -u FOO claude",
-            "exec -a x devin -p y",
-            "npx @anthropic-ai/claude-code",
-            "npx -y @anthropic-ai/claude-code@2",
-            "bunx @openai/codex exec go",
-            "pnpm dlx @anthropic-ai/claude-code",
-            "yarn dlx @openai/codex",
-            "timeout -k 2 30s claude",
+    fn groks_processes_are_named_grok_whatever_link_started_them() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("agent-host-2.0.25-linux-x86_64");
+        std::fs::write(&file, "").unwrap();
+        let link = t.path().join("agent");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        // No such process, so only the argv can tell.
+        let pid = u32::MAX;
+        let named = |comm: &str, argv0: &str| {
+            let mut name = comm.to_string();
+            name_program(pid, &mut name, || vec![argv0]);
+            name
+        };
+        assert_eq!(named("agent", link.to_str().unwrap()), GROK);
+        assert_eq!(named("agent-host", "agent-host"), GROK);
+        assert_eq!(named("agent-host-2.0.", file.to_str().unwrap()), GROK);
+        assert_eq!(named("agent", "agent"), "agent");
+        assert_eq!(named("agent", "/usr/bin/ssh-agent"), "agent");
+        assert!(agents().contains(&GROK));
+        assert!(agent_start("grok 'fix it'", true).is_some());
+        for admin in [
+            "grok --version",
+            "grok whoami",
+            "grok usage --json",
+            "grok inspect",
         ] {
-            assert!(agent_start(line, false).is_some(), "{line}");
+            assert_eq!(agent_start(admin, false), None, "{admin}");
         }
-        for line in [
-            "claude --version",
-            "claude -V",
-            "claude version",
-            "claude --help",
-            "claude -h",
-            "claude help",
-            "claude auth status",
-            "claude doctor",
-            "claude doctor extra",
-            "claude models",
-            "claude mcp list",
-            "claude mcp get srv",
-            "codex update --check",
-            "herdr agent start a --kind claude --pane p1",
-            "echo claude",
-            "cat claude.md",
-            "git commit -m 'the claude fix'",
-            "kill -0 1",
-            "claude -v",
-            "command -v claude",
-            "command -V codex",
-            "FOO=1 command -v devin",
-            "npx cowsay hi",
-            "pnpm dlx prettier x",
-            "cat > /tmp/f <<'EOF'\nclaude -p x\nEOF\necho done",
-            "echo a << b",
-        ] {
-            assert_eq!(agent_start(line, false), None, "{line}");
-        }
+        assert_eq!(agent_start("grok -p audit", true), None);
+        assert!(agent_start("grok --single audit", false).is_some());
     }
 
     #[test]
-    fn a_one_shot_passes_only_from_inside_herdr() {
-        for line in [
-            "claude -p 'review this'",
-            "claude --model opus --print x",
-            "codex exec 'audit'",
-            "timeout 300 codex exec x",
-            "agy --print audit",
-            "agy --prompt audit",
-            "agy -p audit",
+    fn a_cursor_agent_is_never_killable_and_the_hook_knows_it() {
+        let mut t = fleet();
+        t.insert(
+            600,
+            Proc {
+                ppid: 1,
+                name: CURSOR.into(),
+                args: None,
+                service: None,
+            },
+        );
+        assert!(never_killable(&t, 600).is_some());
+        assert!(agent_start("cursor-agent", true).is_some());
+        assert!(agent_start("cursor-agent 'fix it'", false).is_some());
+        for admin in [
+            "cursor-agent --version",
+            "cursor-agent status",
+            "cursor-agent whoami",
+            "cursor-agent about",
+            "cursor-agent --list-models",
         ] {
-            assert_eq!(agent_start(line, true), None, "{line}");
-            assert!(agent_start(line, false).is_some(), "{line}");
+            assert_eq!(agent_start(admin, false), None, "{admin}");
         }
-        for line in [
-            "devin -p x",
-            "claude",
-            "codex",
-            "agy",
-            "agy -m x",
-            "claude --resume",
-        ] {
-            assert!(agent_start(line, true).is_some(), "{line}");
-        }
+        assert_eq!(agent_start("cursor-agent -p audit", true), None);
+        assert!(agent_start("cursor-agent -p audit", false).is_some());
+        // Those words start a session of another program.
+        assert!(agent_start("claude status", false).is_some());
     }
 
     #[test]
@@ -2845,241 +3089,6 @@ mod tests {
         );
         assert!(is_agent(&t, 600));
         assert!(never_killable(&t, 600).is_some());
-    }
-
-    #[test]
-    fn the_hook_blocks_bare_agent_programs_too() {
-        let call = |cmd: &str| {
-            hook(
-                &serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd } })
-                    .to_string(),
-            )
-        };
-        let refused = call("devin -p 'go'").unwrap();
-        assert!(refused.contains("every agent runs in herdr"), "{refused}");
-        assert!(refused.contains("agent-fleet spawn"), "{refused}");
-        assert!(call("claude --version").is_none());
-        assert!(call("herdr agent start a --kind devin --pane p1").is_none());
-        // a raw kill still wins over an agent line in the same command
-        assert!(call("kill 9; claude -p x").unwrap().contains("raw kill"));
-    }
-
-    #[test]
-    fn the_hook_blocks_only_bash_raw_kills() {
-        let call = |tool: &str, cmd: &str| {
-            hook(
-                &serde_json::json!({"tool_name": tool, "tool_input": {"command": cmd}}).to_string(),
-            )
-        };
-        assert!(
-            call("Bash", "kill -9 1")
-                .unwrap()
-                .contains("agent-fleet kill")
-        );
-        assert_eq!(call("Bash", "agent-fleet kill 1"), None);
-        assert_eq!(call("Read", "kill -9 1"), None);
-        assert_eq!(hook("not json"), None);
-    }
-
-    #[test]
-    fn herdr_writes_into_a_pane_are_found_where_they_hide() {
-        let w = |line: &str| {
-            herdr_writes(line)
-                .into_iter()
-                .map(|w| (w.session, w.target))
-                .collect::<Vec<_>>()
-        };
-        let at = |s: Option<&str>, t: &str| vec![(s.map(str::to_string), t.to_string())];
-        // a write into another session's pane, as the coordinator typed it
-        assert_eq!(
-            w("herdr --session s1 pane send-text wY9:p1 hi"),
-            at(Some("s1"), "wY9:p1")
-        );
-        // `--session` and the remote options are accepted after the verb as well
-        assert_eq!(
-            w("herdr pane send-text --session s1 wY9:p1 hi"),
-            at(Some("s1"), "wY9:p1")
-        );
-        assert_eq!(
-            w("herdr agent prompt reviewer go --session=s1"),
-            at(Some("s1"), "reviewer")
-        );
-        assert_eq!(w("herdr pane send-text p1 x --machine box"), vec![]);
-        assert_eq!(w("herdr pane send-text p1 x --remote box"), vec![]);
-        assert_eq!(
-            w("herdr agent send-keys reviewer enter --session s1"),
-            vec![]
-        );
-        for (line, target) in [
-            ("herdr pane send-keys w1:p2 q", "w1:p2"),
-            ("herdr pane run w1:p2 'just test'", "w1:p2"),
-            (
-                "herdr agent prompt reviewer 'go' --wait --timeout 9",
-                "reviewer",
-            ),
-            (
-                "herdr agent prompt --wait --timeout 9 reviewer go",
-                "reviewer",
-            ),
-            ("herdr agent prompt --until idle reviewer go", "reviewer"),
-            ("herdr agent send-keys reviewer y", "reviewer"),
-            ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
-            ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
-            ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
-            ("sleep 1 && sh -c 'herdr pane send-text p1 x'", "p1"),
-            ("HERDR_X=1 herdr pane send-text p1 x", "p1"),
-        ] {
-            assert_eq!(w(line), at(None, target), "{line}");
-        }
-        assert_eq!(
-            w("herdr --session=other pane send-text p1 x"),
-            at(Some("other"), "p1")
-        );
-        // every write in the line, so a harmless first one hides nothing
-        assert_eq!(
-            w("herdr pane run w1:p3 'npm test' && herdr agent prompt reviewer go"),
-            [at(None, "w1:p3"), at(None, "reviewer")].concat()
-        );
-        for line in [
-            "herdr pane read p1",
-            "herdr agent get reviewer",
-            "herdr agent start a --kind claude --pane p1",
-            "herdr pane send-text --current hi",
-            // repairing a terminal's input: named keys only, no text
-            "herdr agent send-keys reviewer enter",
-            "herdr pane send-keys w1:p2 Esc",
-            "herdr agent send-keys reviewer esc esc up enter",
-            "herdr --machine box pane send-text p1 x",
-            "herdr --remote box pane send-text p1 x",
-            "ssh box herdr agent prompt reviewer go",
-            "echo herdr pane send-text p1 x",
-            "herdr pane send-text",
-        ] {
-            assert_eq!(w(line), vec![], "false alarm: {line}");
-        }
-    }
-
-    #[test]
-    fn another_sessions_socket_sits_where_herdr_puts_it() {
-        let sock = |own: &str, me: &str, s: &str| {
-            session_socket(std::path::Path::new(own), me, s)
-                .map(|p| p.to_string_lossy().into_owned())
-        };
-        let named = "/h/sessions/s1/herdr.sock";
-        assert_eq!(sock(named, "s1", "s1").as_deref(), Some(named));
-        assert_eq!(
-            sock(named, "s1", "s2").as_deref(),
-            Some("/h/sessions/s2/herdr.sock")
-        );
-        assert_eq!(
-            sock(named, "s1", "default").as_deref(),
-            Some("/h/herdr.sock")
-        );
-        let default = "/h/herdr.sock";
-        assert_eq!(
-            sock(default, "default", "default").as_deref(),
-            Some(default)
-        );
-        assert_eq!(
-            sock(default, "default", "s1").as_deref(),
-            Some("/h/sessions/s1/herdr.sock")
-        );
-    }
-
-    #[test]
-    fn a_pane_another_agent_holds_is_refused_your_own_passes() {
-        let w = |s: Option<&str>| HerdrWrite {
-            session: s.map(str::to_string),
-            target: "dv".into(),
-            cmd: "herdr pane send-text dv hi".into(),
-        };
-        let held =
-            |pane: &str| json!({ "agent": { "agent": "claude", "name": "dv", "pane_id": pane } });
-        let me = Some(("s1", "wA:p1"));
-        assert_eq!(
-            pane_holder(me, &w(None), &held("wB:p1")),
-            Some(("dv".to_string(), "wB:p1".to_string()))
-        );
-        assert_eq!(pane_holder(me, &w(None), &held("wA:p1")), None);
-        assert_eq!(pane_holder(me, &w(Some("s1")), &held("wA:p1")), None);
-        // the same pane id in another session is another pane
-        assert!(pane_holder(me, &w(Some("other")), &held("wA:p1")).is_some());
-        // a caller with no pane id of its own owns no pane
-        assert!(pane_holder(None, &w(None), &held("wA:p1")).is_some());
-        // a pane no agent holds (a dev server's shell) passes
-        assert_eq!(pane_holder(me, &w(None), &json!({})), None);
-        assert_eq!(pane_holder(me, &w(None), &json!({ "agent": null })), None);
-        // a named pane back at its shell: herdr 0.9.5 omits the inner `agent` key (#402)
-        let shell: serde_json::Value = serde_json::from_str(crate::host::tests::AT_SHELL).unwrap();
-        assert_eq!(pane_holder(me, &w(None), &shell), None);
-
-        let msg = pane_refusal(&w(None), "dv", "wB:p1");
-        assert!(msg.contains("agent-fleet tell dv TYPE"), "{msg}");
-        assert!(msg.contains("Blocked: herdr pane send-text dv hi"), "{msg}");
-    }
-
-    #[tokio::test]
-    async fn a_timed_out_limited_call_kills_the_childs_whole_process_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = dir.path().join("grandchild");
-        // A grandchild in the child's own group: what a timed-out Bash tool used to orphan.
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(format!("sleep 30 & echo $! > {}; wait", mark.display()));
-        let err = limited(cmd, std::time::Duration::from_secs(3))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("process group"), "{err}");
-        // The mark may land a breath after the killpg on a loaded box — fork before kill is
-        // usual, kill before fork is possible. If it never lands the group died so early it
-        // could not even fork: the point is still made.
-        let mut wrote = String::new();
-        for _ in 0..100 {
-            if let Ok(s) = std::fs::read_to_string(&mark) {
-                wrote = s;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if wrote.is_empty() {
-            return;
-        }
-        let pid: i32 = wrote.trim().parse().unwrap();
-        // The signalled grandchild is a zombie for a breath before init reaps it.
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!("the backgrounded grandchild outlived its process group");
-    }
-
-    #[tokio::test]
-    async fn a_hook_child_shares_the_callers_process_group() {
-        // The retire hook must not detach: a signal sent to the caller's group reaches it.
-        let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", "ps -o pgid= -p $$"]);
-        let out = limited_in_group(c, std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        let theirs: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        // SAFETY: getpgrp cannot fail.
-        assert_eq!(theirs, unsafe { libc::getpgrp() });
-    }
-
-    #[tokio::test]
-    async fn a_limited_call_returns_a_finished_childs_output() {
-        let mut cmd = tokio::process::Command::new("echo");
-        cmd.arg("hello");
-        let out = limited(cmd, std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
     }
 
     #[test]
@@ -3186,288 +3195,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn a_head_move_in_an_agent_panes_main_checkout_is_refused() {
-        let root = tempfile::tempdir().unwrap();
-        // A repository's own checkout has a .git directory; a linked worktree's is a file.
-        let main = root.path().join("main");
-        std::fs::create_dir_all(main.join(".git")).unwrap();
-        let wt = root.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
-        std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
-        let bare = root.path().join("elsewhere");
-        std::fs::create_dir(&bare).unwrap();
-        let call = |cmd: &str, cwd: &std::path::Path| {
-            main_checkout_move(
-                &json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd })
-                    .to_string(),
-            )
-        };
-        // A real dir inside the main checkout: a `cd`/`-C` into it still runs the move there.
-        std::fs::create_dir(main.join("src")).unwrap();
-        for cmd in [
-            "git checkout main",
-            "git checkout -b x",
-            "git checkout -bx",
-            "git checkout -B x",
-            "git checkout -Bx",
-            "git checkout -d v1",
-            "git checkout --detach v1",
-            "git checkout --orphan n",
-            "git checkout -",
-            "git switch other",
-            "git switch -",
-            "git rebase main",
-            "git rebase -i HEAD~3",
-            "git reset --hard origin/main",
-            "git reset --soft HEAD~2",
-            "git reset --keep x",
-            "git reset origin/main",
-            "git reset HEAD~3",
-            "git checkout missing",
-            "gh pr checkout 7",
-            "gh -R o/r pr checkout 7",
-            "sudo git checkout main",
-            "sh -c 'git switch x'",
-            "cd src && git checkout x",
-            "git -C src checkout x",
-        ] {
-            assert!(
-                call(cmd, &main).is_some(),
-                "{cmd} passes in a main checkout"
-            );
-        }
-        // A directory named like a ref is still a switch candidate: git prefers the branch.
-        std::fs::create_dir(main.join("docs")).unwrap();
-        assert!(call("git checkout docs", &main).is_some());
-        // A `git -C` into a linked worktree works on it, not on the shared checkout.
-        assert_eq!(
-            call(&format!("git -C {} checkout x", wt.display()), &main),
-            None
-        );
-        for cmd in ["git checkout main", "git switch x", "git rebase main"] {
-            assert_eq!(call(cmd, &wt), None, "a linked worktree: {cmd}");
-            assert_eq!(call(cmd, &bare), None, "no checkout: {cmd}");
-        }
-        for cmd in [
-            "git checkout -- file",
-            "git checkout -q -- file",
-            "git checkout main -- file",
-            "git checkout --conflict merge -- file",
-            "git checkout --pathspec-from-file f",
-            "git checkout",
-            "git checkout .",
-            "git status",
-            "git log",
-            "git reset",
-            "git reset HEAD",
-            "git reset @",
-            "git reset --soft",
-            "git reset --soft HEAD",
-            "git reset --hard",
-            "git reset --hard HEAD",
-            "git reset -- file",
-            "git reset HEAD~2 -- f",
-            "git rebase --abort",
-            "git rebase --continue",
-            "git rebase --skip",
-            "git rebase --quit",
-            "git rebase --edit-todo",
-            "git rebase --show-current-patch",
-            "git --git-dir=/r/.git checkout x",
-            "git -C ~/r checkout x",
-            "git -C $R checkout x",
-            "GIT_DIR=/r/.git git checkout x",
-            "GIT_WORK_TREE=/r git checkout x",
-            "env GIT_DIR=/r/.git git checkout x",
-            "cd $R && git checkout x",
-            "cd - && git checkout x",
-            "cd && git checkout x",
-            "cd ~/r && git checkout x",
-            "cd nosuchdir && git checkout x",
-            "popd && git checkout x",
-            "ssh host git checkout x",
-            "gh pr view 7",
-            "gh pr diff 7",
-        ] {
-            for cwd in [&main, &wt, &bare] {
-                assert_eq!(call(cmd, cwd), None, "{cmd}");
-            }
-        }
-        // Not a Bash tool call, or a payload with no cwd: the hook's own dir decides.
-        assert_eq!(
-            main_checkout_move(
-                &json!({ "tool_name": "Read", "tool_input": { "command": "git checkout x" }, "cwd": &main })
-                    .to_string()
-            ),
-            None
-        );
-        assert_eq!(
-            main_checkout_move(
-                &json!({ "tool_name": "Bash", "tool_input": { "command": "git status" } })
-                    .to_string()
-            ),
-            None
-        );
-        // A bare word that names an existing file is a pathspec, not a ref.
-        std::fs::write(main.join("f.rs"), "x").unwrap();
-        assert_eq!(call("git checkout f.rs", &main), None);
-        assert_eq!(call("git reset f.rs", &main), None);
-        // A `cd`/`pushd` to a literal dir retargets the git command: into a worktree it
-        // passes, into the repository's own checkout it is refused, and a dir that does
-        // not exist yet (`git worktree add` would create it) passes.
-        assert_eq!(call("cd ../wt && git switch -c feat", &main), None);
-        assert_eq!(
-            call(
-                "git worktree add ../newtree && cd ../newtree && git switch -c feat",
-                &main
-            ),
-            None
-        );
-        let m = main.to_str().unwrap();
-        for cmd in [
-            format!("cd {m} && git checkout x"),
-            format!("pushd {m} && git checkout x"),
-            format!("git -C {m} checkout x"),
-        ] {
-            assert!(call(&cmd, &wt).is_some(), "{cmd}");
-        }
-    }
-
-    /// A fake `agent.get` endpoint: answers held=true with a running agent, held=false with
-    /// a pane back at its shell.
-    fn fake_agent_get(
-        dir: &std::path::Path,
-        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> String {
-        let sock = dir.join("h.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        tokio::spawn(async move {
-            while let Ok((s, _)) = listener.accept().await {
-                let held = held.clone();
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-                    let (rd, mut wr) = s.into_split();
-                    let _ = tokio::io::BufReader::new(rd).lines().next_line().await;
-                    let inner = if held.load(std::sync::atomic::Ordering::SeqCst) {
-                        json!({ "agent": "claude", "name": "a", "pane_id": "w:1" })
-                    } else {
-                        json!({ "name": "p", "pane_id": "w:1" })
-                    };
-                    let reply = json!({ "id": "fleet", "result": { "agent": inner } });
-                    let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
-                });
-            }
-        });
-        sock.to_str().unwrap().to_string()
-    }
-
-    #[tokio::test]
-    async fn a_persons_pane_or_shell_is_never_an_agent_pane() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = tempfile::tempdir().unwrap();
-        let held = std::sync::Arc::new(AtomicBool::new(true));
-        let sock = fake_agent_get(dir.path(), held.clone());
-        // The pane's own env: herdr answers whether an agent holds the pane.
-        let pane = |k: &str| match k {
-            "HERDR_SOCKET_PATH" => Some(sock.clone()),
-            "HERDR_PANE_ID" => Some("w:1".into()),
-            _ => None,
-        };
-        assert!(agent_pane_env(&pane).await, "a pane an agent holds");
-        held.store(false, Ordering::SeqCst);
-        assert!(
-            !agent_pane_env(&pane).await,
-            "a pane back at its shell is a person's"
-        );
-        // A socket that never answers: the pane is a person's.
-        assert!(
-            !agent_pane_env(&|k| match k {
-                "HERDR_SOCKET_PATH" =>
-                    Some(dir.path().join("gone.sock").to_string_lossy().into_owned()),
-                "HERDR_PANE_ID" => Some("w:1".into()),
-                _ => None,
-            })
-            .await
-        );
-        // With no socket the marks spawn gave an Orca pane decide — both, not either.
-        assert!(
-            agent_pane_env(&|k| match k {
-                "AGENT_FLEET_AGENT" | "AGENT_FLEET_INSTANCE" => Some("x".into()),
-                _ => None,
-            })
-            .await
-        );
-        for mark in [
-            "AGENT_FLEET_AGENT",
-            "AGENT_FLEET_INSTANCE",
-            "HERDR_PANE_ID",
-            "HERDR_ENV",
-        ] {
-            assert!(
-                !agent_pane_env(&|k| (k == mark).then(|| "x".to_string())).await,
-                "{mark} alone"
-            );
-        }
-        assert!(!agent_pane_env(&|_| None).await, "a plain shell");
-        // The whole guard: a move is refused in the pane an agent holds, and passes in one
-        // back at its shell.
-        held.store(true, Ordering::SeqCst);
-        let main = dir.path().join("main");
-        std::fs::create_dir_all(main.join(".git")).unwrap();
-        let call = |cmd: &str| {
-            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
-                .to_string()
-        };
-        assert!(
-            checkout_guard_env(&call("git checkout x"), &pane)
-                .await
-                .is_some()
-        );
-        held.store(false, Ordering::SeqCst);
-        assert_eq!(
-            checkout_guard_env(&call("git checkout x"), &pane).await,
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn a_line_without_a_move_never_asks_the_socket() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join("main");
-        std::fs::create_dir_all(main.join(".git")).unwrap();
-        // A socket that counts its hits and never replies.
-        let hits = std::sync::Arc::new(AtomicUsize::new(0));
-        let sock = dir.path().join("h.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let h = hits.clone();
-        tokio::spawn(async move {
-            while listener.accept().await.is_ok() {
-                h.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-        let pane = |k: &str| match k {
-            "HERDR_SOCKET_PATH" => Some(sock.to_string_lossy().into_owned()),
-            "HERDR_PANE_ID" => Some("w:1".into()),
-            _ => None,
-        };
-        let call = |cmd: &str| {
-            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
-                .to_string()
-        };
-        // The pure part decides first: a line with no move asks herdr nothing.
-        for cmd in ["ls", "git status", "cd /x && ls", "git checkout -- f"] {
-            assert_eq!(checkout_guard_env(&call(cmd), &pane).await, None, "{cmd}");
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "no move asks no socket");
-        // A move on a socket that accepts but never replies waits its second and passes.
-        assert_eq!(
-            checkout_guard_env(&call("git checkout x"), &pane).await,
-            None
-        );
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

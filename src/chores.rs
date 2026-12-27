@@ -3,109 +3,85 @@
 //! sweep command. The decisions are pure (`classify`, `Nudger::step`, `parse_queue`,
 //! `pick`); `serve` runs them against herdr and the log.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration as Wait;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::event::{AgentState, Known, MsgSent};
-use crate::host::{Host, herdr_call, short};
+use crate::agent_id::short;
+use crate::event::{
+    AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
+};
+use crate::fleet_config::{NudgeCfg, QueueCfg, SweepCfg, WatchCfg};
+use crate::host::Host;
+use crate::mux::herdr_call;
 use crate::state::State;
+pub(crate) use crate::state::{Record, record_of};
 
-/// `[chores]` in fleet.toml. Every part is off unless its table is present.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub nudge: Option<NudgeCfg>,
-    pub queue: Option<QueueCfg>,
-    pub sweep: Option<SweepCfg>,
+const WATCH_LINE: usize = 300;
+
+/// The last non-empty line of a log's tail and whether it is clean. No line is clean.
+fn judge_log(tail: &str, bad: &str) -> (bool, String) {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    (
+        !line.contains(bad),
+        line.trim().chars().take(WATCH_LINE).collect(),
+    )
 }
 
-/// `[chores.nudge]`: which agents get the nudges, and what else counts as an unsent prompt.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NudgeCfg {
-    /// The programs nudged (`agent.kind`).
-    #[serde(default = "default_kinds")]
-    pub kinds: Vec<String>,
-    /// A line near the bottom of the screen holding one of these means a message sits queued
-    /// behind a busy turn, so Enter sends it. The program's own hint is always one.
-    #[serde(default)]
-    pub unsent_hints: Vec<String>,
+/// `systemctl show -p ActiveState -p Result` output: not ok while the unit is `failed`.
+fn judge_unit(show: &str) -> (bool, String) {
+    let ok = !show.lines().any(|l| l.trim() == "ActiveState=failed");
+    let line = show.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    (ok, line.chars().take(WATCH_LINE).collect())
 }
 
-fn default_kinds() -> Vec<String> {
-    vec!["devin".into()]
-}
-
-/// `[chores.queue]`: issues waiting for a seat.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueueCfg {
-    /// One entry per line: `owner/repo#N [scope words]`. `#` starts a comment. A line that is
-    /// not an issue reference is left alone. Absolute, or `~/…`.
-    pub file: String,
-    /// Short names for a repository: with `"dv-" = "owner/repo"`, the line `dv-12` is
-    /// `owner/repo#12`. The longest matching prefix wins; the rest of the word must be digits.
-    #[serde(default)]
-    pub aliases: BTreeMap<String, String>,
-    /// The profile every entry spawns with; its `cap` is the number of seats.
-    pub profile: String,
-    /// Only the host with this name drains the queue; absent, every host that has the file.
-    #[serde(default)]
-    pub on: Option<String>,
-    /// Where a queued agent is spawned (`spawn --host`); absent, on the host that drains the queue.
-    #[serde(default)]
-    pub spawn_host: Option<String>,
-    /// The agent the spawns are written as (`spawn --as`), and so the new agent's lead:
-    /// `agent:<host>/<session>/<name>`. The host has no agent identity of its own.
-    #[serde(default, rename = "as")]
-    pub write_as: Option<String>,
-}
-
-/// `[chores.sweep]`: a command run in the project checkout.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SweepCfg {
-    /// The program and its arguments, run without a shell, in the checkout.
-    pub run: Vec<String>,
-    #[serde(default = "default_every")]
-    pub every_min: u64,
-    /// Only the host with this name runs it; absent, every host that serves the checkout.
-    #[serde(default)]
-    pub on: Option<String>,
-}
-
-fn default_every() -> u64 {
-    5
-}
-
-impl Config {
-    /// What fleet.toml may not say: an empty command, a zero interval.
-    pub fn check(&self, profiles: &BTreeMap<String, crate::spawn::Profile>) -> Result<(), String> {
-        if let Some(s) = &self.sweep
-            && (s.run.is_empty() || s.every_min == 0)
-        {
-            return Err("[chores.sweep] needs a `run` command and every_min >= 1".into());
-        }
-        if let Some(q) = &self.queue {
-            match profiles.get(&q.profile) {
-                None => return Err(format!("[chores.queue] profile {:?} is unknown", q.profile)),
-                Some(p) if p.cap.is_none() => {
-                    return Err(format!(
-                        "[chores.queue] profile {:?} has no `cap`: the queue needs a seat count",
-                        q.profile
-                    ));
-                }
-                _ => {}
+/// What one watch reads now; `None` when the read itself failed (no report either way).
+async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
+    if let (Some(log), Some(bad)) = (&w.log, &w.bad) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = match std::fs::File::open(crate::tmpdir::expand(log)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some((true, String::new()));
             }
+            Err(e) => {
+                eprintln!("agent-fleet host: watch {log}: {e}");
+                return None;
+            }
+        };
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        return Some(judge_log(&String::from_utf8_lossy(&buf), bad));
+    }
+    let unit = w.unit.as_ref()?;
+    let mut c = tokio::process::Command::new("systemctl");
+    c.args(["--user", "show", unit, "-p", "ActiveState", "-p", "Result"]);
+    match crate::kill::limited(c, Wait::from_secs(5)).await {
+        Ok(o) if o.status.success() => Some(judge_unit(&String::from_utf8_lossy(&o.stdout))),
+        Ok(o) => {
+            eprintln!(
+                "agent-fleet host: watch {unit}: systemctl exited {}",
+                o.status
+            );
+            None
         }
-        Ok(())
+        Err(e) => {
+            eprintln!("agent-fleet host: watch {unit}: {e:#}");
+            None
+        }
     }
 }
 
@@ -217,21 +193,9 @@ pub fn pick(
     plan
 }
 
-/// The spawns that hold a seat and their issue, fleet-wide as `spawn` counts them: those of
-/// live agents on any host, and requests not yet answered and not past `REQUEST_MAX_AGE` (older
-/// ones are expired by their host, so they hold nothing).
+/// The spawns that hold a seat and their issue (`State::seat_holders`).
 pub fn holders(s: &State, now: DateTime<Utc>) -> Vec<&crate::state::Spawn> {
-    let mut out: Vec<&crate::state::Spawn> =
-        s.agents.keys().filter_map(|id| s.spawn_of(id)).collect();
-    for sp in s.spawns.values() {
-        if sp.result().is_none()
-            && now - sp.since <= crate::spawn::REQUEST_MAX_AGE
-            && !out.iter().any(|o| o.request.agent == sp.request.agent)
-        {
-            out.push(sp);
-        }
-    }
-    out
+    s.seat_holders(now)
 }
 
 fn target_of(sp: &crate::state::Spawn) -> String {
@@ -266,8 +230,8 @@ pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
         .values()
         .filter(|sp| match (sp.result(), sp.answered()) {
             (Some(_), Some(t)) => now - t < COOLDOWN,
-            (None, _) => {
-                let over = now - (sp.since + crate::spawn::REQUEST_MAX_AGE);
+            (None, _) if !s.spawn_pending(sp, now) => {
+                let over = now - (sp.since + crate::state::REQUEST_MAX_AGE);
                 over >= Duration::zero() && over < COOLDOWN
             }
             _ => false,
@@ -334,7 +298,7 @@ pub fn next(cur: Option<&Slot>, mv: &Move, now: DateTime<Utc>) -> Option<Next> {
             Some(if ok { Next::Done } else { cool(at) })
         }
         (Some(Slot::Requested { at, .. }), Move::Tick) => {
-            let expired = *at + crate::spawn::REQUEST_MAX_AGE;
+            let expired = *at + crate::state::REQUEST_MAX_AGE;
             (now >= expired).then(|| cool(expired))
         }
         (Some(Slot::Cooling { until }), Move::Tick) => (now >= *until).then_some(Next::Slot(None)),
@@ -374,6 +338,12 @@ fn settle(slots: &mut Slots, s: &State, now: DateTime<Utc>) -> Vec<String> {
             }),
             Slot::Cooling { .. } => None,
         };
+        // A request its host still runs does not expire its line.
+        let running = matches!(&slot, Slot::Requested { spawn, .. }
+            if s.spawns.get(spawn).is_some_and(|sp| s.spawn_pending(sp, now)));
+        if answered.is_none() && running {
+            continue;
+        }
         if step(slots, &target, answered.unwrap_or(Move::Tick), now) {
             done.push(target);
         }
@@ -479,7 +449,7 @@ pub fn classify(screen: &str, hints: &[String]) -> Option<Sight> {
             .iter()
             .any(|h| !h.is_empty() && l.contains(h.as_str()))
     });
-    let text = crate::stuck::queued_text(screen).unwrap_or_default();
+    let text = crate::program::screen::queued_text(screen).unwrap_or_default();
     if busy || hinted || !text.is_empty() {
         return Some(Sight::Unsent { text, busy });
     }
@@ -686,18 +656,14 @@ pub struct Seen {
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
     sweeping: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Held by the records check while it runs: a hung `gh` must not stack passes — or hold
+    /// the host's loop, which is why the pass runs detached like the sweep.
+    checking: Arc<std::sync::atomic::AtomicBool>,
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
-}
-
-fn expand(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map(|d| d.home_dir().join(rest))
-            .unwrap_or_else(|| PathBuf::from(p)),
-        None => PathBuf::from(p),
-    }
+    /// The last (ok, line) each watch reported, by name: only a change is written.
+    watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
 async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
@@ -720,6 +686,17 @@ async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
     .is_ok()
 }
 
+/// Whether `id` waits for something the fleet can see: an open blocker or dependency, a
+/// resource held or queued for in its tree, a kept process, or a background shell.
+fn waits(s: &State, id: &str, a: &crate::state::Agent, screen: &str, now: DateTime<Utc>) -> bool {
+    use crate::recommend::Keep;
+    crate::doctor::held(s, id).is_some()
+        || crate::stuck::background_shell(screen)
+        || crate::recommend::keeps(s, id, a, now)
+            .iter()
+            .any(|k| matches!(k, Keep::Resource(_) | Keep::KeptProcess | Keep::BgJob))
+}
+
 pub(crate) async fn nudge(
     host: &Arc<Host>,
     s: &State,
@@ -728,7 +705,7 @@ pub(crate) async fn nudge(
     seen: &mut Seen,
     now: DateTime<Utc>,
 ) {
-    let prefix = crate::spawn::agent_prefix(&host.cfg.host, &host.cfg.session);
+    let prefix = crate::agent_id::agent_prefix(&host.cfg.host, &host.cfg.session);
     seen.nudgers
         .retain(|(id, session), _| s.agents.get(id).is_some_and(|a| a.session == *session));
     for (id, a) in &s.agents {
@@ -745,14 +722,14 @@ pub(crate) async fn nudge(
         {
             continue;
         }
-        let Some(pane) = host.pane_of(id) else {
+        let Some(pane) = host.pane_of(id).filter(|p| !host.restart_holds(p)) else {
             continue;
         };
         let Some(screen) = crate::stuck::screen_of(host, &pane).await else {
             continue;
         };
         // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::stuck::dialog_open(&screen) {
+        if crate::program::screen::dialog_open(&screen) {
             continue;
         }
         let n = seen
@@ -764,6 +741,10 @@ pub(crate) async fn nudge(
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
+        // An unmoving spinner over a wait is no hang: interrupt nothing (#1225).
+        if act == Act::Unhang && waits(s, id, a, &screen, now) {
+            continue;
+        }
         let name = short(id);
         let p = pane.as_str();
         let ok = match &act {
@@ -810,43 +791,23 @@ pub(crate) async fn nudge(
 
 /// Spawn what the queue's free seats allow, by running this binary's own `spawn` in the
 /// project checkout, so the queue goes through the same routing, caps and brief as a person.
-/// Whether `gh issue view --json state` says the issue is closed; `None` when it says nothing
-/// usable (the caller then does not spawn).
-fn closed_in(json: &[u8]) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    Some(v["state"].as_str()?.eq_ignore_ascii_case("closed"))
-}
-
-/// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
+/// Whether the entry's issue is closed, asked of its forge (`AGENT_FLEET_GH` names `gh`).
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let mut c = tokio::process::Command::new(gh);
-    c.args(["issue", "view", n, "-R", repo, "--json", "state"]);
-    let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
-    out.status.success().then(|| closed_in(&out.stdout))?
+    crate::forge::issue_closed(gh, repo, n).await
 }
 
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
 fn spawn_args(e: &Entry, cfg: &QueueCfg) -> Vec<String> {
     // The queue has its own retry and cooldown: a refusal for the limits stays its own.
-    let mut a: Vec<String> = [
-        "spawn",
-        &e.target,
-        "--no-wait",
-        "--no-queue",
-        "--profile",
-        &cfg.profile,
-    ]
-    .map(String::from)
-    .into();
+    let mut a: Vec<String> = ["spawn", &e.target, "--no-wait", "--no-queue"]
+        .map(String::from)
+        .into();
     if let Some(sc) = &e.scope {
         a.extend(["--scope".into(), sc.clone()]);
     }
     if let Some(n) = &e.name {
         a.extend(["--name".into(), n.clone(), "--branch".into(), n.clone()]);
-    }
-    if let Some(h) = &cfg.spawn_host {
-        a.extend(["--host".into(), h.clone()]);
     }
     if let Some(w) = &cfg.write_as {
         a.extend(["--as".into(), w.clone()]);
@@ -869,7 +830,7 @@ async fn queue(
     bins: &Bins,
     now: DateTime<Utc>,
 ) {
-    let file = expand(&cfg.file);
+    let file = crate::tmpdir::expand(&cfg.file);
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -881,7 +842,12 @@ async fn queue(
     let (live, pending) = issue_sets(s, now);
     let cold = cooling(s, now);
     // An entry in flight or cooling holds its line but not a seat: the next one goes first.
-    let entries = parse_queue(&text, &cfg.aliases);
+    // Its entries name issues, which a repository that is not on GitHub does not have.
+    let mut entries = parse_queue(&text, &cfg.aliases);
+    entries.retain(|e| {
+        let repo = e.target.split_once('#').map_or("", |(r, _)| r);
+        crate::forge::to_ask(repo) == crate::forge::Forge::GitHub
+    });
     let slots = seen
         .slots
         .entry(file.clone())
@@ -1010,6 +976,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                 .lines()
                 .filter(|l| l.starts_with("removed") || l.starts_with("freed"))
             {
+                let l = crate::cmdline::without_userinfo(l);
                 eprintln!("agent-fleet host: sweep: {l}");
             }
             if !o.status.success() {
@@ -1017,11 +984,178 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                     "agent-fleet host: sweep {:?} exited {}: {}",
                     cfg.run,
                     o.status,
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                 );
             }
         }
         Err(e) => eprintln!("agent-fleet host: sweep {:?}: {e:#}", cfg.run),
+    }
+}
+
+/// The one live host that ends `repo`'s record-closed tasks: the first by name of those
+/// that reported serving it within the last five minutes. A stale report names a writer
+/// that is gone, so it is skipped; two serving hosts then cost no refused write. A skewed
+/// clock can pick a second writer — the close names the attempt, so the loser's write is
+/// refused on `re`, never applied twice.
+fn ends_repo(s: &State, host: &str, repo: &str, now: DateTime<Utc>) -> bool {
+    s.hosts
+        .iter()
+        .filter(|(_, h)| now - h.ts < Duration::minutes(5) && h.repos.iter().any(|r| r == repo))
+        .map(|(n, _)| n.as_str())
+        .min()
+        .is_some_and(|n| n == host)
+}
+
+fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSet<String> {
+    owner
+        .into_iter()
+        .chain(lead)
+        .filter(|id| s.agents.contains_key(id) && !s.is_root(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The pass that makes GitHub the record: for every open task of a repository this host
+/// serves, ask what the issue or pull request ended as and write `task.state` for it — a
+/// completed issue or merged pull request completes the task, any other close cancels it.
+/// The write names the current attempt, so a task reassigned meanwhile is left alone. A
+/// task the hub would refuse the close of is left untouched — its blockers and people
+/// hear of an end that stands, never of a write that failed.
+async fn close_ended(
+    host: &Arc<Host>,
+    s: &State,
+    checkouts: &BTreeMap<String, PathBuf>,
+    gh: &str,
+    now: DateTime<Utc>,
+) {
+    let mut by_repo: BTreeMap<String, Vec<(&String, &crate::state::Task, Record)>> =
+        BTreeMap::new();
+    for (id, t) in &s.tasks {
+        if t.state().is_terminal() {
+            continue;
+        }
+        let Some(rec) = record_of(id, t.url.as_deref(), checkouts) else {
+            continue;
+        };
+        if checkouts.contains_key(&rec.repo)
+            && ends_repo(s, &host.cfg.host, &rec.repo, now)
+            && crate::forge::to_ask(&rec.repo) == crate::forge::Forge::GitHub
+        {
+            by_repo
+                .entry(rec.repo.clone())
+                .or_default()
+                .push((id, t, rec));
+        }
+    }
+    // (task id, project, end state, owner, lead) of every task this pass ended.
+    type Ended = (String, String, TaskState, Option<String>, Option<String>);
+    let mut ended: Vec<Ended> = Vec::new();
+    for (repo, want) in by_repo {
+        let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
+        let got = match crate::forge::record_states(gh, &repo, &recs).await {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("agent-fleet host: tasks: {e:#}");
+                continue;
+            }
+        };
+        for (id, t, rec) in want {
+            let Some(state) = got.get(&rec.n).copied() else {
+                continue;
+            };
+            let mut e = Envelope::new(
+                host.actor(),
+                t.project.clone(),
+                Known::TaskState(TaskStateChanged { state }),
+            )
+            .task(id.clone());
+            if let Some(re) = t.attempt() {
+                e = e.re(re);
+            }
+            if let Some(why) = s.refuses_task_event(&e.clone().into_event()) {
+                eprintln!("agent-fleet host: {id} stays open ({why})");
+                continue;
+            }
+            if host.publish(e).await {
+                eprintln!("agent-fleet host: {id} ended by its record ({state:?})");
+                // The task's own open blockers resolve once the end stands, as they do
+                // for a repo's disconnect and a migrate end.
+                for (blocker, _) in s
+                    .blockers
+                    .iter()
+                    .filter(|(_, b)| b.task.as_deref() == Some(id.as_str()))
+                {
+                    let resolve = Envelope::new(
+                        host.actor(),
+                        t.project.clone(),
+                        Known::BlockerResolved(BlockerResolved {
+                            note: Some(format!("{id} ended by its record")),
+                        }),
+                    )
+                    .re(blocker.clone());
+                    host.publish(resolve).await;
+                }
+                let owner = t.owner_or_last_owner().map(str::to_string);
+                let lead = t.lead.clone().or_else(|| {
+                    t.owner_or_last_owner()
+                        .and_then(|o| s.roles.get(o).and_then(|r| r.lead.clone()))
+                });
+                ended.push((id.clone(), t.project.clone(), state, owner, lead));
+            }
+        }
+    }
+
+    // The pass's recipients hear one summary each, never one tell per task. The root is not a
+    // recipient: lead-owned work stays with its live owner or lead.
+    let mut summaries: BTreeMap<String, (String, Vec<(String, TaskState)>)> = BTreeMap::new();
+    for (id, project, state, owner, lead) in ended {
+        for who in fyi_recipients(s, owner.as_deref(), lead.as_deref()) {
+            let entry = summaries
+                .entry(who)
+                .or_insert_with(|| (project.clone(), Vec::new()));
+            // One summary per recipient: one that spans projects is stamped with none of them.
+            if entry.0 != project {
+                entry.0 = "default".into();
+            }
+            if !entry.1.iter().any(|(seen, _)| seen == &id) {
+                entry.1.push((id.clone(), state));
+            }
+        }
+    }
+    for (who, (project, tasks)) in summaries {
+        let n = tasks.len();
+        let shown: Vec<String> = tasks
+            .iter()
+            .take(20)
+            .map(|(id, state)| format!("{id} ({state:?})"))
+            .collect();
+        let mut list = shown.join(", ");
+        if n > shown.len() {
+            list.push_str(&format!(", +{} more", n - shown.len()));
+        }
+        let text = if n == 1 {
+            format!("{list} ended by its record")
+        } else {
+            format!("{n} tasks ended by their record: {list}")
+        };
+        let reference = if n == 1 {
+            tasks[0].0.clone()
+        } else {
+            "record-check".into()
+        };
+        let tell = Envelope::new(
+            host.actor(),
+            project,
+            Known::MsgSent(MsgSent {
+                to: who,
+                kind: "FYI".into(),
+                reference,
+                text,
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        host.publish(tell).await;
     }
 }
 
@@ -1056,8 +1190,22 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             return;
         }
     };
+    // The records check talks to GitHub and the hub: off the loop, one pass at a time.
+    if seen
+        .checking
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        let flag = seen.checking.clone();
+        let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
+        let gh = crate::forge::program();
+        tokio::spawn(async move {
+            close_ended(&h, &s2, &co, &gh, now).await;
+            flag.store(false, Ordering::SeqCst);
+        });
+    }
     for (repo, dir) in checkouts {
-        let fc = match crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) {
+        let fc = match crate::fleet_config::load_in(&dir, host.cfg.config_dir.as_deref()) {
             Ok((fc, _)) => fc,
             Err(e) => {
                 eprintln!("agent-fleet host: chores: {repo}: {e:#}");
@@ -1074,22 +1222,58 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             .as_ref()
             .filter(|q| on_here(&q.on, host, "queue", &repo, seen))
         {
-            let cap = fc.profiles.get(&q.profile).and_then(|p| p.cap).unwrap_or(0) as usize;
-            // Seats are the profile's cap for THIS repo, as `spawn` counts them: live agents
-            // plus requests not yet answered.
-            let used = holders(s, now)
-                .iter()
-                .filter(|sp| sp.request.repo == repo && sp.request.profile == q.profile)
-                .count();
+            // Seats of the optional limit profile for THIS repo, as `spawn` counts them: live
+            // agents plus requests not yet answered. Without one, `spawn` checks the cap of
+            // the profile its rules pick.
+            let free = q.profile.as_ref().map_or(1, |lp| {
+                let cap = fc.profiles.get(lp).and_then(|p| p.cap).unwrap_or(0) as usize;
+                let used = holders(s, now)
+                    .iter()
+                    .filter(|sp| sp.request.repo == repo && &sp.request.profile == lp)
+                    .count();
+                cap.saturating_sub(used)
+            });
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
-            let seats = cap.saturating_sub(used).min(1);
-            match std::env::current_exe() {
+            let seats = free.min(1);
+            match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+                    let gh = crate::forge::program();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
             }
+        }
+        let watches: Vec<_> = c
+            .watch
+            .iter()
+            .filter(|(n, w)| on_here(&w.on, host, &format!("watch {n}"), &repo, seen))
+            .map(|(n, w)| (n.clone(), w.clone()))
+            .collect();
+        if !watches.is_empty() {
+            let (h, seen_w, project) = (host.clone(), seen.watched.clone(), repo.clone());
+            tokio::spawn(async move {
+                for (name, w) in watches {
+                    let Some(now) = read_watch(&w).await else {
+                        continue;
+                    };
+                    if seen_w.lock().is_ok_and(|mut m| {
+                        m.insert(name.clone(), now.clone()).as_ref() == Some(&now)
+                    }) {
+                        continue;
+                    }
+                    h.publish(Envelope::new(
+                        h.actor(),
+                        project.clone(),
+                        Known::WatchReported(crate::event::WatchReported {
+                            host: h.cfg.host.clone(),
+                            name,
+                            ok: now.0,
+                            line: now.1,
+                        }),
+                    ))
+                    .await;
+                }
+            });
         }
         if let Some(sw) = c
             .sweep
@@ -1110,7 +1294,15 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let (running, key) = (seen.sweeping.clone(), repo.clone());
                 let (sw, dir) = (sw.clone(), dir.clone());
                 tokio::spawn(async move {
-                    sweep(sw, dir).await;
+                    let extra = sw
+                        .also
+                        .iter()
+                        .map(|d| crate::tmpdir::expand(d))
+                        .collect::<Vec<_>>();
+                    sweep(sw.clone(), dir).await;
+                    for d in extra {
+                        sweep(sw.clone(), d).await;
+                    }
                     if let Ok(mut r) = running.lock() {
                         r.remove(&key);
                     }
@@ -1124,8 +1316,98 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {
+        let aliases = BTreeMap::from([("app-".to_string(), "team/app".to_string())]);
+        assert!(!is_target("team/app#pr2"));
+        assert_eq!(alias_target("app-pr2", &aliases), None);
+    }
+
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    /// #1225: a spinner that does not move over a wait the fleet can see is no hang.
+    #[test]
+    fn a_held_agent_waits_and_is_not_unhung() {
+        let now = Utc::now();
+        let id = "agent:h/s/a";
+        let mut s = State::default();
+        s.agents.insert(
+            id.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Working,
+                since: now,
+                worked: None,
+                finished: None,
+                usage: None,
+                session: String::new(),
+                life: String::new(),
+                bg_job: false,
+            },
+        );
+        let waiting = |s: &State| waits(s, id, &s.agents[id], "thinking (esc to interrupt)", now);
+        assert!(!waiting(&s));
+        s.tasks.insert(
+            "t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some(id.into()),
+                now,
+            ),
+        );
+        s.blockers.insert(
+            "b".into(),
+            crate::state::Blocker {
+                task: Some("t".into()),
+                what: "the build".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: id.into(),
+                since: now,
+            },
+        );
+        assert!(waiting(&s));
+    }
+
+    #[test]
+    fn sweep_also_lists_more_checkouts() {
+        let c: crate::fleet_config::ChoresConfig =
+            toml::from_str("[sweep]\nrun = [\"x\"]\nalso = [\"/a\", \"~/b\"]").unwrap();
+        assert_eq!(c.sweep.unwrap().also, ["/a", "~/b"]);
+    }
+
+    #[test]
+    fn a_log_is_bad_by_its_last_line_only_and_a_unit_only_when_failed() {
+        let (ok, l) = judge_log("refused: dirty tree\nok pulled\n\n", "refused");
+        assert!(ok && l == "ok pulled");
+        let (ok, l) = judge_log("ok\nrefused: dirty tree\n", "refused");
+        assert!(!ok && l == "refused: dirty tree");
+        assert_eq!(judge_log("", "refused"), (true, String::new()));
+        assert!(!judge_unit("ActiveState=failed\nResult=exit-code\n").0);
+        assert!(judge_unit("ActiveState=inactive\nResult=success\n").0);
+    }
+
+    #[test]
+    fn a_watch_names_a_log_with_bad_or_a_unit_alone() {
+        let c = |t: &str| {
+            toml::from_str::<crate::fleet_config::ChoresConfig>(t)
+                .unwrap()
+                .check(&BTreeMap::new())
+        };
+        assert!(c("[watch.a]\nlog = \"~/x.log\"\nbad = \"refused\"").is_ok());
+        assert!(c("[watch.a]\nunit = \"u\"").is_ok());
+        assert!(c("[watch.a]\nlog = \"x\"").is_err());
+        assert!(c("[watch.a]\nunit = \"u\"\nlog = \"x\"\nbad = \"b\"").is_err());
+        assert!(c("[watch.a]").is_err());
     }
 
     const BOX: &str = "────────────────────────────────────────\n ❭ fix the login test\n────────────────────────────────────────\nModel: x  Context: 1 / 2 tokens (3%)";
@@ -1204,7 +1486,9 @@ mod tests {
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let mut st = State::default();
@@ -1225,15 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_issue_is_read_from_gh_state_and_unknown_is_not_closed() {
-        assert_eq!(closed_in(br#"{"state":"CLOSED"}"#), Some(true));
-        assert_eq!(closed_in(br#"{"state":"OPEN"}"#), Some(false));
-        assert_eq!(closed_in(b"{}"), None);
-        assert_eq!(closed_in(b"not json"), None);
-    }
-
-    #[test]
-    fn spawn_args_carry_scope_short_name_and_host() {
+    fn spawn_args_carry_scope_and_name_but_leave_profile_and_host_to_the_rules() {
         let cfg: QueueCfg = toml::from_str(
             "file = \"q\"\nprofile = \"d\"\nspawn_host = \"b\"\nas = \"agent:h/s/lead\"",
         )
@@ -1245,26 +1521,24 @@ mod tests {
             "o/r#5",
             "--no-wait",
             "--no-queue",
-            "--profile",
-            "d",
             "--scope",
             "docs only",
             "--name",
             "dv-5",
             "--branch",
             "dv-5",
-            "--host",
-            "b",
             "--as",
             "agent:h/s/lead",
         ]
         .map(String::from)
         .into();
         assert_eq!(spawn_args(&e[0], &cfg), want);
+        assert!(!want.iter().any(|w| w == "--profile" || w == "--host"));
         let plain = spawn_args(&e[1], &cfg);
         assert!(!plain.contains(&"--name".to_string()));
         // without `as` no --as is passed (the environment may name the agent)
-        let bare: QueueCfg = toml::from_str("file = \"q\"\nprofile = \"d\"").unwrap();
+        let bare: QueueCfg = toml::from_str("file = \"q\"").unwrap();
+        assert!(bare.profile.is_none());
         assert!(!spawn_args(&e[1], &bare).contains(&"--as".to_string()));
     }
 
@@ -1287,12 +1561,15 @@ mod tests {
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
                 .with_answer_for_test(
                     result.map(|ok| crate::event::SpawnResult {
+                        branch: None,
                         agent: agent.into(),
                         ok,
                         pane: None,
@@ -1504,12 +1781,18 @@ mod tests {
 
     #[test]
     fn config_needs_a_capped_known_profile() {
-        let c: Config = toml::from_str("[queue]\nfile = \"q\"\nprofile = \"d\"").unwrap();
+        let c: crate::fleet_config::ChoresConfig =
+            toml::from_str("[queue]\nfile = \"q\"\nprofile = \"d\"").unwrap();
         assert!(c.check(&BTreeMap::new()).unwrap_err().contains("unknown"));
-        let s: Config = toml::from_str("[sweep]\nrun = []").unwrap();
+        let s: crate::fleet_config::ChoresConfig = toml::from_str("[sweep]\nrun = []").unwrap();
         assert!(s.check(&BTreeMap::new()).is_err());
-        assert!(toml::from_str::<Config>("[sweep]\nrun = [\"x\"]\nbogus = 1").is_err());
-        let h: Config = toml::from_str(
+        assert!(
+            toml::from_str::<crate::fleet_config::ChoresConfig>(
+                "[sweep]\nrun = [\"x\"]\nbogus = 1"
+            )
+            .is_err()
+        );
+        let h: crate::fleet_config::ChoresConfig = toml::from_str(
             "[queue]\nfile = \"q\"\nprofile = \"d\"\non = \"a\"\nspawn_host = \"b\"\n[sweep]\nrun = [\"x\"]\non = \"a\"",
         )
         .unwrap();
@@ -1689,6 +1972,231 @@ mod tests {
         assert_eq!(
             n.step("⠋ thinking (esc to interrupt)\nnow on y", &[], t(20)),
             None
+        );
+    }
+
+    #[test]
+    fn the_first_live_serving_host_writes() {
+        let now = t(0);
+        let host = |name: &str, repos: &[&str], ago: i64| {
+            (
+                name.to_string(),
+                serde_json::from_value::<crate::state::Host>(serde_json::json!({
+                    "disk_free": 0, "disk_total": 0, "agents": 0,
+                    "ts": now - Duration::minutes(ago), "repos": repos,
+                }))
+                .unwrap(),
+            )
+        };
+        let mut s = State::default();
+        for (n, h) in [
+            host("a", &["o/r"], 0),
+            host("b", &["o/r"], 0),
+            host("c", &["o/r"], 10),
+            host("d", &["o/q"], 0),
+        ] {
+            s.hosts.insert(n, h);
+        }
+        assert!(ends_repo(&s, "a", "o/r", now), "first live writer");
+        assert!(!ends_repo(&s, "b", "o/r", now));
+        assert!(
+            !ends_repo(&s, "c", "o/r", now),
+            "a stale report writes nothing"
+        );
+        assert!(ends_repo(&s, "d", "o/q", now));
+        assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
+    }
+
+    /// The check end to end: three closed records give each recipient one summary.
+    #[tokio::test]
+    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
+        use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(crate::store::Store::open(&dir.path().join("hub.db")).unwrap())
+                .unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let seed = crate::client::Client::new(&base, "tok".into(), dir.path().join("spool"));
+        let actor = |id: &str, kind: crate::event::ActorKind| crate::event::Actor {
+            kind,
+            id: id.into(),
+        };
+        let agent = "agent:h/s/w";
+        let lead = "agent:h/s/lead";
+        seed.write(&Envelope::new(
+            actor("host:h", crate::event::ActorKind::Host),
+            "p",
+            Known::HostHealth(Box::new(HostHealth {
+                host: "h".into(),
+                disk_free: 0,
+                disk_total: 0,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: vec!["o/p".into()],
+                numbers_apart: None,
+                claude_untrusted: None,
+                stats: None,
+                commit: None,
+                behind_since: None,
+                renames: None,
+                succeeds: None,
+                scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
+                with_cleanup: None,
+                programs: None,
+            })),
+        ))
+        .await
+        .unwrap();
+        for a in [agent, lead] {
+            seed.write(&Envelope::new(
+                actor("host:h", crate::event::ActorKind::Host),
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: a.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        }
+        for n in 1..=3 {
+            seed.write_exclusive(
+                &Envelope::new(
+                    actor(agent, crate::event::ActorKind::Agent),
+                    "p",
+                    Known::TaskAssigned(TaskAssigned {
+                        expect: None,
+                        agent: agent.into(),
+                        lead: Some(lead.into()),
+                    }),
+                )
+                .task(format!("task:p/{n}")),
+            )
+            .await
+            .unwrap();
+        }
+        seed.write(
+            &Envelope::new(
+                actor(agent, crate::event::ActorKind::Agent),
+                "p",
+                Known::BlockerRaised(BlockerRaised {
+                    what: "waiting on a review".into(),
+                    owner: None,
+                    unblocks_when: None,
+                    wake_at: None,
+                    pid: None,
+                    started: None,
+                }),
+            )
+            .task("task:p/1"),
+        )
+        .await
+        .unwrap();
+        let gh = dir.path().join("gh");
+        crate::write_script(
+            &gh,
+            concat!(
+                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
+                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r1\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
+                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
+            ),
+        );
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(dir.path().join("none.sock")),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: vec!["o/p".into()],
+            checkouts: BTreeMap::new(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let host = Arc::new(Host::new(
+            cfg,
+            crate::client::Client::new(&base, "tok".into(), dir.path().join("hspool")),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let s = seed.state().await.unwrap();
+        let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
+        close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
+        let s = seed.state().await.unwrap();
+        for n in 1..=3 {
+            assert_eq!(
+                s.tasks[&format!("task:p/{n}")].state(),
+                TaskState::Completed
+            );
+        }
+        assert!(s.blockers.is_empty(), "its open blocker resolved");
+        let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
+        assert_eq!(
+            told,
+            BTreeSet::from([agent, lead]),
+            "the owner and its lead heard the end once"
+        );
+        assert_eq!(s.msgs().len(), 2, "one summary per recipient");
+        for m in s.msgs().values() {
+            for n in 1..=3 {
+                assert!(m.text.contains(&format!("task:p/{n}")), "{}", m.text);
+            }
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn phase_two_fyi_only_live_nonroot_recipients() {
+        let now = t(0);
+        let mut s = State::default();
+        for id in ["agent:h/s/owner", "agent:h/s/lead", "agent:h/s/root"] {
+            s.agents.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "host": "h", "state": "idle", "since": now
+                }))
+                .unwrap(),
+            );
+        }
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "host:h".into(),
+                since: now,
+            },
+        );
+        let lead = "agent:h/s/lead";
+        let root = "agent:h/s/root";
+        let owner = "agent:h/s/owner";
+        assert_eq!(
+            fyi_recipients(&s, Some("agent:h/s/gone"), Some(lead)),
+            BTreeSet::from([lead.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(owner), Some(root)),
+            BTreeSet::from([owner.into()])
+        );
+        assert_eq!(
+            fyi_recipients(&s, Some(root), Some(lead)),
+            BTreeSet::from([lead.into()])
         );
     }
 }

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 
+use crate::agent_id::{agent_prefix, short};
 use crate::event::{Body, Known};
-use crate::spawn::{agent_prefix, short};
 use crate::state::State;
 
 /// The host acts on an `adopt` event this young only: a restart does not replay the log.
@@ -81,6 +81,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

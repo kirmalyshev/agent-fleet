@@ -21,7 +21,7 @@ Run them anywhere inside the worktree.
 | `dev url` | Each service's URL. |
 | `dev info` | JSON: slot, id, root, main, ports, env, services (running, pid, phase, url, log), the recorded set. |
 | `dev prune` | Run anywhere. Frees the claim, state and logs of each worktree in your `slots.json` that is gone from disk and runs no service any more — a database-only claim of a deleted checkout is dropped too. A deleted worktree whose services still run, or whose processes cannot be inspected, keeps its slot, and the line names them. |
-| `dev ls`, `dev clean` | Across every connected repository: each worktree's branch, PR, slot, ports and running services, and which finished worktrees and branches `clean` retires. Before it retires a worktree, `clean --execute` runs its `dev down --release`. See [Clean up worktrees](GUIDE.md#clean-up-worktrees) in the guide. |
+| `dev ls`, `dev clean` | Across every connected repository: each worktree's branch, PR, slot, ports and running services, and which finished worktrees and branches `clean` retires. Before it retires a worktree, `clean` runs its `dev down --release`. See [Clean up worktrees](GUIDE.md#clean-up-worktrees) in the guide. |
 | `dev db setup\|reset\|drop` | Run the `[db]` command with the `[env]`, in the root. `reset` and `drop` refuse when another of your worktrees that still exists, or another user, uses the same database name (see [Slots](#slots)). After `drop` succeeds it stops the services and frees the slot, as `down --release`. |
 | `dev test <name> [args…]` | Run `[test.<name>]` with the `[env]` and the test's own `env`; the args go after its `run`, and its exit code is `dev test`'s. |
 | `dev agents` | The fleet's agents in the repository you are in, on this machine: state, slot, branch, the branch's open PR and its health, worktree. |
@@ -149,10 +149,21 @@ The loader rejects:
 A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 `env = { PORT = "{port.api}" }` works.
 
+## Retiring a worktree
+
+`agent-fleet retire`, by name or by path, and the host's cleanup of a dead agent's tree stop the
+services of the tree they remove, so nobody has to run `dev down` first. A service is stopped
+only if that tree's own dev state records it and its leader still runs with the recorded start
+time, and only once every other check of the retire has passed: a refused retire stops nothing.
+The report says `stopped dev services: …`. Anything else (a leaderless group, a process that left
+the group, a service somebody keeps) stays, and the refusal names `./dev down --release`. With a
+`retire` script, the script judges the tree first and what still runs is stopped after the tree
+is gone.
+
 ## Slots
 
 - The main checkout is slot 0. A linked worktree claims the lowest free slot ≥ 1 on first use
-  and keeps it while it exists; `dev down --release` frees it, as does `dev clean --execute` when
+  and keeps it while it exists; `dev down --release` frees it, as does `dev clean` when
   it retires the worktree, and `dev prune` once the worktree is deleted and its services stopped.
 - Each user's claims are in `<data dir>/dev/slots.json` (worktree path → its slot and the
   database it uses, for every repository), changed under an exclusive `flock`. A pre-state-machine
@@ -177,6 +188,13 @@ A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 
 `<data dir>` is `AGENT_FLEET_HOME`, else the default instance's data directory.
 
+**Rollback.** An older binary cannot read these files in their current shape (`slots.json` values
+are claim objects, `running` in `state.json` is a phase object). Before you run an older binary
+against the same data dir, run `dev down` in each worktree to stop its services, then delete
+`<data dir>/dev/slots.json`, `<data dir>/dev/dbs.json`, each `<data dir>/dev/<slot>-<id>/state.json`,
+and `<shared dir>/<uid>.json` and `<shared dir>/<uid>.dbs.json`. The older binary claims slots
+again on first use.
+
 ## This repository's own `dev.toml`
 
 `.agent-fleet/dev.toml` in this repository gives each worktree a throwaway fleet, so a contributor
@@ -186,11 +204,19 @@ never tests against the fleet they run:
 ./dev up hub                          # builds, starts a hub on 17710 + 10 * slot, data in {state}/fleet
 set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet now talks to it
 agent-fleet ps
-./dev up host                         # optional, from a herdr pane: a host reporting to it
+./dev up host                         # optional: a scratch host reporting to it, on tmux
 ./dev down --release                  # stops both and deletes the hub's data
 ```
 
 `./dev env` sets `AGENT_FLEET_HUB`, `AGENT_FLEET_TOKEN_FILE` and `AGENT_FLEET_INSTANCE=dev-<id>`;
 the instance keeps the shell's spool and replica in `<data dir>/instances/dev-<id>`, away from
-your real fleet's. `down` never leaves the hub or host running, which `agent-fleet kill` refuses
-to stop.
+your real fleet's. `down` stops both; `agent-fleet kill` may refuse them.
+
+An agent starts a test hub or host this way and no other, in its worktree or in a clone: `down`
+knows what it started, by pid and start time, and `kill` would have to guess.
+
+`host` is a **scratch host**: its data dir is a folder of its own directly in `/tmp`, so it takes
+no multiplexer it was not given and does nothing that reaches the live fleet
+([PROTOCOL.md](PROTOCOL.md#scratch-hosts)). It runs its own tmux server (tmux must be installed),
+and connects this checkout only when that is in disposable space too: to try a spawn, clone into
+`/tmp` and run `./dev up hub host` there. `down` ends its agents with it and deletes the folder.

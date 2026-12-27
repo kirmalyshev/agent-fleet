@@ -3,16 +3,21 @@
 //! over; what the old session knew travels in the handover file.
 
 use crate::mux::Mux;
+pub(crate) use crate::platform::started_exact as process_started;
+use crate::program::start::rotates;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 
 use crate::event::{COORDINATOR, Level, MsgSent};
-use crate::host::{herdr_call, running_agent};
+use crate::mux::{herdr_call, running_agent};
 use crate::state::State;
 use crate::stuck::read_visible;
 
@@ -21,9 +26,7 @@ pub const HANDOVER: &str = "coordinator-handover.md";
 /// The rotated session's system prompt (the coordinator prompt and the handover), in the config
 /// dir.
 pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
-/// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
-/// session's, and the next one, under the same name, must never be rung with it (#414).
-pub const NUDGE_KIND: &str = "ROTATE";
+pub(crate) use crate::state::NUDGE_KIND;
 /// The claude sessions that started a rotation: their leftover snapshot never nudges the next
 /// session, unless the machine's rotation file is `Failed` for it and the session stays.
 pub const NUDGED: &str = "claude-rotate-nudged.json";
@@ -442,29 +445,12 @@ fn rotation_lock_path(cfg_dir: &Path) -> PathBuf {
 
 /// An exclusive flock for one read-table-write turn. No process holds it across the swap: the
 /// `pid` in `Rotating` is the long-lived ownership proof, this lock only makes each write atomic.
-async fn rotation_lock(cfg_dir: &Path) -> Result<crate::client::Held> {
-    use rustix::fs::{FlockOperation, flock};
-
+async fn rotation_lock(cfg_dir: &Path) -> Result<crate::lock::Held> {
     let path = rotation_lock_path(cfg_dir);
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(crate::client::Held(f)),
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                if tokio::time::Instant::now() >= deadline {
-                    bail!("another rotation writer holds {}", path.display());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => bail!("lock {}: {e}", path.display()),
-        }
+    let (limit, poll) = (Duration::from_secs(5), Duration::from_millis(20));
+    match crate::lock::lock_within(&path, limit, poll).await? {
+        Some(held) => Ok(held),
+        None => bail!("another rotation writer holds {}", path.display()),
     }
 }
 
@@ -710,60 +696,6 @@ pub async fn fail_rotation(
     }
 }
 
-/// When the process `pid` started, pinned closely enough that a reused pid does not inherit a
-/// rotation. Linux reads `/proc`; macOS asks `proc_pidinfo`.
-#[cfg(target_os = "macos")]
-pub fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let want = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        let got = libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            &mut info as *mut _ as *mut libc::c_void,
-            want,
-        );
-        if got != want {
-            return None;
-        }
-        DateTime::from_timestamp(
-            info.pbi_start_tvsec as i64,
-            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
-        )
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub fn process_started(pid: u32) -> Option<DateTime<Utc>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    // After the closing parenthesis field 3 is index 0, so field 22 (`starttime`) is 19.
-    let ticks: u64 = fields.get(19)?.parse().ok()?;
-    let boot = std::fs::read_to_string("/proc/stat").ok()?;
-    let btime: u64 = boot
-        .lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if hz <= 0 {
-        return None;
-    }
-    let hz = hz as u64;
-    DateTime::from_timestamp(
-        (btime + ticks / hz) as i64,
-        ((ticks % hz) * 1_000_000_000 / hz) as u32,
-    )
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn process_started(_pid: u32) -> Option<DateTime<Utc>> {
-    None
-}
-
 /// Whether the recorded finish child is the process that still owns `pid`. An exact start-time
 /// match proves it; a mismatch disproves it. When the pid's current start cannot be read, the
 /// caller's bounded rotation lifetime is the only safe proof.
@@ -906,7 +838,7 @@ pub fn read_handover(cfg_dir: &Path, now: SystemTime) -> Result<String> {
 pub fn refuse_unless_coordinator(s: &State, me: &str) -> Result<()> {
     match s.coordinator() {
         Some(holder) if holder != me => bail!("{holder} holds the coordinator role, not {me}"),
-        Some(_) if s.agents[me].kind.as_deref() != Some("claude") => {
+        Some(_) if !rotates(s.agents[me].kind.as_deref()) => {
             bail!("coordinator rotate requires a Claude coordinator")
         }
         Some(_) => Ok(()),
@@ -966,7 +898,7 @@ pub struct Waits {
     /// Past `exit`, how long the swap still waits for a session with no exit dialog up to leave:
     /// one that leaves later empties the pane, and the new session must start then.
     pub gone: Duration,
-    /// Between tries of the start.
+    /// Between tries of the start, and between looks at a pane the old session has not left.
     pub retry: Duration,
     /// For herdr to see the new session in a pane a try found busy with it.
     pub seen: Duration,
@@ -1014,9 +946,14 @@ pub async fn finish(
         start,
         backup,
         w,
-        FinishWatch { late, steps: None },
+        FinishWatch {
+            late,
+            steps: None,
+            folder: None,
+        },
     )
     .await
+    .map(|_| ())
 }
 
 /// What the swap reports while it runs: stalls for the fleet, steps for the rotation file.
@@ -1024,6 +961,8 @@ pub async fn finish(
 pub struct FinishWatch<'a> {
     pub late: Option<&'a tokio::sync::mpsc::UnboundedSender<String>>,
     pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<StepWrite>>,
+    /// `[coordinator] cwd`: the replacement starts there.
+    pub folder: Option<Folder<'a>>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1044,10 +983,10 @@ pub async fn finish_watched(
     backup: &Path,
     w: &Waits,
     watch: FinishWatch<'_>,
-) -> Result<()> {
-    let done = swap(sock, pane, name, start, w, watch.late, watch.steps).await;
+) -> Result<Option<String>> {
+    let done = swap(sock, pane, name, start, w, watch).await;
     match &done {
-        Ok(()) if backup.exists() => {
+        Ok(_) if backup.exists() => {
             let back = backup.with_extension("used");
             if let Err(e) = std::fs::rename(backup, &back) {
                 eprintln!(
@@ -1057,7 +996,7 @@ pub async fn finish_watched(
                 );
             }
         }
-        Ok(()) => {}
+        Ok(_) => {}
         Err(_) => {
             // Restore without clobbering: the old session can rewrite its handover during the
             // swap's long waits, and that fresher text is the one a retry must use.
@@ -1139,6 +1078,10 @@ async fn leave(
             Ok(got) if running_agent(&got).is_none() => return Ok(()),
             Ok(_) => failed = None,
             Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+            // A closed pane never gets its old session back to leave: fail now, not after 24 h.
+            Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
+                bail!("{pane} is closed; no new session started: {e:#}")
+            }
             Err(e) => {
                 let e = format!("{e:#}");
                 if failed.as_ref() != Some(&e) {
@@ -1250,9 +1193,13 @@ async fn swap(
     name: &str,
     start: &[String],
     w: &Waits,
-    late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
-    steps: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
-) -> Result<()> {
+    watch: FinishWatch<'_>,
+) -> Result<Option<String>> {
+    let FinishWatch {
+        late,
+        steps,
+        folder,
+    } = watch;
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -1273,6 +1220,12 @@ async fn swap(
     }
     if !resting {
         bail!("the old session in {pane} never stayed at rest; it is still the coordinator");
+    }
+    // The turn's end may be an hour after the first check.
+    if let Some(folder) = folder {
+        folder_reachable(sock, pane, folder.path)
+            .await
+            .context("the old session was not told to exit; it is still the coordinator")?;
     }
     herdr_call(
         sock,
@@ -1320,6 +1273,10 @@ async fn swap(
     // Only before the first try: after a try herdr timed out on, the new session holds the
     // foreground, and the busy path below names it.
     shell_back(sock, pane, w.shell).await;
+    let elsewhere = match folder {
+        Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
+        None => None,
+    };
     for try_n in 1..=START_TRIES {
         tell_step(
             steps,
@@ -1332,7 +1289,10 @@ async fn swap(
             .output()
             .await
         {
-            Ok(out) if out.status.success() => return named(sock, pane, name).await,
+            Ok(out) if out.status.success() => {
+                named(sock, pane, name).await?;
+                return Ok(elsewhere);
+            }
             Ok(out) => {
                 // herdr's CLI may answer its error on stdout.
                 let said = match String::from_utf8_lossy(&out.stderr).trim() {
@@ -1354,7 +1314,8 @@ async fn swap(
                 eprintln!(
                     "agent-fleet: rotate: the start answered {last}, but {pane} holds the new session"
                 );
-                return named(sock, pane, name).await;
+                named(sock, pane, name).await?;
+                return Ok(elsewhere);
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -1370,7 +1331,15 @@ async fn swap(
             )));
         }
     }
-    let cmd: Vec<_> = start.iter().map(|a| sh_quote(a)).collect();
+    let mut cmd: Vec<_> = start.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
+    if let Some(folder) = folder {
+        let cd = format!(
+            "herdr pane run {} {} &&",
+            crate::cmdline::sh_quote(pane),
+            crate::cmdline::sh_quote(&cd_line(folder.path))
+        );
+        cmd.insert(0, cd);
+    }
     let state = match &probe {
         Ok(_) => format!("{pane} is at its shell with no coordinator"),
         Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
@@ -1386,7 +1355,7 @@ async fn swap(
 /// Wait up to `wait` for `pane`'s shell to be its foreground process group, as herdr requires
 /// of a pane it starts an agent in. Past the wait, or when herdr cannot say, the start is tried
 /// anyway and reports what herdr answers.
-async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
+pub(crate) async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         match herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await {
@@ -1412,6 +1381,135 @@ async fn shell_back(sock: &Mux, pane: &str, wait: Duration) {
         }
         tokio::time::sleep((wait / 10).min(Duration::from_millis(500))).await;
     }
+}
+
+/// `[coordinator] cwd` as both coordinator starts use it (#1828): resolved, a folder this user
+/// can enter. `None` when the key is not set.
+pub fn coordinator_folder(cfg_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(dir) = crate::fleet_config::coordinator_config(cfg_dir)?.cwd else {
+        return Ok(None);
+    };
+    let what = || format!("coordinator.cwd {}", dir.display());
+    let real = std::fs::canonicalize(&dir).with_context(what)?;
+    if !real.is_dir() {
+        bail!("{}: not a folder", what());
+    }
+    rustix::fs::access(&real, rustix::fs::Access::EXEC_OK)
+        .map_err(std::io::Error::from)
+        .with_context(|| format!("{}: cannot be entered", what()))?;
+    Ok(Some(real))
+}
+
+/// Where `pane`'s shell stands, as the OS says, and whether it is what runs in the foreground.
+async fn pane_shell(sock: &Mux, pane: &str) -> Result<(PathBuf, bool)> {
+    let got = herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await?;
+    let info = &got["process_info"];
+    let pid = info["shell_pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .with_context(|| format!("no shell pid for {pane} in {got}"))?;
+    let cwd = crate::scan::cwd_of(pid)
+        .with_context(|| format!("where {pane}'s shell (pid {pid}) stands cannot be read"))?;
+    Ok((
+        cwd.into(),
+        info["foreground_process_group_id"].as_u64() == Some(u64::from(pid)),
+    ))
+}
+
+/// Brings `pane`'s shell into `folder` (resolved) and confirms it. Types only into a shell that
+/// is in the pane's foreground, so nothing running there is sent the line.
+pub(crate) async fn enter_folder(
+    sock: &Mux,
+    pane: &str,
+    folder: &Path,
+    wait: Duration,
+) -> Result<()> {
+    let (at, at_prompt) = pane_shell(sock, pane).await?;
+    if at == folder {
+        return Ok(());
+    }
+    if !at_prompt {
+        bail!("{pane} is not at a shell prompt; nothing was typed there");
+    }
+    let line = cd_line(folder);
+    let typed = json!({ "pane_id": pane, "text": line, "keys": ["enter"] });
+    herdr_call(sock, "pane.send_input", typed)
+        .await
+        .with_context(|| format!("type `{line}` into {pane}"))?;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        tokio::time::sleep((wait / 20).min(Duration::from_millis(200))).await;
+        let (at, at_prompt) = pane_shell(sock, pane).await?;
+        if at == folder && at_prompt {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{pane}'s shell did not get to {} within {}s of `{line}`; it stands in {}",
+                folder.display(),
+                wait.as_secs(),
+                at.display()
+            );
+        }
+    }
+}
+
+fn cd_line(folder: &Path) -> String {
+    format!(
+        "cd -- {}",
+        crate::cmdline::sh_quote(&folder.to_string_lossy())
+    )
+}
+
+/// How long a typed `cd` has to take effect.
+pub const CD_WAIT: Duration = Duration::from_secs(30);
+
+/// Everything that can be proved while the old session still holds `pane`: it is refused here,
+/// before the session is told to exit, so no coordinator is lost.
+pub async fn folder_reachable(sock: &Mux, pane: &str, folder: &Path) -> Result<()> {
+    if !folder.is_dir() {
+        bail!("coordinator.cwd {} is no folder any more", folder.display());
+    }
+    if crate::lean::root_would_ask_trust(folder) {
+        bail!(
+            "claude does not trust {}: run `claude` there once and accept, then try again",
+            folder.display()
+        );
+    }
+    pane_shell(sock, pane)
+        .await
+        .with_context(|| format!("coordinator.cwd: cannot confirm a move of {pane}'s shell"))?;
+    Ok(())
+}
+
+/// The folder a rotation puts the new session in, and the prompt file it starts from.
+#[derive(Clone, Copy)]
+pub struct Folder<'a> {
+    pub path: &'a Path,
+    pub prompt: &'a Path,
+}
+
+/// The replacement starts where the shell stands when the `cd` fails: a coordinator in the old
+/// folder beats none (#1828). Its prompt says so; the answer is the text of the one BLOCKED.
+async fn move_or_say(sock: &Mux, pane: &str, folder: Folder<'_>, wait: Duration) -> Option<String> {
+    let why = enter_folder(sock, pane, folder.path, wait).await.err()?;
+    let stands = match pane_shell(sock, pane).await {
+        Ok((at, _)) => at.display().to_string(),
+        Err(_) => "a folder that cannot be read".into(),
+    };
+    let said = format!(
+        "the coordinator stands in {stands}, not in {} as `[coordinator] cwd` asks: {why:#}",
+        folder.path.display()
+    );
+    let note = format!("\n\n## Your folder\n\nRotation note: {said}.\n");
+    let appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(folder.prompt)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, note.as_bytes()));
+    if let Err(e) = appended {
+        eprintln!("agent-fleet: rotate: add the folder note to the prompt: {e}");
+    }
+    Some(said)
 }
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
@@ -1453,20 +1551,11 @@ async fn named(sock: &Mux, pane: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `a` as one shell word.
-pub(crate) fn sh_quote(a: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
-    if !a.is_empty() && a.chars().all(plain) {
-        return a.to_string();
-    }
-    format!("'{}'", a.replace('\'', r"'\''"))
-}
-
 /// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
 /// while a scheduled task or a background job lives. Its own lines, not the words in prose, and
 /// at the bottom of the screen: a copy quoted above the prompt (a tell, this issue) is not it.
 /// The footer's case changes between claude versions.
-fn exit_dialog(screen: &str) -> bool {
+pub(crate) fn exit_dialog(screen: &str) -> bool {
     let bottom = screen
         .lines()
         .rev()
@@ -1515,75 +1604,10 @@ async fn keys(sock: &Mux, pane: &str, ks: &[&str]) -> Result<serde_json::Value> 
 
 // ---------- the context-driven rotation trigger ----------
 
-/// One claude session's context size, dropped by `hook statusline` for the host to read.
-/// Keyed by agent id: a rotation keeps the name, so the fresh session's smaller snapshot
-/// replaces the old one in place.
-pub struct ContextSnapshot {
-    pub session: String,
-    pub tokens: u64,
-    pub read_at: DateTime<Utc>,
-}
-
-/// A snapshot older than this is a dead hook's or a closed pane's, not a context size.
-const SNAPSHOT_FRESH: chrono::Duration = chrono::Duration::minutes(10);
-
-/// Agent ids hold `:` and `/`; the snapshot file name may not.
-fn safe_name(agent: &str) -> String {
-    agent
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn context_file(data_dir: &Path, agent: &str) -> PathBuf {
-    data_dir
-        .join("claude-context")
-        .join(format!("{}.json", safe_name(agent)))
-}
-
-/// The context window's live size in a statusline input: the last request's input
-/// (`current_usage`: uncached, cache-written and cache-read input tokens). `used_percentage` is
-/// not a share of `context_window_size` (18 with a 1M window at 70k tokens, Claude Code 2.1.346,
-/// #458), and `total_input_tokens` is the session's cumulative input; neither is read. Before
-/// the first response `current_usage` is null, which is "no data", as is a zero.
-pub fn context_tokens(input: &Value) -> Option<u64> {
-    let u = input["context_window"]["current_usage"].as_object()?;
-    let tokens: u64 = [
-        "input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .iter()
-    .filter_map(|k| u.get(*k).and_then(Value::as_u64))
-    .sum();
-    (tokens > 0).then_some(tokens)
-}
-
-/// Drop the hooked session's context snapshot for the host, whole or not at all. Best effort:
-/// a statusline never fails over the fleet.
-pub fn store_context(data_dir: &Path, agent: &str, input: &Value) {
-    let (Some(session), Some(tokens)) = (input["session_id"].as_str(), context_tokens(input))
-    else {
-        return;
-    };
-    let file = context_file(data_dir, agent);
-    let Some(dir) = file.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let body =
-        json!({ "read_at": Utc::now(), "session": session, "context_tokens": tokens }).to_string();
-    let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    }
-}
+#[cfg(test)]
+use crate::context_snapshot::context_file;
+pub use crate::context_snapshot::{fresh_context, read_context, store_context};
+pub(crate) use crate::state::SNAPSHOT_FRESH;
 
 /// The rotating session is done: its snapshot, which outlives it until the fresh session's
 /// first statusline, must never nudge that fresh session (#414).
@@ -1593,15 +1617,169 @@ pub fn retire_session(data_dir: &Path, agent: &str) {
     }
 }
 
-/// The session's latest snapshot, if the hook ever wrote one.
-pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
-    let text = std::fs::read_to_string(context_file(data_dir, agent)).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    Some(ContextSnapshot {
-        session: v["session"].as_str()?.to_string(),
-        tokens: v["context_tokens"].as_u64()?,
-        read_at: serde_json::from_value(v["read_at"].clone()).ok()?,
-    })
+/// How old a snapshot may be to name the running session: the fleet's status line runs at least
+/// once a minute, and an older snapshot may be of a session `/clear` ended.
+const RUNNING_MAX: chrono::Duration = chrono::Duration::minutes(3);
+
+/// The session `agent`'s own statusline names, for a claude herdr knows no session of (#1271):
+/// one started without herdr's hook. Never one of an earlier life or a cleared one.
+pub fn running_session(
+    state: &State,
+    data_dir: &Path,
+    agent: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let up = state.session_of(agent)?;
+    let dropped = state.context_dropped.get(agent);
+    read_context(data_dir, agent)
+        .filter(|c| {
+            now - c.read_at <= RUNNING_MAX
+                && c.read_at >= State::ulid_ts(&up)
+                && dropped.and_then(|d| d.session.as_ref()) != Some(&c.session)
+        })
+        .map(|c| c.session)
+}
+
+/// #458: every known context size: the wire's (`State.context`, from the hosts' `agent.usage`),
+/// and the fresh local statusline snapshot of an agent of this host the wire has none for yet
+/// (before its host's next usage scan).
+pub fn context_sizes(
+    state: &State,
+    host: &str,
+    data_dir: &Path,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, crate::state::ContextSize> {
+    let mut sizes = state.context.clone();
+    for (id, a) in &state.agents {
+        if a.host != host || sizes.contains_key(id) {
+            continue;
+        }
+        let dropped = state
+            .context_dropped
+            .get(id)
+            .and_then(|c| c.session.as_ref());
+        if let Some(c) = fresh_context(data_dir, id, now).filter(|c| dropped != Some(&c.session)) {
+            sizes.insert(
+                id.clone(),
+                crate::state::ContextSize {
+                    tokens: c.tokens,
+                    session: Some(c.session),
+                    at: c.read_at,
+                },
+            );
+        }
+    }
+    sizes
+}
+
+/// #458: a domain-lead idle this long and past `rotate_at_tokens` is handed over by its host.
+pub const LEAD_IDLE: chrono::Duration = chrono::Duration::hours(4);
+
+/// What the host does about a domain-lead whose context reached `rotate_at_tokens`.
+#[derive(Debug, PartialEq)]
+pub enum LeadRotation {
+    /// Ask it to write its handover and hand itself to a fresh session.
+    Nudge {
+        agent: String,
+        tokens: u64,
+        session: String,
+    },
+    /// Hand it over without asking: it is idle and at twice the threshold, or idle `LEAD_IDLE`.
+    HandOff {
+        agent: String,
+        tokens: u64,
+        why: String,
+    },
+}
+
+/// The `ref` of a lead's `ROTATE` tell: one per program session, so a fresh session that grows
+/// past the threshold is asked again.
+pub fn lead_rotate_ref(session: &str) -> String {
+    format!("rotate:{session}")
+}
+
+/// #458, the operator's decision of 12 Dec: a domain-lead on `host` (agent ids under `prefix`)
+/// rotates at `threshold` tokens. Below twice that, and idle less than `LEAD_IDLE`, it is asked
+/// once per program session (`ROTATE`, again after `RENUDGE`); idle at twice the threshold, or
+/// idle `LEAD_IDLE` past it, the host hands it over itself. A lead whose handoff is open,
+/// replaced or failed within `RENUDGE`, or that is held by a rate limit, is left alone. An adopted
+/// lead (#1382) is only asked: a handoff closes its pane, which a person opened.
+pub fn lead_rotations(
+    state: &State,
+    events: &[crate::event::Event],
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    prefix: &str,
+    threshold: u64,
+    now: DateTime<Utc>,
+) -> Vec<LeadRotation> {
+    use crate::handoff::{Handoff, Why};
+    let mut out = Vec::new();
+    for (id, a) in &state.agents {
+        let Some(c) = sizes.get(id) else { continue };
+        let lead = state
+            .roles
+            .get(id)
+            .is_some_and(|r| r.level == crate::event::Level::DomainLead);
+        if !lead
+            || a.host != host
+            || !id.starts_with(prefix)
+            || c.tokens < threshold
+            || state.coordinator() == Some(id.as_str())
+            || crate::stuck::rate_limited(state, id, now)
+        {
+            continue;
+        }
+        let Some(sp) = state.spawn_of(id) else {
+            continue;
+        };
+        if !crate::handoff::may_request(&sp.handoff, Why::Worn)
+            || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+        {
+            continue;
+        }
+        // A handoff closes the pane: a running background job waits it out.
+        let idle = matches!(
+            a.state,
+            crate::event::AgentState::Idle | crate::event::AgentState::Done
+        ) && !crate::idle::job_holds(a, now);
+        let idle_for = now - a.since;
+        if idle && !sp.adopted && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
+            let why = if c.tokens >= 2 * threshold {
+                format!(
+                    "its context is at {} tokens, twice rotate_at_tokens {threshold}",
+                    c.tokens
+                )
+            } else {
+                format!(
+                    "its context is at {} tokens, past rotate_at_tokens {threshold}, and it has been idle {} h",
+                    c.tokens,
+                    idle_for.num_hours()
+                )
+            };
+            out.push(LeadRotation::HandOff {
+                agent: id.clone(),
+                tokens: c.tokens,
+                why,
+            });
+            continue;
+        }
+        let session = c.session.clone().unwrap_or_default();
+        let reference = lead_rotate_ref(&session);
+        let asked = events.iter().rev().any(|e| {
+            now - e.ts < RENUDGE
+                && matches!(&e.body, crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                    if &m.to == id && m.kind == "ROTATE" && m.reference == reference)
+        });
+        if !asked {
+            out.push(LeadRotation::Nudge {
+                agent: id.clone(),
+                tokens: c.tokens,
+                session,
+            });
+        }
+    }
+    out
 }
 
 /// A rotation the host should nudge: which coordinator, and why.
@@ -1630,7 +1808,7 @@ pub fn due(
 ) -> Option<Due> {
     let coord = state.coordinator()?;
     let a = state.agents.get(coord)?;
-    if a.host != host || a.kind.as_deref() != Some("claude") {
+    if a.host != host || !rotates(a.kind.as_deref()) {
         return None;
     }
     let current_session = state.session_of(coord)?;
@@ -1652,7 +1830,10 @@ pub fn due(
     }
     let by_tokens = threshold.and_then(|threshold| {
         let snap = read_context(data_dir, coord)?;
-        let fresh = now - snap.read_at <= SNAPSHOT_FRESH;
+        // A snapshot written before this incarnation's `agent.up` is the previous session's
+        // (a coordinator replaced by hand or after a crash): never the fresh one's size (#492).
+        let fresh = now - snap.read_at <= SNAPSHOT_FRESH
+            && snap.read_at >= State::ulid_ts(&current_session);
         // A session that started a rotation is retired, unless that rotation failed: then it
         // is still the coordinator, and asked again.
         let failed = matches!(
@@ -1681,8 +1862,7 @@ pub fn due(
 }
 
 /// The tell the host sends the coordinator when a rotation is due: write the handover, rotate,
-/// end the turn. The kind is not a calm one, so a busy coordinator is rung now rather than
-/// after the digest window.
+/// end the turn. It joins the coordinator's five-minute digest.
 pub fn nudge_tell(due: &Due) -> MsgSent {
     MsgSent {
         to: due.agent.clone(),
@@ -1701,6 +1881,7 @@ pub fn nudge_tell(due: &Due) -> MsgSent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context_snapshot::context_tokens;
     use crate::event::*;
     use crate::host::tests::AT_SHELL;
     use std::sync::{Arc, Mutex};
@@ -2321,6 +2502,7 @@ mod tests {
             FinishWatch {
                 late: None,
                 steps: Some(&step_tx),
+                folder: None,
             },
         )
         .await
@@ -2639,17 +2821,49 @@ mod tests {
         unseen: Mutex<usize>,
         /// Every read after the start fails.
         blind: bool,
+        /// The pane was closed: `agent.get` answers `pane_not_found`.
+        closed: bool,
         /// `pane.process_info` reads that still find a command in the pane's foreground (the old
         /// claude winding down) before its shell is back (#458).
         winding_down: Mutex<usize>,
         /// Created once the pane's foreground is its shell: the start script refuses before.
         shell_back: Mutex<Option<PathBuf>>,
+        /// A real shell stands for the pane's: `pane.process_info` names its pid and
+        /// `pane.send_input` types into it, so a `cd` moves it as the OS sees it.
+        shell: Option<Shell>,
+        /// What was typed into the shell.
+        typed: Mutex<Vec<String>>,
+        /// The shell never gets what is typed.
+        cd_lost: bool,
+    }
+
+    struct Shell(std::process::Child);
+
+    impl Shell {
+        fn at(dir: &Path) -> Self {
+            let child = std::process::Command::new("sh")
+                .current_dir(dir)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        }
+    }
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            drop(self.0.stdin.take());
+            let _ = self.0.wait();
+        }
     }
 
     impl Pane {
         /// `agent.get`: after `/exit`, an error while `errors` lasts; `agent_not_found` once the
         /// old session has left, as herdr answers for a pane at its shell.
         fn get(&self) -> serde_json::Value {
+            if self.closed {
+                return json!({ "error": { "code": "pane_not_found", "message": "pane w:1 not found" } });
+            }
             let up = self
                 .started
                 .lock()
@@ -2762,6 +2976,133 @@ mod tests {
         assert!(err.downcast_ref::<AtShell>().is_none(), "{err:#}");
     }
 
+    /// A pane whose real shell stands in `old`, and the folder `[coordinator] cwd` names.
+    fn folders() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "it's new"].map(|n| {
+            let p = d.path().join(n);
+            std::fs::create_dir(&p).unwrap();
+            std::fs::canonicalize(p).unwrap()
+        });
+        (d, old, new)
+    }
+
+    async fn swap_to(
+        fake: Pane,
+        folder: &Path,
+    ) -> (tempfile::TempDir, Arc<Pane>, Result<Option<String>>) {
+        let (d, fake, sock, start) = rig(fake, 0).await;
+        let prompt = d.path().join("prompt.md");
+        std::fs::write(&prompt, "RULES").unwrap();
+        let watch = FinishWatch {
+            folder: Some(Folder {
+                path: folder,
+                prompt: &prompt,
+            }),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        (d, fake, done)
+    }
+
+    #[tokio::test]
+    async fn the_new_session_starts_after_the_panes_shell_is_in_the_folder() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &new).await;
+        assert_eq!(done.unwrap(), None);
+        let shell = fake.shell.as_ref().unwrap().0.id();
+        assert_eq!(crate::scan::cwd_of(shell), Some(new.display().to_string()));
+        assert_eq!(starts(d.path()), 1);
+        let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
+        assert_eq!(prompt, "RULES");
+    }
+
+    #[tokio::test]
+    async fn a_cd_that_fails_after_exit_leaves_one_coordinator_in_the_old_folder() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            cd_lost: true,
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &new).await;
+        let said = done.unwrap().expect("says where it stands");
+        let (old, new) = (old.display().to_string(), new.display().to_string());
+        assert!(
+            said.contains(&format!("stands in {old}, not in {new}")),
+            "{said}"
+        );
+        assert!(said.contains("did not get to"), "why: {said}");
+        assert_eq!(starts(d.path()), 1);
+        assert_eq!(fake.typed.lock().unwrap().len(), 1);
+        let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
+        assert!(
+            prompt.starts_with("RULES") && prompt.contains(&said),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_refused_and_the_old_session_is_not_told_to_exit() {
+        let (keep, old, _) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            ..Pane::default()
+        };
+        let (d, fake, done) = swap_to(pane, &keep.path().join("gone")).await;
+        let err = format!("{:#}", done.unwrap_err());
+        assert!(err.contains("still the coordinator"), "{err}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_cannot_be_read_is_refused_before_exit() {
+        let (_keep, _, new) = folders();
+        // shell pid 1: its cwd is not this user's to read.
+        let (_d, fake, done) = swap_to(Pane::default(), &new).await;
+        if crate::scan::cwd_of(1).is_none() {
+            assert!(done.is_err());
+            assert!(fake.prompts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_typed_into_a_pane_that_is_not_at_its_shell() {
+        let (_keep, old, new) = folders();
+        let pane = Pane {
+            shell: Some(Shell::at(&old)),
+            winding_down: Mutex::new(usize::MAX),
+            ..Pane::default()
+        };
+        let (_d, fake, sock, _) = rig(pane, 0).await;
+        let err = enter_folder(&sock, "w:1", &new, FAST.shell)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not at a shell prompt"), "{err:#}");
+        assert!(fake.typed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_configured_folder_must_be_a_folder() {
+        let (d, _, new) = folders();
+        let set = |cwd: &Path| {
+            let toml = format!("[coordinator]\ncwd = {:?}\n", cwd.display().to_string());
+            std::fs::write(d.path().join("fleet.toml"), toml).unwrap();
+            coordinator_folder(d.path())
+        };
+        assert_eq!(coordinator_folder(d.path()).unwrap(), None, "no file");
+        assert_eq!(set(&new).unwrap(), Some(new.clone()));
+        assert!(set(&d.path().join("gone")).is_err());
+        assert!(set(&d.path().join("fleet.toml")).is_err());
+        assert!(set(Path::new("relative")).is_err());
+    }
+
     #[test]
     fn the_standing_leads_are_the_domain_leads_that_are_up() {
         let id = |n: &str| format!("agent:h/s/{n}");
@@ -2861,7 +3202,20 @@ mod tests {
                             }
                             1
                         };
-                        json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg, "pane_id": "w:1" } })
+                        // The default pid is 1, and `fg` is 1 while the shell is in front.
+                        let pid = fake.shell.as_ref().map_or(1, |s| s.0.id());
+                        let fg = if fg == 1 { pid } else { fg };
+                        json!({ "process_info": { "shell_pid": pid, "foreground_process_group_id": fg, "pane_id": "w:1" } })
+                    }
+                    "pane.send_input" => {
+                        let text = req["params"]["text"].as_str().unwrap();
+                        fake.typed.lock().unwrap().push(text.to_string());
+                        if let Some(s) = fake.shell.as_ref().filter(|_| !fake.cd_lost) {
+                            let mut to = s.0.stdin.as_ref().unwrap();
+                            std::io::Write::write_all(&mut to, format!("{text}\n").as_bytes())
+                                .unwrap();
+                        }
+                        json!({})
                     }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
@@ -2904,6 +3258,10 @@ mod tests {
         seen: Duration::from_millis(300),
         shell: Duration::from_secs(1),
     };
+
+    /// A limit for a wait a test needs several reads to succeed within: it ends on success, and
+    /// a loaded runner does not get through them inside `FAST`'s (#1616).
+    const LONG: Duration = Duration::from_secs(30);
 
     /// A fake pane, a taken handover, and a start command that appends a line to `started` and
     /// exits `code`.
@@ -3034,7 +3392,11 @@ mod tests {
         );
         let start = vec!["sh".into(), "-c".into(), script];
         let backup = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits {
+            shell: LONG,
+            ..FAST
+        };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
         assert_eq!(starts(d.path()), 1, "started once, at the shell");
@@ -3069,7 +3431,8 @@ mod tests {
         *fake.busy.lock().unwrap() = 1;
         let backup = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits { exit: LONG, ..FAST };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
 
@@ -3108,6 +3471,28 @@ mod tests {
         );
         assert!(err.contains("herdr's last answer"), "{err}");
         assert!(err.contains("try again"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_pane_fails_the_exit_wait_at_once() {
+        let closed = Pane {
+            closed: true,
+            ..Pane::default()
+        };
+        let (_d, _fake, sock, _) = rig(closed, 0).await;
+        // The default waits are 25 h: only an early bail ends this inside the timeout.
+        let waits = Waits {
+            exit: Duration::from_secs(3600),
+            ..FAST
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            leave(&sock, "w:1", &waits, None, None),
+        )
+        .await
+        .expect("no wait on a closed pane")
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is closed"), "{err:#}");
     }
 
     #[tokio::test]
@@ -3185,7 +3570,8 @@ mod tests {
         *fake.leave_after.lock().unwrap() = 2;
         let backup = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+        let waits = Waits { exit: LONG, ..FAST };
+        finish(&sock, "w:1", "coordinator", &start, &backup, &waits, None)
             .await
             .unwrap();
 
@@ -3251,7 +3637,7 @@ mod tests {
     #[test]
     fn a_quoted_command_reads_back_as_the_same_argv() {
         let argv = ["herdr", "a b", "it's", "`x` \"y\" $z", "", "plain-1.md"];
-        let cmd: Vec<_> = argv.iter().map(|a| sh_quote(a)).collect();
+        let cmd: Vec<_> = argv.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("printf '%s\\n' {}", cmd.join(" "))])
             .output()
@@ -3373,6 +3759,242 @@ mod tests {
         );
     }
 
+    /// #458, the operator's decision of 12 Dec: a domain-lead at `rotate_at_tokens` is asked
+    /// once per program session; idle at twice the threshold, or idle 4 h past it, it is handed
+    /// over without asking; a working lead at twice the threshold is only asked; an open
+    /// handoff, another level, or a size under the threshold changes nothing.
+    #[test]
+    fn a_lead_past_the_threshold_is_asked_once_and_handed_over_when_idle() {
+        use crate::event::{Event, Known};
+        let lead = "agent:h/s/lead";
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let up = |state: AgentState, level: Level| {
+            let mut s = coordinator_state("h", Some("claude"));
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    Known::AgentUp(AgentUp {
+                        agent: lead.into(),
+                        host: "h".into(),
+                        kind: Some("claude".into()),
+                        state,
+                        pane: Some("w:2".into()),
+                    }),
+                )
+                .into_event(),
+            );
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/coordinator".into(),
+                    },
+                    "p",
+                    Known::AgentRole(AgentRole {
+                        agent: lead.into(),
+                        level: Some(level),
+                        lead: Some("agent:h/s/coordinator".into()),
+                        domain: Some("payments".into()),
+                    }),
+                )
+                .into_event(),
+            );
+            let req: crate::event::SpawnRequested = serde_json::from_value(json!({
+                "name": "lead", "agent": lead, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            s.spawns.insert(
+                "sp1".into(),
+                crate::state::Spawn::requested(req, "agent:h/s/coordinator".into(), "p".into(), t0),
+            );
+            s.agents.get_mut(lead).unwrap().since = t0;
+            s
+        };
+        let sizes = |tokens| {
+            BTreeMap::from([(
+                lead.to_string(),
+                crate::state::ContextSize {
+                    tokens,
+                    session: Some("cs1".into()),
+                    at: t0,
+                },
+            )])
+        };
+        let run = |s: &State, events: &[Event], tokens, mins: i64| {
+            lead_rotations(
+                s,
+                events,
+                &sizes(tokens),
+                "h",
+                "agent:h/s/",
+                150_000,
+                t0 + chrono::Duration::minutes(mins),
+            )
+        };
+        let idle = up(AgentState::Idle, Level::DomainLead);
+        assert!(
+            run(&idle, &[], 149_999, 1).is_empty(),
+            "under the threshold"
+        );
+        let asked = run(&idle, &[], 150_000, 1);
+        assert!(
+            matches!(&asked[..], [LeadRotation::Nudge { session, .. }] if session == "cs1"),
+            "{asked:?}"
+        );
+        let mut tell = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "ROTATE".into(),
+                reference: lead_rotate_ref("cs1"),
+                text: "x".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        tell.ts = t0 + chrono::Duration::minutes(1);
+        let log = vec![tell];
+        assert!(
+            run(&idle, &log, 150_000, 2).is_empty(),
+            "asked once per session"
+        );
+        let busy = up(AgentState::Working, Level::DomainLead);
+        assert!(
+            run(&busy, &log, 150_000, 2).is_empty(),
+            "a working lead is asked once too"
+        );
+        assert!(
+            matches!(
+                &run(&busy, &log, 150_000, 7 * 60 + 2)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "asked again after RENUDGE"
+        );
+        assert!(
+            matches!(&run(&idle, &log, 150_000, 4 * 60)[..], [LeadRotation::HandOff { why, .. }] if why.contains("idle 4 h")),
+            "idle 4 h past the threshold"
+        );
+        assert!(
+            matches!(&run(&idle, &log, 300_000, 2)[..], [LeadRotation::HandOff { why, .. }] if why.contains("twice")),
+            "idle at twice the threshold"
+        );
+        let mut job = idle.clone();
+        let mut running = job.agents[lead].clone();
+        running.bg_job = true;
+        job.agents.insert(lead.into(), running);
+        assert!(
+            matches!(
+                &run(&job, &[], 300_000, 2)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "a handoff waits for the job"
+        );
+        let mut adopted = idle.clone();
+        adopted.spawns.get_mut("sp1").unwrap().adopted = true;
+        for (tokens, mins) in [(300_000, 2), (150_000, 5 * 60)] {
+            assert!(
+                matches!(
+                    &run(&adopted, &[], tokens, mins)[..],
+                    [LeadRotation::Nudge { .. }]
+                ),
+                "an adopted lead is only asked"
+            );
+        }
+        let working = up(AgentState::Working, Level::DomainLead);
+        assert!(
+            matches!(
+                &run(&working, &[], 300_000, 5 * 60)[..],
+                [LeadRotation::Nudge { .. }]
+            ),
+            "a working lead is only asked"
+        );
+        let implementer = up(AgentState::Idle, Level::Implementer);
+        assert!(
+            run(&implementer, &[], 300_000, 2).is_empty(),
+            "implementers rotate by compactions"
+        );
+        let mut open = up(AgentState::Idle, Level::DomainLead);
+        open.spawns.get_mut("sp1").unwrap().handoff = crate::handoff::Handoff::Requested {
+            spawn: "sp2".into(),
+            to: "p".into(),
+            why: crate::handoff::Why::Worn,
+            at: t0,
+        };
+        assert!(
+            run(&open, &[], 300_000, 2).is_empty(),
+            "a handoff already open"
+        );
+    }
+
+    /// #458: `ps` and `doctor` take a fresh local snapshot of this host's agent when the wire
+    /// has no size; a stale one, another host's agent, a dropped session's and a wire size are
+    /// left alone.
+    #[test]
+    fn a_fresh_local_snapshot_fills_a_missing_context_size() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "cs1", 80.0);
+        let now = Utc::now();
+        let mut s = coordinator_state("h", Some("claude"));
+        assert!(
+            context_sizes(&s, "other", d.path(), now).is_empty(),
+            "another host's agent"
+        );
+        let later = now + chrono::Duration::hours(1);
+        assert!(
+            context_sizes(&s, "h", d.path(), later).is_empty(),
+            "a stale snapshot"
+        );
+        let got = context_sizes(&s, "h", d.path(), now);
+        assert_eq!(got[c].tokens, 160_000);
+        assert_eq!(got[c].session.as_deref(), Some("cs1"));
+        let mut dropped = s.clone();
+        dropped.context_dropped.insert(c.into(), got[c].clone());
+        assert!(
+            context_sizes(&dropped, "h", d.path(), now).is_empty(),
+            "the predecessor's snapshot, whose size the fold dropped"
+        );
+        s.context = got;
+        s.context.get_mut(c).unwrap().tokens = 5;
+        assert_eq!(
+            context_sizes(&s, "h", d.path(), now)[c].tokens,
+            5,
+            "the wire's size is kept"
+        );
+    }
+
+    #[test]
+    fn the_statusline_names_the_running_session_of_this_life_only() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        let mut s = coordinator_state("h", Some("claude"));
+        let now = Utc::now();
+        assert_eq!(running_session(&s, d.path(), c, now), None, "no snapshot");
+        snapshot(d.path(), c, "cs1", 80.0);
+        let now = Utc::now();
+        let got = |s: &State, now| running_session(s, d.path(), c, now);
+        assert_eq!(got(&s, now).as_deref(), Some("cs1"));
+        assert_eq!(got(&s, now + chrono::Duration::minutes(4)), None, "old");
+        let mut cleared = s.clone();
+        let size = context_sizes(&s, "h", d.path(), now)[c].clone();
+        cleared.context_dropped.insert(c.into(), size);
+        assert_eq!(got(&cleared, now), None, "a cleared session");
+        // An agent that came up after the snapshot was written runs another one.
+        let up = ulid::Ulid::from_parts(now.timestamp_millis() as u64 + 60_000, 0);
+        s.agents.get_mut(c).unwrap().session = up.to_string();
+        assert_eq!(got(&s, now), None, "an earlier life's");
+    }
+
     /// #458: Claude Code 2.1.346's statusline input for an Opus session with a 1M window, one
     /// reply in. `used_percentage` (18) is not a share of `context_window_size`: 18% of 1M is
     /// 180k, but the live context is the last request's input, 70517 tokens. Reading the
@@ -3440,8 +4062,8 @@ mod tests {
     #[test]
     fn the_rotation_is_due_only_for_this_hosts_claude_coordinator_over_the_threshold() {
         let d = tempfile::tempdir().unwrap();
-        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let s = coordinator_state("h", Some("claude"));
+        snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let found = due(
             &s,
             "h",
@@ -3548,7 +4170,7 @@ mod tests {
                 "orphan-pr"
             ]
             .contains(&nudge.kind.as_str()),
-            "an urgent kind rings a busy coordinator now, not after the digest window"
+            "a rotation nudge keeps its urgent retransmit policy"
         );
         assert!(
             nudge.text.contains("agent-fleet coordinator rotate"),
@@ -3625,6 +4247,7 @@ mod tests {
                 mins,
                 "host:h",
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: c.into(),
                     state: st,
                     session: None,
@@ -3719,6 +4342,48 @@ mod tests {
         assert!(
             due_at(&log, 53 + 7 * 60, &rotation).is_none(),
             "a fresh session counts anew"
+        );
+    }
+
+    /// #492: a coordinator replaced by hand or after a crash within the snapshot's freshness
+    /// window is not asked to rotate for the old session's size.
+    #[test]
+    fn a_snapshot_older_than_the_incarnation_never_nudges_it() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "sess-1", 80.0);
+        let file = context_file(d.path(), c);
+        let mut snap: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        snap["read_at"] = json!(Utc::now() - chrono::Duration::minutes(2));
+        std::fs::write(&file, snap.to_string()).unwrap();
+        // The incarnation comes up after that snapshot.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let s = coordinator_state("h", Some("claude"));
+        assert!(
+            due(
+                &s,
+                "h",
+                d.path(),
+                &idle_rotation(),
+                Some(150_000),
+                Utc::now()
+            )
+            .is_none(),
+            "the previous session's snapshot"
+        );
+        snapshot(d.path(), c, "sess-2", 80.0);
+        assert!(
+            due(
+                &s,
+                "h",
+                d.path(),
+                &idle_rotation(),
+                Some(150_000),
+                Utc::now()
+            )
+            .is_some(),
+            "its own snapshot still counts"
         );
     }
 

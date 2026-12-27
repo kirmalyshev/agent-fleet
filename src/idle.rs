@@ -1,47 +1,48 @@
 //! Idle agents are rung, not just listed: `[idle]` in fleet.toml. The decisions are pure
-//! (`due`); `spawn::idle` runs them against the log.
+//! (`due`); the host's `idle` pass runs them against the log from `requests_loop`, and its
+//! `still_waiting` pass re-rings an ask left unanswered, and its `tell_unblocked` pass tells a
+//! waiting agent that what it waited for has ended.
 
-/// `retire.requested.rule` of a retire the idle policy asks for.
-pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
 
-use crate::doctor::{escalate, held, worktree_of};
-use crate::event::{AgentState, Level};
+use crate::agent_id::{agent_prefix, short};
+use crate::doctor::{escalate, held};
+use crate::event::{AgentState, Envelope, Known, Level, MsgSent, TaskState, TellKind};
+use crate::fleet_config::IdleConfig as Config;
+use crate::fleet_config::load_in;
+use crate::host::Host;
+use crate::hub::{FNV_START, fnv1a};
 use crate::idle_state::Ring;
-use crate::spawn::short;
+use crate::program::screen::{through_box, typed};
+use crate::quiet::Pane;
+pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
+use crate::state::{find_spawn, worktree_of};
 use crate::ui::ago;
 
-/// `[idle]` in fleet.toml.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, default)]
-pub struct Config {
-    /// Minutes an agent may sit not working before its lead is rung `IDLE`/`HELD`; rung again
-    /// every twice that while it stays so (`HELD` with unchanged text backs off, see `HELD_CAP`).
-    pub stale_min: u64,
-    /// Retire an agent that reported MERGED (or whose tasks all ended) and idled `RETIRE_AFTER`.
-    pub auto_retire: bool,
-    /// Agents never rung or retired: a name, or the basename of the worktree they work in.
-    pub exempt: Vec<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            stale_min: 20,
-            auto_retire: false,
-            exempt: Vec::new(),
-        }
-    }
-}
-
-/// A finished agent idle this long is retired when `auto_retire` is on.
+/// The stale bound an `idle.auto_retire` ask still open is judged on (`retire::serve::stale`);
+/// the task.ended rule needs no timer.
 pub const RETIRE_AFTER: Duration = Duration::minutes(10);
+
+/// The pane's visible screen with its styles, which tell typed text from a placeholder.
+async fn ansi_screen(host: &Host, s: &State, id: &str) -> Option<String> {
+    let pane = host
+        .pane_of(id)
+        .or_else(|| s.agents.get(id)?.pane.clone())?;
+    let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = crate::mux::herdr_call(&host.cfg.mux, "agent.read", params).await;
+    got.ok()?["read"]["text"].as_str().map(str::to_string)
+}
 
 /// The longest gap between two identical `HELD` rings (never below the plain `2 x stale_min`).
 pub const HELD_CAP: Duration = Duration::hours(8);
+
+/// The longest an unanswered lead tell is work waiting for the `task.ended` rule (#913):
+/// past it, with the pane idle and every task ended, whatever it asked is not coming.
+pub(crate) const STALE_TELL: Duration = Duration::hours(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
@@ -51,8 +52,26 @@ pub enum Act {
         kind: &'static str,
         text: String,
     },
-    /// `retire.requested` for the agent.
-    Retire,
+    /// `retire.requested` for a reviewer whose review the PR lifecycle recorded.
+    RetireReviewed,
+    /// `retire.requested` for an agent whose task ended (#903).
+    RetireEnded,
+}
+
+/// The earliest wake time of a blocker on an open task the agent owns, with what it waits on.
+fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
+    s.tasks
+        .iter()
+        .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
+        .flat_map(|(tid, _)| {
+            s.blockers
+                .values()
+                .filter(move |b| b.task.as_deref() == Some(tid))
+        })
+        // An answered question holds nothing, whatever its wake time (#1225).
+        .filter(|b| !s.blocker_answered(id, b))
+        .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
+        .min()
 }
 
 /// Whether its lead told it something it has not reported on since.
@@ -62,6 +81,72 @@ pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
         .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
 }
 
+/// An open task assigned to the agent after this idle stretch began.
+fn assigned_in_stretch(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    s.tasks.values().any(|t| {
+        !t.state().is_terminal()
+            && t.owner() == Some(id)
+            && t.assigned_at().is_some_and(|at| at > a.stretch())
+    })
+}
+
+/// Whether work already waits on the agent in this idle stretch: a lead message it has not
+/// answered, or an open task assigned after the stretch began.
+pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
+}
+
+/// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
+/// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
+/// task assigned in the stretch always counts; a lead's unanswered tell stops counting
+/// once left past `STALE_TELL` while the pane is idle and every task it owns ended.
+pub(crate) fn waiting_ended(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> bool {
+    let stale_tell = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
+        && s.told.get(id).is_some_and(|t| now - *t >= STALE_TELL);
+    (told_unanswered(s, id, a) && !stale_tell) || assigned_in_stretch(s, id, a)
+}
+
+/// Whether `a`'s background job still holds back what would close its pane. A job that never
+/// ends, a dev server, holds it for `HELD_CAP` of idling (#1221).
+pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
+    a.bg_job && now - a.since < HELD_CAP
+}
+
+/// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
+/// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
+/// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
+pub(crate) fn ended_keeps(
+    s: &State,
+    id: &str,
+    a: &crate::state::Agent,
+    now: DateTime<Utc>,
+) -> Vec<crate::recommend::Keep> {
+    use crate::recommend::Keep;
+    let mut keeps = crate::recommend::keeps(s, id, a, now);
+    keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    // A background job or a kept process may never end: once every task of the agent has
+    // ended and it has idled `HELD_CAP`, neither counts.
+    let spent = matches!(a.state, AgentState::Idle | AgentState::Done)
+        && now - a.since >= HELD_CAP
+        && !s
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal());
+    if spent {
+        keeps.retain(|k| !matches!(k, Keep::BgJob | Keep::KeptProcess));
+    }
+    keeps
+}
+
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
 /// `[idle]`, else the default).
 pub fn due(
@@ -69,12 +154,14 @@ pub fn due(
     host: &str,
     now: DateTime<Utc>,
     cfg: &dyn Fn(&str) -> Config,
+    unproven: &dyn Fn(Option<&str>) -> bool,
 ) -> Vec<(String, Act)> {
     let mut out = Vec::new();
     for (id, a) in &s.agents {
         if a.host != host || a.state == AgentState::Working {
             continue;
         }
+        let sp = crate::state::find_spawn(s, id);
         let c = cfg(id);
         let wt = worktree_of(s, a)
             .map(|(_, w)| w.state.path.clone())
@@ -88,8 +175,54 @@ pub fn due(
         {
             continue;
         }
+        // A pane with a prompt waiting (Blocked) or a screen the host could not read
+        // (Unknown) is not the idle pane a retire rule may close (#903).
+        // Where the words of a file say that it is idle, that rings it and closes nothing
+        // (#902): its lead retires it.
+        let pane_idle =
+            matches!(a.state, AgentState::Idle | AgentState::Done) && !unproven(a.kind.as_deref());
+        let idle = now - a.since;
+        // ponytail: 0 would ring every tick; 1 min is the floor.
+        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
+        let mut review_due = false;
+        // A host-spawned reviewer's job ends when its review is recorded. This is not the
+        // idle policy and waits for no timer or `auto_retire`: ask once for the ordinary
+        // retire, and ring nobody while that ask is still open (#712). One the host has not
+        // asked by `stale_min` (text in its box) is rung as ever. Work already waiting
+        // for the reviewer, however new, is the operator's or lead's call first.
+        // A mismatch-stopped reviewer's job ended as surely as a posted one: its tree moved,
+        // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
+        let recorded = crate::review::recorded_at(s, id);
+        let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
+        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
+            let asks: Vec<_> = s.retires_of(id).collect();
+            let open = asks.iter().any(|r| r.open());
+            // Once in this idle stretch: work since an earlier ask moves the stretch, and the
+            // reviewer may be asked again after that work ends.
+            let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
+            let asked = asks.iter().any(|r| r.since >= since);
+            // Its own review task closes after the post, the reviewer implements no PR, and
+            // the retire itself checks its tree.
+            let waiting = waiting_work(s, id, a)
+                || crate::recommend::keeps(s, id, a, now).iter().any(|k| {
+                    use crate::recommend::Keep;
+                    !matches!(
+                        k,
+                        Keep::OpenTasks(_)
+                            | Keep::Unpushed(_)
+                            | Keep::Dirty(_)
+                            | Keep::UnansweredTell
+                    )
+                });
+            if !waiting && !open && !asked {
+                out.push((id.clone(), Act::RetireReviewed));
+                review_due = true;
+            }
+            if open || (!waiting && !asked && idle < stale) {
+                continue;
+            }
+        }
         let lead = escalate(s, id).map(str::to_string);
-        let sp = crate::spawn::find_spawn(s, id);
         if sp.is_none()
             && let Some(to) = &lead
             && s.idle.get(id).is_none_or(|e| e.unmanaged.is_none())
@@ -104,11 +237,10 @@ pub fn due(
                 },
             ));
         }
-        let idle = now - a.since;
         let level = s.roles.get(id).map(|r| r.level);
         let is_lead = matches!(level, Some(Level::DomainLead | Level::RootCoordinator));
         // A lead is not finished while anyone it leads is up; a standing lead never is (#201, #288).
-        let leads_live = !s.reports(id).is_empty();
+        let leads_live = !s.led_by(id).is_empty();
         let report = s
             .reports
             .get(id)
@@ -118,49 +250,106 @@ pub fn due(
             .values()
             .filter(|t| t.owner_or_finisher() == Some(id))
             .collect();
-        // Every task it owns ended, or it reported MERGED since it last worked. A DONE alone is
-        // not enough: agents send it for one step of a job (#352). A tell from its lead since
-        // then is new work: the report no longer stands.
+        // Every task it owns ended. A MERGED report alone is not enough: an agent that still
+        // owns open work is not finished, whatever it reported — it may be waiting on another
+        // task's PR (#903). A DONE alone is not enough either: agents send it for one step of
+        // a job (#352). A tell from its lead since then is new work: nothing stands.
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let told = told_unanswered(s, id, a);
-        let finished = !told
-            && (report.is_some_and(|r| r.kind == "MERGED")
-                || (!mine.is_empty() && mine.iter().all(|t| t.state().is_terminal())));
-        // A retire is asked once per stretch since it last worked, not per state flip.
-        if c.auto_retire
-            && finished
+        let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
+        // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
+        // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
+        // only a candidate: the host asks once the pane sat quiet (`Quiet`, #1390). The host's
+        // own retire decides on the tree's live state and refuses on work left behind. Work already
+        // waiting for it — a lead's unanswered tell still fresh, or a task assigned in this
+        // stretch — is the lead's or the operator's call first (#913: a tell stops counting
+        // past STALE_TELL; the lead still gets the after-the-fact INFO).
+        if finished
+            && !review_due
             && !is_lead
             && !leads_live
-            && idle >= RETIRE_AFTER
-            && sp.is_some()
+            // Somebody started an adopted agent by hand: only a retire by name closes it (#1382).
+            && sp.is_some_and(|sp| !sp.adopted)
+            && pane_idle
+            && c.auto_retire
+            && ended_keeps(s, id, a, now).is_empty()
         {
-            let asked: Vec<_> = s
-                .retires
-                .values()
-                .filter(|r| r.request.agent == *id && r.since >= since)
-                .collect();
-            // Asked once per idle stretch; while it still runs, ring nobody either.
-            if asked.is_empty() {
-                out.push((id.clone(), Act::Retire));
+            let asks: Vec<_> = s.retires_of(id).collect();
+            // #913: only this rule's own asks count — a manual `retire` refused in the same
+            // stretch is not the rule having asked.
+            let asked = asks.iter().any(|r| {
+                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE) && r.since >= since
+            });
+            let open = asks.iter().any(|r| r.open());
+            // Asked once per idle stretch; while an ask for it still runs, ring nobody either.
+            // Not asked by `stale_min` (input in the pane, an unreadable one): ring as ever.
+            if !open && !asked {
+                out.push((id.clone(), Act::RetireEnded));
             }
-            if asked.is_empty() || asked.iter().any(|r| r.open()) {
+            if open || (!asked && idle < stale) {
                 continue;
             }
         }
-        // ponytail: 0 would ring every tick; 1 min is the floor.
-        let stale = Duration::minutes(c.stale_min.clamp(1, 1_000_000) as i64);
+        // A hold with a wake time rings nobody before it; at it the agent itself is told once,
+        // and the lead hears `HELD` only if the agent is still idle after (#183).
+        if let Some((at, what)) = wake_of(s, id) {
+            if now < at {
+                continue;
+            }
+            // Once: only while the episode has rung nothing since the wake time. `Ring` keeps
+            // the latest ring only, so a lead's `HELD` after the `WAKE` must end it, or the two
+            // alternate and the #456 backoff never grows.
+            if s.idle
+                .get(id)
+                .and_then(|e| e.ring().at())
+                .is_none_or(|t| t < at)
+            {
+                out.push((
+                    id.clone(),
+                    Act::Ring {
+                        to: id.clone(),
+                        kind: "WAKE",
+                        text: format!("your hold ended at {}: {what}", at.format("%H:%M UTC")),
+                    },
+                ));
+                continue;
+            }
+        }
+        // #212: the root has nobody above to ring. Idle past `stale_min` with open tasks, it is
+        // woken itself with a turn naming them, once per idle stretch (the ring memory).
+        if lead.is_none() && level == Some(Level::RootCoordinator) {
+            // Only the tasks it can act on now (#1779), and only with one it was not woken for.
+            let open = s.coordinator_work(now);
+            if idle >= stale
+                && !open.is_empty()
+                && !s.coordinator_work_ids(now).is_subset(&s.woken_for)
+                && s.idle.get(id).is_none_or(|e| e.ring().at().is_none())
+            {
+                out.push((
+                    id.clone(),
+                    Act::Ring {
+                        to: id.clone(),
+                        kind: "WAKE",
+                        text: s.idle_wake(&open),
+                    },
+                ));
+            }
+            continue;
+        }
         let Some(to) = lead else { continue };
         if idle < stale {
             continue;
         }
         let name = short(id);
         let held = held(s, id);
+        if held.is_none() && just_unblocked(s, id, now, stale) {
+            continue;
+        }
         // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
         // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
         // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
-        let leads_working = s.reports(id).into_iter().any(|r| {
+        let leads_working = s.led_by(id).into_iter().any(|r| {
             s.agents
                 .get(r.as_str())
                 .is_some_and(|b| b.state == AgentState::Working)
@@ -173,21 +362,29 @@ pub fn due(
         if held.is_none() && s.stopped_on_account(id) {
             continue;
         }
+        // Parked on a rate limit or an exhausted quota that has not reset: nothing to do until
+        // it lifts, and retiring only loses the context (#808). The ladder resumes after.
+        if held.is_none() && crate::stuck::limited(s, id, now) {
+            continue;
+        }
         // A standing lead idles on purpose: asked once since it came up, and never "retire?".
         if is_lead && held.is_none() && s.idle.get(id).is_some_and(|e| e.asked_once) {
             continue;
         }
-        // A wait that does not change is not news: the same HELD text backs off, 2x, 4x, 8x the
-        // base gap, up to `HELD_CAP`. New text, or the agent working, starts over.
+        // A wait that does not change is not news: the HELD of the same text is never rung
+        // again (#456) — not into a digest, not alone. New text, or the agent working, starts
+        // over: the ring resets when it works or changes state, and then it may be asked again.
         let ring = s.idle.get(id).map(|e| e.ring());
-        let gap = match (&held, ring) {
-            (Some(h), Some(Ring::Held { text, n, .. })) if *text == format!("{name}: {h}") => {
-                (stale * 2 * 2i32.saturating_pow(n.saturating_sub(1).min(16)))
-                    .min(HELD_CAP.max(stale * 2))
-            }
-            _ => stale * 2,
-        };
-        if ring.and_then(Ring::at).is_some_and(|t| now - t < gap) {
+        if held.is_none() && matches!(ring, Some(Ring::Idle { .. })) {
+            continue;
+        }
+        if let (Some(h), Some(Ring::Held { text, .. })) = (&held, ring)
+            && *text == format!("{name}: {h}")
+        {
+            continue;
+        }
+        // A different text still waits out the base gap since the last ring.
+        if ring.and_then(Ring::at).is_some_and(|t| now - t < stale * 2) {
             continue;
         }
         let (kind, text) = match held {
@@ -232,11 +429,404 @@ pub fn due(
     out
 }
 
+/// An agent that asked (`BLOCKED`/`QUESTION`) and sits idle with no word from its lead is
+/// re-rung to that lead once, as `STILL-WAITING <agent>: <the ask>`. The reducer marks it rung
+/// (`re` = the ask), so a restart does not ring twice.
+pub(crate) async fn still_waiting(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let min = chrono::Duration::minutes(host.cfg.waiting_min as i64);
+    for (agent, w) in state.unanswered(&host.cfg.host, Utc::now(), min) {
+        if !agent.starts_with(&prefix) {
+            continue;
+        }
+        // A pane outside the fleet tree is never rung on the fleet's own initiative.
+        if state
+            .recipient(&w.to)
+            .is_some_and(|to| state.outside_tree(to))
+        {
+            continue;
+        }
+        host.publish(
+            host.presence(Known::MsgSent(MsgSent {
+                to: w.to.clone(),
+                kind: crate::state::STILL_WAITING.into(),
+                reference: short(agent).into(),
+                text: w.text.clone(),
+                closes: Vec::new(),
+                group: None,
+            }))
+            .re(&w.id),
+        )
+        .await;
+    }
+    for (id, to, ask) in state.asks_to_ring(&prefix, Utc::now(), min) {
+        if state.outside_tree(&to) {
+            continue;
+        }
+        let (by, q) = (short(&ask.by), &ask.question);
+        host.publish(
+            host.presence(Known::MsgSent(MsgSent {
+                to: to.clone(),
+                kind: crate::state::STILL_WAITING.into(),
+                reference: id.clone(),
+                text: format!(
+                    "{by} still waits for an answer: \"{q}\" {}",
+                    crate::state::how_to_answer(id)
+                ),
+                closes: Vec::new(),
+                group: None,
+            }))
+            .re(id),
+        )
+        .await;
+    }
+}
+
+/// The tells owed to agents of `prefix` whose open task waited on others (`task add --after`,
+/// `dep add`) that have now all ended (#1880), as `(event id, tell)`. The id is made of the
+/// waiting assignment and the events that ended the others, so the log takes each news once
+/// however often it is offered, also by a restarted host.
+fn unblocked(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
+    let mut out = Vec::new();
+    for (tid, t) in &s.tasks {
+        let Some(owner) = t.owner() else { continue };
+        if t.blocked_by.is_empty()
+            || !owner.starts_with(prefix)
+            || !s.agents.contains_key(owner)
+            || s.outside_tree(owner)
+        {
+            continue;
+        }
+        let mut hash = fnv1a(FNV_START, t.attempt().unwrap_or(owner).as_bytes());
+        let mut ended = Vec::new();
+        let mut last = t.since;
+        for on in &t.blocked_by {
+            let Some(dep) = s.tasks.get(on) else { break };
+            let how = match dep.state() {
+                TaskState::Completed => "completed",
+                TaskState::Failed => "failed",
+                TaskState::Canceled => "canceled",
+                _ => break,
+            };
+            // A state written before the closing event was recorded has only the time of the end.
+            let end = dep
+                .terminal()
+                .map_or_else(|| dep.since.to_rfc3339(), str::to_string);
+            hash = fnv1a(hash, end.as_bytes());
+            ended.push(format!("{on} {how}"));
+            last = last.max(dep.since);
+        }
+        if ended.len() < t.blocked_by.len() {
+            continue;
+        }
+        let at = u64::try_from(last.timestamp_millis()).unwrap_or_default();
+        out.push((
+            ulid::Ulid::from_parts(at, hash.into()).to_string(),
+            MsgSent {
+                to: owner.to_string(),
+                kind: TellKind::Unblocked.wire().into(),
+                reference: tid.clone(),
+                text: format!("what it waited for has ended: {}", ended.join(", ")),
+                closes: Vec::new(),
+                group: None,
+            },
+        ));
+    }
+    out
+}
+
+/// Whether a task of `id` waited on others and the last of them ended less than `within` ago:
+/// the news is the agent's to act on first, not yet its lead's to hear of an idle one.
+fn just_unblocked(s: &State, id: &str, now: DateTime<Utc>, within: Duration) -> bool {
+    s.tasks.values().any(|t| {
+        t.owner() == Some(id)
+            && t.blocked_by
+                .iter()
+                .filter_map(|on| s.tasks.get(on))
+                .any(|d| d.state().is_terminal() && now - d.since < within)
+    })
+}
+
+/// Tells each waiting agent of this host that what it waited for has ended (#1880). `told`
+/// holds what this run already wrote; after a restart the hub drops the repeat by its id.
+pub(crate) async fn tell_unblocked(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    for (id, msg) in unblocked(state, &prefix) {
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(msg));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
+        }
+    }
+}
+
+/// How long a candidate a PR lookup kept waits for its next one (#1444): the fleet shares
+/// GitHub's hourly limit.
+const PR_LOOK_AGAIN: Duration = Duration::minutes(10);
+
+async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>, stretch: String) {
+    let ask = Envelope::new(
+        host.actor(),
+        project,
+        Known::RetireRequested(crate::event::RetireRequested {
+            agent: agent.to_string(),
+            host: host.cfg.host.clone(),
+            decide: None,
+            rule: rule.map(str::to_string),
+            replace_lead: None,
+        }),
+    );
+    host.publish(ask.re(stretch)).await;
+}
+
+/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
+/// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
+/// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
+pub(crate) async fn idle(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let cfgs: BTreeMap<String, crate::fleet_config::IdleConfig> = host
+        .cfg
+        .checkouts_now()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(repo, dir)| {
+            let (fc, _) = load_in(&dir, host.cfg.config_dir.as_deref()).ok()?;
+            Some((repo, fc.idle))
+        })
+        .collect();
+    // An exempt name is fleet-wide (#295): every project's `exempt` list applies to every
+    // agent, spawned or not. `stale_min` and `auto_retire` stay the spawn repo's.
+    let any_exempt: Vec<String> = cfgs.values().flat_map(|c| c.exempt.clone()).collect();
+    // The machine's `[idle.repos]` wins over the repo's own `auto_retire` (#1422). `doctor`
+    // names a file it cannot read this from.
+    let per_repo = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .map_or_else(|| Ok(Default::default()), crate::fleet_config::idle_repos);
+    let cfg = |id: &str| {
+        let spawned = find_spawn(state, id).and_then(|sp| {
+            let repo = &sp.request.repo;
+            let mut c = cfgs.get(repo)?.clone();
+            // Fails closed: an unreadable machine table may have said no for any repo.
+            c.auto_retire = per_repo
+                .as_ref()
+                .is_ok_and(|r| r.auto_retire(repo).unwrap_or(c.auto_retire));
+            Some(c)
+        });
+        crate::fleet_config::IdleConfig {
+            exempt: any_exempt.clone(),
+            // Fails closed: a repo whose fleet.toml did not load gets no task.ended retire.
+            ..spawned.unwrap_or_else(|| crate::fleet_config::IdleConfig {
+                auto_retire: false,
+                ..Default::default()
+            })
+        }
+    };
+    // One rule retire at a time (#1390), so a wrong rule cannot sweep the host: none while an
+    // earlier one is still open, and at most one new one a pass.
+    let mut retiring = state.retires.values().any(|r| {
+        r.open()
+            && r.request.agent.starts_with(&prefix)
+            && matches!(
+                r.request.rule.as_deref(),
+                Some(crate::state::TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
+            )
+    });
+    let mut candidates = Vec::new();
+    // Those the fleet is about to retire: their leads are not asked to.
+    let mut coming = Vec::new();
+    // Task-ended agents whose panes sat quiet: one is looked up for open PRs below.
+    let mut ripe = Vec::new();
+    let unproven = |kind: Option<&str>| host.cfg.mux.state_from_a_file(kind);
+    for (agent, act) in crate::idle::due(state, &host.cfg.host, Utc::now(), &cfg, &unproven) {
+        if !agent.starts_with(&prefix) {
+            continue;
+        }
+        // An agent waiting on its own background shell is working: no IDLE/HELD ring, no
+        // retire. Read only for an act that would fire; an unreadable screen changes nothing.
+        // ponytail: a shell that never ends mutes only HELD_CAP; then the ring goes through.
+        let waiting = !matches!(
+            &act,
+            crate::idle::Act::Ring {
+                kind: "UNMANAGED",
+                ..
+            }
+        ) && state
+            .agents
+            .get(&agent)
+            .is_some_and(|a| Utc::now() - a.since < crate::idle::HELD_CAP)
+            && crate::stuck::screen(host, state, &agent)
+                .await
+                .is_some_and(|sc| crate::stuck::background_shell(&sc));
+        if waiting {
+            continue;
+        }
+        // What the decision saw: the reducer drops it if the agent worked since.
+        let Some(a) = state.agents.get(&agent) else {
+            continue;
+        };
+        let stretch = a.stretch().to_rfc3339();
+        // A person's input keeps a pane (#905, #1390): text in its box holds either rule, and
+        // the task.ended rule also wants a box it can read and a screen that stopped changing.
+        if !matches!(act, crate::idle::Act::Ring { .. }) {
+            let screen = ansi_screen(host, state, &agent).await;
+            let typed = screen
+                .as_deref()
+                .and_then(|sc| typed(a.kind.as_deref()?, sc));
+            if typed == Some(true) {
+                host.quiet.lock().unwrap().0.remove(&agent);
+                continue;
+            }
+            if act == crate::idle::Act::RetireEnded {
+                let Some(screen) = screen.filter(|_| typed == Some(false)) else {
+                    host.quiet.lock().unwrap().0.remove(&agent);
+                    continue;
+                };
+                candidates.push(agent.clone());
+                let kind = a.kind.as_deref().unwrap_or_default();
+                let pane = host.quiet.lock().unwrap().observe(
+                    &agent,
+                    a.stretch(),
+                    through_box(kind, &screen),
+                    Utc::now(),
+                );
+                match pane {
+                    Pane::Ripe => {}
+                    Pane::Waiting => {
+                        coming.push(agent.clone());
+                        continue;
+                    }
+                    Pane::Restless => continue,
+                }
+                // Kept by a PR at the last look: its lead is rung as for any idle agent.
+                let kept = host
+                    .pr_looked
+                    .lock()
+                    .unwrap()
+                    .get(&agent)
+                    .is_some_and(|l| l.1);
+                if !kept {
+                    coming.push(agent.clone());
+                }
+                ripe.push((agent, stretch));
+                continue;
+            }
+            coming.push(agent.clone());
+            if retiring {
+                continue;
+            }
+        }
+        // Decided on a snapshot, written after the screen read: an agent this host has seen go
+        // down since (a handoff closing its pane) is no one's to ring or retire (#723). This
+        // narrows the gap, not closes it: the write below is an await, and a down another
+        // process writes reaches the replica only at its next sync. The hub refuses what is left
+        // (`State::refuses_stale_ring`, #742).
+        if host
+            .view()
+            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some())
+        {
+            continue;
+        }
+        let retire_rule = match &act {
+            crate::idle::Act::RetireReviewed => Some(crate::state::RECORDED_RETIRE_RULE),
+            crate::idle::Act::RetireEnded => Some(crate::state::TASK_ENDED_RULE),
+            crate::idle::Act::Ring { .. } => None,
+        };
+        // No "retire?" for one the fleet is about to retire itself.
+        if matches!(act, crate::idle::Act::Ring { kind: "IDLE", .. }) && coming.contains(&agent) {
+            continue;
+        }
+        match act {
+            crate::idle::Act::Ring { to, kind, text } => {
+                let ring = host.presence(Known::MsgSent(MsgSent {
+                    to,
+                    kind: kind.into(),
+                    reference: agent.clone(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                }));
+                host.publish(ring.re(stretch)).await;
+            }
+            crate::idle::Act::RetireReviewed | crate::idle::Act::RetireEnded => {
+                let Some(sp) = find_spawn(state, &agent) else {
+                    continue;
+                };
+                retiring = true;
+                ask_retire(host, &agent, &sp.project, retire_rule, stretch).await;
+            }
+        }
+    }
+    // One lookup a pass (#1444), the longest-unasked candidate first. A pass is seconds long,
+    // so one a lookup kept is not looked up again for `PR_LOOK_AGAIN`.
+    let now = Utc::now();
+    let next = {
+        let looked = host.pr_looked.lock().unwrap();
+        let due = |agent: &str| {
+            looked
+                .get(agent)
+                .is_none_or(|(at, kept)| !kept || now - *at >= PR_LOOK_AGAIN)
+        };
+        ripe.into_iter()
+            .filter(|(agent, _)| !retiring && due(agent))
+            .min_by_key(|(agent, _)| looked.get(agent).map(|l| l.0))
+    };
+    if let Some((agent, stretch)) = next {
+        let open = host.open_heads.lock().unwrap().clone();
+        // `gh` blocks: off the loop's thread, which also serves spawns and retires.
+        let repo = find_spawn(state, &agent).map(|sp| sp.request.repo.clone());
+        let listed = tokio::task::spawn_blocking(move || repo.map(|r| open(&r)))
+            .await
+            .map_err(|e| e.to_string());
+        let answer = |_: &str| match &listed {
+            Ok(Some(Ok(prs))) => Ok(prs.clone()),
+            Ok(Some(Err(e))) => Err(anyhow::anyhow!("{e:#}")),
+            Ok(None) => Err(anyhow::anyhow!("no repository")),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        let why = crate::retire::open_pr_keeps(state, &agent, &answer);
+        host.pr_looked
+            .lock()
+            .unwrap()
+            .insert(agent.clone(), (Utc::now(), why.is_some()));
+        let away = host
+            .view()
+            .is_ok_and(|v| v.state.agents.away_since(&agent).is_some());
+        match (why, find_spawn(state, &agent)) {
+            (Some(why), _) => eprintln!("agent-fleet host: idle: {agent} is not retired: {why}"),
+            (None, Some(sp)) if !away => {
+                let rule = Some(crate::state::TASK_ENDED_RULE);
+                ask_retire(host, &agent, &sp.project, rule, stretch).await;
+            }
+            _ => {}
+        }
+    }
+    host.pr_looked
+        .lock()
+        .unwrap()
+        .retain(|id, _| candidates.contains(id));
+    // An agent no longer a candidate starts its clock over.
+    let mut quiet = host.quiet.lock().unwrap();
+    quiet.0.retain(|id, _| candidates.contains(id));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Actor, ActorKind, AgentUp, Body, Dep, TaskAssigned, TaskStateChanged};
     use crate::idle_state::RingEvent;
+    use crate::quiet::QUIET_BEFORE_RETIRE;
+    use crate::spawn::tests::{
+        Stub, checkout, fleet_toml, host_cfg, host_of, kinds, live_agent, msgs, pane_read, req, run,
+    };
     use crate::state::{Agent, Report};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::net::UnixListener;
 
     fn rung(s: &mut State, id: &str, at: DateTime<Utc>) {
         let e = s.idle.entry(id.into()).or_default();
@@ -261,6 +851,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -287,6 +878,132 @@ mod tests {
         s
     }
 
+    fn ev(actor: &str, body: Known) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: match actor.starts_with("host:") {
+                    true => ActorKind::Host,
+                    false => ActorKind::Agent,
+                },
+                id: actor.into(),
+            },
+            "p",
+            body,
+        )
+    }
+
+    fn fold(s: &mut State, e: Envelope<Known>) {
+        s.apply(&e.into_event());
+    }
+
+    const REVIEW_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const NEW_REVIEW_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    const REVIEW_WORKER: &str = "agent:h/s/dv-7";
+
+    fn ready_ev(sha: &str) -> Envelope<Known> {
+        ev(
+            REVIEW_WORKER,
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "READY".into(),
+                reference: "o/r#7".into(),
+                text: format!("gates green at {sha}"),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+    }
+
+    fn ready(s: &mut State, sha: &str) {
+        let e = ready_ev(sha);
+        fold(s, e);
+    }
+
+    /// The requested reviewer of `o/r#7` at `sha`: its agent and spawn event id.
+    fn requested_reviewer(s: &mut State, sha: &str) -> (String, String) {
+        let short = &sha[..8];
+        let name = format!("s-rv7-{short}");
+        let reviewer = format!("agent:h/s/{name}");
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": reviewer, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{REVIEW_WORKER} READY o/r#7 at {sha}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        let asked = ev("host:h", Known::SpawnRequested(Box::new(request)));
+        let spawn = asked.id.clone();
+        fold(s, asked);
+        (reviewer, spawn)
+    }
+
+    fn reviewer_up(s: &mut State, reviewer: &str, state: AgentState) {
+        fold(
+            s,
+            ev(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.into(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: Some("w:1".into()),
+                    state,
+                }),
+            ),
+        );
+    }
+
+    /// The running reviewer of `o/r#7` at `sha`, up and idle.
+    fn running_reviewer(s: &mut State, sha: &str) -> String {
+        let (reviewer, spawn) = requested_reviewer(s, sha);
+        fold(
+            s,
+            ev(
+                "host:h",
+                Known::SpawnResult(crate::event::SpawnResult {
+                    branch: None,
+                    agent: reviewer.clone(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: None,
+                    error: None,
+                }),
+            )
+            .re(&spawn),
+        );
+        reviewer_up(s, &reviewer, AgentState::Idle);
+        reviewer
+    }
+
+    fn post_review(s: &mut State, reviewer: &str, sha: &str) {
+        fold(
+            s,
+            ev(
+                reviewer,
+                Known::ReviewPosted(crate::event::ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 2,
+                }),
+            ),
+        );
+    }
+
+    /// `o/r#7` at `REVIEW_SHA` with its review recorded by its idle host-spawned reviewer.
+    fn reviewed_reviewer() -> (State, String) {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let reviewer = running_reviewer(&mut s, REVIEW_SHA);
+        post_review(&mut s, &reviewer, REVIEW_SHA);
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        (s, reviewer)
+    }
+
     fn spawned(s: &mut State, id: &str) {
         let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "a", "agent": id, "host": "h", "session": "s", "repo": "o/r",
@@ -299,11 +1016,989 @@ mod tests {
         );
     }
 
-    fn acts(s: &State, mins: i64, c: Config) -> Vec<(String, Act)> {
-        due(s, "h", t0() + Duration::minutes(mins), &|_| c.clone())
+    /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
+    #[test]
+    fn an_adopted_agent_whose_task_ended_is_not_retired() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        s.spawns.get_mut("sp").unwrap().adopted = true;
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
+    }
+
+    /// #1382: nor does the end of a review it wrote.
+    #[test]
+    fn an_adopted_reviewer_whose_review_is_recorded_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let retires = |s: &State| {
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        assert!(retires(&s));
+        for sp in s.spawns.values_mut() {
+            sp.adopted = sp.request.agent == reviewer;
+        }
+        assert!(!retires(&s));
+    }
+
+    /// #712: the review's end is the reviewer agent's end. One scan asks for its retire, and
+    /// folding that ask makes the next scan ask nothing again.
+    #[tokio::test]
+    async fn a_recorded_review_retires_the_idle_reviewer_once_across_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (mut s, reviewer) = reviewed_reviewer();
+        let fold = |s: &mut State| {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            for e in all {
+                s.apply(&e);
+            }
+        };
+        idle(&host, &s).await;
+        fold(&mut s);
+        idle(&host, &s).await;
+        let asks: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::RetireRequested(r)) if r.agent == reviewer => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 1, "exactly one retire across scans");
+        assert_eq!(asks[0].rule.as_deref(), Some("review.recorded"));
+    }
+
+    /// #713: the reviewer that stopped on its borrowed tree's HEAD mismatch never posts, but
+    /// its job ended just the same: once the review is due again the idle scan asks its retire.
+    #[test]
+    fn a_mismatch_ended_reviewer_is_retired_like_a_posted_one() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let reviewer = running_reviewer(&mut s, REVIEW_SHA);
+        fold(
+            &mut s,
+            ev(
+                &reviewer,
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "o/r#7".into(),
+                    text: format!(
+                        "HEAD is 0123456789abcdef, not {}: not reviewed",
+                        &REVIEW_SHA[..8]
+                    ),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ),
+        );
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Due { .. }
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
             .into_iter()
-            .filter(|(id, _)| id == "agent:h/s/a")
-            .collect()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the mismatch-ended reviewer is not retired: {got:?}"
+        );
+    }
+
+    /// The live attempt's reviewer is never mismatch-ended: the retry at the same sha runs
+    /// with the mismatch already in the list, and must not be retired out from under itself.
+    #[test]
+    fn the_retry_reviewer_is_not_mismatch_ended() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let first = running_reviewer(&mut s, REVIEW_SHA);
+        fold(
+            &mut s,
+            ev(
+                &first,
+                Known::MsgSent(crate::event::MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "o/r#7".into(),
+                    text: format!(
+                        "HEAD is 0123456789abcdef, not {}: not reviewed",
+                        &REVIEW_SHA[..8]
+                    ),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ),
+        );
+        assert!(
+            crate::review::mismatch_ended(&s, &first),
+            "the first is done"
+        );
+        let short = &REVIEW_SHA[..8];
+        let name = format!("s-rv7-{short}-r2");
+        let retry = format!("agent:h/s/{name}");
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": name, "agent": retry, "host": "h", "session": "s",
+            "repo": "o/r", "branch": name, "profile": "sonnet", "brief": "",
+            "why": format!(
+                "{REVIEW_WORKER} READY o/r#7 at {REVIEW_SHA}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        fold(
+            &mut s,
+            ev("host:h", Known::SpawnRequested(Box::new(request))),
+        );
+        assert!(
+            !crate::review::mismatch_ended(&s, &retry),
+            "the retry is the live attempt, not mismatch-ended"
+        );
+    }
+
+    /// #712: the merge may end the PR lifecycle before this host's next scan. The recorded
+    /// review is terminal evidence, so the idle reviewer is still retired after it.
+    #[test]
+    fn a_merge_after_the_recording_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let mut done = ev(
+            "host:h",
+            Known::MergeDone(crate::event::MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: REVIEW_SHA.into(),
+                commit: Some("m1".into()),
+                skip_review: None,
+            }),
+        );
+        done.ts = Utc::now() + Duration::seconds(1);
+        fold(&mut s, done);
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Ended(_)
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the ended lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// #712: a newer READY starts another review attempt, but the reviewer whose review was
+    /// already recorded is still done: its end must survive that lifecycle moving on.
+    #[test]
+    fn a_new_ready_after_the_recording_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        ready(&mut s, NEW_REVIEW_SHA);
+        assert!(
+            !matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                crate::pr_lifecycle::ReviewState::Reviewed { .. }
+            ),
+            "the newer READY moved the review lifecycle on"
+        );
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the moved-on lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// A reopened PR is a new attempt, but the reviewer of the ended one is still done.
+    #[test]
+    fn a_reopen_after_a_close_does_not_lose_the_reviewers_end() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let mut done = ev(
+            "host:h",
+            Known::PrState(crate::event::PrState {
+                repo: "o/r".into(),
+                pr: 7,
+                state: crate::event::PrPhase::Closed,
+                head: Some(REVIEW_SHA.into()),
+                checks: None,
+                review: None,
+                mergeable: None,
+                ci: None,
+            }),
+        );
+        done.ts = Utc::now() + Duration::seconds(1);
+        let done_at = done.ts;
+        fold(&mut s, done);
+        let mut again = ready_ev(NEW_REVIEW_SHA);
+        again.ts = done_at + Duration::seconds(1);
+        fold(&mut s, again);
+        assert!(matches!(
+            s.prs["o/r#7"],
+            crate::pr_lifecycle::PrLifecycle::Open(_)
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            matches!(got.as_slice(), [(_, Act::RetireReviewed)]),
+            "the reopened lifecycle lost the recorded review: {got:?}"
+        );
+    }
+
+    /// #712: a post kept pending because the reviewer spawn has not answered is not a recorded
+    /// review yet, and a reviewer still working is not the idle pane the rule retires.
+    #[test]
+    fn a_pending_post_or_working_reviewer_is_not_retired() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let (reviewer, _spawn) = requested_reviewer(&mut s, REVIEW_SHA);
+        reviewer_up(&mut s, &reviewer, AgentState::Idle);
+        post_review(&mut s, &reviewer, REVIEW_SHA);
+        assert!(
+            !matches!(
+                s.open_pr("o/r", 7).unwrap().review,
+                crate::pr_lifecycle::ReviewState::Reviewed { .. }
+            ),
+            "the post is still pending on the spawn result"
+        );
+        let acts = |s: &State, id: &str| {
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .filter(|(got, _)| got == id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "pending: {:?}",
+            acts(&s, &reviewer)
+        );
+
+        let (mut s, reviewer) = reviewed_reviewer();
+        s.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "working: {:?}",
+            acts(&s, &reviewer)
+        );
+    }
+
+    /// A refused ask still owns its idle stretch, but work moves the stretch: once that work
+    /// ends, the recorded reviewer's end is due again.
+    #[test]
+    fn a_refused_review_retire_is_asked_again_only_after_new_work() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let recorded = crate::review::recorded_at(&s, &reviewer).unwrap();
+        let ask = |since| {
+            crate::retire_state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                since,
+                None,
+            )
+            .answered(crate::event::RetireOutcome::Refused)
+        };
+        s.retires.insert("r1".into(), ask(recorded));
+        let acts = |s: &State, id: &str| {
+            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+                .into_iter()
+                .filter(|(got, _)| got == id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            acts(&s, &reviewer).is_empty(),
+            "the same idle stretch is not asked twice"
+        );
+        s.agents.get_mut(&reviewer).unwrap().worked = Some(recorded + Duration::seconds(1));
+        assert!(
+            matches!(acts(&s, &reviewer).as_slice(), [(_, Act::RetireReviewed)]),
+            "the newer idle stretch is due: {:?}",
+            acts(&s, &reviewer)
+        );
+    }
+
+    /// #712: a lead question the reviewer has not answered is work already waiting for it, so
+    /// its recorded review does not close the pane from under that conversation.
+    #[test]
+    fn a_reviewed_reviewer_with_an_unanswered_lead_message_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let stretch = s.agents[&reviewer].stretch();
+        s.told
+            .insert(reviewer.clone(), stretch + Duration::seconds(1));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            got.is_empty(),
+            "the unanswered lead message still retired the reviewer: {got:?}"
+        );
+    }
+
+    /// #712: an open task assigned in this idle stretch is new work even before the reviewer
+    /// has acted on it, so the review rule leaves the pane up.
+    #[test]
+    fn a_reviewed_reviewer_with_a_new_open_task_is_not_retired() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        let stretch = s.agents[&reviewer].stretch();
+        s.tasks.insert(
+            "task:p/follow-up".into(),
+            crate::state::task_for_test(
+                "p",
+                "follow-up",
+                crate::event::TaskState::Working,
+                Some(reviewer.clone()),
+                stretch + Duration::seconds(1),
+            ),
+        );
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(
+            got.is_empty(),
+            "the newly assigned task still retired the reviewer: {got:?}"
+        );
+    }
+
+    /// `[idle] exempt` is the operator's explicit keep and wins over the review rule.
+    #[test]
+    fn an_exempt_reviewed_reviewer_is_not_retired() {
+        let (s, reviewer) = reviewed_reviewer();
+        let name = crate::agent_id::short(&reviewer).to_string();
+        let cfg = |_: &str| Config {
+            exempt: vec![name.clone()],
+            ..Config::default()
+        };
+        let got: Vec<_> = due(&s, "h", Utc::now(), &cfg, &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == reviewer)
+            .collect();
+        assert!(got.is_empty(), "the exempt reviewer was retired: {got:?}");
+    }
+
+    /// #903: with `auto_retire` opted in, a task that ended (#785) is the retire ask, as a
+    /// recorded review is for its reviewer (#712) — once per idle stretch, after `stale_min`;
+    /// the retire's own guards stop on work left in the tree and ask.
+    #[test]
+    fn an_implementer_whose_task_ended_is_asked_to_retire() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        assert_eq!(
+            retire_acts(acts(&s, 20, opted_in())),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        // The same finish without a MERGED report: every task it owns ended.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        assert_eq!(
+            retire_acts(acts(&s, 20, opted_in())),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+    }
+
+    /// #902: a file's pattern that says "idle" of a working agent closes nothing. The agent's
+    /// task ended and it reads idle, as for one that is retired; only its kind and the mux differ.
+    #[test]
+    fn an_idle_that_a_file_read_retires_nobody() {
+        let tmux = crate::mux::Mux::tmux_for_test();
+        let herdr = crate::mux::Mux::herdr("/nowhere");
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let of_kind = |s: &mut State, kind: &str| {
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some(kind.into());
+        };
+        let asked = |s: &State, mux: &crate::mux::Mux| {
+            let unproven = |kind: Option<&str>| mux.state_from_a_file(kind);
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(20),
+                &|_| opted_in(),
+                &unproven,
+            )
+            .into_iter()
+            .any(|(_, act)| act == Act::RetireEnded)
+        };
+        of_kind(&mut s, "opencode");
+        assert!(!asked(&s, &tmux), "its idle is a file's word");
+        assert!(asked(&s, &herdr), "herdr reads the state itself");
+        of_kind(&mut s, "claude");
+        assert!(asked(&s, &tmux), "a program in code is read as before");
+    }
+
+    /// #903: one ask per idle stretch — an open one rings nobody, an answered one is not
+    /// repeated; work since moves the stretch, so the next one asks again.
+    #[test]
+    fn a_task_ended_retire_is_asked_once_per_idle_stretch() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        let ask = |since: DateTime<Utc>, outcome: Option<crate::event::RetireOutcome>| {
+            let r = crate::retire_state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                since,
+                None,
+            );
+            outcome.map_or(r.clone(), |o| r.answered(o))
+        };
+        let ended = |s: &State, mins| acts(s, mins, opted_in());
+        s.retires.insert("open".into(), ask(t0(), None));
+        assert!(ended(&s, 30).is_empty(), "an open ask is not repeated");
+        let mut s2 = s.clone();
+        s2.retires.clear();
+        s2.retires.insert(
+            "refused".into(),
+            ask(t0(), Some(crate::event::RetireOutcome::Refused)),
+        );
+        assert!(
+            !is_retire(&ended(&s2, 30)),
+            "the same stretch is not asked twice"
+        );
+        s2.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(2));
+        assert_eq!(
+            retire_acts(ended(&s2, 30)),
+            [("agent:h/s/a".into(), Act::RetireEnded)],
+            "work moved the stretch: the next one asks again"
+        );
+    }
+
+    /// #903: a lead message the agent has not answered, or a task assigned in this idle
+    /// stretch, is work already waiting — the ended task does not close the pane on it.
+    #[test]
+    fn a_task_ended_retire_is_voided_by_work_waiting_for_the_agent() {
+        for assign_task in [false, true] {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            let stretch = s.agents["agent:h/s/a"].stretch();
+            if assign_task {
+                s.tasks.insert(
+                    "task:p/follow-up".into(),
+                    crate::state::task_for_test(
+                        "p",
+                        "follow-up",
+                        crate::event::TaskState::Working,
+                        Some("agent:h/s/a".into()),
+                        stretch + Duration::seconds(1),
+                    ),
+                );
+            } else {
+                s.told
+                    .insert("agent:h/s/a".into(), stretch + Duration::seconds(1));
+            }
+            assert!(
+                acts(&s, 30, opted_in())
+                    .iter()
+                    .all(|(_, a)| *a != Act::RetireEnded),
+                "assign_task={assign_task}"
+            );
+        }
+    }
+
+    /// #913: only this rule's own asks count — a manual `retire` asked and refused in the
+    /// same idle stretch is not the rule having asked.
+    #[test]
+    fn a_refused_manual_retire_does_not_stop_the_task_ended_rule() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let manual = crate::retire_state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "p".into(),
+            t0() + Duration::minutes(1),
+            None,
+        );
+        s.retires.insert(
+            "manual".into(),
+            manual
+                .clone()
+                .answered(crate::event::RetireOutcome::Refused),
+        );
+        assert_eq!(
+            retire_acts(acts(&s, 30, opted_in())),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        // An open one is a live request, not a past ask: it still holds the rule.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.retires.insert("manual".into(), manual);
+        assert!(
+            acts(&s, 30, opted_in()).is_empty(),
+            "an open ask holds the rule and mutes the ring"
+        );
+    }
+
+    /// #913: an unanswered lead tell is waiting work only for `STALE_TELL` — fresher it
+    /// holds the rule, past it on an idle pane with every task ended it does not. The
+    /// bound is no licence over a waiting pane or open work.
+    #[test]
+    fn an_old_unanswered_lead_tell_does_not_hold_the_task_ended_rule() {
+        let within = STALE_TELL.num_minutes() - 1;
+        let past = STALE_TELL.num_minutes() + 1;
+        let with_tell = |blocked, open_task| {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            s.told
+                .insert("agent:h/s/a".into(), t0() + Duration::seconds(1));
+            if blocked {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Blocked;
+            }
+            if open_task {
+                s.tasks.insert(
+                    "task:p/open".into(),
+                    crate::state::task_for_test(
+                        "p",
+                        "open",
+                        crate::event::TaskState::Working,
+                        Some("agent:h/s/a".into()),
+                        t0() + Duration::minutes(1),
+                    ),
+                );
+            }
+            s
+        };
+        assert!(
+            !is_retire(&acts(&with_tell(false, false), within, opted_in())),
+            "unanswered inside the bound still blocks"
+        );
+        assert_eq!(
+            retire_acts(acts(&with_tell(false, false), past, opted_in())),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+        for (blocked, open_task) in [(true, false), (false, true)] {
+            assert!(
+                !is_retire(&acts(&with_tell(blocked, open_task), past, opted_in())),
+                "blocked={blocked} open_task={open_task}"
+            );
+        }
+    }
+
+    /// #1221: a job that never ends, or a keep with no end, holds an ended agent only until
+    /// it has idled `HELD_CAP`.
+    #[test]
+    fn an_endless_job_holds_an_ended_agent_until_held_cap() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let mut a = s.agents["agent:h/s/a"].clone();
+        a.bg_job = true;
+        s.agents.insert("agent:h/s/a".into(), a);
+        let within = HELD_CAP.num_minutes() - 1;
+        assert!(
+            acts(&s, within, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        assert_eq!(
+            retire_acts(acts(&s, HELD_CAP.num_minutes() + 1, opted_in())),
+            [("agent:h/s/a".into(), Act::RetireEnded)]
+        );
+    }
+
+    /// #903: the report is not the job — a MERGED one with open work still owned, or with no
+    /// task at all, is no finish; a pane a prompt waits on (Blocked) or the host could not
+    /// read (Unknown) is no pane a rule may close; and `auto_retire = false` asks nothing.
+    #[test]
+    fn a_task_ended_retire_needs_terminal_tasks_and_an_idle_pane() {
+        // A MERGED report with open work still owned: not finished.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.tasks.insert(
+            "task:p/open".into(),
+            crate::state::task_for_test(
+                "p",
+                "open",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded),
+            "a MERGED report with open work is no finish"
+        );
+        // A MERGED report and no task it ever owned: nothing ended.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.reports.insert(
+            "agent:h/s/a".into(),
+            Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "#5".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded),
+            "a MERGED report alone is no finish"
+        );
+        // Blocked or Unknown: the pane is not the idle one a rule may close.
+        for st in [AgentState::Blocked, AgentState::Unknown] {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            s.agents.get_mut("agent:h/s/a").unwrap().state = st;
+            assert!(
+                acts(&s, 30, opted_in())
+                    .iter()
+                    .all(|(_, a)| *a != Act::RetireEnded),
+                "{st:?}: no retire over a waiting or unread pane"
+            );
+        }
+        // `auto_retire = false` asks nothing; the default asks.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let no = Config {
+            auto_retire: false,
+            ..opted_in()
+        };
+        assert!(
+            !is_retire(&acts(&s, 30, no)),
+            "auto_retire = false asks nothing"
+        );
+        assert!(is_retire(&acts(&s, 30, Config::default())), "on by default");
+    }
+
+    /// #903: the same rules as the rest of the idle pass — a working agent is not idle, a
+    /// standing lead and a lead with live reports are never retired by it, `[idle] exempt`
+    /// wins, and a DONE alone is not an ended task (#352).
+    #[test]
+    fn a_task_ended_retire_leaves_the_working_leads_and_exempt_alone() {
+        // A DONE report is one step of a job, not the end (#352): no ask.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.reports.insert(
+            "agent:h/s/a".into(),
+            Report {
+                kind: "DONE".into(),
+                reference: String::new(),
+                text: "x".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        // Working: not idle.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Working;
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        // A lead, and an implementer who still leads live workers.
+        for level in [
+            crate::event::Level::DomainLead,
+            crate::event::Level::RootCoordinator,
+        ] {
+            let mut s = state();
+            spawned(&mut s, "agent:h/s/a");
+            merged(&mut s);
+            s.roles.get_mut("agent:h/s/a").unwrap().level = level;
+            assert!(
+                acts(&s, 30, opted_in())
+                    .iter()
+                    .all(|(_, a)| *a != Act::RetireEnded)
+            );
+        }
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        s.agents
+            .insert("agent:h/s/w".into(), s.agents["agent:h/s/a"].clone());
+        s.roles.insert(
+            "agent:h/s/w".into(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some("agent:h/s/a".into()),
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 30, opted_in())
+                .iter()
+                .all(|(_, a)| *a != Act::RetireEnded)
+        );
+        // Exempt.
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        let cfg = Config {
+            exempt: vec!["a".into()],
+            ..opted_in()
+        };
+        assert!(acts(&s, 30, cfg).is_empty());
+    }
+
+    /// #903: one ask across scans, named by its rule; the folded ask makes the next scan
+    /// quiet, and the write carries the stretch so the host can refuse work newer than it.
+    #[tokio::test]
+    async fn a_task_ended_retire_request_names_its_rule_once_across_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        on_screen(&mut s, "agent:h/s/a");
+        let fold = |s: &mut State| {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            for e in all {
+                s.apply(&e);
+            }
+        };
+        quiet_passes(&host, &s).await;
+        fold(&mut s);
+        quiet_passes(&host, &s).await;
+        let asks: Vec<_> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::RetireRequested(r)) if r.agent == "agent:h/s/a" => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 1, "exactly one retire across scans");
+        assert_eq!(asks[0].rule.as_deref(), Some(crate::state::TASK_ENDED_RULE));
+    }
+
+    type Listed = Result<Vec<(&'static str, bool)>, &'static str>;
+
+    /// What a task-ended scan of `s` asks, with `gh` listing `listed` (`(branch, fork)`).
+    async fn asks_with(s: &State, listed: Listed) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        *host.open_heads.lock().unwrap() = Arc::new(move |repo: &str| {
+            assert_eq!(repo, "o/r");
+            let rows = listed.clone().map_err(anyhow::Error::msg)?;
+            Ok(rows
+                .into_iter()
+                .map(|(branch, fork)| crate::worktree::OpenHead {
+                    number: 7,
+                    branch: branch.into(),
+                    fork,
+                })
+                .collect())
+        });
+        quiet_passes(&host, s).await;
+        retire_asks(&host)
+    }
+
+    fn ended() -> State {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        on_screen(&mut s, "agent:h/s/a");
+        s
+    }
+
+    /// A pass is seconds long: a kept candidate is looked up once per `PR_LOOK_AGAIN`, and
+    /// does not delay another.
+    #[tokio::test]
+    async fn a_kept_candidate_is_not_looked_up_again_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = looks.clone();
+        *host.open_heads.lock().unwrap() = Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("gh is down")
+        });
+        let looks = move || looks.load(std::sync::atomic::Ordering::SeqCst);
+        let mut s = ended();
+        quiet_passes(&host, &s).await;
+        idle(&host, &s).await;
+        assert_eq!(looks(), 1);
+        // A second finished agent is looked up at once.
+        s.agents
+            .insert("agent:h/s/b".into(), s.agents["agent:h/s/a"].clone());
+        let mut spawn = s.spawns["sp"].clone();
+        spawn.request.agent = "agent:h/s/b".into();
+        spawn.request.name = "b".into();
+        s.spawns.insert("sp-b".into(), spawn);
+        let done = crate::event::TaskState::Completed;
+        let task = crate::state::task_for_test("p", "b", done, Some("agent:h/s/b".into()), t0());
+        s.tasks.insert("task:p/b".into(), task);
+        quiet_passes(&host, &s).await;
+        assert_eq!(looks(), 2);
+        for l in host.pr_looked.lock().unwrap().values_mut() {
+            l.0 -= PR_LOOK_AGAIN;
+        }
+        idle(&host, &s).await;
+        assert_eq!(looks(), 3);
+    }
+
+    /// #1444: GitHub has a PR open (or draft, which `--state open` lists too) on the agent's
+    /// branch and no `READY` ever bound it: kept, wherever the PR's head moved. A lookup that
+    /// fails keeps it. No open PR on its branch, merged or closed: retired.
+    #[tokio::test]
+    async fn an_open_pr_on_its_branch_stops_the_task_ended_ask() {
+        let s = ended();
+        assert!(s.prs.is_empty(), "no READY was ever sent");
+        assert!(asks_with(&s, Ok(vec![("b", false)])).await.is_empty());
+        assert!(asks_with(&s, Err("gh timed out")).await.is_empty());
+        for listed in [vec![], vec![("other", false)], vec![("main", true)]] {
+            assert_eq!(asks_with(&s, Ok(listed)).await, ["agent:h/s/a"]);
+        }
+    }
+
+    /// Fail closed: a spawn repo whose fleet.toml does not load gets the default `[idle]`,
+    /// which asks no task.ended retire, whatever the broken file meant to opt in to.
+    #[tokio::test]
+    async fn an_unloadable_fleet_toml_never_asks_a_task_ended_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        // An unknown key: the file no longer loads.
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nauto_retire = true\nbogus = 1\n"),
+        )
+        .unwrap();
+        assert!(load_in(&co, host.cfg.config_dir.as_deref()).is_err());
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        merged(&mut s);
+        on_screen(&mut s, "agent:h/s/a");
+        quiet_passes(&host, &s).await;
+        let asks = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(asks, 0);
+    }
+
+    /// #712: another sha's recorded review is not the older reviewer's evidence.
+    #[test]
+    fn an_unrecorded_reviewer_of_an_older_sha_is_not_retired() {
+        let mut s = State::default();
+        ready(&mut s, REVIEW_SHA);
+        let old = running_reviewer(&mut s, REVIEW_SHA);
+        ready(&mut s, NEW_REVIEW_SHA);
+        let new = running_reviewer(&mut s, NEW_REVIEW_SHA);
+        post_review(&mut s, &new, NEW_REVIEW_SHA);
+        assert!(matches!(
+            s.open_pr("o/r", 7).unwrap().review,
+            crate::pr_lifecycle::ReviewState::Reviewed { .. }
+        ));
+        let got: Vec<_> = due(&s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+            .into_iter()
+            .filter(|(id, _)| *id == old)
+            .collect();
+        assert!(got.is_empty(), "the older reviewer never posted: {got:?}");
+    }
+
+    /// A repo that opted in to the task.ended retire.
+    fn opted_in() -> Config {
+        Config {
+            auto_retire: true,
+            ..Config::default()
+        }
+    }
+
+    fn acts(s: &State, mins: i64, c: Config) -> Vec<(String, Act)> {
+        due(
+            s,
+            "h",
+            t0() + Duration::minutes(mins),
+            &|_| c.clone(),
+            &|_| false,
+        )
+        .into_iter()
+        .filter(|(id, _)| id == "agent:h/s/a")
+        .collect()
     }
 
     #[test]
@@ -317,10 +2012,92 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(text.contains("retire?") && text.starts_with("a "), "{text}");
-        // rung at +20: not again until +60
+        // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
-        assert!(acts(&s, 59, Config::default()).is_empty());
-        assert_eq!(acts(&s, 60, Config::default()).len(), 1);
+        assert!(acts(&s, 60, Config::default()).is_empty());
+        assert!(acts(&s, 600, Config::default()).is_empty());
+        s.idle
+            .get_mut("agent:h/s/a")
+            .unwrap()
+            .apply(RingEvent::Reset, false);
+        assert_eq!(acts(&s, 600, Config::default()).len(), 1);
+    }
+
+    /// #808: parked on a rate limit that has not lifted, an idle agent is not rung IDLE; once
+    /// `until` passes and it still idles, it is.
+    #[test]
+    fn an_agent_parked_on_a_rate_limit_is_rung_only_after_it_lifts() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        for cause in [
+            crate::state::EpisodeCause::RateLimit {
+                until: Some(t0() + Duration::hours(5)),
+            },
+            crate::state::EpisodeCause::Quota {
+                until: Some(t0() + Duration::hours(5)),
+            },
+        ] {
+            s.episodes.insert(
+                "agent:h/s/a".into(),
+                crate::state::Stop {
+                    cause,
+                    detail: String::new(),
+                    program: None,
+                    recorded: true,
+                    since: t0(),
+                    session: String::new(),
+                },
+            );
+            assert!(acts(&s, 30, Config::default()).is_empty(), "{cause:?}");
+            assert!(acts(&s, 299, Config::default()).is_empty(), "{cause:?}");
+            assert_eq!(acts(&s, 301, Config::default()).len(), 1, "{cause:?}");
+        }
+    }
+
+    /// #803: a reset misread days ahead mutes for at most `LIMIT_CAP`.
+    #[test]
+    fn a_limit_named_days_ahead_mutes_for_a_day_at_most() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota {
+                    until: Some(t0() + Duration::days(5)),
+                },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 24 * 60 - 1, Config::default()).is_empty());
+        assert_eq!(acts(&s, 24 * 60 + 1, Config::default()).len(), 1);
+    }
+
+    /// #808: a quota stop with no reset named holds for `QUOTA_WAIT`, never for good; and the
+    /// spawn gate's stricter agy rules (no fresh quota report) do not silence an agy agent.
+    #[test]
+    fn a_quota_stop_with_no_reset_lifts_after_quota_wait_and_agy_is_not_the_spawn_gate() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::Stop {
+                cause: crate::state::EpisodeCause::Quota { until: None },
+                detail: String::new(),
+                program: None,
+                recorded: true,
+                since: t0(),
+                session: String::new(),
+            },
+        );
+        assert!(acts(&s, 29, Config::default()).is_empty());
+        assert_eq!(acts(&s, 31, Config::default()).len(), 1);
+        s.episodes.clear();
+        s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("agy".into());
+        assert_eq!(acts(&s, 30, Config::default()).len(), 1, "no quota report");
     }
 
     /// #460: an agent stopped by a login or billing problem is not finished: no "retire?"
@@ -350,7 +2127,6 @@ mod tests {
     fn an_idle_still_queued_is_not_rung_again() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         s.mail.insert(
             "m1".into(),
             crate::tell::Mail::sent(crate::state::Msg {
@@ -464,6 +2240,7 @@ mod tests {
                 what: "login for the operator".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "x".into(),
@@ -486,8 +2263,10 @@ mod tests {
         assert_eq!(*kind, "HELD");
     }
 
+    /// #456: a wait that does not change is not news — the HELD of the same text is never
+    /// rung again, however long the wait. New text rings once the base gap passes.
     #[test]
-    fn an_unchanged_held_backs_off_to_the_cap_and_new_text_starts_over() {
+    fn an_unchanged_held_is_never_rung_again_and_new_text_starts_over() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.tasks.insert(
@@ -505,6 +2284,7 @@ mod tests {
             what: what.into(),
             owner: None,
             unblocks_when: None,
+            wake_at: None,
             pid: None,
             started: None,
             by: "x".into(),
@@ -513,46 +2293,33 @@ mod tests {
         s.blockers
             .insert("b1".into(), blocker("waits the operator"));
         let held_text = "a: held: waits the operator";
-        // Ring n at `at`; the next is due `gap` later, not a minute before.
-        let mut at = 20;
-        for (n, gap) in [(1, 40), (2, 80), (3, 160), (4, 320), (5, 480), (6, 480)] {
-            held_rung(
-                &mut s,
-                "agent:h/s/a",
-                t0() + Duration::minutes(at),
-                held_text,
-                n,
-            );
+        held_rung(
+            &mut s,
+            "agent:h/s/a",
+            t0() + Duration::minutes(20),
+            held_text,
+            1,
+        );
+        // Never again: not at the old backoff steps, not at the cap, not days later.
+        for at in [60, 100, 260, 500, 600, 10_000] {
             assert!(
-                acts(&s, at + gap - 1, Config::default()).is_empty(),
-                "n={n}"
+                acts(&s, at, Config::default()).is_empty(),
+                "the same text is news once, still empty at {at}"
             );
-            assert_eq!(acts(&s, at + gap, Config::default()).len(), 1, "n={n}");
-            at += gap;
         }
-        // The blocker text changes: back to the base gap.
+        // The blocker text changes: the new wait is news again, once, and no more.
         s.blockers.insert("b1".into(), blocker("waits for the key"));
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(at));
-        assert_eq!(acts(&s, at + 40, Config::default()).len(), 1);
+        let rings = acts(&s, 10_000, Config::default());
+        assert_eq!(rings.len(), 1, "new text is news");
+        assert!(matches!(rings[0].1, Act::Ring { kind: "HELD", .. }));
     }
 
+    /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:
+    /// no HELD with the same question text.
     #[test]
-    fn the_held_cap_never_undercuts_the_plain_gap() {
+    fn a_blocked_question_the_lead_answered_is_not_rung_as_held() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.blockers.insert(
-            "b1".into(),
-            crate::state::Blocker {
-                task: Some("t1".into()),
-                what: "x".into(),
-                owner: None,
-                unblocks_when: None,
-                pid: None,
-                started: None,
-                by: "x".into(),
-                since: t0(),
-            },
-        );
         s.tasks.insert(
             "t1".into(),
             crate::state::task_for_test(
@@ -563,28 +2330,106 @@ mod tests {
                 t0(),
             ),
         );
-        // stale_min 300: plain gap 600 min > the 8 h cap
-        let c = Config {
-            stale_min: 300,
-            ..Config::default()
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("t1".into()),
+                what: "scope question".into(),
+                owner: Some("agent:h/s/lead".into()),
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/a".into(),
+                since: t0(),
+            },
+        );
+        assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
+        s.told
+            .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
+        assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
+        // #1225: nor does its wake time delay the ring.
+        let wake = Some(t0() + Duration::minutes(120));
+        s.blockers.get_mut("b1").unwrap().wake_at = wake;
+        assert!(!acts(&s, 30, Config::default()).is_empty());
+        s.told.remove("agent:h/s/a");
+        assert!(
+            acts(&s, 30, Config::default()).is_empty(),
+            "unanswered waits"
+        );
+    }
+
+    /// #183: a hold with a wake time rings nobody before it; at it the agent is told once, and
+    /// the lead hears `HELD` only if the agent is still idle after.
+    #[test]
+    fn a_hold_with_a_wake_time_wakes_the_agent_and_rings_the_lead_only_after() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.tasks.insert(
+            "t1".into(),
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        s.blockers.insert(
+            "b1".into(),
+            crate::state::Blocker {
+                task: Some("t1".into()),
+                what: "verify the posts".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: Some(t0() + Duration::minutes(120)),
+                pid: None,
+                started: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        assert!(
+            acts(&s, 100, Config::default()).is_empty(),
+            "no HELD before it"
+        );
+        let woke = acts(&s, 130, Config::default());
+        let [(_, Act::Ring { to, kind, text })] = &woke[..] else {
+            panic!("{woke:?}")
         };
+        assert_eq!((to.as_str(), *kind), ("agent:h/s/a", "WAKE"));
         held_rung(
             &mut s,
             "agent:h/s/a",
-            t0() + Duration::minutes(300),
-            "a: held: x",
-            5,
+            t0() + Duration::minutes(130),
+            text,
+            1,
         );
-        assert!(acts(&s, 300 + 599, c.clone()).is_empty());
-        assert_eq!(acts(&s, 300 + 600, c).len(), 1);
+        assert!(acts(&s, 135, Config::default()).is_empty(), "told once");
+        let later = acts(&s, 400, Config::default());
+        assert!(
+            matches!(later[..], [(_, Act::Ring { kind: "HELD", .. })]),
+            "{later:?}"
+        );
+        // The HELD ended the wake: no second WAKE, and the same HELD is never rung again.
+        held_rung(
+            &mut s,
+            "agent:h/s/a",
+            t0() + Duration::minutes(400),
+            "a: held: verify the posts",
+            1,
+        );
+        for at in [401, 600, 10_000] {
+            assert!(
+                acts(&s, at, Config::default()).is_empty(),
+                "nothing at {at}"
+            );
+        }
     }
 
     #[test]
     fn a_tell_from_the_lead_after_the_merged_cancels_the_retire() {
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.reports.insert(
@@ -596,17 +2441,27 @@ mod tests {
                 since: t0(),
             },
         );
-        // told before the MERGED: still finished
+        // told before the MERGED: still finished — the merged PR ended its task too (#903)
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
         s.told
             .insert("agent:h/s/a".into(), t0() - Duration::minutes(1));
-        assert_eq!(acts(&s, 10, on.clone())[0].1, Act::Retire);
+        assert_eq!(acts(&s, 30, on.clone())[0].1, Act::RetireEnded);
         // told after it (new work): not finished, so no retire; the ring still quotes the MERGED
         s.told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(2));
         assert!(
             !acts(&s, 30, on.clone())
                 .iter()
-                .any(|(_, a)| *a == Act::Retire)
+                .any(|(_, a)| *a == Act::RetireEnded)
         );
         // the same when it finished by its tasks ending, with no report at all
         s.reports.clear();
@@ -620,15 +2475,12 @@ mod tests {
                 t0(),
             ),
         );
-        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::Retire));
+        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::RetireEnded));
     }
 
     #[test]
     fn working_after_the_leads_tell_does_not_make_the_agent_finished_again() {
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         s.reports.insert(
@@ -653,15 +2505,12 @@ mod tests {
                 t0(),
             ),
         );
-        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::Retire));
+        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::RetireEnded));
     }
 
     #[test]
     fn a_merged_after_the_leads_tell_answers_it() {
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
+        let on = opted_in();
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         // worked, was told, then reported MERGED without being seen working again
@@ -677,43 +2526,41 @@ mod tests {
                 since: t0(),
             },
         );
-        assert_eq!(acts(&s, 10, on)[0].1, Act::Retire);
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        assert_eq!(acts(&s, 30, on)[0].1, Act::RetireEnded);
     }
 
     #[test]
-    fn a_finished_agent_idle_ten_minutes_is_retired_only_when_auto_retire_is_on() {
+    fn a_finished_agent_is_a_retire_candidate_unless_the_repo_turned_it_off() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.reports.insert(
-            "agent:h/s/a".into(),
-            Report {
-                kind: "MERGED".into(),
-                reference: String::new(),
-                text: "#5".into(),
-                since: t0(),
-            },
-        );
-        let on = Config {
-            auto_retire: true,
+        merged(&mut s);
+        let off = Config {
+            auto_retire: false,
             ..Config::default()
         };
-        assert!(acts(&s, 9, on.clone()).is_empty());
-        assert_eq!(acts(&s, 10, on.clone())[0].1, Act::Retire);
-        assert!(!matches!(
-            acts(&s, 10, Config::default())[..],
-            [(_, Act::Retire)]
-        ));
-        // it worked again after the report: not finished
+        for mins in [1, 20, 600] {
+            assert!(!is_retire(&acts(&s, mins, off.clone())), "{mins}");
+            // The quiet time is the host's (`Quiet`): here it is a candidate from the start.
+            assert!(is_retire(&acts(&s, mins, Config::default())), "{mins}");
+        }
+        // It worked again after its tasks ended: still finished — the stretch moved, so the
+        // ask is written for the new one and `stale` voids it on work newer than it (#903).
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(1));
-        assert!(
-            !acts(&s, 30, on.clone())
-                .iter()
-                .any(|(_, a)| *a == Act::Retire)
-        );
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
     }
 
     #[test]
-    fn a_done_alone_does_not_finish_an_agent_for_auto_retire() {
+    fn a_done_alone_does_not_finish_an_agent() {
         // #352: DONE is free text, sent for one step of a job; only MERGED or every owned task
         // ending finishes the agent.
         let mut s = state();
@@ -732,19 +2579,23 @@ mod tests {
             },
         );
         // not retired; its lead is rung IDLE instead
-        let got = acts(&s, 30, retiring());
+        let got = acts(&s, 30, opted_in());
         assert!(!is_retire(&got));
         assert!(matches!(&got[..], [(_, Act::Ring { kind: "IDLE", .. })]));
-        // MERGED finishes it
+        // MERGED finishes it once the merged PR's own task is done with it (#903)
+        s.tasks
+            .insert("t1".into(), task(crate::event::TaskState::Completed));
         merged(&mut s);
-        assert_eq!(acts(&s, 10, retiring())[0].1, Act::Retire);
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
         // so does every task it owns ending, with no report
         s.reports.clear();
         s.tasks
             .insert("t1".into(), task(crate::event::TaskState::Completed));
-        assert_eq!(acts(&s, 10, retiring())[0].1, Act::Retire);
+        assert_eq!(acts(&s, 30, opted_in())[0].1, Act::RetireEnded);
     }
 
+    /// A merged PR means the task ended too: the report and the terminal task it was for
+    /// (#903 — the report alone is no finish while it owns open work).
     fn merged(s: &mut State) {
         s.reports.insert(
             "agent:h/s/a".into(),
@@ -755,21 +2606,29 @@ mod tests {
                 since: t0(),
             },
         );
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
     }
 
-    fn retiring() -> Config {
-        Config {
-            auto_retire: true,
-            ..Config::default()
-        }
+    fn retire_acts(mut got: Vec<(String, Act)>) -> Vec<(String, Act)> {
+        got.retain(|(_, a)| !matches!(a, Act::Ring { .. }));
+        got
     }
 
     fn is_retire(got: &[(String, Act)]) -> bool {
-        got.iter().any(|(_, a)| *a == Act::Retire)
+        got.iter().any(|(_, a)| *a == Act::RetireEnded)
     }
 
     #[test]
-    fn a_standing_lead_is_never_auto_retired() {
+    fn a_standing_lead_is_never_retired() {
         // #288: a root-coordinator stands too, not only a domain-lead (#201).
         for level in [
             crate::event::Level::DomainLead,
@@ -778,9 +2637,9 @@ mod tests {
             let mut s = state();
             spawned(&mut s, "agent:h/s/a");
             merged(&mut s);
-            assert!(is_retire(&acts(&s, 30, retiring())), "control: finished");
+            assert!(is_retire(&acts(&s, 30, opted_in())), "control: finished");
             s.roles.get_mut("agent:h/s/a").unwrap().level = level;
-            assert!(!is_retire(&acts(&s, 30, retiring())), "{level:?}");
+            assert!(!is_retire(&acts(&s, 30, opted_in())), "{level:?}");
         }
     }
 
@@ -893,7 +2752,7 @@ mod tests {
                 crate::event::TaskState::Completed,
                 "{level:?}"
             );
-            assert_eq!(is_retire(&acts(&s, 30, retiring())), retired, "{level:?}");
+            assert_eq!(is_retire(&acts(&s, 30, opted_in())), retired, "{level:?}");
         }
     }
 
@@ -913,11 +2772,11 @@ mod tests {
                 t0(),
             ),
         );
-        assert!(!is_retire(&acts(&s, 600, retiring())));
+        assert!(!is_retire(&acts(&s, 600, opted_in())));
     }
 
     #[test]
-    fn an_agent_with_a_live_report_is_not_auto_retired() {
+    fn an_agent_with_a_live_report_is_not_retired() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
         merged(&mut s);
@@ -927,10 +2786,10 @@ mod tests {
         let mut role = s.roles["agent:h/s/a"].clone();
         role.lead = Some("agent:h/s/a".into());
         s.roles.insert("agent:h/s/b".into(), role);
-        assert!(!is_retire(&acts(&s, 30, retiring())));
+        assert!(!is_retire(&acts(&s, 30, opted_in())));
         // its report is down (the role stays): the lead may go
         s.agents.remove("agent:h/s/b");
-        assert!(is_retire(&acts(&s, 30, retiring())));
+        assert!(is_retire(&acts(&s, 30, opted_in())));
     }
 
     #[test]
@@ -963,6 +2822,7 @@ mod tests {
                 what: "book review".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "x".into(),
@@ -1047,20 +2907,17 @@ mod tests {
         spawned(&mut s, "agent:h/s/a");
         let task =
             |state| crate::state::task_for_test("p", "T", state, Some("agent:h/s/a".into()), t0());
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
+        let on = opted_in();
         s.tasks
             .insert("t".into(), task(crate::event::TaskState::Working));
         assert!(
             !acts(&s, 30, on.clone())
                 .iter()
-                .any(|(_, a)| *a == Act::Retire)
+                .any(|(_, a)| *a == Act::RetireEnded)
         );
         s.tasks
             .insert("t".into(), task(crate::event::TaskState::Completed));
-        assert_eq!(acts(&s, 30, on)[0].1, Act::Retire);
+        assert_eq!(acts(&s, 30, on)[0].1, Act::RetireEnded);
     }
 
     #[test]
@@ -1079,7 +2936,6 @@ mod tests {
         );
         for e in ["a", "asa-ads"] {
             let c = Config {
-                auto_retire: true,
                 exempt: vec![e.into()],
                 ..Config::default()
             };
@@ -1094,7 +2950,6 @@ mod tests {
         // spawned and exempt by name
         spawned(&mut s, "agent:h/s/a");
         let c = Config {
-            auto_retire: true,
             exempt: vec!["a".into()],
             ..Config::default()
         };
@@ -1105,13 +2960,14 @@ mod tests {
     fn stale_min_zero_is_one_minute_not_a_ring_per_tick() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(5));
         let zero = Config {
             stale_min: 0,
             ..Config::default()
         };
-        assert!(acts(&s, 5, zero.clone()).is_empty());
-        assert_eq!(acts(&s, 7, zero).len(), 1);
+        assert!(acts(&s, 0, zero.clone()).is_empty());
+        assert_eq!(acts(&s, 1, zero.clone()).len(), 1);
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(1));
+        assert!(acts(&s, 7, zero).is_empty(), "rung once this stretch");
     }
 
     #[test]
@@ -1146,11 +3002,86 @@ mod tests {
         );
         // idle -> done at +15: a.since moves past the retire, the refusal still stands
         s.agents.get_mut("agent:h/s/a").unwrap().since = t0() + Duration::minutes(15);
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
+        let on = opted_in();
+        assert!(!acts(&s, 40, on).iter().any(|(_, a)| *a == Act::RetireEnded));
+    }
+
+    /// #212: an idle root with an open task is woken itself, once per idle stretch.
+    #[test]
+    fn an_idle_root_with_open_tasks_is_woken_once() {
+        let mut s = state();
+        let root = "agent:h/s/lead";
+        s.roles.clear();
+        s.roles.insert(
+            root.into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: t0(),
+            },
+        );
+        let wake = |s: &State, m| {
+            due(
+                s,
+                "h",
+                t0() + Duration::minutes(m),
+                &|_| Config::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .filter(|(id, _)| id == root)
+            .collect::<Vec<_>>()
         };
-        assert!(!acts(&s, 40, on).iter().any(|(_, a)| *a == Act::Retire));
+        assert!(wake(&s, 30).is_empty(), "no open task, no wake");
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Working,
+                Some("agent:h/s/a".into()),
+                t0(),
+            ),
+        );
+        assert!(wake(&s, 19).is_empty(), "not idle long enough");
+        let got = wake(&s, 30);
+        let Act::Ring { to, kind, text } = &got[0].1 else {
+            panic!("{got:?}")
+        };
+        assert_eq!((to.as_str(), *kind), (root, "WAKE"));
+        assert!(text.contains("1 open"), "{text}");
+        for i in 0..5 {
+            s.tasks.insert(
+                format!("task:p/n{i}"),
+                crate::state::task_for_test(
+                    "p",
+                    &format!("n{i}"),
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    t0() + Duration::minutes(i + 1),
+                ),
+            );
+        }
+        let got = wake(&s, 30);
+        let Act::Ring { text, .. } = &got[0].1 else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            text,
+            "idle with 6 open task(s): yours or your agents': task:p/t, task:p/n0, task:p/n1 and 3 more"
+        );
+        rung(&mut s, root, t0() + Duration::minutes(30));
+        assert!(wake(&s, 90).is_empty(), "once per idle stretch");
+        // A new stretch says nothing for the same tasks or fewer; a new one does (#1779).
+        s.idle.clear();
+        s.woken_for = s.coordinator_work_ids(t0());
+        assert!(wake(&s, 90).is_empty(), "the same set");
+        let gone = s.tasks.remove("task:p/n0").unwrap();
+        assert!(wake(&s, 90).is_empty(), "a smaller set is no news");
+        s.tasks.insert("task:p/new".into(), gone);
+        assert_eq!(wake(&s, 90).len(), 1);
     }
 
     #[test]
@@ -1203,11 +3134,8 @@ mod tests {
                 None,
             ),
         );
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
-        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::Retire));
+        let on = opted_in();
+        assert!(!acts(&s, 30, on).iter().any(|(_, a)| *a == Act::RetireEnded));
     }
 
     #[test]
@@ -1223,10 +3151,7 @@ mod tests {
                 since: t0(),
             },
         );
-        let on = Config {
-            auto_retire: true,
-            ..Config::default()
-        };
+        let on = opted_in();
         let got = acts(&s, 12, on.clone());
         assert_eq!(got.len(), 1, "{got:?}");
         let Act::Ring { kind, text, .. } = &got[0].1 else {
@@ -1236,5 +3161,978 @@ mod tests {
         assert!(text.contains("/w/x"), "{text}");
         s.idle.entry("agent:h/s/a".into()).or_default().unmanaged = Some(t0());
         assert!(acts(&s, 12, on).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_ask_from_an_idle_agent_re_rings_its_lead_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        let a = "agent:h/s/a";
+        s.agents.insert(a.into(), live_agent());
+        s.agents.get_mut(a).unwrap().state = AgentState::Idle;
+        s.waiting.insert(
+            a.into(),
+            crate::state::Waiting {
+                id: "m1".into(),
+                to: "agent:h/s/lead".into(),
+                kind: "BLOCKED".into(),
+                text: "which way?".into(),
+                since: Utc::now() - chrono::Duration::minutes(30),
+                rung: false,
+            },
+        );
+        still_waiting(&host, &s).await;
+        let got: Vec<_> = msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "STILL-WAITING")
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        assert_eq!(got[0].reference, "a");
+        assert_eq!(got[0].text, "which way?");
+    }
+
+    const A: &str = "agent:h/s/a";
+
+    /// `A` owns `task:p/2`, which waits on `task:p/0` and `task:p/1`; `ends` ends those in turn.
+    fn waits_on_two(ends: &[TaskState]) -> State {
+        let assign = |task: &str, agent: &str| {
+            let body = Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: agent.into(),
+                lead: None,
+            });
+            ev(agent, body).task(task)
+        };
+        let dep = |on: &str| ev(A, Known::DepAdded(Dep { on: on.into() })).task("task:p/2");
+        let mut events = vec![
+            assign("task:p/0", "agent:h/s/b"),
+            assign("task:p/1", "agent:h/s/b"),
+            assign("task:p/2", A),
+            dep("task:p/0"),
+            dep("task:p/1"),
+        ];
+        for (n, to) in ends.iter().enumerate() {
+            let body = Known::TaskState(TaskStateChanged { state: *to });
+            events.push(ev("agent:h/s/b", body).task(format!("task:p/{n}")));
+        }
+        let events: Vec<_> = events.into_iter().map(Envelope::into_event).collect();
+        let mut s = State::fold(&events);
+        s.agents.insert(A.into(), live_agent());
+        // In the fleet tree: a pane outside it is told nothing on the fleet's own initiative.
+        s.roles.insert(A.into(), state().roles[A].clone());
+        let mut root = state().roles[A].clone();
+        root.level = crate::event::Level::RootCoordinator;
+        root.lead = None;
+        s.roles.insert("agent:h/s/lead".into(), root);
+        s
+    }
+
+    #[test]
+    fn a_waiting_agent_is_told_once_all_it_waited_for_has_ended() {
+        use TaskState::{Completed, Failed};
+        let prefix = "agent:h/s/";
+        assert!(unblocked(&waits_on_two(&[]), prefix).is_empty());
+        assert!(unblocked(&waits_on_two(&[Completed]), prefix).is_empty());
+
+        let s = waits_on_two(&[Completed, Failed]);
+        let got = unblocked(&s, prefix);
+        let [(id, m)] = got.as_slice() else {
+            panic!("{got:?}")
+        };
+        assert_eq!((m.to.as_str(), m.kind.as_str()), (A, "UNBLOCKED"));
+        assert_eq!(m.reference, "task:p/2");
+        assert_eq!(
+            m.text,
+            "what it waited for has ended: task:p/0 completed, task:p/1 failed"
+        );
+        assert!(crate::event::is_canonical_ulid(id), "{id}");
+        assert_eq!(
+            &unblocked(&s, prefix)[0].0,
+            id,
+            "the same news, the same id"
+        );
+        assert!(unblocked(&s, "agent:other/s/").is_empty());
+
+        let mut stray = s.clone();
+        stray.roles.clear();
+        assert!(unblocked(&stray, prefix).is_empty());
+
+        let mut down = s.clone();
+        down.agents.remove(A);
+        assert!(unblocked(&down, prefix).is_empty());
+
+        let mut removed = s;
+        removed
+            .tasks
+            .get_mut("task:p/2")
+            .unwrap()
+            .blocked_by
+            .clear();
+        assert!(unblocked(&removed, prefix).is_empty());
+    }
+
+    #[test]
+    fn a_lead_is_not_rung_about_an_agent_just_unblocked() {
+        let s = waits_on_two(&[TaskState::Completed, TaskState::Completed]);
+        let ended = s.tasks["task:p/1"].since;
+        let within = Duration::minutes(10);
+        assert!(just_unblocked(&s, A, ended + Duration::minutes(9), within));
+        assert!(!just_unblocked(&s, A, ended + within, within));
+        let waiting = waits_on_two(&[]);
+        assert!(!just_unblocked(&waiting, A, ended, within));
+
+        // Long idle before the end: the lead hears nothing until the news had its time.
+        let mut s = s;
+        s.agents.get_mut(A).unwrap().since = ended - Duration::hours(1);
+        let rings = |mins| {
+            due(
+                &s,
+                "h",
+                ended + Duration::minutes(mins),
+                &|_: &str| Config::default(),
+                &|_| false,
+            )
+            .into_iter()
+            .filter(|(id, act)| id == A && matches!(act, Act::Ring { kind: "IDLE", .. }))
+            .count()
+        };
+        assert_eq!(rings(1), 0);
+        assert_eq!(rings(60), 1);
+    }
+
+    #[tokio::test]
+    async fn the_news_is_written_once_also_by_a_restarted_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let s = waits_on_two(&[TaskState::Completed, TaskState::Canceled]);
+        let mut told = HashSet::new();
+        tell_unblocked(&host, &s, &mut told).await;
+        tell_unblocked(&host, &s, &mut told).await;
+        // A restarted host remembers nothing: the log drops the id it has.
+        tell_unblocked(&host, &s, &mut HashSet::new()).await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter().filter(|m| m.kind == "UNBLOCKED").count(),
+            1,
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ask_waiting_on_an_unmanaged_pane_is_never_re_rung() {
+        // The asked pane is `agent.up` only — no spawn record, no role: STILL-WAITING never
+        // rings it on the fleet's own initiative.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        let (a, stray) = ("agent:h/s/a", "agent:h/s/stray");
+        s.agents.insert(a.into(), live_agent());
+        s.agents.get_mut(a).unwrap().state = AgentState::Idle;
+        s.agents.insert(stray.into(), live_agent());
+        s.waiting.insert(
+            a.into(),
+            crate::state::Waiting {
+                id: "m1".into(),
+                to: stray.into(),
+                kind: "BLOCKED".into(),
+                text: "which way?".into(),
+                since: Utc::now() - chrono::Duration::minutes(30),
+                rung: false,
+            },
+        );
+        still_waiting(&host, &s).await;
+        assert!(
+            msgs(&host).iter().all(|m| m.kind != "STILL-WAITING"),
+            "no ring: {:?}",
+            msgs(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_and_an_unmanaged_one_ring_their_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().state = AgentState::Idle;
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some(lead.clone()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/a".into());
+        idle(&host, &s).await;
+        let got: Vec<_> = msgs(&host).into_iter().map(|m| m.kind).collect();
+        assert!(got.contains(&"IDLE".to_string()), "{got:?}");
+        assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
+    }
+
+    /// The host's replica sees `agent` go up (`true`) or down (`false`), in order: what the
+    /// host wrote after the idle decision's snapshot.
+    fn replica_moves(host: &Host, agent: &str, moves: &[bool]) {
+        for (i, &up) in moves.iter().enumerate() {
+            let e = if up {
+                host.presence(Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: host.cfg.host.clone(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some(format!("w:{i}")),
+                }))
+            } else {
+                host.presence(Known::AgentDown(crate::event::AgentDown {
+                    session: None,
+                    agent: agent.into(),
+                    reason: Some("pane closed".into()),
+                }))
+            };
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+    }
+
+    /// #723: the rings are decided on a snapshot and written after a screen read. An agent
+    /// this host saw go down meanwhile (a handoff closing its pane) gets no `IDLE … retire?`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_rung_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        replica_moves(&host, &a, &[true, false]);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// The re-check is on presence, not on a down ever seen: an agent back up is rung.
+    #[tokio::test]
+    async fn an_agent_down_and_up_again_since_the_decision_is_still_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let (s, a) = idle_for(&host, 30);
+        replica_moves(&host, &a, &[true, false, true]);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(got.contains(&"IDLE".to_string()), "{got:?}");
+    }
+
+    /// #723, the rule's side: a finished agent seen down since the decision gets no
+    /// `retire.requested`.
+    #[tokio::test]
+    async fn an_agent_down_since_the_decision_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        let mut r = req(None);
+        r.agent = a.into();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        for id in [a, lead] {
+            s.agents.insert(id.into(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
+        }
+        s.reports.insert(
+            a.into(),
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(12),
+            },
+        );
+        // The merged PR's task ended with it: the report alone is no finish (#903).
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                Utc::now() - chrono::Duration::minutes(12),
+            ),
+        );
+        on_screen(&mut s, a);
+        idle(&host, &s).await;
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        replica_moves(&host, a, &[true, false]);
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
+    }
+
+    const SHELL_FOOTER: &str =
+        "⏵⏵ bypass permissions on (shift+tab to cycle) · 1 shell still running";
+
+    /// `id` as a claude in a pane, whose screen the test scripts (`quiet_box`).
+    fn on_screen(s: &mut State, id: &str) {
+        let a = s.agents.get_mut(id).unwrap();
+        a.kind = Some("claude".into());
+        a.pane = Some("w:1".into());
+    }
+
+    /// Two passes with the quiet time gone by between them.
+    async fn quiet_passes(host: &Host, s: &State) {
+        idle(host, s).await;
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        idle(host, s).await;
+    }
+
+    fn retire_asks(host: &Host) -> Vec<String> {
+        host.replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::RetireRequested(r)) => Some(r.agent.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Finished claude agents with these names on the test host, each in a pane.
+    fn finished(host: &Host, names: &[&str]) -> State {
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let mut s = State::default();
+        for name in names {
+            let id = format!("{prefix}{name}");
+            let mut a = live_agent();
+            a.host = host.cfg.host.clone();
+            a.since = Utc::now() - chrono::Duration::minutes(1);
+            s.agents.insert(id.clone(), a);
+            on_screen(&mut s, &id);
+            let mut r = req(None);
+            r.agent = id.clone();
+            r.name = (*name).into();
+            r.issue = None;
+            s.apply(
+                &Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: "agent:h/s/lead".into(),
+                    },
+                    "p",
+                    Known::SpawnRequested(Box::new(r)),
+                )
+                .into_event(),
+            );
+            s.tasks.insert(
+                format!("task:p/{name}"),
+                crate::state::task_for_test(
+                    "p",
+                    name,
+                    crate::event::TaskState::Completed,
+                    Some(id),
+                    Utc::now(),
+                ),
+            );
+        }
+        s
+    }
+
+    /// Every screen read shows an empty claude box.
+    fn quiet_box() -> Vec<(&'static str, Vec<Value>)> {
+        vec![("agent.read", vec![box_screen("", "")])]
+    }
+
+    fn box_screen(typed: &str, below: &str) -> Value {
+        let rule = "─".repeat(40);
+        pane_read(&format!(
+            "⏺ Done.\n\n{rule}\n❯ {typed}\n{rule}\n  {below}\n"
+        ))
+    }
+
+    /// #905's case: an operator types in a finished agent's pane. No ask however long the
+    /// draft sits; once the box is empty the quiet time starts over.
+    #[tokio::test]
+    async fn an_operator_typing_in_a_finished_agents_pane_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let typing = box_screen("one more thing", "");
+        let empty = box_screen("", "");
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "agent.read",
+                vec![
+                    typing.clone(),
+                    typing.clone(),
+                    typing.clone(),
+                    typing,
+                    empty,
+                ],
+            )],
+        )
+        .await;
+        let s = finished(&host, &["a"]);
+        quiet_passes(&host, &s).await;
+        assert_eq!(retire_asks(&host), Vec::<String>::new(), "a draft sits");
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host), Vec::<String>::new(), "just cleared");
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host).len(), 1, "control: quiet, so asked");
+    }
+
+    /// Any change above the box's lower rule restarts the quiet time; a status line under it
+    /// does not.
+    #[tokio::test]
+    async fn a_screen_that_changed_starts_the_quiet_time_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let first = box_screen("", "12:00");
+        let mut changed = box_screen("", "12:01");
+        let text = changed["result"]["read"]["text"]
+            .as_str()
+            .unwrap()
+            .replace("Done.", "/help");
+        changed["result"]["read"]["text"] = text.into();
+        let ticked = changed.to_string().replace("12:01", "12:09");
+        let ticked: Value = serde_json::from_str(&ticked).unwrap();
+        // Each pass reads twice: the background-shell check, then the input box.
+        let screens = vec![first.clone(), first, changed.clone(), changed, ticked];
+        let (host, _stub) = run(dir.path(), &[("agent.read", screens)]).await;
+        let s = finished(&host, &["a"]);
+        quiet_passes(&host, &s).await;
+        assert_eq!(
+            retire_asks(&host),
+            Vec::<String>::new(),
+            "the screen changed"
+        );
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host).len(), 1, "only the status line ticked");
+    }
+
+    /// `id` led by an agent that is up, idle past `stale_min`.
+    fn led_and_stale(s: &mut State, id: &str) {
+        let lead = "agent:h/s/lead";
+        s.agents.insert(lead.into(), live_agent());
+        s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+        s.roles.insert(
+            id.into(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.into()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+    }
+
+    fn idle_rings(host: &Host, about: &str) -> usize {
+        msgs(host)
+            .iter()
+            .filter(|m| m.kind == "IDLE" && m.reference == about)
+            .count()
+    }
+
+    /// A screen that never settles keeps the agent, and past `stale_min` its lead still hears.
+    #[tokio::test]
+    async fn a_finished_agent_whose_screen_keeps_changing_is_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (one, two) = (
+            box_screen("", ""),
+            pane_read("other\n──────────\n❯ \n──────────\n"),
+        );
+        // Each pass reads twice: the background-shell check, then the input box.
+        let screens = vec![one.clone(), one, two];
+        let (host, _stub) = run(dir.path(), &[("agent.read", screens)]).await;
+        let mut s = finished(&host, &["a"]);
+        let id = s.agents.keys().next().unwrap().clone();
+        led_and_stale(&mut s, &id);
+        idle(&host, &s).await;
+        assert_eq!(idle_rings(&host, &id), 0, "the clock runs");
+        host.quiet.lock().unwrap().age(QUIET_BEFORE_RETIRE);
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host), Vec::<String>::new());
+        assert_eq!(idle_rings(&host, &id), 1);
+    }
+
+    /// Text in a reviewer's box holds its retire; past `stale_min` its lead is rung.
+    #[tokio::test]
+    async fn a_reviewer_with_text_in_its_box_is_kept_and_its_lead_rung() {
+        for (screen, held) in [(box_screen("wait", ""), true), (box_screen("", ""), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let (host, _stub) = run(dir.path(), &[("agent.read", vec![screen])]).await;
+            let (mut s, reviewer) = reviewed_reviewer();
+            on_screen(&mut s, &reviewer);
+            led_and_stale(&mut s, &reviewer);
+            idle(&host, &s).await;
+            assert_eq!(retire_asks(&host).is_empty(), held);
+            assert_eq!(idle_rings(&host, &reviewer), usize::from(held));
+        }
+    }
+
+    /// #1390: one rule retire at a time, however many are ready.
+    #[tokio::test]
+    async fn only_one_rule_retire_is_asked_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let mut s = finished(&host, &["a", "b"]);
+        quiet_passes(&host, &s).await;
+        assert_eq!(retire_asks(&host).len(), 1, "one a pass");
+        let all = host.replica.lock().unwrap().all().unwrap();
+        for e in all {
+            s.apply(&e);
+        }
+        idle(&host, &s).await;
+        assert_eq!(retire_asks(&host).len(), 1, "none while one is open");
+    }
+
+    /// #1390: a message it has not read keeps a finished agent.
+    #[tokio::test]
+    async fn an_unread_message_keeps_a_finished_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let mut s = finished(&host, &["a"]);
+        let id = s.agents.keys().next().unwrap().clone();
+        fold(
+            &mut s,
+            ev(
+                "host:h",
+                Known::MsgSent(MsgSent {
+                    to: id,
+                    kind: "FYI".into(),
+                    reference: "x".into(),
+                    text: "read me".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ),
+        );
+        quiet_passes(&host, &s).await;
+        assert_eq!(retire_asks(&host), Vec::<String>::new());
+    }
+
+    /// A claude screen whose footer line is `footer`.
+    fn claude_screen(footer: &str) -> Value {
+        let rule = "─".repeat(40);
+        let text = format!("⏺ Eval started.\n\n{rule}\n❯ \n{rule}\n  {footer}\n");
+        pane_read(&text)
+    }
+
+    /// Agent `a`, led by `lead`, idle for `mins`.
+    fn idle_for(host: &Host, mins: i64) -> (State, String) {
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().state = AgentState::Idle;
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(mins);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.agents.get_mut(&a).unwrap().pane = Some("w:1".into());
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: crate::event::Level::Implementer,
+                lead: Some(lead),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/a".into());
+        (s, a)
+    }
+
+    #[tokio::test]
+    async fn an_agent_with_a_background_shell_running_is_not_rung_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (s, _) = idle_for(&host, 30);
+        idle(&host, &s).await;
+        let got = kinds(&host);
+        assert!(!got.contains(&"IDLE".to_string()), "{got:?}");
+        assert!(got.contains(&"UNMANAGED".to_string()), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn the_ring_goes_through_once_the_footer_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "agent.read",
+                vec![
+                    claude_screen(SHELL_FOOTER),
+                    claude_screen("⏵⏵ bypass permissions on (shift+tab to cycle)"),
+                ],
+            )],
+        )
+        .await;
+        let (s, _) = idle_for(&host, 30);
+        idle(&host, &s).await;
+        assert!(!kinds(&host).contains(&"IDLE".to_string()));
+        idle(&host, &s).await;
+        assert!(
+            kinds(&host).contains(&"IDLE".to_string()),
+            "{:?}",
+            kinds(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_never_ends_mutes_the_ring_only_for_held_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (s, _) = idle_for(&host, crate::idle::HELD_CAP.num_minutes() + 1);
+        idle(&host, &s).await;
+        assert!(
+            kinds(&host).contains(&"IDLE".to_string()),
+            "{:?}",
+            kinds(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_agent_with_a_background_shell_running_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nauto_retire = true\n")).unwrap();
+        let (host, _stub) = run(
+            dir.path(),
+            &[("agent.read", vec![claude_screen(SHELL_FOOTER); 4])],
+        )
+        .await;
+        let (mut s, a) = idle_for(&host, 30);
+        let mut r = req(None);
+        r.agent = a.clone();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        s.reports.insert(
+            a,
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(40),
+            },
+        );
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
+    }
+
+    #[tokio::test]
+    async fn fleet_toml_idle_drives_a_retire_asked_once_and_the_rings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(
+            &toml,
+            format!("{body}\n[idle]\nstale_min = 5\nauto_retire = true\n"),
+        )
+        .unwrap();
+        let (host, _stub) = run(dir.path(), &quiet_box()).await;
+        let (a, lead) = ("agent:h/s/a", "agent:h/s/lead");
+        let mut s = State::default();
+        let mut r = req(None);
+        r.agent = a.into();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        for id in [a, lead] {
+            s.agents.insert(id.into(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(11);
+        }
+        on_screen(&mut s, a);
+        s.roles.insert(
+            a.into(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.into()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.reports.insert(
+            a.into(),
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(12),
+            },
+        );
+        // The merged PR's task ended with it: the report alone is no finish (#903).
+        s.tasks.insert(
+            "task:p/t".into(),
+            crate::state::task_for_test(
+                "p",
+                "t",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                Utc::now() - chrono::Duration::minutes(12),
+            ),
+        );
+        let fold = |s: &mut State| {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            for e in all {
+                s.apply(&e);
+            }
+        };
+        let count = |kind: &str| msgs(&host).iter().filter(|m| m.kind == kind).count();
+        let retires = || {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+                .count()
+        };
+        // finished + 11 min idle: retired (not rung); the agent has no spawn-less ring
+        quiet_passes(&host, &s).await;
+        fold(&mut s);
+        quiet_passes(&host, &s).await;
+        assert_eq!(retires(), 1);
+        assert_eq!(count("IDLE"), 0);
+        // an agent that asked to be retired is rung once past stale_min when the task.ended rule finds nothing
+        s.reports.clear();
+        s.tasks.clear();
+        s.retires.clear();
+        idle(&host, &s).await;
+        fold(&mut s);
+        idle(&host, &s).await;
+        assert_eq!(count("IDLE"), 1);
+        assert_eq!(retires(), 1);
+    }
+
+    /// #1422: the project's own `[idle]`, the machine's `[idle] auto_retire` and its
+    /// `[idle.repos]`, through the host pass.
+    #[tokio::test]
+    async fn the_machines_repo_entry_decides_over_the_projects_own_file() {
+        const OFF: &str = "[idle]\nauto_retire = false\n";
+        const ENTRY_ON: &str = "[idle.repos]\n\"O/R\" = { auto_retire = true }\n";
+        const ENTRY_OFF: &str = "[idle.repos]\n\"o/*\" = { auto_retire = false }\n";
+        const OTHER: &str = "[idle.repos]\n\"o/other\" = { auto_retire = false }\n";
+        const BAD: &str = "[idle.repos]\n\"o/other\" = { auto_retire = \"no\" }\n";
+        const TYPO: &str = "[idle]\nrepo = {}\n";
+        // (the project's own lines, the machine file, asks)
+        for (own, machine, asks) in [
+            ("", None, 1),
+            (OFF, None, 0),
+            ("", Some(""), 1),
+            // With no entry the project's file stands, whatever the machine's `[idle]` says.
+            ("", Some(OFF), 1),
+            (OFF, Some(OTHER), 0),
+            ("", Some(OTHER), 1),
+            (OFF, Some(ENTRY_ON), 1),
+            ("", Some(ENTRY_OFF), 0),
+            ("", Some(BAD), 0),
+            ("", Some(TYPO), 0),
+            ("", Some("not toml ["), 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let toml = co.join(".agent-fleet/fleet.toml");
+            let body = std::fs::read_to_string(&toml).unwrap();
+            std::fs::write(&toml, format!("{body}\n{own}")).unwrap();
+            let config_dir = machine.map(|src| {
+                let m = dir.path().join("machine");
+                std::fs::create_dir(&m).unwrap();
+                std::fs::write(m.join("fleet.toml"), src).unwrap();
+                m
+            });
+            run(dir.path(), &quiet_box()).await;
+            let mut cfg = host_cfg(dir.path(), dir.path().join("herdr.sock"), false);
+            cfg.config_dir = config_dir;
+            let host = host_of(dir.path(), cfg);
+            let s = finished(&host, &["a"]);
+            quiet_passes(&host, &s).await;
+            assert_eq!(retire_asks(&host).len(), asks, "{own:?} {machine:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hand_started_agent_named_in_exempt_is_never_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let toml = co.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nexempt = [\"asa-ads\"]\n")).unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+        let (a, lead) = (format!("{prefix}a"), format!("{prefix}lead"));
+        let mut s = State::default();
+        for id in [&a, &lead] {
+            s.agents.insert(id.clone(), live_agent());
+            s.agents.get_mut(id).unwrap().since = Utc::now() - chrono::Duration::minutes(60);
+            s.agents.get_mut(id).unwrap().host = host.cfg.host.clone();
+        }
+        s.roles.insert(
+            a.clone(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some(lead.clone()),
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.first_cwd.insert(a.clone(), "/w/asa-ads".into());
+        idle(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+    }
+
+    /// #295: an exempt name is a fleet-wide fact. An agent spawned on repo A, named in repo B's
+    /// `[idle] exempt` only, is never rung nor auto-retired by A's `[idle]`.
+    #[tokio::test]
+    async fn a_spawned_agent_exempt_in_another_repo_is_never_rung_or_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let other = dir.path().join("other");
+        fleet_toml(&other);
+        let toml = other.join(".agent-fleet/fleet.toml");
+        let body = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, format!("{body}\n[idle]\nexempt = [\"a\"]\n")).unwrap();
+        let stub = Arc::new(Stub::default());
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let mut cfg = host_cfg(dir.path(), sock, false);
+        cfg.checkouts.insert("o/b".into(), other);
+        let host = host_of(dir.path(), cfg);
+        let (mut s, a) = idle_for(&host, 60);
+        let mut r = req(None);
+        r.agent = a.clone();
+        r.name = "a".into();
+        r.issue = None;
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/lead".into(),
+                },
+                "p",
+                Known::SpawnRequested(Box::new(r)),
+            )
+            .into_event(),
+        );
+        idle(&host, &s).await;
+        assert!(msgs(&host).is_empty(), "{:?}", msgs(&host));
+        s.reports.insert(
+            a,
+            crate::state::Report {
+                kind: "MERGED".into(),
+                reference: String::new(),
+                text: "shipped".into(),
+                since: Utc::now() - chrono::Duration::minutes(40),
+            },
+        );
+        idle(&host, &s).await;
+        let retires = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
+            .count();
+        assert_eq!(retires, 0);
     }
 }

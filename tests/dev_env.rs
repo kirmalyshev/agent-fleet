@@ -1,13 +1,20 @@
 //! `agent-fleet dev` against throwaway repositories: a dummy service, real process groups, ports
 //! above 20000, a temporary data dir and claims directory.
 
+#[allow(dead_code)]
+mod common;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::{Watch, write_script};
+
 struct Repo {
+    /// Ends what `dev` started, also when the test is stopped hard: before `_tmp`.
+    watch: Watch,
     _tmp: tempfile::TempDir,
     home: PathBuf,
     main: PathBuf,
@@ -86,7 +93,10 @@ fn repo_with(health: &str, timeout: u32, extra: &str) -> Repo {
     git(&main, &["init", "-q", "-b", "main"]);
     git(&main, &["add", "."]);
     git(&main, &["commit", "-qm", "init"]);
+    let watch = Watch::new();
+    watch.folder(tmp.path());
     Repo {
+        watch,
         _tmp: tmp,
         home,
         main,
@@ -96,6 +106,10 @@ fn repo_with(health: &str, timeout: u32, extra: &str) -> Repo {
 
 impl Repo {
     fn dev_cmd(&self, dir: &Path, args: &[&str]) -> Command {
+        if matches!(args.first(), Some(&("up" | "restart"))) {
+            let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+            self.watch.dev(exe, dir, &self.home);
+        }
         let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         c.arg("dev")
             .args(args)
@@ -108,7 +122,20 @@ impl Repo {
     }
 
     fn dev(&self, dir: &Path, args: &[&str]) -> Output {
-        self.dev_cmd(dir, args).output().unwrap()
+        self.output(&mut self.dev_cmd(dir, args))
+    }
+
+    /// As `Command::output`, the command named to the watcher: an `up` still under way when the
+    /// test is stopped would go on starting services.
+    fn output(&self, cmd: &mut Command) -> Output {
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        self.watch.process(child.id());
+        child.wait_with_output().unwrap()
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -262,6 +289,7 @@ fn a_killed_group_is_forgotten_and_up_starts_a_new_one() {
 fn an_up_killed_mid_wait_leaves_a_starting_run_down_stops() {
     let r = repo("false", 60);
     let mut up = r.dev_cmd(&r.main, &["up", "--app"]).spawn().unwrap();
+    r.watch.process(up.id());
     // The CLI dies in the health wait — after it recorded the run; the
     // service's own group survives it.
     let t = Instant::now();
@@ -398,4 +426,140 @@ drop = "rm {root}/.db"
         .flat_map(|e| serde_json::from_slice::<Vec<String>>(&fs::read(e.path()).unwrap()).unwrap())
         .collect();
     assert!(mine.is_empty(), "{mine:?}");
+}
+
+/// #2395: the watcher's `dev down` gets the test's folders outright, and runs nothing once one
+/// is gone.
+#[test]
+fn the_watcher_runs_no_dev_down_once_a_folder_of_its_own_is_gone() {
+    let t = tempfile::tempdir().unwrap();
+    let (exe, ran) = (t.path().join("exe"), t.path().join("ran"));
+    let script = format!(
+        "#!/bin/sh\necho \"$HOME $AGENT_FLEET_HOME $AGENT_FLEET_DEV_SHARED $(pwd) $*\" >>'{}'\n",
+        ran.display()
+    );
+    write_script(&exe, &script);
+    let (repo, home) = (t.path().join("repo"), t.path().join("home"));
+    for gone in [Some(&repo), Some(&home), Some(&home.join("data")), None] {
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(home.join("data")).unwrap();
+        if let Some(gone) = gone {
+            fs::remove_dir_all(gone).unwrap();
+        }
+        let watch = Watch::new();
+        watch.dev(&exe, &repo, &home);
+        drop(watch);
+    }
+    let (home, repo) = (home.display(), repo.display());
+    let want = format!("{home} {home}/data {home}/shared {repo} dev down --release\n");
+    assert_eq!(
+        fs::read_to_string(ran).unwrap(),
+        want,
+        "once, with all there"
+    );
+}
+
+/// #1440: this repository's own dev.toml, with the binary under test for the built one. The host
+/// is a scratch host on a tmux server of its own, and `down --release` leaves none of it.
+#[test]
+fn this_repositorys_hub_and_host_come_up_and_leave_nothing() {
+    up_and_down_leave_nothing(false);
+}
+
+/// A host that does not answer TERM must not use up the grace: the folder and the tmux server go.
+#[test]
+fn a_hung_host_of_this_repository_leaves_nothing_either() {
+    up_and_down_leave_nothing(true);
+}
+
+fn up_and_down_leave_nothing(hung: bool) {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        eprintln!("tmux unavailable: skipped");
+        return;
+    }
+    let r = repo("true", 20);
+    let own = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.agent-fleet/dev.toml"
+    ))
+    .unwrap();
+    let toml = own
+        .replace("cargo build -q", "true")
+        .replace(
+            "{root}/target/debug/agent-fleet",
+            env!("CARGO_BIN_EXE_agent-fleet"),
+        )
+        .replace("hub = 17710", &format!("hub = {}", r.base));
+    fs::write(r.main.join(".agent-fleet/dev.toml"), toml).unwrap();
+    // What a pane of the live fleet carries must not reach it.
+    let up = r.output(
+        r.dev_cmd(&r.main, &["up", "hub", "host"])
+            .env("HERDR_SOCKET_PATH", "/nonexistent/live.sock")
+            .env("HERDR_SESSION", "live"),
+    );
+    let said = String::from_utf8_lossy(&up.stderr).into_owned();
+    let info = r.info(&r.main);
+    let log =
+        fs::read_to_string(info["services"]["host"]["log"].as_str().unwrap()).unwrap_or_default();
+    // The host names its folder in the line that says it is a scratch one.
+    let dir = log
+        .split_once("its data dir ")
+        .and_then(|(_, l)| l.split_once(" is inside "))
+        .map(|(d, _)| PathBuf::from(d));
+    let pids: Vec<i64> = ["hub", "host"]
+        .iter()
+        .filter_map(|s| info["services"][s]["pid"].as_i64())
+        .collect();
+    // A session on the host's server, as a spawned agent's pane.
+    let server = format!("agent-fleet-dev-{}", info["id"].as_str().unwrap());
+    let pane = dir.as_ref().map(|d| {
+        // SAFETY: getuid only reads.
+        let uid = unsafe { libc::getuid() };
+        r.watch.tmux(&d.join(format!("tmux-{uid}/{server}")));
+        let out = Command::new("tmux")
+            .args(["-L", &server, "-f", "/dev/null", "new-session", "-d", "-P"])
+            .args(["-F", "#{pid} #{pane_pid}", "sleep 60"])
+            .env("TMUX_TMPDIR", d)
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    });
+    // The host is the one child of the service's shell. Stopped, it takes no TERM.
+    let host = pids.last().and_then(|sh| {
+        let out = Command::new("pgrep")
+            .args(["-P", &sh.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    });
+    if let (true, Some(host)) = (hung, host) {
+        // SAFETY: kill only sends a signal, to the host this test started.
+        unsafe { libc::kill(host, libc::SIGSTOP) };
+    }
+    let down = r.ok(&r.main, &["down", "--release"]);
+
+    assert!(host.is_some());
+    assert!(up.status.success(), "{said}\n{log}");
+    let dir = dir.unwrap();
+    assert!(!dir.exists(), "{down}\n{log}");
+    assert_eq!(pids.len(), 2);
+    let panes: Vec<i64> = pane
+        .unwrap()
+        .split(' ')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(panes.len(), 2);
+    let until = Instant::now() + Duration::from_secs(10);
+    for pid in pids.into_iter().chain(panes).chain(host.map(i64::from)) {
+        while alive(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid), "{pid} still runs: {down}");
+    }
+    assert!(!r.home.join("data/dev/0-main").exists());
 }

@@ -1,0 +1,968 @@
+//! A PR's review and merge: `review-posted` and `verdict` (`READY` or `CHANGES`) write the
+//! evidence that `merge` reads.
+
+use crate::*;
+
+/// The top of the git checkout holding the current directory.
+fn git_toplevel() -> Result<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .context("run git rev-parse --show-toplevel")?;
+    if !out.status.success() {
+        bail!(
+            "not in a git checkout, and the agent's repository is not connected (`agent-fleet repo add`)"
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What fleet.toml proves about independent review for the READY writer's profile: either no
+/// reviewer is owed because the profile has no `review`, or one is owed but not yet spawned.
+fn configured_review_cause(
+    open: &crate::pr_lifecycle::OpenPr,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
+) -> Option<String> {
+    let profile = open.ready.as_ref()?.profile.as_deref()?;
+    let cfg = cfg?;
+    let configured = cfg.profiles.get(profile)?.review.join("\", \"");
+    match configured.as_str() {
+        "" => Some(format!(
+            "the lifecycle names none: no `review` profile is set for {profile}"
+        )),
+        review => Some(format!(
+            "the lifecycle names no reviewer at this sha yet: {profile} has review = \"{review}\""
+        )),
+    }
+}
+
+/// Why neither this review nor verdict counts at `sha`, as precisely as the lifecycle and the
+/// fleet.toml available to the CLI can say it. The reducer cannot read fleet.toml; the command
+/// can, so the no-reviewer case names the missing `review` setting when the file proves it.
+fn review_refusal_cause(
+    open: Option<&crate::pr_lifecycle::OpenPr>,
+    sha: &str,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
+) -> String {
+    use crate::pr_lifecycle::same_sha;
+    use crate::pr_lifecycle::short_sha;
+    let Some(open) = open else {
+        return "the lifecycle names no reviewer at this sha".into();
+    };
+    if let Some(reviewer) = open.review.reviewer_named_at(sha) {
+        return format!("the lifecycle names {reviewer} as reviewer at this sha");
+    }
+    if open.review.has_reviewer()
+        && let Some(current) = open.review.sha().filter(|at| !same_sha(at, sha))
+    {
+        return format!(
+            "the sha moved: the lifecycle reviews {}, not {}",
+            short_sha(current),
+            short_sha(sha)
+        );
+    }
+    if let Some(cause) = configured_review_cause(open, cfg) {
+        return cause;
+    }
+    "the lifecycle names no reviewer at this sha".into()
+}
+
+/// Add the fleet.toml cause to the reducer's generic no-reviewer verdict refusal. A refusal
+/// that already names a reviewer or a sha move is exact and stays unchanged.
+fn verdict_refusal_with_config(
+    open: Option<&crate::pr_lifecycle::OpenPr>,
+    why: &str,
+    cfg: Option<&crate::fleet_config::FleetConfig>,
+) -> String {
+    const GENERIC: &str = "the lifecycle names no reviewer at this sha";
+    if !why.contains(GENERIC) {
+        return why.into();
+    }
+    let Some(cause) = open.and_then(|open| configured_review_cause(open, cfg)) else {
+        return why.into();
+    };
+    why.replacen(GENERIC, &cause, 1)
+}
+
+/// What `review-posted` reports once its post is written: `Ok(None)` the lifecycle counts it,
+/// `Ok(Some(note))` it keeps it pending (the reviewer's spawn result has not landed yet; the fold
+/// promotes it then, so the reviewer has nothing to fix), `Err` it does not count.
+fn review_post_outcome(
+    open: Option<&crate::pr_lifecycle::OpenPr>,
+    me: &str,
+    sha: &str,
+    findings: u64,
+    cfg: impl FnOnce() -> Option<crate::fleet_config::FleetConfig>,
+) -> std::result::Result<Option<String>, String> {
+    use crate::pr_lifecycle::{ReviewState, same_sha, short_sha};
+    let review = open.map(|o| &o.review);
+    match review {
+        Some(ReviewState::Reviewed {
+            sha: at,
+            findings: n,
+            by,
+            ..
+        }) if by == me && *n == findings && at.eq_ignore_ascii_case(sha) => return Ok(None),
+        Some(ReviewState::Requested {
+            sha: at, reviewer, ..
+        }) if reviewer == me
+            && same_sha(at, sha)
+            && open.is_some_and(|o| {
+                o.review_posts
+                    .iter()
+                    .any(|p| p.by == me && p.findings == findings && same_sha(&p.sha, sha))
+            }) =>
+        {
+            return Ok(Some(format!(
+                "the review at {} is kept pending until its spawn result lands; it counts then, nothing to fix",
+                short_sha(sha)
+            )));
+        }
+        _ => {}
+    }
+    let cfg = cfg();
+    Err(format!(
+        "the review does not count at {}: {}; the lead or the root may give the verdict",
+        short_sha(sha),
+        review_refusal_cause(open, sha, cfg.as_ref())
+    ))
+}
+
+/// The state a merge checks its caller's unread tells against. With none it is refused: a brake
+/// told to the caller would go unseen.
+pub(crate) async fn brake_state(ctx: &Ctx) -> Result<State> {
+    ctx.state().await.context(
+        "merge refused: no state of the fleet, so nothing shows whether you have unread tells; run it again when the hub answers",
+    )
+}
+
+pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
+    let Cmd::Verdict {
+        target,
+        verdict,
+        sha,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+        bail!("not <owner/repo>#<pr>: {target}");
+    };
+    let v = match verdict.to_ascii_lowercase().as_str() {
+        "ready" => event::Verdict::Ready,
+        "changes" => event::Verdict::Changes,
+        _ => bail!("the verdict is READY or CHANGES, not {verdict:?}"),
+    };
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{sha:?} is not the head's full sha (40 hex digits)");
+    }
+    crate::forge::require_github(&repo)?;
+    let me = ctx.pane_pinned_me().await?;
+    ctx.write_unspooled(&Envelope::new(
+        me.clone(),
+        &ctx.cli.project,
+        Known::ReviewVerdict(event::ReviewVerdict {
+            repo: repo.clone(),
+            pr,
+            sha: sha.clone(),
+            verdict: v,
+            at_head: None,
+        }),
+    ))
+    .await?;
+    // Written unspooled (#871): the fold has it before the read below. The fold judges the
+    // writer, so a verdict is only a verdict when the fold keeps
+    // it — a refused one's comment is never posted, and a kept refused record names
+    // its reason.
+    let key = state::State::verdict_key(&repo, pr);
+    let s = ctx.state().await.with_context(|| {
+        format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
+    })?;
+    let refusal_cfg = || {
+        let config_repo = s
+            .open_pr(&repo, pr)
+            .and_then(|open| open.ready.as_ref())
+            .and_then(|ready| ready.repo.as_deref())
+            .unwrap_or(&repo);
+        crate::fleet_config::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+            .ok()
+            .flatten()
+    };
+    use crate::pr_lifecycle::VerdictState;
+    let is_mine = |at: &str, by: &str, kept: event::Verdict| {
+        by == me.id && kept == v && at.eq_ignore_ascii_case(sha)
+    };
+    match s.verdict_of(&repo, pr) {
+        Some(VerdictState::Ready { sha: at, by, .. }) if is_mine(at, by, event::Verdict::Ready) => {
+        }
+        Some(VerdictState::Changes { sha: at, by, .. })
+            if is_mine(at, by, event::Verdict::Changes) => {}
+        Some(VerdictState::Refused { by, why, .. }) if by == &me.id => {
+            let cfg = refusal_cfg();
+            let why = verdict_refusal_with_config(s.open_pr(&repo, pr), why, cfg.as_ref());
+            bail!("the verdict is refused: {why}")
+        }
+        Some(VerdictState::Ready { sha: at, by, .. }) => bail!(
+            "the kept verdict for {key} is READY at {} by {by}; this one counts for nothing",
+            &at[..8.min(at.len())]
+        ),
+        Some(VerdictState::Changes { sha: at, by, .. }) => bail!(
+            "the kept verdict for {key} is still CHANGES at {} by {by}; this one does not clear it",
+            &at[..8.min(at.len())]
+        ),
+        Some(VerdictState::Refused { by, why, .. }) => {
+            let cfg = refusal_cfg();
+            let why = verdict_refusal_with_config(s.open_pr(&repo, pr), why, cfg.as_ref());
+            bail!(
+                "the kept verdict for {key} is a refused one by {by} ({why}); this one counts for nothing"
+            )
+        }
+        Some(VerdictState::None) | None => bail!(
+            "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
+        ),
+    }
+    let gh = crate::forge::program();
+    // The trail names only the agent's short name: the full id carries a hostname
+    // this public repository must not get.
+    let by = verdict_by(
+        &me.id,
+        s.open_pr(&repo, pr)
+            .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
+    );
+    merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
+    Ok(())
+}
+
+/// Who a verdict's comment says gave it and, when it rests on another agent's logged review,
+/// whose (#1268).
+fn verdict_by(writer: &str, review: Option<(&str, u64)>) -> String {
+    let short = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+    match review {
+        Some((by, n)) => format!(
+            "{}, on the review by {} ({n} finding{})",
+            short(writer),
+            short(by),
+            if n == 1 { "" } else { "s" }
+        ),
+        None => short(writer),
+    }
+}
+
+pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
+    let Cmd::Reviewer { target, agent } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+        bail!("not <owner/repo>#<pr>: {target}");
+    };
+    crate::forge::require_github(&repo)?;
+    let reviewer = ctx.role_agent(agent).await?;
+    let me = ctx.pane_pinned_me().await?;
+    write_naming(ctx, me, &repo, pr, reviewer).await
+}
+
+/// Write `me` naming `reviewer` and confirm that the fold keeps it.
+pub(crate) async fn write_naming(
+    ctx: &Ctx,
+    me: Actor,
+    repo: &str,
+    pr: u64,
+    reviewer: String,
+) -> Result<()> {
+    ctx.write_unspooled(&Envelope::new(
+        me.clone(),
+        &ctx.cli.project,
+        Known::ReviewerNamed(event::ReviewerNamed {
+            repo: repo.to_string(),
+            pr,
+            reviewer: reviewer.clone(),
+        }),
+    ))
+    .await?;
+    let s = ctx.state().await.with_context(|| {
+        format!("wrote the naming but cannot confirm the fold keeps it: {repo}#{pr}")
+    })?;
+    if naming_counts(&s, repo, pr, &reviewer, &me.id) {
+        eprintln!("{repo}#{pr}: {reviewer} reviews it, at this head and every later one");
+        return Ok(());
+    }
+    bail!(
+        "{repo}#{pr}: the naming does not count: {}",
+        naming_refusal(&s, repo, pr, &reviewer, &me.id)
+    )
+}
+
+/// Whether `by` naming `reviewer` stands now. An earlier naming of the same two stays kept after
+/// the reviewer became the author or `by` lost its rank, so both are checked again (#1292).
+fn naming_counts(s: &State, repo: &str, pr: u64, reviewer: &str, by: &str) -> bool {
+    s.lead_or_root(by)
+        && s.open_pr(repo, pr).is_some_and(|o| {
+            o.named_reviewer
+                .as_ref()
+                .is_some_and(|n| n.reviewer == reviewer && n.by == by)
+                && crate::pr_lifecycle::naming_refused(o, reviewer, by).is_none()
+        })
+}
+
+/// Why the fold did not keep `by` naming `reviewer`, and what to do instead (#1268).
+fn naming_refusal(s: &State, repo: &str, pr: u64, reviewer: &str, by: &str) -> String {
+    let command = format!("`agent-fleet reviewer {repo}#{pr} {reviewer}`");
+    if reviewer == by {
+        return format!(
+            "{by} cannot name itself the reviewer; another lead or the root runs {command}"
+        );
+    }
+    if s.pr_ended(&State::verdict_key(repo, pr)) {
+        return "the PR is merged or closed; a closed one takes a reviewer again after a new READY"
+            .into();
+    }
+    let open = s.open_pr(repo, pr);
+    if let Some(why) = open.and_then(|o| crate::pr_lifecycle::naming_refused(o, reviewer, by)) {
+        return format!("{why}; name an agent that wrote none of it");
+    }
+    if !s.lead_or_root(by) {
+        return format!("{by} is no lead or root; ask your lead or the root to run {command}");
+    }
+    match open.and_then(|o| o.named_reviewer.as_ref()) {
+        Some(n) => format!(
+            "a newer naming by {} stands: {}; run {command} again to replace it",
+            n.by, n.reviewer
+        ),
+        None => format!("the hub's fold does not hold it yet; run {command} again"),
+    }
+}
+
+pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
+    let Cmd::ReviewPosted {
+        target,
+        sha,
+        findings,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+        bail!("not <owner/repo>#<pr>: {target}");
+    };
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{sha:?} is not the head's full sha (40 hex digits)");
+    }
+    crate::forge::require_github(&repo)?;
+    let me = ctx.pane_pinned_me().await?;
+    ctx.write(Envelope::new(
+        me.clone(),
+        &ctx.cli.project,
+        Known::ReviewPosted(event::ReviewPosted {
+            repo: repo.clone(),
+            pr,
+            sha: sha.clone(),
+            findings: *findings,
+        }),
+    ))
+    .await?;
+    let s = ctx.state().await.with_context(|| {
+        format!("wrote the review but cannot confirm the fold keeps it: {repo}#{pr}")
+    })?;
+    let open = s.open_pr(&repo, pr);
+    match review_post_outcome(open, &me.id, sha, *findings, || {
+        let config_repo = open
+            .and_then(|open| open.ready.as_ref())
+            .and_then(|ready| ready.repo.as_deref())
+            .unwrap_or(&repo);
+        crate::fleet_config::config_for_repo_checkout(&ctx.cli.instance, config_repo)
+            .ok()
+            .flatten()
+    }) {
+        Ok(None) => {}
+        Ok(Some(note)) => eprintln!("{repo}#{pr}: {note}"),
+        Err(why) => bail!(
+            "{repo}#{pr}: {why}{}",
+            crate::pr_lifecycle::naming_hint(open, &repo, pr, sha, &me.id)
+        ),
+    }
+    Ok(())
+}
+
+const HUB_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The hub as a batch's runner reads and writes it.
+struct BatchHub<'a>(&'a Ctx);
+
+impl merge::stack::Hub for BatchHub<'_> {
+    /// The hub's own state, never the replica's: waited for while it restarts.
+    async fn state(&self) -> Result<State> {
+        let client = self.0.client()?;
+        let say = |l: String| eprintln!("{l}");
+        let read = || client.state();
+        merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read).await
+    }
+
+    async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
+        let mut e = Envelope::new(self.0.me().await?, &self.0.cli.project, body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        self.0.write(e).await
+    }
+}
+
+async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: bool) -> Result<()> {
+    if let Some(n) = (1..only.len()).find(|&i| only[..i].contains(&only[i])) {
+        bail!("--only names #{} twice", only[n]);
+    }
+    let gh = crate::forge::program();
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let machine_cfg = merge::machine_config(machine.as_deref(), repo)?;
+    if let Some(there) = machine_cfg.host.as_ref().filter(|h| **h != ctx.host_name()) {
+        bail!("a batch runs on the merge host: run it on {there}");
+    }
+    // A checkout the host serves, never the current directory: the host that ends a dead batch
+    // finds its lock there. Asked before any PR is looked at, so a dry run refuses as a run does.
+    let mut served = crate::fleet_config::served(&ctx.paths.dir, machine.as_deref())?;
+    let checkout = crate::retire::checkout_for(repo, served.remove(repo), None)?;
+    let co = || Ok(checkout.clone());
+    let caller = ctx.me().await?.id;
+    let hub_now = {
+        let client = ctx.client().ok();
+        move || {
+            let client = client.clone();
+            Box::pin(async move {
+                let client = client?;
+                let say = |l: String| eprintln!("{l}");
+                let read = || client.state();
+                merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
+                    .await
+                    .ok()
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
+        }
+    };
+    let setup = merge::stack::Setup {
+        gh: &gh,
+        repo,
+        caller: &caller,
+        project: &ctx.cli.project,
+        machine: &machine_cfg,
+        checkout: &co,
+        hub_now: &hub_now,
+        tick: std::time::Duration::from_secs(1),
+    };
+    let say = |l: String| eprintln!("{l}");
+    let state = brake_state(ctx).await?;
+    let members = merge::stack::gather(&setup, &state, only, max, &say).await?;
+    let listed: Vec<String> = members
+        .iter()
+        .map(|m| format!("#{} {}", m.pr, m.sha))
+        .collect();
+    println!("batch of {}: {}", members.len(), listed.join(", "));
+    if dry_run {
+        return Ok(());
+    }
+    match members.as_slice() {
+        [] => Ok(()),
+        // One approved PR is the plain merge, at the same cost.
+        [one] => merge_one(ctx, repo, one.pr, &one.sha, None, None).await,
+        _ => {
+            let ran = merge::stack::run(&setup, &BatchHub(ctx), &members, &say).await?;
+            println!(
+                "batch done: {} checks, merged {:?}, broke {:?}",
+                ran.checks, ran.merged, ran.broke
+            );
+            for flake in &ran.flakes {
+                println!("flake: the stack of {flake:?} was red once and green on the same tree");
+            }
+            if !ran.broke.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
+    let Cmd::Merge {
+        target,
+        sha,
+        batch,
+        max,
+        only,
+        dry_run,
+        allow_pin_rewind,
+        skip_review,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    if *batch {
+        let (repo, None) = spawn::parse_target(target)? else {
+            bail!("--batch takes <owner/repo>, not one PR: {target}");
+        };
+        return merge_batch(ctx, &repo, only, *max, *dry_run).await;
+    }
+    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+        bail!("not <owner/repo>#<pr>: {target}");
+    };
+    let sha = sha.as_deref().context("the approved head sha")?;
+    let skip_review = skip_review.as_deref();
+    merge_one(
+        ctx,
+        &repo,
+        pr,
+        sha,
+        allow_pin_rewind.as_deref(),
+        skip_review,
+    )
+    .await
+}
+
+async fn merge_one(
+    ctx: &Ctx,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    allow_pin_rewind: Option<&str>,
+    skip_review: Option<&str>,
+) -> Result<()> {
+    let repo = repo.to_string();
+    let gh = crate::forge::program();
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
+    let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
+    let host = ctx.host_name();
+    if let Some(there) = cfg.host.filter(|h| *h != host) {
+        let body = Known::MergeRequested(event::MergeRequested {
+            repo: repo.clone(),
+            pr,
+            sha: sha.to_string(),
+            host: there.clone(),
+            allow_pin_rewind: allow_pin_rewind.map(str::to_string),
+            skip_review: skip_review.map(str::to_string),
+        });
+        let id = ctx
+            .write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+            .await?;
+        eprintln!("{repo}#{pr} merges on {there} ([merge] host): asked it");
+        let done = merge::wait_result(&ctx.client()?, &id).await?;
+        if done.ok {
+            println!("{}", done.text);
+        } else {
+            eprintln!("{}", done.text);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let here = git_toplevel().ok().map(PathBuf::from);
+    let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
+    let hub = brake_state(ctx).await?;
+    let caller = ctx.me().await?.id;
+    let hub_now = {
+        let client = ctx.client().ok();
+        move || {
+            let client = client.clone();
+            Box::pin(async move {
+                match client {
+                    Some(c) => c.state().await.ok(),
+                    None => None,
+                }
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
+        }
+    };
+    let ask = merge::Ask {
+        gh: &gh,
+        repo: &repo,
+        pr,
+        sha,
+        allow_pin_rewind,
+        skip_review,
+        caller: Some(&caller),
+        hub: Some(&hub),
+        hub_now: Some(&hub_now),
+        machine: &machine_cfg,
+        checkout: &co,
+        tick: std::time::Duration::from_secs(1),
+        gh_limit: crate::forge::LIMIT,
+    };
+    let merged = loop {
+        let out = merge::run(&ask, &|l| eprintln!("{l}")).await;
+        match out {
+            Err(e) => match e.downcast::<merge::UpdateFirst>() {
+                Ok(first) => {
+                    eprintln!("{repo}#{pr}: {first}");
+                    first.wait().await;
+                }
+                Err(e) => break Err(e),
+            },
+            out => break out,
+        }
+    };
+    match merged {
+        Ok(m) => {
+            println!("{}", merge::merged_line(&repo, pr, &m));
+            if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review) {
+                let body = Known::MergeDone(done);
+                if let Err(e) = async {
+                    ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                        .await
+                }
+                .await
+                {
+                    eprintln!("merged, but merge.done was not logged: {e:#}");
+                }
+            } else {
+                eprintln!("{}", merge::queued_note(&repo, pr, sha));
+            }
+        }
+        Err(e) => {
+            // A closed PR's merge lifecycle is over: spend its kept verdict and
+            // implementer binding, as a merge does.
+            if e.downcast_ref::<merge::NotOpen>().is_some() {
+                let body = Known::MergeDone(event::MergeDone {
+                    repo: repo.clone(),
+                    pr,
+                    sha: sha.to_string(),
+                    commit: None,
+                    skip_review: None,
+                });
+                if let Err(e) = async {
+                    ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                        .await
+                }
+                .await
+                {
+                    eprintln!("merge.done was not logged: {e:#}");
+                }
+            }
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #509: a post kept pending because the reviewer's spawn result has not landed is not a
+    /// refusal the reviewer must fix; another agent's post is.
+    #[test]
+    fn a_review_post_kept_pending_for_its_spawn_result_is_said_not_refused() {
+        use crate::pr_lifecycle::{OpenPr, ReviewPost, ReviewState};
+        let (me, sha) = ("agent:h/s/s-rv7-01234567", "01234567".repeat(5));
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            review: ReviewState::Requested {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task: "task:r/s-rv7-01234567".into(),
+                reviewer: me.into(),
+                since: now,
+                down_since: None,
+            },
+            review_posts: vec![ReviewPost {
+                sha: sha.clone(),
+                findings: 2,
+                by: me.into(),
+                at: now,
+            }],
+            ..Default::default()
+        };
+        let note = review_post_outcome(Some(&open), me, &sha, 2, || {
+            panic!("fleet.toml is read only for a refusal")
+        })
+        .expect("pending is not a refusal")
+        .expect("pending is said");
+        assert!(
+            note.contains("pending until its spawn result lands"),
+            "{note}"
+        );
+        let e = review_post_outcome(Some(&open), "agent:h/s/other", &sha, 2, || None).unwrap_err();
+        assert!(
+            e.contains(&format!("the lifecycle names {me} as reviewer at this sha")),
+            "{e}"
+        );
+    }
+
+    /// #1292: naming again an agent that has since become the author is no success, though the
+    /// earlier naming is still kept.
+    #[test]
+    fn a_repeated_naming_of_the_new_author_does_not_count() {
+        use crate::pr_lifecycle::{NamedReviewer, OpenPr, PrLifecycle};
+        let (nm, lead) = ("agent:h/s/nm", "agent:h/s/lead");
+        let mut s = State::default();
+        s.apply(
+            &Envelope::new(
+                event::Actor {
+                    kind: event::ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::AgentRole(event::AgentRole {
+                    agent: lead.into(),
+                    level: Some(event::Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let mut open = OpenPr {
+            named_reviewer: Some(NamedReviewer {
+                reviewer: nm.into(),
+                by: lead.into(),
+                at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+        let key = State::verdict_key("o/r", 7);
+        s.prs
+            .insert(key.clone(), PrLifecycle::Open(Box::new(open.clone())));
+        assert!(naming_counts(&s, "o/r", 7, nm, lead));
+        assert!(!naming_counts(&s, "o/r", 7, nm, "agent:h/s/x"));
+        open.implementer = Some(nm.into());
+        s.prs.insert(key, PrLifecycle::Open(Box::new(open)));
+        assert!(!naming_counts(&s, "o/r", 7, nm, lead));
+        assert!(naming_refusal(&s, "o/r", 7, nm, lead).contains("is the PR's author"));
+    }
+
+    /// #1268: a naming that does not count says why and what to do instead.
+    #[test]
+    fn a_refused_naming_names_the_fix() {
+        use crate::pr_lifecycle::{OpenPr, PrEnded, PrLifecycle};
+        let (dv, nm, lead) = ("agent:h/s/dv", "agent:h/s/nm", "agent:h/s/lead");
+        let mut s = State::default();
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(dv.into()),
+                ..Default::default()
+            })),
+        );
+        let why = |s: &State, reviewer: &str, by: &str| naming_refusal(s, "o/r", 7, reviewer, by);
+        let own = why(&s, lead, lead);
+        assert!(own.contains("cannot name itself"), "{own}");
+        assert!(own.contains("another lead or the root runs"), "{own}");
+        let author = why(&s, dv, lead);
+        assert!(
+            author.contains("is the PR's author; name an agent"),
+            "{author}"
+        );
+        let rank = why(&s, nm, dv);
+        assert!(rank.contains("is no lead or root; ask your lead"), "{rank}");
+        assert!(
+            rank.contains("`agent-fleet reviewer o/r#7 agent:h/s/nm`"),
+            "{rank}"
+        );
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Ended(PrEnded {
+                sha: String::new(),
+                commit: None,
+                skip_review: None,
+                recorded_reviews: Vec::new(),
+                closed: true,
+                at: chrono::Utc::now(),
+            }),
+        );
+        let ended = why(&s, nm, lead);
+        assert!(ended.contains("merged or closed"), "{ended}");
+    }
+
+    /// #1268: a verdict on another agent's review says whose, by short names only.
+    #[test]
+    fn a_verdicts_comment_names_the_review_it_rests_on() {
+        assert_eq!(verdict_by("agent:h/s/lead", None), "lead");
+        assert_eq!(
+            verdict_by("agent:h/s/lead", Some(("agent:h/s/rv", 1))),
+            "lead, on the review by rv (1 finding)"
+        );
+        assert_eq!(
+            verdict_by("agent:h/s/lead", Some(("agent:h/s/rv", 0))),
+            "lead, on the review by rv (0 findings)"
+        );
+    }
+
+    /// #704: a refusal says which reviewer the lifecycle names — or that none is owed because
+    /// the READY writer's profile has no `review` — and what still counts. It never offers a
+    /// sha move and a wrong reviewer as one ambiguous cause.
+    #[test]
+    fn a_review_post_refusal_names_the_reviewer_or_why_none_is_owed() {
+        use crate::pr_lifecycle::{OpenPr, Ready, ReviewState};
+        let sha = "01234567".repeat(5);
+        let now = chrono::Utc::now();
+        let reviewer = "agent:h/s/s-rv7-01234567";
+        let open = OpenPr {
+            ready: Some(Ready {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
+                lead: None,
+                at: now,
+            }),
+            review: ReviewState::Requested {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task: "task:r/s-rv7-01234567".into(),
+                reviewer: reviewer.into(),
+                since: now,
+                down_since: None,
+            },
+            ..Default::default()
+        };
+        let cfg = crate::fleet_config::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, || Some(cfg.clone()))
+            .unwrap_err();
+        assert!(
+            e.contains(&format!(
+                "the lifecycle names {reviewer} as reviewer at this sha"
+            )),
+            "{e}"
+        );
+        assert!(!e.contains("sha moved"), "{e}");
+        assert!(
+            e.contains("the lead or the root may give the verdict"),
+            "{e}"
+        );
+
+        let cfg = crate::fleet_config::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let open = OpenPr {
+            ready: Some(Ready {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
+                lead: None,
+                at: now,
+            }),
+            ..Default::default()
+        };
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", &sha, 2, || Some(cfg.clone()))
+            .unwrap_err();
+        assert!(
+            e.contains("the lifecycle names none: no `review` profile is set for devin"),
+            "{e}"
+        );
+    }
+
+    /// #704: the verdict command keeps the reducer's exact reviewer or sha-moved cause, and
+    /// explains only the generic no-reviewer case with the fleet.toml it can read.
+    #[test]
+    fn a_verdict_refusal_names_the_missing_review_profile_when_config_proves_it() {
+        use crate::pr_lifecycle::{OpenPr, Ready};
+        let sha = "01234567".repeat(5);
+        let open = OpenPr {
+            ready: Some(Ready {
+                sha,
+                worker: "agent:h/s/dv-7".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
+                lead: None,
+                at: chrono::Utc::now(),
+            }),
+            ..Default::default()
+        };
+        let cfg = crate::fleet_config::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let why = "agent:h/s/rv-7 is no reviewer, lead or root for o/r#7 at 01234567: the lifecycle names no reviewer at this sha; the lead or the root may give the verdict";
+        let explained = verdict_refusal_with_config(Some(&open), why, Some(&cfg));
+        assert!(
+            explained.contains("the lifecycle names none: no `review` profile is set for devin"),
+            "{explained}"
+        );
+        let cfg = crate::fleet_config::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let explained = verdict_refusal_with_config(Some(&open), why, Some(&cfg));
+        assert!(
+            explained.contains(
+                "the lifecycle names no reviewer at this sha yet: devin has review = \"sonnet\""
+            ),
+            "{explained}"
+        );
+        let exact = "agent:h/s/rv-7 is no reviewer, lead or root for o/r#7 at 01234567: the lifecycle names agent:h/s/s-rv7-01234567 as reviewer at this sha; the lead or the root may give the verdict";
+        assert_eq!(
+            verdict_refusal_with_config(Some(&open), exact, Some(&cfg)),
+            exact
+        );
+    }
+
+    /// #860: a Due review has no reviewer whose sha could move. When fleet.toml proves the
+    /// READY writer's profile has no `review`, that missing setting is the cause even when the
+    /// verdict or post names another sha.
+    #[test]
+    fn a_due_review_at_another_sha_with_no_review_profile_says_none_is_owed() {
+        use crate::pr_lifecycle::{OpenPr, Ready, ReviewState};
+        let ready_sha = "01234567".repeat(5);
+        let head_sha = "ffffffffffffffffffffffffffffffffffffffff";
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            ready: Some(Ready {
+                sha: ready_sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                profile: Some("devin".into()),
+                repo: Some("o/r".into()),
+                lead: None,
+                at: now,
+            }),
+            review: ReviewState::Due {
+                sha: ready_sha,
+                worker: "agent:h/s/dv-7".into(),
+                since: now,
+            },
+            ..Default::default()
+        };
+        let cfg = crate::fleet_config::FleetConfig::parse(
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let e = review_post_outcome(Some(&open), "agent:h/s/rv-7", head_sha, 2, || {
+            Some(cfg.clone())
+        })
+        .unwrap_err();
+        assert!(
+            e.contains("the lifecycle names none: no `review` profile is set for devin"),
+            "{e}"
+        );
+        assert!(!e.contains("sha moved"), "{e}");
+    }
+
+    /// #704: when the reviewer is right but the sha is not, the refusal says the sha moved —
+    /// and names the sha the lifecycle is reviewing.
+    #[test]
+    fn a_review_post_refusal_at_another_sha_says_the_sha_moved() {
+        use crate::pr_lifecycle::{OpenPr, ReviewState};
+        let me = "agent:h/s/s-rv7-01234567";
+        let current = "01234567".repeat(5);
+        let moved = "ffffffffffffffffffffffffffffffffffffffff";
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            review: ReviewState::Running {
+                sha: current.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task: "task:r/s-rv7-01234567".into(),
+                reviewer: me.into(),
+                since: now,
+                down_since: None,
+            },
+            ..Default::default()
+        };
+        let e = review_post_outcome(Some(&open), me, moved, 2, || None).unwrap_err();
+        assert!(e.contains("the sha moved"), "{e}");
+        assert!(e.contains(&current[..8]), "{e}");
+        assert!(!e.contains("not the reviewer"), "{e}");
+    }
+}

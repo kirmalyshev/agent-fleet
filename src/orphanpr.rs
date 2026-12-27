@@ -1,64 +1,15 @@
 //! Pull requests no live agent owns: an open PR in a fleet repo whose head branch is no live
 //! agent's and that has sat untouched for `days`. `classify` is pure; `fetch` and `close` run `gh`.
 
+use crate::fleet_config::{OrphanPrConfig as Config, Watch};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `gh pr list` cuts `files` at this many; a PR at the cap may hide a guarded file.
 const FILES_CAP: usize = 100;
 const OPEN_LIMIT: usize = 100;
-
-/// `[orphan_pr]` in fleet.toml.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// `owner/repo` list to look at; absent = the repos connected on this machine
-    /// (`agent-fleet repo add`), filled in by `config_in`; empty = the check is off.
-    #[serde(default)]
-    pub repos: Option<Vec<String>>,
-    /// Quiet this many days before a PR is an orphan.
-    #[serde(default = "default_days")]
-    pub days: u32,
-    /// A PR touching one of these waits for a person. `dir/` is a prefix, anything else a file
-    /// name (at any depth) or exact path.
-    #[serde(default = "default_guarded")]
-    pub guarded: Vec<String>,
-    /// The host's watch loop runs the `doctor --apply` step itself (close superseded PRs, tell
-    /// the root coordinator of the rest). Off unless set.
-    #[serde(default)]
-    pub apply: bool,
-}
-
-fn default_days() -> u32 {
-    3
-}
-
-fn default_guarded() -> Vec<String> {
-    ["AGENTS.md", "CLAUDE.md", "README.md", "docs/", "schema/"]
-        .map(String::from)
-        .into()
-}
-
-impl Config {
-    /// The repos to look at; none when unset and not yet filled in.
-    pub fn repos(&self) -> &[String] {
-        self.repos.as_deref().unwrap_or_default()
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            repos: None,
-            days: default_days(),
-            guarded: default_guarded(),
-            apply: false,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pr {
@@ -186,20 +137,8 @@ pub fn classify(
 }
 
 async fn gh(bin: &str, args: &[&str]) -> Result<Value> {
-    let out = tokio::process::Command::new(bin)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run gh {}", args.join(" ")))?;
-    if !out.status.success() {
-        bail!(
-            "gh {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
+    let out = crate::forge::github::text(bin, args).await?;
+    serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
 }
 
 /// The issues in `repo` that `v` closes, and whether it closes any other.
@@ -224,25 +163,27 @@ fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
     (here, foreign)
 }
 
-/// What `repo` has open (at most `OPEN_LIMIT`, else an error), the last 100 merged and 300 issues,
-/// read with `gh`. A row missing a field is an error: a PR is never judged on a guess.
-pub async fn fetch(bin: &str, repo: &str) -> Result<Snapshot> {
-    let open = gh(
-        bin,
-        &[
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
-        ],
-    )
-    .await?;
+/// The watched open PRs of `repo` (under `OPEN_LIMIT` of them, else an error), the last 100
+/// merged and 300 issues, read with `gh`. A row missing a field is an error: a PR is never judged
+/// on a guess. Under `Watch::Ours` only the `gh` account's PRs are asked for: the rest of ours are
+/// on a live agent's branch, and such a PR is no orphan.
+pub async fn fetch(bin: &str, repo: &str, watch: Watch) -> Result<Snapshot> {
+    let mut args = vec![
+        "pr",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "100",
+        "--json",
+        "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
+    ];
+    if watch == Watch::Ours {
+        args.extend(["--author", "@me"]);
+    }
+    let open = gh(bin, &args).await?;
     let merged = gh(
         bin,
         &[
@@ -409,39 +350,60 @@ where
     let comment = format!(
         "Closed by agent-fleet doctor: no live agent owns this branch, and {why}. The branch is kept."
     );
-    let out = tokio::process::Command::new(bin)
-        .args([
-            "pr",
-            "close",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--comment",
-            &comment,
-        ])
-        .output()
-        .await
-        .context("run gh pr close")?;
-    if !out.status.success() {
-        bail!(
-            "gh pr close {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let nn = n.to_string();
+    let args = ["pr", "close", &nn, "-R", repo, "--comment", &comment];
+    crate::forge::github::text(bin, &args).await?;
     Ok(CloseOut::Closed)
 }
 
 /// Head branches of the worktrees live agents work in, and whether some agent has none we can
 /// name (no cwd report, no worktree, detached HEAD): then any PR might be its.
 pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
+    live_branches_where(s, |_| true)
+}
+
+/// `live_branches` of the agents `counts` takes.
+pub fn live_branches_where(
+    s: &crate::state::State,
+    counts: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, bool) {
+    let (set, unknown) = live_and_unknown(s, counts);
+    (set, !unknown.is_empty())
+}
+
+/// The `(host, main checkout)` of an agent's tree record; `None` when it has none.
+pub type Held = Option<(String, String)>;
+
+/// Whether an agent with an unknown branch may hold a PR of `slug`: its tree record names one
+/// repository. With no record, on another host, or a checkout that names none, any.
+pub fn may_hold(
+    unknown: &BTreeSet<Held>,
+    host: &str,
+    slug: &str,
+    slug_of: impl Fn(&str) -> Option<String>,
+) -> bool {
+    unknown.iter().any(|held| match held {
+        Some((h, repo)) if h == host => slug_of(repo).is_none_or(|s| s.eq_ignore_ascii_case(slug)),
+        _ => true,
+    })
+}
+
+/// The branches of the live agents, and where each agent with an unknown one stands.
+pub fn live_and_unknown(
+    s: &crate::state::State,
+    counts: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, BTreeSet<Held>) {
     let mut set = BTreeSet::new();
-    let mut unknown = false;
-    for a in s.agents.values() {
-        match crate::doctor::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
+    let mut unknown = BTreeSet::new();
+    for (_, a) in s.agents.iter().filter(|(id, _)| counts(id)) {
+        let tree = crate::state::worktree_of(s, a).map(|(_, w)| &w.state);
+        match tree.and_then(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(tree.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     // An agent briefly down may be back (#534): the branch of the tree it last landed in
@@ -453,11 +415,11 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         .values()
         .map(|sp| &sp.request.agent)
         .filter(|id| crate::spawn::landed_tree(s, id).is_some());
-    for id in s.agents.not_up_ids().chain(spawned) {
+    for id in s.agents.not_up_ids().chain(spawned).filter(|id| counts(id)) {
         use crate::presence::Life;
         if matches!(
             s.life(id, now),
-            Life::Up | Life::Retired | Life::Gone { .. }
+            Life::Up | Life::Retiring | Life::Retired | Life::Gone { .. }
         ) {
             continue;
         }
@@ -465,16 +427,18 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
         let Some((host, tree)) = crate::spawn::landed_tree(s, id) else {
             continue;
         };
-        let branch = s.worktrees.values().find_map(|w| {
-            (w.state.host == host && crate::scan::real(&w.state.path) == crate::scan::real(tree))
-                .then(|| w.state.branch.clone())
-                .flatten()
-        });
-        match branch {
+        let mut here =
+            s.worktrees.values().map(|w| &w.state).filter(|w| {
+                w.host == host && crate::scan::real(&w.path) == crate::scan::real(tree)
+            });
+        let record = here.clone().next();
+        match here.find_map(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(record.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     (set, unknown)
@@ -492,7 +456,10 @@ pub async fn scan(
     let (live, unknown) = live_branches(s);
     let (mut found, mut errs) = (Vec::new(), Vec::new());
     for repo in cfg.repos() {
-        match fetch(bin, repo).await {
+        if crate::forge::to_ask(repo) != crate::forge::Forge::GitHub {
+            continue;
+        }
+        match fetch(bin, repo, cfg.watch.of(repo)).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
         }
@@ -510,7 +477,7 @@ pub async fn scan(
 /// `[orphan_pr]` of the fleet.toml in `dir`'s checkout (or the machine's own). No fleet.toml
 /// anywhere means the check is off: `Ok(None)`. One that cannot be read or parsed is an error.
 pub fn config(dir: &std::path::Path, instance: &str) -> Result<Option<Config>> {
-    config_in(dir, crate::spawn::machine_dir(instance).as_deref())
+    config_in(dir, crate::fleet_config::machine_dir(instance).as_deref())
 }
 
 /// `config` with the machine's config dir given. `repos` unset means the machine's connected
@@ -527,14 +494,17 @@ pub fn config_in(
         .ok()
         .filter(|o| o.status.success())
         .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
-    match crate::spawn::load_in(top.as_deref().unwrap_or(dir), machine) {
+    match crate::fleet_config::load_in(top.as_deref().unwrap_or(dir), machine) {
         Ok((mut c, _)) => {
             if c.orphan_pr.repos.is_none() {
                 let connected = match machine {
-                    Some(m) => crate::setup::registered(m)?,
+                    Some(m) => crate::fleet_config::registered(m)?,
                     None => BTreeMap::new(),
                 };
                 c.orphan_pr.repos = Some(connected.into_keys().collect());
+            }
+            if let Some(m) = machine {
+                c.orphan_pr.watch = crate::fleet_config::watch_prs(m)?;
             }
             Ok(Some(c.orphan_pr))
         }
@@ -662,6 +632,11 @@ async fn retire_note_inner(bin: &str, repo: &str, branch: &str) -> Result<Option
     }
     let slug =
         slug_of(&String::from_utf8_lossy(&url.stdout)).context("origin is not owner/repo")?;
+    // `slug` is the last two parts of any address: asked of a repository that is elsewhere, it
+    // would be another one's.
+    if crate::forge::for_proof(&slug, std::path::Path::new(repo)) != crate::forge::Forge::GitHub {
+        return Ok(None);
+    }
     let v = gh(
         bin,
         &[
@@ -924,7 +899,7 @@ mod tests {
             && std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
-                .args(["remote", "add", "origin", "https://host.example/o/r"])
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
                 .status()
                 .unwrap()
                 .success();
@@ -1085,7 +1060,7 @@ mod tests {
             )
         };
         git(&["init", "-q"]);
-        git(&["remote", "add", "origin", "git@host.example:o/r.git"]);
+        git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
         let bin = dir.path().join("gh");
         crate::write_script(
             &bin,
@@ -1184,6 +1159,7 @@ esac
             s.agents.insert(
                 id.to_string(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: None,
@@ -1199,6 +1175,7 @@ esac
                         procs: None,
                         cwd: cwd.map(String::from),
                         ts: now(),
+                        behind: None,
                     }),
                 },
             );
@@ -1473,7 +1450,9 @@ esac
             &bad,
             "#!/bin/sh\ncase \"$6\" in open) echo '[{\"number\":1}]' ;; *) echo '[]' ;; esac\n",
         );
-        let e = fetch(bad.to_str().unwrap(), "o/r").await.unwrap_err();
+        let e = fetch(bad.to_str().unwrap(), "o/r", Watch::All)
+            .await
+            .unwrap_err();
         assert!(format!("{e:#}").contains("unreadable PR"), "{e:#}");
         assert!(
             close("/nonexistent/gh", "o/r", 1, Some(9), "sha1", || async {
@@ -1495,5 +1474,64 @@ esac
         for o in run(&snap(vec![d, g, p]), &[]) {
             assert!(matches!(o.action, OrphanPr::Reported(_)), "{o:?}");
         }
+    }
+
+    /// #1360: `doctor --apply` scans and closes only what is watched.
+    #[tokio::test]
+    async fn an_unwatched_pr_is_neither_found_nor_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = (dir.path().join("gh"), dir.path().join("log"));
+        let row = r#"{"number":2,"headRefName":"x","headRefOid":"s2","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","closingIssuesReferences":[{"number":7,"repository":{"name":"r","owner":{"login":"o"}}}],"files":[]}"#;
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$*\" in\n\
+                 *'--state open'*--author*) echo '[]';;\n*'--state open'*) echo '[{row}]';;\n\
+                 *'--state merged'*) echo '[]';;\n'issue list'*) echo '[{{\"number\":7,\"state\":\"CLOSED\"}}]';;\n\
+                 'pr view'*) echo '{{\"state\":\"OPEN\",\"headRefName\":\"x\",\"headRefOid\":\"s2\"}}';;\nesac\n",
+                log = log.display()
+            ),
+        );
+        let gh = gh.display().to_string();
+        let mut cfg = Config {
+            repos: Some(vec!["o/r".into()]),
+            ..Config::default()
+        };
+        let s = crate::state::State::default();
+        let (found, errs) = scan(&gh, &s, &cfg, now()).await;
+        assert!(found.is_empty() && errs.is_empty(), "{found:?} {errs:?}");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("pr close"));
+
+        cfg.watch = toml::from_str("\"o/r\" = \"all\"").unwrap();
+        let (found, _) = scan(&gh, &s, &cfg, now()).await;
+        assert_eq!(found.len(), 1);
+        close_note(&gh, || async { Ok(s.clone()) }, &found[0]).await;
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .contains("pr close 2")
+        );
+    }
+}
+
+#[cfg(test)]
+mod may_hold_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_branch_counts_for_the_repository_of_its_tree() {
+        let slug_of = |dir: &str| (dir == "/a").then(|| "o/a".to_string());
+        let at =
+            |host: &str, repo: &str| BTreeSet::from([Some((host.to_string(), repo.to_string()))]);
+        let holds = |unknown: &BTreeSet<Held>, slug| may_hold(unknown, "h", slug, slug_of);
+        assert!(!holds(&BTreeSet::new(), "o/a"));
+        assert!(holds(&at("h", "/a"), "O/A"));
+        assert!(
+            !holds(&at("h", "/a"), "o/b"),
+            "another repository is still said"
+        );
+        assert!(holds(&at("h", "/nameless"), "o/b"));
+        assert!(holds(&at("other", "/a"), "o/b"));
+        assert!(holds(&BTreeSet::from([None]), "o/b"), "no record: any");
     }
 }

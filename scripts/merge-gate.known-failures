@@ -1,0 +1,2 @@
+# Tests the merge gate skips (substring match): host-specific failures that pass in CI, #740.
+# They depend on the machine's umask and a held uv cache lock. Remove a line once its test is fixed.

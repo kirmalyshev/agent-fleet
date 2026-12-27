@@ -118,16 +118,12 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         .unwrap();
     let sleeper = String::from_utf8_lossy(&out.stdout).trim().to_string();
     // Merged PR, a `dev up` service in its slot: `down --release`, then retired.
-    let port = loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if (20000..65000).contains(&p) {
-            break p;
-        }
-    };
+    // Below the ports the system gives to a `bind` of port 0 (Linux from 32768, macOS from 49152):
+    // no test running beside this one can be given it before `dev up` uses it. Under `dev_env`'s
+    // range, which starts at 20000.
+    let port = (12000 + std::process::id() as u16 % 4000..20000)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port below 20000");
     let served_dir = t.join("served");
     git(
         &a,
@@ -167,7 +163,10 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         pr("served", "MERGED", &served, 6),
     ];
     let gh = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *owner/a*isCrossRepository*) echo '[{{\"number\":2,\"headRefName\":\"open\",\"isCrossRepository\":false}}]' ;;\n\
+         *isCrossRepository*) echo '[]' ;;\n\
+         *owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
          *) echo '[]' ;;\nesac\n",
         a_prs.join(","),
         pr("closed", "CLOSED", &closed, 9)
@@ -186,6 +185,12 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         ),
     )
     .unwrap();
+    // Merged PRs count only of a repository whose origin is on GitHub (#2141). Every push is
+    // done; ssh is `false` below, so the fetch `dev` runs stays off the network.
+    for (dir, name) in [(&a, "a"), (&b, "b")] {
+        let url = format!("git@github.com:owner/{name}.git");
+        git(dir, &["remote", "set-url", "origin", &url]);
+    }
     // No hub answers on port 1: the command reads the (empty) local replica instead.
     let home = t.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -200,6 +205,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
             .env("AGENT_FLEET_DEV_SHARED", t.join("claims"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)
             .env("AGENT_FLEET_GH", &gh_path)
+            .env("GIT_SSH_COMMAND", "false")
             .env_remove("AGENT_FLEET_INSTANCE")
             .output()
             .unwrap();
@@ -218,15 +224,9 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         )),
         "{ls}"
     );
-    let dry = fleet(&["dev", "clean"]);
-    assert!(dry.contains("dry run"), "{dry}");
-    assert!(dry.contains("dev down --release: slot 1 (served)"), "{dry}");
-    assert!(t.join("merged").exists(), "a dry run removes nothing");
-    let only_b = fleet(&["dev", "clean", "--repo", "owner/b"]);
-    assert!(!only_b.contains("owner/a"), "{only_b}");
-
-    assert!(dry.contains(&format!("stop {sleeper} sleep 60")), "{dry}");
-    let out = fleet(&["dev", "clean", "--execute"]);
+    let out = fleet(&["dev", "clean"]);
+    assert!(out.contains("dev down --release: slot 1 (served)"), "{out}");
+    assert!(out.contains(&format!("stop {sleeper} sleep 60")), "{out}");
     assert!(out.contains(&format!("stopped {sleeper} TERM")), "{out}");
     let alive = Command::new("kill")
         .args(["-0", &sleeper])
@@ -260,6 +260,87 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     }
     assert!(!t.join("merged").exists() && !t.join("closed").exists());
     assert!(t.join("open").exists() && t.join("dirty").exists() && t.join("locked").exists());
+
+    // Without a finished PR a tree goes once it has been idle (#1229): one `in main`, and the
+    // open PR's, whose branch stays. A fresh one shows when it will go.
+    let idle = t.join("in-main");
+    git(
+        &a,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "in-main",
+            idle.to_str().unwrap(),
+        ],
+    );
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("keep: goes in 71h"), "{ls}");
+    backdate(&idle);
+    backdate(&t.join("open"));
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("retire (idle 3d)"), "{ls}");
+    let out = fleet(&["dev", "clean"]);
+    assert!(!idle.exists() && !t.join("open").exists(), "{out}");
+    assert!(!has(&a, "in-main") && has(&a, "open"), "{out}");
+    assert!(t.join("dirty").exists() && t.join("locked").exists() && a.exists());
+
+    // A connected checkout that is itself a linked worktree stays, and so does a tree while
+    // another lies below it, here a locked one.
+    let (linked, outer) = (t.join("linked-co"), t.join("outer"));
+    let inner = outer.join("in");
+    std::fs::write(a.join(".git/info/exclude"), "in/\n").unwrap();
+    for (name, dir) in [("linked-co", &linked), ("outer", &outer), ("inner", &inner)] {
+        git(
+            &a,
+            &["worktree", "add", "-q", "-b", name, dir.to_str().unwrap()],
+        );
+    }
+    git(&a, &["worktree", "lock", inner.to_str().unwrap()]);
+    let toml = std::fs::read_to_string(config.join("fleet.toml")).unwrap();
+    std::fs::write(
+        config.join("fleet.toml"),
+        format!("{toml}\"owner/c\" = \"{}\"\n", linked.display()),
+    )
+    .unwrap();
+    backdate(&linked);
+    backdate(&outer);
+    let out = fleet(&["dev", "clean"]);
+    assert!(linked.exists() && outer.exists() && inner.exists(), "{out}");
+    let ls = fleet(&["dev", "ls"]);
+    assert!(ls.contains("a connected repository's checkout"), "{ls}");
+    assert!(ls.contains("lies below it"), "{ls}");
+}
+
+/// Makes every time the idle rule reads in `tree` ten days old.
+fn backdate(tree: &Path) {
+    let gitdir = std::path::PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]));
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+    let seconds = then
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let log = gitdir.join("logs/HEAD");
+    let entries: String = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            // An entry with no message has no tab.
+            let (head, message) = line.split_once('\t').unwrap_or((line, ""));
+            let mut words: Vec<String> = head.split(' ').map(str::to_string).collect();
+            let at = words.len() - 2;
+            words[at] = seconds.to_string();
+            format!("{}\t{message}\n", words.join(" "))
+        })
+        .collect();
+    std::fs::write(&log, entries).unwrap();
+    for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.into()] {
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
 }
 
 /// Writes an executable script from a child process: a write descriptor held here would be

@@ -14,6 +14,9 @@ pub struct Store {
     tail_sql: &'static str,
     /// Where the log lives, so a reader can open its own twin of it (`None` for `memory`).
     path: Option<std::path::PathBuf>,
+    /// Reads of the whole log made through this store: a test holds the hub's own at none.
+    #[cfg(test)]
+    pub scans: std::cell::Cell<u64>,
 }
 
 /// The cursor names an event this log does not have (e.g. the hub's log was replaced).
@@ -70,23 +73,29 @@ impl Standing {
                     why: why.into(),
                 }
             }
-            None if c == "local" => Standing::Local,
-            // Unknown: not folded by the tail query either.
-            None => Standing::Refused {
-                status: 0,
-                why: c.into(),
-            },
+            // `local`, or a value a newer binary wrote: both stay non-terminal, so a later hub
+            // echo or verdict can still move the row.
+            None => Standing::Local,
         }
     }
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_as(path, cfg!(test))
+    }
+
+    fn open_as(path: &Path, test_build: bool) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // An fsync per event is most of the time of a test that writes thousands (#1563), and
+        // no test cuts the power. Every other pragma and the WAL stay as shipped.
+        if test_build {
+            conn.pragma_update(None, "synchronous", "OFF")?;
+        }
         let mut s = Self::init(conn)?;
         s.path = Some(path.to_path_buf());
         Ok(s)
@@ -101,7 +110,17 @@ impl Store {
             conn,
             tail_sql: Self::HUB_TAIL_SQL,
             path: Some(path.to_path_buf()),
+            #[cfg(test)]
+            scans: Default::default(),
         })
+    }
+
+    /// One consistent copy of the log at `dest` (must not exist): `VACUUM INTO` reads a single
+    /// snapshot even while a writer appends in WAL mode.
+    pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -136,10 +155,15 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE events ADD COLUMN {name} {ty}"))?;
             }
         }
+        // #1722: a read of a few types out of the whole log. An older binary runs on the file
+        // unchanged: SQLite keeps the index for it.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS events_type ON events(type)")?;
         Ok(Self {
             conn,
             tail_sql: Self::TAIL_SQL,
             path: None,
+            #[cfg(test)]
+            scans: Default::default(),
         })
     }
 
@@ -148,14 +172,14 @@ impl Store {
         self.insert(e, Standing::Accepted)
     }
 
-    /// `append` for a batch, in one transaction: seeding a log is not a per-row commit.
-    #[cfg(test)]
+    /// `append` for a batch, in one transaction: all of it is in the log, or none.
     pub fn bulk(&self, events: &[Event]) -> Result<()> {
-        self.conn.execute_batch("BEGIN")?;
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
         for e in events {
             self.append(e)?;
         }
-        self.conn.execute_batch("COMMIT")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -214,20 +238,60 @@ impl Store {
         WHERE seq > ?1 AND (standing IS NULL OR standing = 'local') ORDER BY seq LIMIT ?2";
     const CURSOR_SQL: &str = "SELECT seq FROM events WHERE id = ?1";
 
-    /// Every event with the time it reached this store (unix ms; `None` for rows older than
-    /// the column).
-    pub fn all_with_arrival(&self) -> Result<Vec<(Event, Option<i64>)>> {
+    /// Gives `each`, in log order: every event of `types` that arrived before `from_ms` (unix
+    /// ms), then every event after those, each with its arrival time (`None` where unknown).
+    /// No other row is parsed, and one row at a time is held.
+    ///
+    /// The cut is by arrival, not by id: a host derives some ids from an older time, and a
+    /// spooled event keeps its old one. Arrival rises with `seq`. A row with no arrival time
+    /// (older than the column) is skipped only when a later row arrived before `from_ms`.
+    pub fn arrived_from(
+        &self,
+        from_ms: i64,
+        types: &[&str],
+        mut each: impl FnMut(Event, Option<i64>),
+    ) -> Result<()> {
+        let cut = self.last_before(from_ms)?;
+        for (seq, e) in self.of_types(types, 0, "", usize::MAX)? {
+            if seq <= cut {
+                each(e, None);
+            }
+        }
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT json, at FROM events ORDER BY seq")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-        })?;
-        rows.map(|row| {
-            let (json, at) = row?;
-            Ok((serde_json::from_str(&json)?, at))
-        })
-        .collect()
+            .prepare_cached("SELECT json, at FROM events WHERE seq > ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([cut])?;
+        while let Some(r) = rows.next()? {
+            let json = r.get_ref(0)?.as_str()?;
+            each(serde_json::from_str(json)?, r.get(1)?);
+        }
+        Ok(())
+    }
+
+    /// The first row with an arrival time from `seq` on.
+    const TIMED_SQL: &str =
+        "SELECT seq, at FROM events WHERE seq >= ?1 AND at IS NOT NULL ORDER BY seq LIMIT 1";
+
+    /// The position of the last row that arrived before `from_ms`, 0 for none: a binary search
+    /// on `seq`, for `at` has no index.
+    fn last_before(&self, from_ms: i64) -> Result<i64> {
+        let mut timed = self.conn.prepare_cached(Self::TIMED_SQL)?;
+        let (mut low, mut high): (i64, i64) =
+            self.conn
+                .query_row("SELECT 0, COALESCE(MAX(seq), 0) FROM events", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            let found: Option<(i64, i64)> = timed
+                .query_row([mid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match found {
+                Some((seq, at)) if at < from_ms => low = seq,
+                _ => high = mid - 1,
+            }
+        }
+        Ok(low)
     }
 
     pub fn bytes(&self) -> Result<u64> {
@@ -240,6 +304,59 @@ impl Store {
 
     pub fn contains(&self, id: &str) -> Result<bool> {
         Ok(self.seq_of(id)?.is_some())
+    }
+
+    /// The logged event `id`.
+    pub fn event(&self, id: &str) -> Result<Option<Event>> {
+        let json: Option<String> = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
+    /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
+    /// reads every row after `after`. Under the hub's lock only the rows appended since a
+    /// search made outside it (`hub::Searched`).
+    pub fn mentions_after(&self, value: &str, ty: Option<&str>, after: i64) -> Result<bool> {
+        #[cfg(test)]
+        if after == 0 {
+            self.scans.set(self.scans.get() + 1);
+        }
+        let quoted = serde_json::to_string(value)?;
+        Ok(match ty {
+            Some(ty) => self
+                .conn
+                .prepare_cached(Self::TYPE_MENTIONS_SQL)?
+                .exists(params![quoted, after, ty])?,
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM events WHERE seq > ?2 AND instr(json, ?1) > 0 LIMIT 1",
+                )?
+                .exists(params![quoted, after])?,
+        })
+    }
+
+    const TYPE_MENTIONS_SQL: &str =
+        "SELECT 1 FROM events WHERE type = ?3 AND seq > ?2 AND instr(json, ?1) > 0 LIMIT 1";
+
+    /// The position of the newest event, 0 for an empty log.
+    pub fn last_seq(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// As `mentions_after`, of the newest `newest` events only.
+    pub fn mentions_newest(&self, value: &str, newest: u32) -> Result<bool> {
+        let quoted = serde_json::to_string(value)?;
+        let sql = "SELECT 1 FROM (SELECT json FROM events ORDER BY seq DESC LIMIT ?2) \
+                   WHERE instr(json, ?1) > 0 LIMIT 1";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        Ok(stmt.exists(params![quoted, newest])?)
     }
 
     /// Events in log order after the event `after` (from the start when `None`).
@@ -257,11 +374,66 @@ impl Store {
         rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
     }
 
+    /// The events whose id is `min_id` or later, in log order: a ULID is its millisecond time
+    /// first, so a window of the log is one index range, not the whole table.
+    pub fn since_id(&self, min_id: &str) -> Result<Vec<Event>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id >= ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([min_id], |r| r.get::<_, String>(0))?;
+        rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+    }
+
+    /// Up to `limit` events of `types` that stand after position `seq` and have an id of
+    /// `min_id` or later, each with its position, in log order. `events_type` finds them; a
+    /// file without it (read-only, never written by this binary) gives the same answer slower.
+    pub fn of_types(
+        &self,
+        types: &[&str],
+        seq: i64,
+        min_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, Event)>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; types.len()].join(",");
+        // `+id`: else the window's lower bound picks the id index, and every type in it is read.
+        let sql = format!(
+            "SELECT seq, json FROM events WHERE type IN ({marks}) AND seq > ? AND +id >= ? \
+             ORDER BY seq LIMIT ?"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut args: Vec<&dyn rusqlite::ToSql> = types.iter().map(|t| t as _).collect();
+        args.extend([&seq as &dyn rusqlite::ToSql, &min_id, &limit]);
+        let args = rusqlite::params_from_iter(args);
+        let rows = stmt.query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (seq, json) = row?;
+            Ok((seq, serde_json::from_str(&json)?))
+        })
+        .collect()
+    }
+
+    /// The position of the event `id`, for `of_types`; `None` for no cursor.
+    pub fn position(&self, id: Option<&str>) -> Result<i64> {
+        match id {
+            None => Ok(0),
+            Some(id) => self
+                .seq_of(id)?
+                .ok_or_else(|| UnknownCursor(id.to_string()).into()),
+        }
+    }
+
     pub fn all(&self) -> Result<Vec<Event>> {
         self.after(None, usize::MAX >> 1)
     }
 
+    /// Counts the rows: a whole index is read. The hub keeps its own count (`Hub::events`).
     pub fn len(&self) -> Result<u64> {
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
@@ -282,7 +454,8 @@ impl Store {
         Ok(())
     }
 
-    fn seq_of(&self, id: &str) -> Result<Option<i64>> {
+    /// Where in the log the event `id` stands.
+    pub fn seq_of(&self, id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(Self::CURSOR_SQL, [id], |r| r.get(0))
@@ -318,6 +491,68 @@ mod tests {
         }
     }
 
+    /// #1722: the read by types finds its events through the index, keeps log order and the
+    /// cursor, and reads a file that has no index.
+    #[test]
+    fn of_types_reads_those_types_after_a_position_in_log_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let s = Store::open(&path).unwrap();
+        let ev = |n: u32, ty: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": "2026-03-02T10:00:00Z", "actor": {"kind": "host", "id": "host:h"},
+                "project": "p", "type": ty, "data": {}
+            }))
+            .unwrap()
+        };
+        for (n, ty) in [(1, "a.b"), (2, "c.d"), (3, "e.f"), (4, "a.b")] {
+            s.append(&ev(n, ty)).unwrap();
+        }
+        let ids = |got: Vec<(i64, Event)>| -> Vec<String> {
+            got.into_iter()
+                .map(|(_, e)| e.id[25..].to_string())
+                .collect()
+        };
+        let read = |s: &Store, seq, min: &str, limit| {
+            ids(s.of_types(&["a.b", "c.d"], seq, min, limit).unwrap())
+        };
+        assert_eq!(read(&s, 0, "", 10), ["1", "2", "4"]);
+        assert_eq!(read(&s, 0, "", 2), ["1", "2"]);
+        let after = s.position(Some(&ev(2, "c.d").id)).unwrap();
+        assert_eq!(read(&s, after, "", 10), ["4"]);
+        assert_eq!(read(&s, 0, &ev(2, "c.d").id, 10), ["2", "4"]);
+        assert!(s.position(Some("01UNKNOWN")).is_err());
+        assert!(s.of_types(&[], 0, "", 10).unwrap().is_empty());
+        let plan: String = s
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT json FROM events WHERE type IN ('a.b') AND seq > 0 AND +id >= '' ORDER BY seq",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("events_type"), "{plan}");
+        s.conn.execute_batch("DROP INDEX events_type").unwrap();
+        let ro = Store::open_readonly(&path).unwrap();
+        assert_eq!(read(&ro, 0, "", 10), ["1", "2", "4"]);
+    }
+
+    /// #1563: only a test build may skip the fsync. The product's log is opened with SQLite's
+    /// full sync, 2.
+    #[test]
+    fn the_products_log_is_opened_with_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        for (test_build, want) in [(false, 2), (true, 0)] {
+            let store = Store::open_as(&dir.path().join(format!("{want}.db")), test_build).unwrap();
+            let sync: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sync, want, "test_build: {test_build}");
+        }
+    }
+
     #[test]
     fn standing_moves_only_as_the_table_says() {
         use Standing::{Accepted, Local};
@@ -331,6 +566,21 @@ mod tests {
                 assert_eq!(from.clone().next(to.clone()), want, "{from:?} -> {to:?}");
             }
         }
+    }
+
+    #[test]
+    fn an_unknown_standing_is_not_terminal() {
+        let s = Store::memory().unwrap();
+        let e = ev(1);
+        s.append_local(&e).unwrap();
+        s.conn
+            .execute(
+                "UPDATE events SET standing = 'held from a newer binary'",
+                [],
+            )
+            .unwrap();
+        assert!(s.advance(&e.id, Standing::Accepted).unwrap());
+        assert_eq!(s.all().unwrap(), vec![e]);
     }
 
     #[test]
@@ -441,8 +691,9 @@ mod tests {
             .unwrap();
         let s = Store::open(&db).unwrap();
         s.append(&ev(1)).unwrap();
-        let rows = s.all_with_arrival().unwrap();
-        assert!(rows[0].1.is_some());
+        let mut arrival = None;
+        s.arrived_from(0, &[], |_, at| arrival = at).unwrap();
+        assert!(arrival.is_some());
         assert!(Store::open(&db).is_ok(), "the column is added once");
     }
 
@@ -456,6 +707,8 @@ mod tests {
         for (sql, args) in [
             (Store::TAIL_SQL, params![0, i64::MAX]),
             (Store::CURSOR_SQL, params![""]),
+            (Store::TIMED_SQL, params![1]),
+            (Store::TYPE_MENTIONS_SQL, params!["", 0, "msg.sent"]),
         ] {
             let detail: Vec<String> = s
                 .conn
@@ -470,6 +723,55 @@ mod tests {
                 "{sql}: {detail:?}"
             );
         }
+    }
+
+    /// #2339: a read from a time parses only what arrived since, plus the asked types; a row
+    /// with no arrival time is not lost.
+    #[test]
+    fn arrived_from_reads_the_tail_and_the_asked_types_before_it() {
+        let s = Store::memory().unwrap();
+        // Arrival per row; 0 is a row from before the column.
+        let at = [0, 0, 100, 200, 0, 300, 400, 0, 500];
+        for (i, at) in at.iter().enumerate() {
+            s.append(&ev(i as u32)).unwrap();
+            let at = (*at > 0).then_some(*at);
+            s.conn
+                .execute(
+                    "UPDATE events SET at = ?1 WHERE seq = ?2",
+                    params![at, i as i64 + 1],
+                )
+                .unwrap();
+        }
+        let read = |from: i64, types: &[&str]| {
+            let mut got = Vec::new();
+            s.arrived_from(from, types, |e, _| got.push(e.task.unwrap()))
+                .unwrap();
+            got
+        };
+        let tasks =
+            |ns: std::ops::Range<u32>| ns.map(|n| format!("task:p/{n}")).collect::<Vec<_>>();
+        assert_eq!(read(0, &[]), tasks(0..9), "nothing arrived before 0");
+        assert_eq!(read(100, &[]), tasks(0..9), "the untimed rows stay");
+        assert_eq!(
+            read(300, &[]),
+            tasks(4..9),
+            "an untimed row after the cut stays"
+        );
+        assert_eq!(read(301, &[]), tasks(6..9));
+        assert_eq!(read(501, &[]), tasks(9..9));
+
+        // A row before the cut that is not of an asked type is never parsed.
+        s.conn
+            .execute(
+                "UPDATE events SET json = 'no json', type = 'x' WHERE seq = 4",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            read(301, &["task.created"])[..3],
+            ["task:p/0", "task:p/1", "task:p/2"]
+        );
+        assert_eq!(read(301, &["task.created"]).len(), 8);
     }
 
     #[test]

@@ -7,14 +7,18 @@
 
 use crate::state::State;
 use chrono::{DateTime, Duration, Utc};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How long a tree must be dead before a retire may start on it. Matches `presence::DOWN_FOR`.
 pub const DEAD_AFTER: Duration = Duration::hours(1);
 
+/// How long an agent that is down is remembered, and what a lost one needs for its return kept.
+pub(crate) const AWAY_KEPT: Duration = Duration::hours(24);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
-    /// Not made by the fleet: never killed, never retired.
+    /// Nothing the fleet owns answers for it: never killed, and retired only through
+    /// `Orphaned` — the records' own proof that its last worker went down (#903).
     Foreign,
     /// A spawn asked for this tree; its result is not in yet.
     Claimed {
@@ -74,6 +78,12 @@ pub enum Event {
     },
     /// The spawn's agent never came up within `DEAD_AFTER` of the answer: dead since `at`.
     BootTimeout {
+        at: DateTime<Utc>,
+    },
+    /// No spawn or marker owns the tree, but the records prove its last worker went down
+    /// at `at` — a `worktree.state` whose head a fleet PR ended on carries the
+    /// `agentless_since` clock (#903).
+    Orphaned {
         at: DateTime<Utc>,
     },
     RetireRefused {
@@ -138,6 +148,9 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
             }
         }
         (T::Booting { .. }, E::BootTimeout { at }) => Some(T::Dead { since: *at }),
+        // Only a tree nothing claims may take a record's clock: a spawn or an owner up or
+        // down answers for it first.
+        (T::Foreign, E::Orphaned { at }) => Some(T::Dead { since: *at }),
         (T::Dead { since }, E::RetireStart { by, at, after }) if *at - *since >= *after => {
             Some(T::Retiring {
                 by: by.clone(),
@@ -153,6 +166,40 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
         }
         _ => None,
     }
+}
+
+/// The agents that own each tree on `host`, by its path: the one its marker names (`marks`, as
+/// `(path, agent)`: a new-tree spawn names no path until it answers), then every spawn that names
+/// it, in its request or in its answer. A failed answer that names a tree counts too: the undo
+/// left it (#196). A path is one machine's: another host's spawns say nothing here (#638).
+/// `real` gives a recorded path its one spelling; the paths in `marks` have it already.
+///
+/// Who asks a narrower question starts from the same `Spawn::trees` and names its condition:
+/// `claims_on` and `came_alive` (a tree inside this one counts), `spawn_claims` (what the kill
+/// scan may stand on), `spawned_trees` (what a sweep may remove), `handed_tree_problem` and
+/// `State::hold_in_tree` (who else holds it).
+pub fn owners(
+    s: &State,
+    host: &str,
+    real: &dyn Fn(&str) -> String,
+    marks: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut add = |path: String, agent: &str| {
+        let owners = out.entry(path).or_default();
+        if !owners.iter().any(|a| a == agent) {
+            owners.push(agent.to_string());
+        }
+    };
+    for (path, agent) in marks {
+        add(path, &agent);
+    }
+    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
+        for w in sp.trees() {
+            add(real(w), &sp.request.agent);
+        }
+    }
+    out
 }
 
 /// The tree of the agents `owners` as of `now`, read from the hub's facts by folding them
@@ -191,6 +238,14 @@ pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
     since.map_or(Tree::Foreign, |since| Tree::Dead { since })
 }
 
+/// How long `owners` must have been dead before a pass that deletes by itself takes what is
+/// theirs: `DEAD_AFTER`, and `AWAY_KEPT` while one of them is lost (#2215: gone with its
+/// multiplexer, it may return). Only the wait is longer: the tree is `Dead` since the down.
+pub fn dead_after(s: &State, owners: &[String], now: DateTime<Utc>) -> Duration {
+    let lost = owners.iter().any(|o| s.agents.lost_until(o, now).is_some());
+    if lost { AWAY_KEPT } else { DEAD_AFTER }
+}
+
 /// Whether a retire may start on `tree` at `now` once it has been dead `after`: the table asked.
 pub fn may_retire(tree: &Tree, now: DateTime<Utc>, after: Duration) -> bool {
     let start = Event::RetireStart {
@@ -206,13 +261,7 @@ fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
     if s.agents.contains_key(agent) {
         return Tree::Held { owners: me() };
     }
-    let spawn = s
-        .spawns
-        .iter()
-        .filter(|(_, sp)| {
-            sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent
-        })
-        .max_by_key(|(_, sp)| sp.since);
+    let spawn = crate::state::find_spawn_entry(s, agent);
     let gone = s.agents.away_since(agent);
     let fold = |t: Tree, e: Event| next(&t, &e).unwrap_or(Tree::Foreign);
     let Some((id, sp)) = spawn else {
@@ -511,6 +560,7 @@ mod tests {
             Event::RetireDone { at: at(1) },
             Event::Missing { at: at(1) },
             Event::BootTimeout { at: at(1) },
+            Event::Orphaned { at: at(1) },
         ];
         let mut moved: Vec<(&str, &str, &str)> = Vec::new();
         for t in all_states() {
@@ -523,6 +573,7 @@ mod tests {
         let mut expected = vec![
             ("foreign", "spawn-requested", "claimed"),
             ("foreign", "missing", "gone"),
+            ("foreign", "orphaned", "dead"),
             ("claimed", "spawn-result-ok", "booting"),
             ("claimed", "spawn-result-failed", "dead"),
             ("claimed", "missing", "gone"),
@@ -569,7 +620,9 @@ mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: String::new(),
             },
             "agent:h/s/q".into(),
@@ -578,6 +631,7 @@ mod tests {
         )
         .with_answer_for_test(
             answered.map(|(ok, _)| crate::event::SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: None,
@@ -652,6 +706,7 @@ mod tests {
         s.agents.insert(
             "b".into(),
             crate::state::Agent {
+                bg_job: false,
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -711,6 +766,7 @@ mod tests {
             Event::RetireDone { .. } => "retire-done",
             Event::Missing { .. } => "missing",
             Event::BootTimeout { .. } => "boot-timeout",
+            Event::Orphaned { .. } => "orphaned",
         }
     }
 
@@ -760,5 +816,110 @@ mod tests {
             "no second retire"
         );
         assert_eq!(owned(&s, "h", "/other", dead(0)), dead(0));
+    }
+
+    /// A spawn of agent `a` on `host`, asked into `asked` and answered `(ok, tree)`.
+    fn spawn(a: &str, host: &str, asked: Option<&str>, answer: Option<(bool, &str)>) -> State {
+        use crate::event::{Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult};
+        let agent = format!("agent:{host}/s/{a}");
+        let by_host = |k: Known| {
+            let id = format!("host:{host}");
+            let kind = ActorKind::Host;
+            Envelope::new(Actor { kind, id }, "p", k)
+        };
+        let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": a, "agent": agent, "host": host, "session": "s", "repo": "o/r",
+            "branch": a, "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        req.worktree = asked.map(Into::into);
+        let req = by_host(Known::SpawnRequested(Box::new(req)));
+        let mut events = vec![req.clone().into_event()];
+        if let Some((ok, tree)) = answer {
+            let result = SpawnResult {
+                branch: None,
+                agent,
+                ok,
+                pane: None,
+                worktree: Some(tree.into()),
+                error: None,
+            };
+            events.push(by_host(Known::SpawnResult(result)).re(&req.id).into_event());
+        }
+        State::fold(&events)
+    }
+
+    #[test]
+    fn a_trees_owners_are_its_marker_and_every_spawn_here_that_names_it() {
+        // `/link` is another spelling of `/w/a`.
+        let real = |p: &str| p.replace("/link", "/w/a");
+        let of = |s: &State, mark: Option<&str>| {
+            let marks = mark.map(|a| ("/w/a".to_string(), a.to_string()));
+            owners(s, "h", &real, marks)
+                .remove("/w/a")
+                .unwrap_or_default()
+        };
+        let a = "agent:h/s/a";
+        for (what, s, mark, want) in [
+            ("nobody", State::default(), None, vec![]),
+            ("asked", spawn("a", "h", Some("/w/a"), None), None, vec![a]),
+            (
+                "a link",
+                spawn("a", "h", Some("/link"), None),
+                None,
+                vec![a],
+            ),
+            (
+                "ok",
+                spawn("a", "h", None, Some((true, "/w/a"))),
+                None,
+                vec![a],
+            ),
+            (
+                "failed",
+                spawn("a", "h", None, Some((false, "/w/a"))),
+                None,
+                vec![a],
+            ),
+            (
+                "elsewhere",
+                spawn("a", "h", Some("/w/b"), None),
+                None,
+                vec![],
+            ),
+            (
+                "another host",
+                spawn("a", "g", Some("/w/a"), None),
+                None,
+                vec![],
+            ),
+            ("in flight", spawn("a", "h", None, None), None, vec![]),
+            (
+                "in flight, marked",
+                spawn("a", "h", None, None),
+                Some(a),
+                vec![a],
+            ),
+            (
+                "both once",
+                spawn("a", "h", Some("/w/a"), None),
+                Some(a),
+                vec![a],
+            ),
+            (
+                "an unknown mark",
+                State::default(),
+                Some("agent:h/s/z"),
+                vec!["agent:h/s/z"],
+            ),
+            (
+                "a mark beside a spawn",
+                spawn("a", "h", Some("/w/a"), None),
+                Some("agent:h/s/z"),
+                vec!["agent:h/s/z", a],
+            ),
+        ] {
+            assert_eq!(of(&s, mark), want, "{what}");
+        }
     }
 }

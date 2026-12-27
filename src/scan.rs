@@ -1,146 +1,58 @@
 //! What the host agent samples on its machine: the cost of each agent's process tree, and the
 //! git worktrees its agents work in.
+//!
+//! The worktrees themselves are read in `scan/worktrees.rs`, lock directories in `scan/locks.rs`,
+//! what a process has open in `scan/open_files.rs`, stopping one in `scan/stop.rs`, and whose it
+//! is (its marks and attribution) in `scan/attribution.rs`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
-use crate::event::{MAX_FILES, WorktreeState};
+mod attribution;
+mod leftbehind;
+mod locks;
+mod open_files;
+mod stop;
+mod worktrees;
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Proc {
-    pub ppid: u32,
-    /// CPU time so far, reaped children included.
-    pub cpu_ms: u64,
-    pub rss_kb: u64,
-    pub name: String,
-    /// `None` when unreadable; a deleted directory keeps its old path and `deleted`.
-    pub cwd: Option<String>,
-    pub deleted: bool,
-    /// The argv as one line, when the platform reports it.
-    pub args: Option<String>,
-    /// When the process started, when the platform reports it.
-    pub started: Option<DateTime<Utc>>,
-    /// The process-group id — the group leader's pid — when the platform reports it.
-    pub pgid: Option<u32>,
-    /// The session id (Linux `/proc/<pid>/stat`, readable even under `PR_SET_DUMPABLE=0`);
-    /// macOS `ps` reports none (#470).
-    pub sid: Option<u32>,
-    /// STAT Z: exited, waiting for its parent to reap it.
-    pub zombie: bool,
-    /// The service manager unit that owns it (a systemd `*.service`, a launchd label):
-    /// intentional, never an orphan.
-    pub service: Option<String>,
+pub use crate::platform::Proc;
+pub(crate) use crate::platform::{
+    argvs as argvs_of, cwd as cwd_of, program_file as exe_of, started as started_of,
+};
+pub(crate) use attribution::*;
+pub(crate) use leftbehind::*;
+pub(crate) use locks::*;
+pub(crate) use open_files::*;
+pub(crate) use stop::*;
+pub(crate) use worktrees::*;
+
+/// ponytail: "mcp" in a non-flag argv word marks an MCP server started through a shell
+/// (`npx -y some-mcp`, `docker run … github-mcp-server`); a task naming mcp counts too.
+pub(crate) fn is_mcp(p: &Proc) -> bool {
+    p.args.as_deref().is_some_and(|a| {
+        a.split_whitespace()
+            .any(|w| !w.starts_with('-') && w.to_lowercase().contains("mcp"))
+    })
 }
 
 /// Every process on this machine at one moment. Empty outside Linux and macOS.
 #[derive(Debug, Default)]
 pub struct Procs(pub HashMap<u32, Proc>);
 
+/// `all`, each process that runs an agent program under another name named by it.
+fn named(mut all: HashMap<u32, Proc>) -> HashMap<u32, Proc> {
+    for (&pid, p) in &mut all {
+        let args = p.args.as_deref().unwrap_or("");
+        crate::kill::name_program(pid, &mut p.name, || args.split(' ').collect());
+    }
+    all
+}
+
 impl Procs {
-    #[cfg(target_os = "linux")]
     pub fn read() -> Self {
-        // SAFETY: sysconf only reads configuration.
-        let (tick, page) = unsafe {
-            (
-                libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64,
-                libc::sysconf(libc::_SC_PAGESIZE).max(1) as u64,
-            )
-        };
-        let boot = std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_btime(&s));
-        // The unit this scan itself runs in never exempts: a ready-script leftover
-        // reparented into the host's own service must stay provable.
-        let own = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|s| service_unit(&s));
-        let mut all = HashMap::new();
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Self(all);
-        };
-        for entry in dir.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((ppid, ticks, pages, boot_ticks, pgid, sid)) = parse_stat(&stat) else {
-                continue;
-            };
-            let cwd = std::fs::read_link(entry.path().join("cwd"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let deleted = cwd.as_deref().is_some_and(|c| c.ends_with(" (deleted)"));
-            let name = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-            let args = std::fs::read(entry.path().join("cmdline"))
-                .ok()
-                .map(|b| {
-                    b.split(|&c| c == 0)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .filter(|s| !s.is_empty());
-            let started =
-                boot.and_then(|b| DateTime::from_timestamp(b + (boot_ticks / tick) as i64, 0));
-            let service = unless_own(
-                std::fs::read_to_string(entry.path().join("cgroup"))
-                    .ok()
-                    .and_then(|s| service_unit(&s)),
-                own.as_deref(),
-            );
-            all.insert(
-                pid,
-                Proc {
-                    ppid,
-                    cpu_ms: ticks * 1000 / tick,
-                    rss_kb: pages * page / 1024,
-                    name: name.trim().to_string(),
-                    cwd: cwd.map(|c| c.trim_end_matches(" (deleted)").to_string()),
-                    deleted,
-                    args,
-                    started,
-                    pgid: Some(pgid),
-                    sid: Some(sid),
-                    zombie: stat_zombie(&stat),
-                    service,
-                },
-            );
-        }
-        Self(all)
-    }
-
-    /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
-    /// `launchctl list` names the launchd jobs their pids belong to.
-    #[cfg(target_os = "macos")]
-    pub fn read() -> Self {
-        let out = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let mut all = out.map(|s| parse_ps(&s)).unwrap_or_default();
-        let units = std::process::Command::new("launchctl")
-            .arg("list")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| launchd_units(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        for (&pid, p) in all.iter_mut() {
-            p.service = units.get(&pid).cloned();
-        }
-        Self(all)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub fn read() -> Self {
-        Self::default()
+        Self(named(crate::platform::processes()))
     }
 
     /// `root` and everything under it; empty if `root` is gone.
@@ -152,10 +64,17 @@ impl Procs {
         for (&pid, p) in &self.0 {
             children.entry(p.ppid).or_default().push(pid);
         }
-        let (mut out, mut todo) = (Vec::new(), vec![root]);
+        // A racy table or pid reuse can make the parent graph cyclic: visit each pid once.
+        let (mut out, mut todo, mut seen) = (Vec::new(), vec![root], HashSet::from([root]));
         while let Some(pid) = todo.pop() {
             out.push(pid);
-            todo.extend(children.get(&pid).into_iter().flatten());
+            todo.extend(
+                children
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| seen.insert(**c)),
+            );
         }
         out
     }
@@ -292,469 +211,6 @@ pub fn by_worktree(
     out
 }
 
-/// `ps -axo pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args=` → pid → Proc (macOS; `ps` reports no
-/// cwd). `lstart` is five words (`Sat Nov 15 21:31:45 2025`), `args` the rest, and the
-/// name is argv[0]'s basename — which also covers a path with a space in it.
-#[cfg(any(target_os = "macos", test))]
-pub fn parse_ps(s: &str) -> HashMap<u32, Proc> {
-    s.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let (pid, ppid, pgid, rss_kb) = (
-                f.first()?.parse().ok()?,
-                f.get(1)?.parse().ok()?,
-                f.get(2)?.parse().ok()?,
-                f.get(3)?.parse().ok()?,
-            );
-            let cpu_ms = parse_ps_time(f.get(4)?)?;
-            let started = parse_lstart(&f.get(5..10)?.join(" "));
-            let zombie = f.get(10)?.starts_with('Z');
-            let argv0 = f.get(11)?;
-            // macOS gives a path, and a login shell is `-zsh`.
-            let name = argv0
-                .rsplit('/')
-                .next()?
-                .trim_start_matches('-')
-                .to_string();
-            let args = f.get(11..).map(|a| a.join(" ")).filter(|a| !a.is_empty());
-            Some((
-                pid,
-                Proc {
-                    ppid,
-                    cpu_ms,
-                    rss_kb,
-                    name,
-                    cwd: None,
-                    deleted: false,
-                    args,
-                    started,
-                    pgid: Some(pgid),
-                    sid: None,
-                    zombie,
-                    service: None,
-                },
-            ))
-        })
-        .collect()
-}
-
-/// `ps` lstart, `Sat Nov 15 21:31:45 2025` in the local zone, → Utc.
-#[cfg(any(target_os = "macos", test))]
-fn parse_lstart(s: &str) -> Option<DateTime<Utc>> {
-    chrono::NaiveDateTime::parse_from_str(s, "%a %b %d %H:%M:%S %Y")
-        .ok()?
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|t| t.to_utc())
-}
-
-/// `ps` TIME, `[[dd-]hh:]mm:ss[.ss]` → milliseconds.
-#[cfg(any(target_os = "macos", test))]
-fn parse_ps_time(s: &str) -> Option<u64> {
-    let (days, s) = match s.split_once('-') {
-        Some((d, r)) => (d.parse::<u64>().ok()?, r),
-        None => (0, s),
-    };
-    let mut f = s.rsplitn(3, ':');
-    let sec = f.next()?;
-    let min: u64 = f.next()?.parse().ok()?;
-    let hour: u64 = f.next().map_or(Ok(0), |h| h.parse()).ok()?;
-    let (sec, frac) = sec.split_once('.').unwrap_or((sec, "0"));
-    let ms = frac.parse::<u64>().ok()? * 1000 / 10u64.pow(frac.len().min(19) as u32);
-    Some(((days * 24 + hour) * 3600 + min * 60 + sec.parse::<u64>().ok()?) * 1000 + ms)
-}
-
-/// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
-/// starttime ticks since boot, pgrp).
-pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
-    // The command name may hold spaces and parens; the fields after the last `)` do not.
-    let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
-    let n = |i: usize| f.get(i)?.parse::<u64>().ok();
-    Some((
-        n(1)? as u32,
-        n(11)? + n(12)? + n(13)? + n(14)?,
-        n(21)?,
-        n(19)?,
-        n(2)? as u32,
-        n(3)? as u32,
-    ))
-}
-
-/// Whether `/proc/<pid>/stat` says STAT Z (the state is the first field after the command).
-#[cfg(any(target_os = "linux", test))]
-pub fn stat_zombie(s: &str) -> bool {
-    s.rfind(')')
-        .is_some_and(|i| s[i + 1..].split_whitespace().next() == Some("Z"))
-}
-
-/// `/proc/stat`'s `btime` line: the epoch second the machine booted.
-#[cfg(target_os = "linux")]
-pub fn parse_btime(s: &str) -> Option<i64> {
-    s.lines()
-        .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
-}
-
-async fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // Never take the index lock an agent's own git may need.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .await
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// The main checkout of the repository `dir` is in.
-pub async fn repo_of(dir: &str) -> Option<String> {
-    let common = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await?;
-    let common = Path::new(common.trim());
-    match common.file_name()?.to_str()? {
-        ".git" => Some(common.parent()?.to_str()?.to_string()),
-        _ => None, // a bare repository has no main checkout to look at
-    }
-}
-
-/// `git worktree list --porcelain` → (path, head, branch) of each worktree still on disk.
-pub fn parse_worktrees(s: &str) -> Vec<(String, String, Option<String>)> {
-    let mut out = Vec::new();
-    for block in s.split("\n\n") {
-        let (mut path, mut head, mut branch, mut skip) = (None, None, None, false);
-        for line in block.lines() {
-            match line.split_once(' ').unwrap_or((line, "")) {
-                ("worktree", p) => path = Some(p.to_string()),
-                ("HEAD", h) => head = Some(h.to_string()),
-                ("branch", b) => {
-                    branch = Some(b.trim_start_matches("refs/heads/").to_string());
-                }
-                ("bare", _) | ("prunable", _) => skip = true,
-                _ => {}
-            }
-        }
-        if let (Some(path), Some(head), false) = (path, head, skip) {
-            out.push((path, head, branch));
-        }
-    }
-    out
-}
-
-/// File names in `git status --porcelain` output (the new name of a rename).
-pub fn parse_status(s: &str) -> Vec<String> {
-    s.lines()
-        .filter_map(|l| l.get(3..))
-        .map(|f| {
-            f.rsplit(" -> ")
-                .next()
-                .unwrap_or(f)
-                .trim_matches('"')
-                .to_string()
-        })
-        .collect()
-}
-
-/// herdr's worktree directory: `[worktrees] directory` in its config, else `~/.herdr/worktrees`.
-pub fn herdr_worktrees() -> Option<PathBuf> {
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("herdr/config.toml");
-    let config = std::fs::read_to_string(config).unwrap_or_default();
-    Some(herdr_dir(&config, &home))
-}
-
-/// The linked worktrees under herdr's worktree directory: a tree straight in it (`<root>/<tree>`)
-/// or one inside a repo directory (`<root>/<repo>/<tree>`), recognised by the `.git` pointer file
-/// a linked worktree carries. A main checkout's `.git` directory does not count. The scan is two
-/// levels deep at most, never a recursive walk.
-pub fn linked_worktrees_under(root: &Path) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let path = entry.path();
-        if path.join(".git").is_file() {
-            found.insert(path);
-            continue;
-        }
-        for nested in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-            if !nested.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let path = nested.path();
-            if path.join(".git").is_file() {
-                found.insert(path);
-            }
-        }
-    }
-    found
-        .into_iter()
-        .map(|p| real(&p.to_string_lossy()))
-        .collect()
-}
-
-/// The file a spawn leaves in the worktree's git admin dir — `…/.git/worktrees/<name>/agent-fleet`.
-/// It is the durable proof the fleet made the tree: it survives the spawn record's 24 h
-/// pruning and a manual `rm -rf` of the tree itself, `git status` never sees it, and no
-/// worktree anyone else made can have one.
-pub const SPAWN_MARK: &str = "agent-fleet";
-
-/// The git admin dir of the worktree at `path` (`<wt>/.git` is a `gitdir:` pointer file in a
-/// linked worktree); `None` when the tree is gone or not a worktree.
-pub fn worktree_gitdir(path: &str) -> Option<PathBuf> {
-    let dot = std::fs::read_to_string(Path::new(path).join(".git")).ok()?;
-    let gitdir = PathBuf::from(dot.trim().strip_prefix("gitdir:")?.trim());
-    Some(if gitdir.is_absolute() {
-        gitdir
-    } else {
-        Path::new(path).join(gitdir)
-    })
-}
-
-/// Whether a spawn left its marker on this worktree: read the on-disk `.git` pointer when the
-/// tree exists; for a deleted tree guess the admin dir from its main checkout `repo` and
-/// basename — the marker outlives `rm -rf` of the tree, `git worktree remove` takes it away.
-/// The guessed admin dir must prove it is that tree's — its `gitdir` file still names the
-/// tree's `.git` — or a stray marker file would mark any tree with a colliding basename.
-pub fn fleet_marked(path: &str, repo: Option<&str>) -> bool {
-    if let Some(gd) = worktree_gitdir(path)
-        && gd.join(SPAWN_MARK).is_file()
-    {
-        return true;
-    }
-    let Some(repo) = repo else { return false };
-    let gd = Path::new(repo)
-        .join(".git/worktrees")
-        .join(Path::new(path).file_name().unwrap_or_default());
-    let back = gd.join("gitdir");
-    gd.join(SPAWN_MARK).is_file()
-        && std::fs::read_to_string(back)
-            .is_ok_and(|s| s.trim() == Path::new(path).join(".git").to_string_lossy())
-}
-
-/// The agent name a spawn's marker carries on this worktree's admin dir, if the tree is on
-/// disk and marked. A fresh spawn writes it before `spawn.result` exists — the marker names
-/// an in-flight spawn's agent where the record cannot name the tree yet.
-pub fn marked_agent(path: &str) -> Option<String> {
-    std::fs::read_to_string(worktree_gitdir(path)?.join(SPAWN_MARK))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn herdr_dir(config: &str, home: &Path) -> PathBuf {
-    let dir = config
-        .parse::<toml::Table>()
-        .ok()
-        .and_then(|t| Some(t.get("worktrees")?.get("directory")?.as_str()?.to_string()))
-        .unwrap_or_else(|| "~/.herdr/worktrees".into());
-    match dir.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(dir),
-    }
-}
-
-/// Of `known`, the trees of one repo that are gone. When the repo answered (`found`): the ones
-/// it no longer lists. When it did not: only the ones with surely no `.git` left (removed or
-/// emptied), so a repo that never answers cannot keep a dead tree. A stat error is no proof: a
-/// transient git or mount failure is not `rm -rf`.
-pub fn gone_trees<'a>(
-    known: impl IntoIterator<Item = &'a str>,
-    found: Option<&[&str]>,
-) -> Vec<String> {
-    known
-        .into_iter()
-        .filter(|k| match found {
-            Some(f) => !f.contains(k),
-            None => matches!(Path::new(k).join(".git").try_exists(), Ok(false)),
-        })
-        .map(str::to_string)
-        .collect()
-}
-
-/// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
-/// `None` when the repo did not answer — the caller must not count its trees as gone on a
-/// transient git failure.
-pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
-    let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
-    let mut out = Vec::new();
-    for (path, head, branch) in parse_worktrees(&list) {
-        let Some(last) = git(&path, &["log", "-1", "--format=%cI"]).await else {
-            continue;
-        };
-        let Ok(last_commit) = DateTime::parse_from_rfc3339(last.trim()) else {
-            continue;
-        };
-        let dirty = parse_status(
-            &git(&path, &["status", "--porcelain"])
-                .await
-                .unwrap_or_default(),
-        );
-        let unpushed = git(
-            &path,
-            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-        )
-        .await
-        .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0);
-        let base = git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-            .await
-            .map_or_else(|| "origin/main".to_string(), |b| b.trim().to_string());
-        let changed = git(&path, &["diff", "--name-only", &format!("{base}...HEAD")])
-            .await
-            .unwrap_or_default();
-        // A submodule pointer moves on most branches; it is shared plumbing, not overlapping work.
-        let gitmodules = ["config", "--file", ".gitmodules", "--get-regexp", "path"];
-        let submodules: Vec<String> = git(&path, &gitmodules)
-            .await
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-            .collect();
-        // Of what the branch changed, only what still differs from the default branch is its own
-        // work: a merged or squashed branch differs in nothing it changed.
-        let differs: BTreeSet<String> = git(&path, &["diff", "--name-only", &base, "HEAD"])
-            .await
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        let own: BTreeSet<String> = changed
-            .lines()
-            .filter(|f| differs.contains(*f) && !submodules.iter().any(|s| s == f))
-            .map(str::to_string)
-            .collect();
-        let in_main = own.is_empty();
-        let files: BTreeSet<String> = own
-            .into_iter()
-            .chain(dirty.iter().filter(|&f| !submodules.contains(f)).cloned())
-            .collect();
-        out.push(WorktreeState {
-            host: host.to_string(),
-            herdr: path != repo && herdr.is_some_and(|d| Path::new(&path).starts_with(d)),
-            path,
-            repo: repo.to_string(),
-            branch,
-            head,
-            unpushed,
-            dirty: dirty.len() as u32,
-            dirty_submodules: dirty.iter().filter(|&f| submodules.contains(f)).count() as u32,
-            files: files.into_iter().take(MAX_FILES).collect(),
-            last_commit: last_commit.with_timezone(&Utc),
-            in_main,
-        });
-    }
-    Some(out)
-}
-
-/// A lock as the host reads it: who holds it and who queues for it, oldest first.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Lock {
-    pub holder: Option<Seat>,
-    pub waiting: Vec<Seat>,
-}
-
-/// #649's `Seat`: the one state a (resource, pid, started) triple can sit in — `Holding`
-/// or `Waiting` — as the host reads it. `started` tells the process of an attempt from a
-/// later one that reused its pid; the diff keys a seat on (pid, started, since), so a
-/// release and re-take between two reads is a new seat, not an invisible none-change.
-/// `cwd` is what the lock says; the host asks the process when it does not.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Seat {
-    Holding {
-        pid: u32,
-        started: Option<DateTime<Utc>>,
-        cwd: Option<String>,
-        scope: Option<String>,
-        since: DateTime<Utc>,
-    },
-    Waiting {
-        pid: u32,
-        started: Option<DateTime<Utc>>,
-        cwd: Option<String>,
-        scope: Option<String>,
-        since: DateTime<Utc>,
-    },
-}
-
-impl Seat {
-    pub fn pid(&self) -> u32 {
-        match self {
-            Seat::Holding { pid, .. } | Seat::Waiting { pid, .. } => *pid,
-        }
-    }
-
-    pub fn started(&self) -> Option<DateTime<Utc>> {
-        match self {
-            Seat::Holding { started, .. } | Seat::Waiting { started, .. } => *started,
-        }
-    }
-
-    pub fn since(&self) -> DateTime<Utc> {
-        match self {
-            Seat::Holding { since, .. } | Seat::Waiting { since, .. } => *since,
-        }
-    }
-
-    pub fn cwd(&self) -> Option<&str> {
-        match self {
-            Seat::Holding { cwd, .. } | Seat::Waiting { cwd, .. } => cwd.as_deref(),
-        }
-    }
-
-    pub fn scope(&self) -> Option<&str> {
-        match self {
-            Seat::Holding { scope, .. } | Seat::Waiting { scope, .. } => scope.as_deref(),
-        }
-    }
-
-    /// What `lock_changes` diffs on: a different process under one pid, or the same
-    /// process taking the lock again, is a different seat.
-    pub(crate) fn key(&self) -> (u32, Option<DateTime<Utc>>, DateTime<Utc>) {
-        (self.pid(), self.started(), self.since())
-    }
-}
-
-/// When `pid` started — the same `/proc` fields `Procs::read` folds on Linux, a one-pid
-/// `ps lstart` on macOS. `None` when the platform cannot say; the seat is still named,
-/// keyed weaker.
-pub fn started_of(pid: u32) -> Option<DateTime<Utc>> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (_, _, _, boot_ticks, _, _) = parse_stat(&stat)?;
-        let tick = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-        let boot = std::fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_btime(&s))?;
-        DateTime::from_timestamp(boot + (boot_ticks / tick) as i64, 0)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 /// Whether `pid` in `table` is still the process attempt `pinned` names: the exact start,
 /// readable, and not a zombie. `kill` checks it before TERM and again before KILL.
 pub fn same_attempt(table: &Procs, pid: u32, pinned: Option<DateTime<Utc>>) -> bool {
@@ -773,6 +229,47 @@ pub fn alive(pid: u32) -> bool {
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
+/// What Grok Build's sandbox leaves in its own folder for every run: an empty locked file and an
+/// empty locked folder, named by the host pid of the `bwrap` around that Grok. Those of ended
+/// processes go. Even a run that still had them mounted would keep its denials
+/// (`scripts/grok-live-proof.sh`).
+/// Only an empty one can: a file with bytes is kept, and a folder is removed with `rmdir`.
+pub fn remove_sandbox_leftovers(grok_home: &Path) {
+    let Ok(entries) = std::fs::read_dir(grok_home) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((kind, pid)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if pid.parse().map_or(true, alive) {
+            continue;
+        }
+        let path = e.path();
+        let gone = match kind {
+            "sandbox-blocked-dir" => std::fs::remove_dir(&path),
+            "sandbox-blocked"
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) =>
+            {
+                std::fs::remove_file(&path)
+            }
+            _ => continue,
+        };
+        if let Err(why) = gone {
+            eprintln!("agent-fleet host: {} kept: {why}", path.display());
+        }
+    }
+}
+
+/// `GROK_HOME` as an agent the fleet starts gets it.
+pub fn grok_home(home: &Path) -> std::path::PathBuf {
+    std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".grok"), Into::into)
+}
+
 fn mtime(p: &Path) -> Option<DateTime<Utc>> {
     Some(std::fs::metadata(p).ok()?.modified().ok()?.into())
 }
@@ -781,64 +278,6 @@ fn line(p: &Path, n: usize) -> Option<String> {
     let s = std::fs::read_to_string(p).ok()?;
     let l = s.lines().nth(n)?.trim();
     (!l.is_empty()).then(|| l.to_string())
-}
-
-/// A lock directory, held while it exists. The holder's seat names the live pid of
-/// `owner`, else of `pid` — a dead `owner` is no holder while the `pid` file's process
-/// lives. `cwd` and `scope` files describe the holder. Waiters are files in
-/// `<dir>.waiting/`, named `<unix seconds>.<pid>`, with the pid, scope and cwd on their
-/// first three lines. A waiter whose process is gone does not count.
-pub fn read_lock(dir: &Path) -> Lock {
-    let file = |name: &str| dir.join(name);
-    let pid_in = |name: &str| line(&file(name), 0).and_then(|l| l.parse::<u32>().ok());
-    let (owner, pid) = (pid_in("owner"), pid_in("pid"));
-    let holder = if owner.is_some_and(alive) {
-        let pid = owner.unwrap_or(0);
-        Some(Seat::Holding {
-            pid,
-            started: started_of(pid),
-            cwd: line(&file("cwd"), 0),
-            scope: line(&file("scope"), 0),
-            since: mtime(&file("owner")).unwrap_or_else(Utc::now),
-        })
-    } else if pid.is_some_and(alive) {
-        let pid = pid.unwrap_or(0);
-        Some(Seat::Holding {
-            pid,
-            started: started_of(pid),
-            cwd: line(&file("cwd"), 0),
-            scope: line(&file("scope"), 0),
-            since: mtime(&file("pid")).unwrap_or_else(Utc::now),
-        })
-    } else {
-        None
-    };
-    let mut queue = dir.as_os_str().to_owned();
-    queue.push(".waiting");
-    let mut waiting: Vec<Seat> = std::fs::read_dir(Path::new(&queue))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let pid: u32 = line(&p, 0)?.parse().ok()?;
-            let since = e
-                .file_name()
-                .to_str()
-                .and_then(|n| n.split('.').next()?.parse::<i64>().ok())
-                .and_then(|t| DateTime::from_timestamp(t, 0))
-                .or_else(|| mtime(&p))?;
-            alive(pid).then(|| Seat::Waiting {
-                pid,
-                started: started_of(pid),
-                scope: line(&p, 1),
-                cwd: line(&p, 2),
-                since,
-            })
-        })
-        .collect();
-    waiting.sort_by_key(|w| (w.since(), w.pid()));
-    Lock { holder, waiting }
 }
 
 /// A reparented device/test tool whose device is gone must outlive its session by this
@@ -853,14 +292,16 @@ pub const STRAY_LEADER_MIN: chrono::Duration = chrono::Duration::minutes(2);
 /// The `ios` check preset's device tools (`[checks] ios = true`; callers apply this only with
 /// the preset on): `true` when the process is a device or test tool a dead session can leave
 /// behind:
-/// `xcodebuild`, `maestro`, `simctl`, `idb`, `xctest`, the WDA runner, `log stream`, or a
+/// `xcodebuild`, `maestro`, `simctl`, `idb`, `xctest`, `ios-deploy`, `idevice*`, the WDA runner, `log stream`, or a
 /// `java` running maestro — the CLI's real name, since it runs as `java -classpath
 /// …/.maestro/lib/… maestro.cli.AppKt`.
 pub(crate) fn device_tool(p: &Proc) -> bool {
     matches!(
         p.name.as_str(),
-        "xcodebuild" | "maestro" | "simctl" | "idb" | "xctest"
+        "xcodebuild" | "maestro" | "simctl" | "idb" | "xctest" | "ios-deploy"
     ) || p.name.starts_with("WebDriverAgentRunner")
+        // libimobiledevice: idevicesyslog, idevice_id, ideviceinstaller and the rest.
+        || p.name.starts_with("idevice")
         || (p.name == "log" && p.args.as_deref().is_some_and(|a| a.contains("log stream")))
         || (p.name == "java"
             && p.args
@@ -871,7 +312,7 @@ pub(crate) fn device_tool(p: &Proc) -> bool {
 /// A cheap prefilter: reparented to init and tool-shaped — worth collecting device lists for.
 /// The real proof is `stray`.
 pub fn may_be_stray(p: &Proc) -> bool {
-    p.ppid == 1 && device_tool(p)
+    p.ppid == 1 && device_tool(p) && !hand_run(p)
 }
 
 /// `abcdef01-2345-6789-abcd-ef0123456789` — the shape a UDID argument takes.
@@ -937,18 +378,34 @@ pub fn stray(
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
     let p = procs.0.get(&pid)?;
-    if p.ppid != 1 || !device_tool(p) {
+    // A person runs these as much as an agent does, so the name alone proves nothing and
+    // reports nothing: only a fleet origin does (`judge`).
+    if p.ppid != 1 || !device_tool(p) || hand_run(p) {
         return None;
     }
     let age = now - p.started?;
     if age >= STRAY_LEADER_MIN
         && p.pgid
-            .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
+            .is_some_and(|g| g != pid && !procs.0.contains_key(&g) && !group_has_live_job(procs, g))
     {
         return Some("group leader dead");
     }
     let dev = p.args.as_deref().and_then(device_of)?;
     (age >= STRAY_MIN && live.is_some_and(|l| !l.contains(&dev))).then_some("device gone")
+}
+
+/// The device tools a person runs by hand: libimobiledevice's and `ios-deploy`.
+fn hand_run(p: &Proc) -> bool {
+    p.name.starts_with("idevice") || p.name == "ios-deploy"
+}
+
+/// A live non-tool member of group `g` (a `make`, a script): the group's job still runs, its
+/// leader was only a `nohup` shell that exited (#157). A hand-run tool is such a job too.
+fn group_has_live_job(procs: &Procs, g: u32) -> bool {
+    procs
+        .0
+        .values()
+        .any(|m| m.pgid == Some(g) && !m.zombie && (!device_tool(m) || hand_run(m)))
 }
 
 /// An ssh ControlMaster: one ControlPersist backgrounded (ssh retitles it `ssh: <ControlPath>
@@ -1065,51 +522,6 @@ pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
     proved.retain(|&p, _| !procs.under_any(p, &waiting));
 }
 
-/// The systemd unit a `/proc/<pid>/cgroup` file proves owns the process: the leaf of its
-/// systemd hierarchy path when it is a `*.service` unit (a `*.scope` leaf — a login
-/// session, a tmux or herdr pane — a slice, or the root, is no service). cgroup v2's
-/// `0::` line and v1's `name=systemd` line carry the unit; other v1 controllers don't.
-#[cfg(any(target_os = "linux", test))]
-pub fn service_unit(cgroup: &str) -> Option<String> {
-    cgroup.lines().find_map(|l| {
-        let mut f = l.splitn(3, ':');
-        let (ctrls, path) = (f.nth(1)?, f.next()?);
-        if !ctrls.is_empty() && !ctrls.split(',').any(|c| c == "name=systemd") {
-            return None;
-        }
-        let leaf = path.rsplit('/').next()?;
-        leaf.ends_with(".service").then(|| leaf.to_string())
-    })
-}
-
-/// `launchctl list`'s PID/Status/Label rows → pid → job label; the header and a job not
-/// running (pid `-`) have no pid and drop out. `application.*` rows — every GUI app the
-/// person runs — and the fleet's own `agent-fleet.*` jobs are no service ownership:
-/// the first would exempt every agent, the second must stay provable itself.
-#[cfg(any(target_os = "macos", test))]
-pub fn launchd_units(s: &str) -> HashMap<u32, String> {
-    s.lines()
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            let pid: u32 = f.next()?.trim().parse().ok()?;
-            f.next()?;
-            let label = f.next()?.trim();
-            (!label.is_empty()
-                && !label.starts_with("application.")
-                && !label.starts_with("agent-fleet."))
-            .then_some((pid, label.to_string()))
-        })
-        .collect()
-}
-
-/// `unit`, unless it is the scanning process's own (`own`): whatever unit `agent-fleet`
-/// itself runs in — the host's service, a hub or tick job — never exempts a process
-/// from the proofs; a leftover reparented into it stays provable.
-#[cfg(any(target_os = "linux", test))]
-pub fn unless_own(unit: Option<String>, own: Option<&str>) -> Option<String> {
-    unit.filter(|u| own != Some(u.as_str()))
-}
-
 /// Of the pids `proved`, drop every one a service manager owns: service-managed is
 /// intentional, never an orphan. Returns pid → unit for exactly the spared pids — the
 /// set `proc.service` reports.
@@ -1165,432 +577,17 @@ pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
     }
 }
 
-/// The pids orphaned under a held lock: the recorded `pid` holder alive under init while
-/// `owner` names a dead process — nobody's pane could have started it — plus every member
-/// of the lock's recorded `pgid` group whose ancestry reaches init or a proved pid, and
-/// everything still parented into a proved pid. The tool list does not apply, and neither
-/// does an age or device check: an owner that exits normally releases the lock first, so
-/// a member of its group under a still-held lock is an orphan by definition. No `pgid`
-/// file, or a member still parented by a live process outside the group, proves nothing
-/// beyond the holder.
-pub fn lock_orphan(dir: &Path, procs: &Procs) -> Vec<u32> {
-    let pid_in = |name: &str| line(&dir.join(name), 0).and_then(|l| l.parse::<u32>().ok());
-    let mut out = Vec::new();
-    let Some(owner) = pid_in("owner") else {
-        return out;
-    };
-    if alive(owner) {
-        return out;
-    }
-    let Some(pid) = pid_in("pid") else {
-        return out;
-    };
-    if procs.0.get(&pid).is_none_or(|p| p.ppid != 1) {
-        return out;
-    }
-    let mut proved: HashSet<u32> = [pid].into_iter().collect();
-    let group = pid_in("pgid");
-    loop {
-        let new: Vec<u32> = procs
-            .0
-            .iter()
-            .filter(|(k, p)| {
-                !proved.contains(*k)
-                    && (proved.contains(&p.ppid)
-                        || (p.ppid == 1 && group.is_some_and(|g| p.pgid == Some(g))))
-            })
-            .map(|(&k, _)| k)
-            .collect();
-        if new.is_empty() {
-            break;
-        }
-        proved.extend(new);
-    }
-    out.extend(proved);
-    out.sort_unstable();
-    out
-}
-
-/// How a lock changed since it was last read, as seat moves: who let go (`Released`
-/// names the earlier seat), who took it, who joined the queue. `before: None` is the
-/// first read, which owes a full release ahead of what it found.
-#[derive(Debug, PartialEq)]
-pub enum LockChange<'a> {
-    ReleasedAll,
-    Released(&'a Seat),
-    Taken(&'a Seat),
-    Waiting(&'a Seat),
-}
-
-pub fn lock_changes<'a>(before: Option<&'a Lock>, now: &'a Lock) -> Vec<LockChange<'a>> {
-    let mut out = Vec::new();
-    let had: BTreeMap<_, &Seat> = match before {
-        Some(b) => b
-            .holder
-            .iter()
-            .chain(&b.waiting)
-            .map(|s| (s.key(), s))
-            .collect(),
-        None => {
-            out.push(LockChange::ReleasedAll);
-            BTreeMap::new()
-        }
-    };
-    let has: BTreeSet<_> = now
-        .holder
-        .iter()
-        .chain(&now.waiting)
-        .map(|s| s.key())
-        .collect();
-    out.extend(
-        had.iter()
-            .filter(|(k, _)| !has.contains(k))
-            .map(|(_, &s)| LockChange::Released(s)),
-    );
-    let released: BTreeSet<u32> = out
-        .iter()
-        .filter_map(|c| match c {
-            LockChange::Released(s) => Some(s.pid()),
-            _ => None,
-        })
-        .collect();
-    // One announce pass behind the releases, the holder first and the queue oldest-first.
-    // A release of the old wire shape names neither `started` nor `since` and clears
-    // every seat of its pid. While such events can still cross a mixed fleet, a pid that
-    // kept a seat gets that seat announced again right behind the release — before the
-    // waiters, because a take folded behind a newer queue entry of the same pid reads as
-    // a late event of an earlier seat (`Hold::newer_seat_of` refuses it) and the hold is
-    // lost. A re-announce of a standing seat is no grant (`key` is unchanged). Only
-    // released pids earn one: a take or a queue clears the pid's waiting seats on the
-    // fold too, but the standing seat's re-announce repairs the old release's wider
-    // clear and otherwise folds as the same seat again.
-    let holder_key = before.and_then(|b| b.holder.as_ref().map(|s| s.key()));
-    let queued: BTreeSet<_> = before
-        .map(|b| b.waiting.iter().map(|s| s.key()).collect())
-        .unwrap_or_default();
-    for s in now.holder.iter().chain(&now.waiting) {
-        let fresh = match s {
-            Seat::Holding { .. } => holder_key != Some(s.key()),
-            Seat::Waiting { .. } => !queued.contains(&s.key()),
-        };
-        if !fresh && !released.contains(&s.pid()) {
-            continue;
-        }
-        out.push(match s {
-            Seat::Holding { .. } => LockChange::Taken(s),
-            Seat::Waiting { .. } => LockChange::Waiting(s),
-        });
-    }
-    out
-}
-
 /// `codex app-server daemon`, `claude daemon` and friends: an agent program's own
 /// infrastructure, not an agent session — `true` when `pid`'s argv carries an
 /// `app-server` or `daemon` in the subcommand slot. Only the first argument counts: a
 /// `daemon` inside a `-p` prompt (which `ps -o args=` shows unquoted) is no daemon.
 pub fn daemonish(pid: u32) -> bool {
-    is_infra(&argv_of(pid))
+    is_infra(&crate::platform::argv(pid))
 }
 
 fn is_infra(argv: &[String]) -> bool {
     argv.get(1)
         .is_some_and(|t| t == "app-server" || t == "daemon")
-}
-
-fn argv_of(pid: u32) -> Vec<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read(format!("/proc/{pid}/cmdline"))
-            .map(|b| {
-                b.split(|&c| c == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `lsof` by absolute path: a supervisor's PATH (launchd's default) lacks `/usr/sbin`, where
-/// macOS keeps it.
-pub fn lsof_path() -> &'static str {
-    pick_lsof(|p| Path::new(p).exists())
-}
-
-fn pick_lsof(exists: impl Fn(&str) -> bool) -> &'static str {
-    ["/usr/sbin/lsof", "/usr/bin/lsof"]
-        .into_iter()
-        .find(|p| exists(p))
-        .unwrap_or("lsof")
-}
-
-/// Pids in lsof `-Fpn` output whose cwd is `dir` or under it.
-pub fn rooted_in_lsof(out: &str, dir: &str) -> Vec<u32> {
-    let mut pid = None;
-    let mut found = vec![];
-    for l in out.lines() {
-        if let Some(p) = l.strip_prefix('p') {
-            pid = p.parse().ok();
-        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid)
-            && (n == dir || n.starts_with(&format!("{dir}/")))
-        {
-            found.push(p);
-        }
-    }
-    found
-}
-
-/// Processes on this machine, other than this one, whose cwd is `dir` or under it.
-pub fn rooted_in(dir: &Path) -> Vec<u32> {
-    // lsof and /proc report physical paths.
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let dir = dir.to_string_lossy();
-    let me = std::process::id();
-    let mut pids = if cfg!(target_os = "linux") {
-        let inside = |c: &str| c == dir || c.starts_with(&format!("{dir}/"));
-        Procs::read()
-            .0
-            .into_iter()
-            .filter(|(_, p)| !p.deleted && p.cwd.as_deref().is_some_and(inside))
-            .map(|(pid, _)| pid)
-            .collect()
-    } else {
-        std::process::Command::new(lsof_path())
-            .args(["-a", "-d", "cwd", "-Fpn"])
-            .output()
-            .map(|o| rooted_in_lsof(&String::from_utf8_lossy(&o.stdout), &dir))
-            .unwrap_or_default()
-    };
-    pids.retain(|&p| p != me);
-    pids.sort_unstable();
-    pids
-}
-
-/// What an open-file probe saw: `holders` have their cwd or an open file under the dir;
-/// `unseen` are same-uid processes whose cwd and fds could not be read (non-dumpable: an
-/// ssh-agent, a browser sandbox helper) and whose command line and environment do not name
-/// the dir either. Other uids' unreadable processes — hardened system daemons — never
-/// land here. A caller reports or fails closed on them; they never count as holders.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Probe {
-    pub holders: Vec<u32>,
-    pub unseen: Vec<u32>,
-}
-
-/// Processes on this machine, other than this one, with their cwd or any open file under
-/// `dir`. Linux reads `/proc`'s fd links; macOS reads one global `lsof` table. Fails closed:
-/// a path that does not resolve or a table that could not be read whole is an Err, never
-/// "unused". Other users' processes are skipped: these dirs are the user's own agents'. A
-/// same-user process whose fds cannot be read is a holder when its argv or environment names
-/// the dir (Chrome's `--user-data-dir=`), else `unseen`. Memory maps of closed files are not
-/// seen.
-pub async fn open_in(dir: &Path) -> Result<Probe, String> {
-    let dir = std::fs::canonicalize(dir)
-        .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
-    if cfg!(target_os = "linux") {
-        let probe = dir.clone();
-        return tokio::task::spawn_blocking(move || linux_open_in(&probe))
-            .await
-            .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?
-            .map_err(|e| format!("open-file probe of {}: {e}", dir.display()));
-    }
-    let mut cmd = tokio::process::Command::new(lsof_path());
-    cmd.args(["-w", "-Fpn"]);
-    let out = crate::kill::limited(cmd, BLOCK_MAX)
-        .await
-        .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))?;
-    // With no selection lsof has no "no matches" exit: anything but success is a partial table.
-    if !out.status.success() {
-        return Err(format!(
-            "open-file probe of {}: lsof {}: {}",
-            dir.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    open_in_lsof(
-        &String::from_utf8_lossy(&out.stdout),
-        &dir.to_string_lossy(),
-        std::process::id(),
-    )
-    .map(|holders| Probe {
-        holders,
-        unseen: Vec::new(),
-    })
-    .map_err(|e| format!("open-file probe of {}: {e}", dir.display()))
-}
-
-/// The pids other than `me` with a file under `dir` in an `lsof -Fpn` table. A table that
-/// does not list `me` (which always has files open) is partial, and proves nothing.
-fn open_in_lsof(out: &str, dir: &str, me: u32) -> Result<Vec<u32>, String> {
-    let mine = format!("p{me}");
-    if !out.lines().any(|l| l == mine) {
-        return Err("lsof table does not list this process: partial".into());
-    }
-    let mut pids = rooted_in_lsof(out, dir);
-    pids.retain(|&p| p != me);
-    Ok(pids)
-}
-
-/// Whether a NUL-separated argv or environment blob names `dir` or a path under it
-/// (`--user-data-dir=<dir>/profile`, `HOME=<dir>`); never a sibling such as `<dir>-2`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn blob_names_dir(blob: &[u8], dir: &str) -> bool {
-    blob.split(|&b| b == 0).any(|arg| {
-        let arg = String::from_utf8_lossy(arg);
-        arg.match_indices(dir)
-            .any(|(i, _)| arg[i + dir.len()..].chars().next().is_none_or(|c| c == '/'))
-    })
-}
-
-/// Whether a `/proc/*/status` body names `uid` as real and effective owner: ours may hold
-/// our dirs, a setuid binary runs as its owner. No `Uid:` line fails closed as ours (#438).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn uid_owned(status: &str, uid: &str) -> bool {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .is_none_or(|u| u.split_whitespace().take(2).all(|x| x == uid))
-}
-
-#[cfg(target_os = "linux")]
-fn linux_open_in(dir: &Path) -> Result<Probe, String> {
-    use std::io::ErrorKind;
-    let dir = dir.to_string_lossy();
-    let me = std::process::id();
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() }.to_string();
-    // Real and effective uid both this user's: a process that may hold this user's dirs.
-    // An unreadable status fails closed as ours.
-    let mine = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(st) => uid_owned(&st, &uid),
-        Err(_) => true,
-    };
-    let mut probe = Probe::default();
-    let mut saw_me = false;
-    for e in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
-        let e = e.map_err(|e| format!("/proc: {e}"))?;
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == me {
-            saw_me = true;
-            continue;
-        }
-        let mut hit = false;
-        let mut unreadable = false;
-        let mut look = |r: std::io::Result<bool>, what: &str| -> Result<(), String> {
-            match r {
-                Ok(h) => hit |= h,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => unreadable |= mine(pid),
-                Err(e) => return Err(format!("pid {pid} {what}: {e}")),
-            }
-            Ok(())
-        };
-        look(
-            std::fs::read_link(format!("/proc/{pid}/cwd"))
-                .map(|p| inside(&p.to_string_lossy(), &dir)),
-            "cwd",
-        )?;
-        // A fd closed between listing and reading is gone, not a holder.
-        look(
-            std::fs::read_dir(format!("/proc/{pid}/fd")).map(|fds| {
-                fds.flatten().any(|fd| {
-                    std::fs::read_link(fd.path()).is_ok_and(|p| inside(&p.to_string_lossy(), &dir))
-                })
-            }),
-            "fds",
-        )?;
-        // A binary run from the directory, or a library mapped from it: neither is a cwd or an fd.
-        look(
-            std::fs::read_link(format!("/proc/{pid}/exe")).map(|p| {
-                let p = p.to_string_lossy();
-                inside(p.strip_suffix(" (deleted)").unwrap_or(&p), &dir)
-            }),
-            "exe",
-        )?;
-        look(
-            std::fs::read_to_string(format!("/proc/{pid}/maps")).map(|maps| {
-                maps.lines().any(|l| {
-                    // `addr perms offset dev inode  path`: the first `/` starts the path.
-                    l.find('/').is_some_and(|i| {
-                        let p = &l[i..];
-                        inside(p.strip_suffix(" (deleted)").unwrap_or(p), &dir)
-                    })
-                })
-            }),
-            "maps",
-        )?;
-        if !hit && unreadable {
-            let named = ["cmdline", "environ"].iter().any(|f| {
-                std::fs::read(format!("/proc/{pid}/{f}")).is_ok_and(|b| blob_names_dir(&b, &dir))
-            });
-            if named {
-                hit = true;
-            } else {
-                probe.unseen.push(pid);
-            }
-        }
-        if hit {
-            probe.holders.push(pid);
-        }
-    }
-    // An empty or foreign /proc (not mounted, another pid namespace) lists nobody: no proof.
-    if !saw_me {
-        return Err("/proc does not list this process: no process table".into());
-    }
-    probe.holders.sort_unstable();
-    probe.unseen.sort_unstable();
-    Ok(probe)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_open_in(_dir: &Path) -> Result<Probe, String> {
-    Ok(Probe::default())
-}
-
-/// Waits up to `max` for every process rooted in `dir` to leave; what is still there after.
-/// A pane's own hooks (a statusline script) outlive the pane by a second or so: a retire hook
-/// that refuses a tree with processes in it would refuse a tree that is about to be free.
-pub async fn wait_free(dir: &Path, max: std::time::Duration) -> Vec<u32> {
-    let end = tokio::time::Instant::now() + max;
-    loop {
-        let d = dir.to_path_buf();
-        let left = tokio::task::spawn_blocking(move || rooted_in(&d))
-            .await
-            .unwrap_or_default();
-        if left.is_empty() || tokio::time::Instant::now() >= end {
-            return left;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-}
-
-/// The working directory of a live process on this machine.
-pub fn cwd_of(pid: u32) -> Option<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-    }
-    let out = std::process::Command::new(lsof_path())
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix('n').map(str::to_string))
 }
 
 /// `cwd` inside `dir` (`dir` itself or under it).
@@ -1609,21 +606,32 @@ pub fn keep_covers(
     pid: u32,
     now: DateTime<Utc>,
 ) -> bool {
-    let Some(p) = procs.0.get(&pid) else {
-        return false;
-    };
-    state
-        .covering_keep(
-            host,
-            pid,
-            p.started,
-            |k| {
-                procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
-                    && procs.under_any(pid, &HashSet::from([k.pid]))
-            },
-            now,
-        )
-        .is_some()
+    covering_keep(state, procs, host, pid, now).is_some()
+}
+
+/// The live keep `keep_covers` finds, for a refusal that names it.
+pub fn covering_keep<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Option<&'a crate::state::Kept> {
+    let p = procs.0.get(&pid)?;
+    state.covering_keep(
+        host,
+        pid,
+        p.started,
+        p.start.as_ref(),
+        |k| {
+            procs
+                .0
+                .get(&k.pid)
+                .is_some_and(|x| k.names(x.started, x.start.as_ref()))
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        },
+        now,
+    )
 }
 
 /// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
@@ -1642,8 +650,12 @@ fn covering_keeps_for_automation<'a>(
         host,
         pid,
         p.started,
+        p.start.as_ref(),
         |k| {
-            procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+            procs
+                .0
+                .get(&k.pid)
+                .is_some_and(|x| k.names(x.started, x.start.as_ref()))
                 && procs.under_any(pid, &HashSet::from([k.pid]))
         },
         now,
@@ -1673,7 +685,7 @@ pub fn spare_kept(
     now: DateTime<Utc>,
 ) {
     proved.retain(|pid, _| {
-        state.keep(host, *pid).is_none()
+        state.keep_unexpired(host, *pid, now).is_none()
             && !keep_covers_for_automation(state, procs, host, *pid, now)
     });
 }
@@ -1727,8 +739,62 @@ pub fn keep_protected_except(
 
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
+///
+/// Each component also takes the casing the directory entry has, so a miscased spelling
+/// and the true one give the same string on a case-insensitive filesystem (#621).
 pub fn real(dir: &str) -> String {
-    std::fs::canonicalize(dir).map_or_else(|_| dir.to_string(), |p| p.to_string_lossy().into())
+    let Ok(p) = std::fs::canonicalize(dir) else {
+        return dir.to_string();
+    };
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::Normal(n) => {
+                let n = n.to_string_lossy();
+                let swapped: String = n
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_lowercase() {
+                            ch.to_uppercase().next().unwrap_or(ch)
+                        } else {
+                            ch.to_lowercase().next().unwrap_or(ch)
+                        }
+                    })
+                    .collect();
+                // Only a filesystem that answers to the swapped casing can misspell it;
+                // elsewhere (case-sensitive) the entry is read as is, with no directory read.
+                let name = if swapped != *n && out.join(&*swapped).exists() {
+                    entry_cased(&out, &n)
+                } else {
+                    n.to_string()
+                };
+                out.push(name);
+            }
+            c => out.push(c),
+        }
+    }
+    out.to_string_lossy().into()
+}
+
+/// The name of the entry in `parent` that is `name` or, failing an exact one, equals it
+/// ignoring case; `name` when neither exists.
+fn entry_cased(parent: &Path, name: &str) -> String {
+    let names: Vec<String> = std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names
+        .iter()
+        .find(|n| *n == name)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|n| n.to_lowercase() == name.to_lowercase())
+        })
+        .cloned()
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// `pid` and its ancestors in `procs`.
@@ -1742,38 +808,6 @@ pub fn lineage(procs: &Procs, pid: u32) -> HashSet<u32> {
         at = p;
     }
     out
-}
-
-/// `lsof -Fpn` output → pid → path of each `n` line (one per pid with `-d cwd`).
-fn parse_lsof_cwds(s: &str) -> BTreeMap<u32, String> {
-    let (mut out, mut pid) = (BTreeMap::new(), None);
-    for l in s.lines() {
-        if let Some(p) = l.strip_prefix('p') {
-            pid = p.parse().ok();
-        } else if let (Some(n), Some(p)) = (l.strip_prefix('n'), pid) {
-            out.insert(p, n.to_string());
-        }
-    }
-    out
-}
-
-/// `procs` with every cwd it can have: /proc gives them on Linux; elsewhere (macOS `ps` has
-/// none) `lsof`'s answer fills them in. `None` when no cwd can be read: then no worktree is
-/// known to be empty.
-pub fn with_cwds(mut procs: Procs, lsof: impl FnOnce() -> Option<String>) -> Option<Procs> {
-    if procs.0.values().any(|p| p.cwd.is_some()) {
-        return Some(procs);
-    }
-    let cwds = parse_lsof_cwds(&lsof()?);
-    if cwds.is_empty() {
-        return None;
-    }
-    for (pid, cwd) in cwds {
-        if let Some(p) = procs.0.get_mut(&pid) {
-            p.cwd = Some(cwd);
-        }
-    }
-    Some(procs)
 }
 
 /// Every process on this machine with its cwd, or `None` when cwds cannot be read.
@@ -1808,306 +842,6 @@ pub fn clear_safe(procs: &Procs) -> bool {
 /// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
 const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What a stopper asks before signalling: whether outside proof protects this pid in this table.
-pub type Protect<'a> = dyn Fn(&Procs, u32) -> bool + Send + Sync + 'a;
-
-/// A process still rooted in a worktree that a retire or a clean stops.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Leftover {
-    pub pid: u32,
-    /// Tells the process from a later one that reused its pid.
-    pub started: Option<DateTime<Utc>>,
-    pub command: String,
-}
-
-/// Seconds between TERM and KILL for leftovers, as `agent-fleet kill`'s default.
-pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Descendants of still-proved leftovers that stayed inside one of their process groups. A
-/// descendant that left the group — a mux pane in the server's own session, a setsid'd daemon —
-/// is a tree of its own. The fleet's own pids and anything under them are never signalled,
-/// whatever the parentage says.
-fn sweep_group(
-    procs: &Procs,
-    them: &[&Leftover],
-    extra: &mut Vec<Leftover>,
-    signalled: &mut HashSet<u32>,
-    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
-) {
-    let guarded = fleet_pids(procs);
-    let groups: HashSet<u32> = them
-        .iter()
-        .filter_map(|l| procs.0.get(&l.pid).and_then(|p| p.pgid))
-        .collect();
-    let mut leak: HashMap<u32, String> = them.iter().map(|l| (l.pid, String::new())).collect();
-    descendants(procs, &mut leak);
-    for pid in leak.keys().copied() {
-        let Some(p) = procs.0.get(&pid) else { continue };
-        if signalled.contains(&pid)
-            || them.iter().any(|l| l.pid == pid)
-            || p.zombie
-            || p.started.is_none()
-            || p.pgid.is_none_or(|g| !groups.contains(&g))
-            || guarded.contains(&pid)
-            || procs.under_any(pid, &guarded)
-            || protected(procs, pid)
-        {
-            continue;
-        }
-        signalled.insert(pid);
-        // SAFETY: kill only sends a signal; this pid is a descendant of a proved leftover in
-        // one of their process groups, and fleet-owned processes are excluded above.
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        extra.push(Leftover {
-            pid,
-            started: p.started,
-            command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-        });
-    }
-}
-
-/// TERM, then KILL after `grace`, each of `them` still in `dir`, plus the descendants still
-/// inside one's own process group — a proved leftover's group-mates are the same leak
-/// wherever they run, so they are matched by identity (pid + start) instead of cwd, and the
-/// sweep re-runs while one stands so a post-snapshot fork is not a pardon. A descendant that
-/// made its own session or group — a mux pane, a setsid'd daemon — is a tree of its own and
-/// is never signalled, as are the fleet's own pids and anything under them. The table is
-/// re-read before each signal, and a pid whose start time changed (reused) is never hit.
-/// `Err` when one survives: the worktree then stays.
-#[cfg(test)]
-pub async fn stop(
-    them: &[Leftover],
-    dir: &str,
-    grace: std::time::Duration,
-) -> Result<String, String> {
-    let no_protect = |_: &Procs, _: u32| false;
-    stop_guarded(them, dir, grace, &no_protect).await
-}
-
-/// `stop`, with `protected` naming a pid the proof outside this function may not signal (a
-/// live keep's cover). A protected named leftover refuses the whole
-/// stop before TERM; the group sweep honors it too.
-pub async fn stop_guarded(
-    them: &[Leftover],
-    dir: &str,
-    grace: std::time::Duration,
-    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
-) -> Result<String, String> {
-    let dir = &real(dir);
-    let still = |procs: &Procs, l: &Leftover| {
-        procs.0.get(&l.pid).is_some_and(|p| {
-            p.started.is_some()
-                && p.started == l.started
-                && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
-        })
-    };
-    // SAFETY: kill only sends a signal; every pid signalled just passed `still` — same
-    // process (pid + start time), still rooted in `dir` — so a recycled pid is never hit.
-    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
-    let read = || async {
-        table_wait()
-            .await
-            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
-    };
-    // Identity for the children swept up below: cwd outside `dir` was never their proof, so
-    // they are matched by pid + start alone. A zombie is already dead (an init late to reap
-    // is not "still runs"), and no start time means identity cannot be proved — no signal.
-    let same = |procs: &Procs, l: &Leftover| {
-        procs
-            .0
-            .get(&l.pid)
-            .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
-    };
-    let now = read().await?;
-    let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
-    if let Some(l) = them.iter().find(|l| protected(&now, l.pid)) {
-        return Err(format!(
-            "pid {} is covered by a keep; stopped nothing",
-            l.pid
-        ));
-    }
-    let mut extra: Vec<Leftover> = Vec::new();
-    let mut signalled: HashSet<u32> = HashSet::new();
-    for l in &them {
-        signal(l.pid, libc::SIGTERM);
-    }
-    sweep_group(&now, &them, &mut extra, &mut signalled, protected);
-    let deadline = std::time::Instant::now() + grace;
-    let mut left = them.clone();
-    let mut left_x = extra.clone();
-    while !(left.is_empty() && left_x.is_empty()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = read().await?;
-        left.retain(|l| still(&now, l));
-        // A leftover still standing may have forked since the last read — its young are the
-        // same leak; the one-shot snapshot that missed them is not a pardon.
-        sweep_group(&now, &left, &mut extra, &mut signalled, protected);
-        left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
-    }
-    let now = read().await?;
-    let mut killed: HashSet<u32> = HashSet::new();
-    for l in &left {
-        if still(&now, l) && !protected(&now, l.pid) {
-            signal(l.pid, libc::SIGKILL);
-            killed.insert(l.pid);
-        }
-    }
-    for l in &left_x {
-        if same(&now, l) && !protected(&now, l.pid) {
-            signal(l.pid, libc::SIGKILL);
-            killed.insert(l.pid);
-        }
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let now = read().await?;
-    let survived = left
-        .iter()
-        .find(|l| still(&now, l))
-        .map(|l| l.pid)
-        .or_else(|| left_x.iter().find(|l| same(&now, l)).map(|l| l.pid));
-    if let Some(pid) = survived {
-        return Err(format!("pid {pid} still runs"));
-    }
-    let said: Vec<String> = them
-        .iter()
-        .map(|l| {
-            if killed.contains(&l.pid) {
-                return format!("{} KILL", l.pid);
-            }
-            // Same pid, same start, but no longer in `dir`: it left, no signal took it.
-            let moved = now.0.get(&l.pid).is_some_and(|p| p.started == l.started);
-            let how = if moved { "left" } else { "TERM" };
-            format!("{} {how}", l.pid)
-        })
-        .chain(extra.iter().map(|l| {
-            let how = if killed.contains(&l.pid) {
-                "KILL"
-            } else {
-                "TERM"
-            };
-            format!("{} {how}", l.pid)
-        }))
-        .collect();
-    Ok(format!("stopped {}", said.join(", ")))
-}
-
-/// Stop processes selected by a proof outside this function, identity-checked by pid and start
-/// time before every signal, plus the descendants still inside one's own process group. No
-/// start time or a zombie means no signal; one fleet-owned target means nothing is signalled.
-#[cfg(test)]
-pub async fn stop_identified(
-    them: &[Leftover],
-    grace: std::time::Duration,
-) -> Result<String, String> {
-    let no_protect = |_: &Procs, _: u32| false;
-    stop_identified_guarded(them, grace, &no_protect).await
-}
-
-/// `stop_identified`, with `protected` naming a pid the proof outside this function may not
-/// signal (a live keep's cover). Both the targets and the group
-/// members swept up with them honor it.
-pub async fn stop_identified_guarded(
-    them: &[Leftover],
-    grace: std::time::Duration,
-    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
-) -> Result<String, String> {
-    if them.is_empty() {
-        return Err("no processes named".into());
-    }
-    let read = || async {
-        table_wait()
-            .await
-            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
-    };
-    // Identity is pid + start time; a zombie has already exited and no start time proves nothing.
-    let same = |procs: &Procs, l: &Leftover| {
-        procs
-            .0
-            .get(&l.pid)
-            .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
-    };
-    let now = read().await?;
-    let guarded = fleet_pids(&now);
-    for l in them {
-        if now.0.contains_key(&l.pid)
-            && (guarded.contains(&l.pid) || now.under_any(l.pid, &guarded))
-        {
-            return Err(format!("pid {} is fleet-owned; stopped nothing", l.pid));
-        }
-    }
-    if let Some(l) = them
-        .iter()
-        .find(|l| same(&now, l) && protected(&now, l.pid))
-    {
-        return Err(format!(
-            "pid {} is covered by a keep; stopped nothing",
-            l.pid
-        ));
-    }
-    let targets: Vec<Leftover> = them.iter().filter(|l| same(&now, l)).cloned().collect();
-    if targets.is_empty() {
-        return Err("no proved process remains".into());
-    }
-    // SAFETY: kill only sends a signal; every target signalled below has just been matched by
-    // pid and start time, so a pid reused after the proof is never hit.
-    let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
-    for l in &targets {
-        signal(l.pid, libc::SIGTERM);
-    }
-    let mut extra: Vec<Leftover> = Vec::new();
-    let mut signalled: HashSet<u32> = HashSet::new();
-    let target_refs: Vec<&Leftover> = targets.iter().collect();
-    sweep_group(&now, &target_refs, &mut extra, &mut signalled, protected);
-    let deadline = std::time::Instant::now() + grace;
-    let mut left = targets.clone();
-    let mut left_x = extra.clone();
-    while !(left.is_empty() && left_x.is_empty()) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = read().await?;
-        left.retain(|l| same(&now, l));
-        // A target still standing may have forked since the last read — its young are the same
-        // leak; the one-shot snapshot that missed them is not a pardon.
-        let left_refs: Vec<&Leftover> = left.iter().collect();
-        sweep_group(&now, &left_refs, &mut extra, &mut signalled, protected);
-        left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
-    }
-    let mut killed: HashSet<u32> = HashSet::new();
-    if !left.is_empty() || !left_x.is_empty() {
-        let now = read().await?;
-        for l in left.iter().chain(&left_x) {
-            if same(&now, l) && !protected(&now, l.pid) {
-                signal(l.pid, libc::SIGKILL);
-                killed.insert(l.pid);
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let now = read().await?;
-        if let Some(l) = left.iter().chain(&left_x).find(|l| same(&now, l)) {
-            return Err(format!("pid {} still runs", l.pid));
-        }
-    }
-    let said: Vec<String> = targets
-        .iter()
-        .map(|l| {
-            let how = if killed.contains(&l.pid) {
-                "KILL"
-            } else {
-                "TERM"
-            };
-            format!("{} {how}", l.pid)
-        })
-        .chain(extra.iter().map(|l| {
-            let how = if killed.contains(&l.pid) {
-                "KILL"
-            } else {
-                "TERM"
-            };
-            format!("{} {how}", l.pid)
-        }))
-        .collect();
-    Ok(format!("stopped {}", said.join(", ")))
-}
-
 /// Session multiplexers a user owns wherever they run. One launched inside the tree
 /// daemonizes — reparented, its own session — and keeps the tree as its cwd, which reads
 /// exactly like a leftover root; what `stop` would then signal is every pane the server
@@ -2140,7 +874,7 @@ fn login_shell(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`), and what detaches to
+/// program (`kill::agents`), a session multiplexer's server (`MUXES`), and what detaches to
 /// init by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad
 /// handler). Anything under one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
@@ -2150,7 +884,7 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
         .filter(|(_, p)| {
             p.name == "herdr"
                 || p.name == "agent-fleet"
-                || crate::kill::AGENTS.contains(&p.name.as_str())
+                || crate::kill::agents().contains(&p.name.as_str())
                 || mux_named(p)
         })
         .map(|(&pid, _)| pid)
@@ -2251,6 +985,22 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
     p.pgid
         .is_some_and(|g| g != pid && !procs.0.contains_key(&g))
         && parent.is_none_or(|x| x.zombie)
+}
+
+/// Whether the live table still shows `pid` as part of an orphan tree: it is reparented itself,
+/// or it runs under a reparented process that is itself a proof root in `roots` (#547). Every
+/// proof kind `kill` accepts starts from a reparented process, so a proof a same-uid agent
+/// forged for a process that is attached to a shell or a pane fails here.
+pub fn in_live_orphan_tree(procs: &Procs, roots: &HashSet<u32>, pid: u32) -> bool {
+    reparented(procs, pid)
+        || procs.under_any(
+            pid,
+            &roots
+                .iter()
+                .copied()
+                .filter(|&r| reparented(procs, r))
+                .collect(),
+        )
 }
 
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
@@ -2443,884 +1193,18 @@ pub fn live_strays(
     strays_in(procs, before, trees, exclude, now, min, LIVE_WHY)
 }
 
-// ---------- attribution: who a reparented process still belongs to (#449) ----------
-
-/// The fleet's mark in a process's environment, inherited by every child however it
-/// detaches: the job id `AGENT_FLEET_JOB` (`run --detach` sets it on the job it leads),
-/// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries, or
-/// on Orca the terminal handle `ORCA_TERMINAL_HANDLE` with the session of the spawn's
-/// `AGENT_FLEET_AGENT`. That id is a CLI identity (the human's, or an Orca pane's) — anyone
-/// may export it, so on its own it attributes nobody. A `None` field means the variable is absent; an environment that
-/// cannot be read at all (`env_mark` gives `None`) is unknown — never "not owned".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Marks {
-    /// `AGENT_FLEET_JOB`: a full `agent:<host>/<session>/<name>` id.
-    pub agent: Option<String>,
-    /// `(HERDR_SESSION, HERDR_PANE_ID)` — both, or no pane marker.
-    pub pane: Option<(String, String)>,
-}
-
-/// The markers in a NUL-separated `KEY=VALUE` environment blob (`/proc/*/environ` on
-/// Linux, the `kern.procargs2` tail on macOS).
-pub fn marks_of_env(blob: &[u8]) -> Marks {
-    let (mut agent, mut pane, mut session) = (None, None, None);
-    let (mut handle, mut identity) = (None, None);
-    for e in blob.split(|&b| b == 0) {
-        let Ok(e) = std::str::from_utf8(e) else {
-            continue;
-        };
-        let Some((k, v)) = e.split_once('=') else {
-            continue;
-        };
-        match k {
-            "AGENT_FLEET_JOB" => agent = Some(v.to_string()),
-            "HERDR_PANE_ID" => pane = Some(v.to_string()),
-            "HERDR_SESSION" => session = Some(v.to_string()),
-            "ORCA_TERMINAL_HANDLE" => handle = Some(v.to_string()),
-            "AGENT_FLEET_AGENT" => identity = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    let mut m = Marks {
-        agent: agent.filter(|a| a.starts_with("agent:")),
-        pane: None,
-    };
-    if let (Some(s), Some(p)) = (session, pane)
-        && !s.is_empty()
-        && !p.is_empty()
-    {
-        m.pane = Some((s, p));
-    }
-    // An Orca pane (#727): Orca's terminal handle is the fleet's pane id there, and the
-    // session is the one the spawn's `AGENT_FLEET_AGENT` names. That id alone still
-    // attributes nobody: it only says which session's pane the handle is.
-    if m.pane.is_none()
-        && let (Some(h), Some(s)) = (
-            handle.filter(|h| !h.is_empty()),
-            identity
-                .as_deref()
-                .and_then(|a| a.strip_prefix("agent:")?.split('/').nth(1))
-                .filter(|s| !s.is_empty()),
-        )
-    {
-        m.pane = Some((s.to_string(), h));
-    }
-    m
-}
-
-/// `pid`'s markers, or `None` when its environment cannot be read (another uid, a hardened
-/// or non-dumpable process, or it is gone): unknown, never "no marker".
-pub fn env_mark(pid: u32) -> Option<Marks> {
-    env_blob(pid).map(|b| marks_of_env(&b))
-}
-
-#[cfg(target_os = "linux")]
-fn env_blob(pid: u32) -> Option<Vec<u8>> {
-    std::fs::read(format!("/proc/{pid}/environ")).ok()
-}
-
-/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
-/// `argc` argv strings, then the environment to the blob's end.
-#[cfg(target_os = "macos")]
-fn env_blob(pid: u32) -> Option<Vec<u8>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
-    let mut size = 0usize;
-    // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 || size == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 {
-        return None;
-    }
-    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
-    let mut rest = &buf[4..];
-    let e = rest.iter().position(|&b| b == 0)? + 1;
-    rest = &rest[e..];
-    while rest.first() == Some(&0) {
-        rest = &rest[1..];
-    }
-    for _ in 0..argc {
-        let e = rest.iter().position(|&b| b == 0)? + 1;
-        rest = &rest[e..];
-    }
-    Some(rest.to_vec())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn env_blob(_pid: u32) -> Option<Vec<u8>> {
-    None
-}
-
-/// Who a marker names: the `AGENT_FLEET_JOB` id itself, else the pane — resolved by time
-/// first: the spawn whose `[since, until)` holds the marked process's `started` (a pane is
-/// reused; a process belongs to the tenant its start lands under). `panes` — the live
-/// holder — is the fallback: for a pane no spawn recorded, or a start at or after the live
-/// holder's own spawn. `None` — no marker, a pane no spawn recorded and nobody live, or a
-/// start before every tenant.
-pub fn mark_owner(
-    m: &Marks,
-    panes: &PaneOwners,
-    spawned: &PaneSpawns,
-    started: Option<DateTime<Utc>>,
-) -> Option<String> {
-    if let Some(a) = &m.agent {
-        return Some(a.clone());
-    }
-    let (sess, pane) = m.pane.as_ref()?;
-    let recorded: Vec<_> = spawned
-        .iter()
-        .filter(|(s, p, ..)| s == sess && p == pane)
-        .collect();
-    if recorded.is_empty() {
-        return panes.get(&(sess.clone(), pane.clone())).cloned();
-    }
-    if let Some(a) = recorded
-        .iter()
-        .filter(|(.., since, until)| {
-            Some(*since) <= started && until.is_none_or(|u| started < Some(u))
-        })
-        .max_by_key(|(.., since, _)| *since)
-        .map(|(.., a, _, _)| a.clone())
-    {
-        return Some(a);
-    }
-    // No recorded tenancy holds the start: only the pane's live holder can still be right,
-    // and only for a start at or after its own spawn — a start in an earlier tenant's
-    // window that record kept belongs to nobody live.
-    let holder = panes.get(&(sess.clone(), pane.clone()))?;
-    let holder_since = recorded
-        .iter()
-        .filter(|(.., a, _, _)| a == holder)
-        .map(|(.., since, _)| *since)
-        .max();
-    match (started, holder_since) {
-        (Some(t), Some(s)) if t >= s => Some(holder.clone()),
-        (Some(_), Some(_)) => None,
-        (None, _) | (Some(_), None) => Some(holder.clone()),
-    }
-}
-
-/// `(session, pane)` → the agent holding it.
-pub type PaneOwners = HashMap<(String, String), String>;
-
-/// `(session, pane, agent, since, until)` per spawn that recorded a pane: `until` is when
-/// the tenancy ended — the next spawn on the same pane, or the agent's down time —
-/// `None` while it holds.
-pub type PaneSpawns = Vec<(String, String, String, DateTime<Utc>, Option<DateTime<Utc>>)>;
-
-/// Every agent id the state ever named — live or not — on `host`: the `agents` map, the
-/// `gone` graveyard, spawn requests and `proc.detached` owners, and role holders. A mark
-/// naming an id outside it is no attribution an orphan proof may use (#449: a value any
-/// human could have set is nobody's proof).
-pub fn known_agents(s: &crate::state::State, host: &str) -> HashSet<String> {
-    let mut out: HashSet<String> = s
-        .agents
-        .iter()
-        .filter(|(_, a)| a.host == host)
-        .map(|(id, _)| id.clone())
-        .collect();
-    out.extend(s.agents.away_ids().cloned());
-    out.extend(
-        s.spawns
-            .values()
-            .filter(|s| s.request.host == host)
-            .map(|s| s.request.agent.clone()),
-    );
-    out.extend(
-        s.detached
-            .values()
-            .filter(|d| d.host == host)
-            .map(|d| d.agent.clone()),
-    );
-    out.extend(s.roles.keys().cloned());
-    out
-}
-
-/// The pane-mark resolution tables a state's host gives: `(session, pane)` → the live agent
-/// holding it, and `(session, pane, agent, since, until)` for every pane a spawn on the
-/// host recorded. Shared by `Attrib::of` and `doctor`'s invariant self-check (#449).
-pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSpawns) {
-    let session = |id: &str| {
-        id.strip_prefix("agent:")
-            .and_then(|r| r.split('/').nth(1))
-            .map(str::to_string)
-    };
-    let panes = s
-        .agents
-        .iter()
-        .filter(|(_, a)| a.host == host)
-        .filter_map(|(id, a)| Some(((session(id)?, a.pane.clone()?), id.clone())))
-        .collect();
-    let mut spawned: PaneSpawns = s
-        .spawns
-        .values()
-        .filter(|sp| sp.request.host == host)
-        .filter_map(|sp| {
-            Some((
-                session(&sp.request.agent)?,
-                sp.result()?.pane.clone()?,
-                sp.request.agent.clone(),
-                sp.since,
-                s.agents.away_since(&sp.request.agent),
-            ))
-        })
-        .collect();
-    // A tenancy also ends when the pane's next tenant lands: sort by start, then each
-    // spawn's `until` is the next one's on the same pane, or its own down — whichever first.
-    spawned.sort_by_key(|(.., since, _)| *since);
-    for i in 0..spawned.len() {
-        let next = spawned[i + 1..]
-            .iter()
-            .filter(|(s2, p2, ..)| s2 == &spawned[i].0 && p2 == &spawned[i].1)
-            .map(|(.., since, _)| *since)
-            .min();
-        let down = spawned[i].4;
-        spawned[i].4 = [next, down].into_iter().flatten().min();
-    }
-    (panes, spawned)
-}
-
-/// One host's attribution context (#449). `env` reads a pid's `Marks` — `env_mark` in
-/// production, a fixture in tests. `owner` answers broadly — a live owner's mark, group
-/// record or tree cwd spares the process everywhere. `signal_owner` answers narrowly —
-/// what a retire may stop and an orphan proof may name: a fleet-issued mark only
-/// (`AGENT_FLEET_JOB`, an env-verified `proc.detached` record, or a pane marker whose
-/// reparented root's cwd is inside a tree the agent ran).
-pub struct Attrib<'a> {
-    /// `(session, pane)` → the live agent holding that pane.
-    pub panes: PaneOwners,
-    /// `(session, pane, agent, since, until)` per spawn on the host that recorded a pane:
-    /// a down agent's pane marker still names it through these.
-    pub spawned: PaneSpawns,
-    /// `run --detach` group id (the leader's pid) → its owner: only records whose leader
-    /// is still the recorded process AND whose environment reads `AGENT_FLEET_JOB` of
-    /// that agent; an unreadable environment honors nothing.
-    pub detached: HashMap<u32, String>,
-    /// Linked worktree path → the agent it is assigned, spawned or marked to. A main
-    /// checkout is never here: its cwd attributes nobody — a shared checkout's processes
-    /// may be the human's.
-    pub trees: Vec<(String, String)>,
-    /// Every tree a spawn's result names on this host → the agent that ran there: the
-    /// pane marker's signal rule checks the leaked root's cwd against it (a linked
-    /// worktree, or the shared main checkout of an in-place agent — `spawn` writes the
-    /// checkout as `result.worktree` for those).
-    pub ran: Vec<(String, String)>,
-    /// Every agent id the state named on this host: a mark outside it proves nothing.
-    pub known: HashSet<String>,
-    /// A pid's `Marks`; injected.
-    pub env: Box<dyn Fn(u32) -> Option<Marks> + Send + Sync + 'a>,
-    /// `owner`/`signal_owner` answers memoized: a scan asks of every pid, and each answer
-    /// walks the ancestors — reading every `/proc/*/environ` on the way more than once is
-    /// waste.
-    cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
-    signal_cache: std::cell::RefCell<HashMap<u32, Option<String>>>,
-}
-
-impl<'a> Attrib<'a> {
-    /// The context `s` gives for `host` over `procs`: live panes, every pane a spawn
-    /// recorded, the `run --detach` groups whose leader still is the recorded process,
-    /// and `trees` (the caller knows which linked trees count).
-    pub fn of(
-        s: &crate::state::State,
-        host: &str,
-        procs: &Procs,
-        trees: Vec<(String, String)>,
-        env: impl Fn(u32) -> Option<Marks> + Send + Sync + 'a,
-    ) -> Self {
-        let (panes, spawned) = marks_context(s, host);
-        let mut ran: Vec<(String, String)> = Vec::new();
-        for sp in s.spawns.values() {
-            if sp.request.host != host {
-                continue;
-            }
-            let Some(w) = sp.result().and_then(|r| r.worktree.as_deref()) else {
-                continue;
-            };
-            let w = real(w);
-            if !ran.iter().any(|(p, _)| p == &w) {
-                ran.push((w, sp.request.agent.clone()));
-            }
-        }
-        let detached = s
-            .detached
-            .values()
-            .filter(|d| d.host == host)
-            .filter(|d| {
-                // The record is honored only while the leader is still the recorded
-                // process and its environment reads `AGENT_FLEET_JOB` of that agent —
-                // an unreadable environment honors nothing.
-                procs
-                    .0
-                    .get(&d.pid)
-                    .is_some_and(|p| p.started == Some(d.started))
-                    && env(d.pid).as_ref().and_then(|m| m.agent.as_deref())
-                        == Some(d.agent.as_str())
-            })
-            .map(|d| (d.pid, d.agent.clone()))
-            .collect();
-        Attrib {
-            panes,
-            spawned,
-            detached,
-            trees,
-            ran,
-            known: known_agents(s, host),
-            env: Box::new(env),
-            cache: std::cell::RefCell::new(HashMap::new()),
-            signal_cache: std::cell::RefCell::new(HashMap::new()),
-        }
-    }
-
-    /// The owner `pid`'s own evidence gives: marker, then `run --detach` group, then a cwd
-    /// inside an agent's tree — strongest first. Broad: any of them spares the process.
-    fn own(&self, pid: u32, p: &Proc) -> Option<String> {
-        if let Some(a) = (self.env)(pid)
-            .as_ref()
-            .and_then(|m| mark_owner(m, &self.panes, &self.spawned, p.started))
-        {
-            return Some(a);
-        }
-        if let Some(a) = p.pgid.and_then(|g| self.detached.get(&g)) {
-            return Some(a.clone());
-        }
-        p.cwd.as_deref().and_then(|c| {
-            self.trees
-                .iter()
-                .filter(|(t, _)| inside(c, t))
-                .max_by_key(|(t, _)| t.len())
-                .map(|(_, a)| a.clone())
-        })
-    }
-
-    /// The owner `pid`'s own evidence may SIGNAL for: a `AGENT_FLEET_JOB` mark, a
-    /// `proc.detached` group record, or a pane marker whose reparented root's cwd is
-    /// inside a tree the agent ran in. A pane mark alone never signals a daemon or a
-    /// human's app started from the pane — it spares, no more.
-    fn signal_own(&self, procs: &Procs, pid: u32, p: &Proc) -> Option<String> {
-        // A leaked root's cwd inside a tree the agent ran backs an inherited mark's
-        // claim: a helper that escaped the recorded group — gpg-agent from `git
-        // commit -S`, an sccache/gradle daemon a job started — signals only when it
-        // also ran where the agent ran.
-        let root_in_ran = |a: &str| {
-            reparented_root(procs, pid)
-                .and_then(|r| procs.0.get(&r))
-                .and_then(|r| r.cwd.as_deref())
-                .is_some_and(|c| self.ran.iter().any(|(t, o)| o == a && inside(c, t)))
-        };
-        if let Some(m) = (self.env)(pid) {
-            // The job mark signals a member of the recorded `run --detach` group, or a
-            // still-parented process — the mark names its own job. A reparented root
-            // outside the group needs the root-cwd check like a pane mark does.
-            if let Some(a) = m.agent
-                && (p.pgid.is_some_and(|g| self.detached.get(&g) == Some(&a))
-                    || !reparented(procs, pid)
-                    || root_in_ran(&a))
-            {
-                return Some(a);
-            }
-            if let Some(a) = mark_owner(
-                &Marks {
-                    agent: None,
-                    pane: m.pane,
-                },
-                &self.panes,
-                &self.spawned,
-                p.started,
-            ) && root_in_ran(&a)
-            {
-                return Some(a);
-            }
-        }
-        p.pgid.and_then(|g| self.detached.get(&g)).cloned()
-    }
-
-    /// The owner of `pid` or of its nearest attributed ancestor: attribution covers the
-    /// whole subtree — a process is its owner's when it or any ancestor is attributed, so
-    /// a detached root's descendants stay the owner's however deep they run.
-    pub fn owner(&self, procs: &Procs, pid: u32) -> Option<String> {
-        if let Some(hit) = self.cache.borrow().get(&pid) {
-            return hit.clone();
-        }
-        let mut at = pid;
-        let mut found = None;
-        for _ in 0..512 {
-            let Some(p) = procs.0.get(&at) else {
-                break;
-            };
-            if let Some(a) = self.own(at, p) {
-                found = Some(a);
-                break;
-            }
-            if p.ppid == at || p.ppid <= 1 {
-                break;
-            }
-            at = p.ppid;
-        }
-        self.cache.borrow_mut().insert(pid, found.clone());
-        found
-    }
-
-    /// `owner` narrowed to what a retire may stop and an orphan proof may name: `pid` or
-    /// the nearest ancestor carrying a fleet-issued attribution. Everything `owner` gives
-    /// that this does not is spared — never stopped, never proved.
-    pub fn signal_owner(&self, procs: &Procs, pid: u32) -> Option<String> {
-        if let Some(hit) = self.signal_cache.borrow().get(&pid) {
-            return hit.clone();
-        }
-        let mut at = pid;
-        let mut found = None;
-        for _ in 0..512 {
-            let Some(p) = procs.0.get(&at) else {
-                break;
-            };
-            if let Some(a) = self.signal_own(procs, at, p) {
-                found = Some(a);
-                break;
-            }
-            if p.ppid == at || p.ppid <= 1 {
-                break;
-            }
-            at = p.ppid;
-        }
-        self.signal_cache.borrow_mut().insert(pid, found.clone());
-        found
-    }
-}
-
-/// The `worktree.procs` publish filter (#449): in any group whose path no live agent
-/// holds — an `orphaned` deleted worktree's leftovers, or a forgotten tree's — anything
-/// `attrib`'s broad `owner` still gives to a live agent (`up`) drops out: the record is
-/// what `doctor::killable`, the hub, the tui and `kill`'s `still_orphaned` proof all
-/// read as "the pids the fleet may act on", and a live owner's process is nobody's to
-/// signal. A live agent's own tree (`held`) keeps its counts — the record is
-/// informational there. An orphaned group left empty is not orphaned.
-pub fn drop_live_owned(
-    groups: &mut BTreeMap<String, Group>,
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-    held: &HashSet<String>,
-) {
-    for (path, g) in groups.iter_mut() {
-        if !g.orphaned && held.contains(path) {
-            continue;
-        }
-        g.pids
-            .retain(|&pid| attrib.owner(procs, pid).is_none_or(|a| !up.contains(&a)));
-        g.orphaned = g.orphaned && !g.pids.is_empty();
-    }
-}
-
-/// The reparented roots `by` attributes to live agents (`up`), sorted — the shape `ps`
-/// and the watch's detached walk both publish. Zombies list nothing.
-fn live_roots(
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-    by: impl Fn(&Attrib<'_>, &Procs, u32) -> Option<String>,
-) -> Vec<(u32, String)> {
-    let mut out: Vec<(u32, String)> = procs
-        .0
-        .iter()
-        .filter(|(_, p)| !p.zombie)
-        .filter(|(pid, _)| reparented(procs, **pid))
-        .filter_map(|(pid, _)| {
-            by(attrib, procs, *pid)
-                .filter(|a| up.contains(a))
-                .map(|a| (*pid, a))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// The reparented roots attribution still gives to live agents (`up`): each is its
-/// owner's detached job wherever it leaked — `ps` lists them under the owner and the
-/// hog scan never blames them (#449). Broad like every other spare.
-pub fn live_owned_roots(
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-) -> Vec<(u32, String)> {
-    live_roots(procs, attrib, up, |a, p, pid| a.owner(p, pid))
-}
-
-/// The reparented roots a live agent may be SIGNALLED about (#449): only a
-/// fleet-issued mark or verified `proc.detached` record names them — a pane mark
-/// alone never makes a helper daemon part of the owner's walk (the watch uses this;
-/// `ps`'s coverage stays broad).
-pub fn live_signaled_roots(
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-) -> Vec<(u32, String)> {
-    live_roots(procs, attrib, up, |a, p, pid| a.signal_owner(p, pid))
-}
-
-/// The nearest ancestor-or-self of `pid` whose process is reparented (its launcher gone):
-/// the root of the leaked subtree every orphan judgment runs against. `None` when the
-/// parent chain leaves the table unproven.
-pub fn reparented_root(procs: &Procs, pid: u32) -> Option<u32> {
-    let mut at = pid;
-    for _ in 0..512 {
-        let x = procs.0.get(&at)?;
-        if reparented(procs, at) {
-            return Some(at);
-        }
-        if x.ppid == at || x.ppid <= 1 {
-            return Some(at);
-        }
-        at = x.ppid;
-    }
-    None
-}
-
-/// The `proc.orphaned` proof a dead owner's attribution adds: `reparented` (or
-/// leader-dead), idle or `min` old, nobody else's — the bar `worktree_orphans` applies —
-/// and `attrib` names an agent no longer up (`up` is the live ids). `why` names it:
-/// `"its agent <name> gone"`.
-pub fn attributed_strays(
-    procs: &Procs,
-    before: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-    exclude: &HashSet<u32>,
-    now: DateTime<Utc>,
-    min: chrono::Duration,
-) -> HashMap<u32, String> {
-    let guarded = nosignal_pids(procs);
-    let mut out = HashMap::new();
-    for (&pid, p) in &procs.0 {
-        if p.zombie
-            || exclude.contains(&pid)
-            || guarded.contains(&pid)
-            || procs.under_any(pid, &guarded)
-            || !reparented(procs, pid)
-        {
-            continue;
-        }
-        let Some(owner) = attrib.signal_owner(procs, pid) else {
-            continue;
-        };
-        // Signals stay narrow: a mark naming an id the state never minted is nobody's
-        // proof, and a live owner's never proves.
-        if !attrib.known.contains(&owner) || up.contains(&owner) {
-            continue;
-        }
-        let idle = idle_same_attempt(before, pid, p);
-        let old = p.started.is_some_and(|s| now - s >= min);
-        if idle || old {
-            out.insert(
-                pid,
-                format!("its agent {} gone", crate::spawn::short(&owner)),
-            );
-        }
-    }
-    out
-}
-
-/// The live half of attribution as a veto over the proofs the scans produced: a process a
-/// live agent owns — it or any ancestor marked, group-recorded or rooted in its tree —
-/// keeps no proof (#449). The one invariant, not per-case patches.
-pub fn spare_live(
-    proved: &mut HashMap<u32, String>,
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    up: &HashSet<String>,
-) {
-    proved.retain(|pid, _| attrib.owner(procs, *pid).is_none_or(|a| !up.contains(&a)));
-}
-
-/// Whether `pid` is `agent`'s own job by its own environment: an `AGENT_FLEET_JOB` mark that
-/// only `run --detach` issues. For an explicit `kill` by that agent: a server that set its own
-/// process group and was reparented to init has left the recorded group, yet it is the job
-/// the agent started. What attribution never signals (`nosignal_pids`, a service manager's
-/// own) stays out, and the retire and orphan sweeps keep their narrower rule.
-pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option<Marks>) -> bool {
-    let guarded = nosignal_pids(procs);
-    procs.0.get(&pid).is_some_and(|p| {
-        !p.zombie
-            && p.service.is_none()
-            && !guarded.contains(&pid)
-            && !procs.under_any(pid, &guarded)
-            && env(pid).and_then(|m| m.agent).as_deref() == Some(agent)
-    })
-}
-
-/// Whether a job that `started` may be missing from a process table read at `read_at`: it
-/// started after the read, or within a clock tick of it.
-pub fn after_read(started: DateTime<Utc>, read_at: DateTime<Utc>) -> bool {
-    started >= read_at - chrono::Duration::seconds(1)
-}
-
-/// #470: the job sessions on `host` (`State::job_sessions`) no live process holds any more, with
-/// their agents: their numbers may be reused, so the host ends them. Also one whose number
-/// already was (#477): its pid leads a process newer than the job, so a missed empty window
-/// heals. One whose job started after the table was read (`read_at`) is not judged: its
-/// processes are not in `procs` yet.
-pub fn ended_sessions(
-    s: &crate::state::State,
-    host: &str,
-    procs: &Procs,
-    read_at: DateTime<Utc>,
-) -> Vec<(u32, String)> {
-    s.job_sessions
-        .iter()
-        .filter_map(|(key, j)| {
-            let sid: u32 = key.strip_prefix(&format!("{host}:"))?.parse().ok()?;
-            let reused = procs
-                .0
-                .get(&sid)
-                .is_some_and(|l| l.started.is_some_and(|t| t > j.started));
-            let held = procs.0.values().any(|p| p.sid == Some(sid));
-            (!after_read(j.started, read_at) && (reused || !held)).then(|| (sid, j.agent.clone()))
-        })
-        .collect()
-}
-
-/// #470: `pid` is `agent`'s `run --detach` job by its session, for an explicit `kill` by that
-/// agent: one whose environment is unreadable (`PR_SET_DUMPABLE=0`) and that left its recorded
-/// group. `run --detach` gives each job its own session, so the session is the job's subtree.
-/// Its session is one a job of `agent` on `host` started (`sessions`), it started no earlier
-/// than that job, the session is no person's (`logins`, the login shells), and no live process
-/// holds the session's pid as a newer leader (a reused session). Zombies, a service manager's
-/// own and what attribution never signals stay out.
-pub fn own_session_job(
-    procs: &Procs,
-    pid: u32,
-    agent: &str,
-    host: &str,
-    sessions: &BTreeMap<String, crate::state::JobSession>,
-    logins: &[u32],
-) -> bool {
-    let guarded = nosignal_pids(procs);
-    let Some(p) = procs.0.get(&pid) else {
-        return false;
-    };
-    let Some(s) = p.sid else { return false };
-    let Some(j) = sessions.get(&format!("{host}:{s}")) else {
-        return false;
-    };
-    let reused = procs
-        .0
-        .get(&s)
-        .is_some_and(|l| l.started.is_none_or(|t| t > j.started));
-    j.agent == agent
-        && !p.zombie
-        && p.service.is_none()
-        && !guarded.contains(&pid)
-        && !procs.under_any(pid, &guarded)
-        && p.started.is_some_and(|t| t >= j.started)
-        && !logins.contains(&s)
-        && !reused
-}
-
-/// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
-/// processes and the subtrees under them — that a retire stops like the tree's own
-/// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
-/// leaked daemon the mark alone names stays the human's. Same bar as `occupants`:
-/// reparented, or under a reparented root `attrib` gives to `agent`; the fleet's, a
-/// service manager's, `me`'s own chain and zombies stay out — a process with a live
-/// unattributed parent chain is somebody's shell, never stopped.
-pub fn attributed(
-    procs: &Procs,
-    attrib: &Attrib<'_>,
-    agent: &str,
-    me: &HashSet<u32>,
-) -> Vec<Leftover> {
-    let mut guarded = nosignal_pids(procs);
-    // A service manager's own is foreign too: a retire must not signal it.
-    guarded.extend(
-        procs
-            .0
-            .iter()
-            .filter(|(_, p)| p.service.is_some())
-            .map(|(&pid, _)| pid),
-    );
-    let mut out = Vec::new();
-    for (&pid, p) in &procs.0 {
-        if p.zombie
-            || me.contains(&pid)
-            || guarded.contains(&pid)
-            || procs.under_any(pid, &guarded)
-            || attrib.signal_owner(procs, pid).as_deref() != Some(agent)
-        {
-            continue;
-        }
-        // Under a reparented attributed root, or reparented itself: a live unattributed
-        // parent chain makes it somebody else's.
-        let mut at = pid;
-        let proved = loop {
-            let Some(x) = procs.0.get(&at) else {
-                break false;
-            };
-            if reparented(procs, at) {
-                break attrib.signal_owner(procs, at).as_deref() == Some(agent);
-            }
-            if x.ppid == at || x.ppid <= 1 {
-                break false;
-            }
-            at = x.ppid;
-        };
-        if proved {
-            out.push(Leftover {
-                pid,
-                started: p.started,
-                command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-            });
-        }
-    }
-    out.sort_by_key(|l| l.pid);
-    out
-}
-
-/// TERM a `run --detach` group, then KILL after `grace`: by `pgid`, so a member the last
-/// table missed still gets it. The first signal goes only while its leader is still the
-/// recorded process (`started`); the KILL holds while any member the TERM saw stands —
-/// pid + start + pgid pinned — since a live member keeps the group id from reuse, while
-/// signalling a group id a dead leader's reuse could give a stranger would hit somebody
-/// else's work.
-#[cfg(test)]
-pub async fn stop_group(
-    pgid: u32,
-    started: DateTime<Utc>,
-    grace: std::time::Duration,
-) -> Result<String, String> {
-    let no_protect = |_: &Procs, _: u32| false;
-    stop_group_guarded(pgid, started, grace, &no_protect).await
-}
-
-/// `stop_group`, with `protected` naming a member the proof outside this function may not
-/// signal. The group signal is indivisible, so one protected member refuses the whole group.
-pub async fn stop_group_guarded(
-    pgid: u32,
-    started: DateTime<Utc>,
-    grace: std::time::Duration,
-    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
-) -> Result<String, String> {
-    let read = || async {
-        table_wait()
-            .await
-            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
-    };
-    // The members standing at signal time, identity-pinned: while a member of a process
-    // group lives the group exists and no new group can take its id, so a surviving member
-    // — not the leader, which a TERM may take first — is what proves the group below. The
-    // table is cwd-aware too: the stop functions' other path proofs need one.
-    let first = read().await?;
-    if !first
-        .0
-        .get(&pgid)
-        .is_some_and(|p| p.started == Some(started))
-    {
-        return Err(format!(
-            "group {pgid}: its leader is gone or the pid was reused"
-        ));
-    }
-    let members: Vec<(u32, DateTime<Utc>)> = first
-        .0
-        .iter()
-        .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
-        .filter_map(|(&pid, p)| p.started.map(|s| (pid, s)))
-        .collect();
-    if let Some((pid, _)) = members.iter().find(|(pid, _)| protected(&first, *pid)) {
-        return Err(format!(
-            "group {pgid}: pid {pid} is covered by a keep; stopped nothing"
-        ));
-    }
-    // SAFETY: kill only sends a signal; the negative pid is the group itself.
-    unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
-    let deadline = tokio::time::Instant::now() + grace;
-    let mut how = "TERM";
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = read().await?;
-        if !now.0.values().any(|p| p.pgid == Some(pgid) && !p.zombie) {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            // KILL while the group is still the recorded one: the leader stands, or a
-            // member the TERM found still stands pinned by pid + start + pgid. A reused
-            // group id never matches the snapshot — its members are other processes.
-            let ours = now.0.get(&pgid).is_some_and(|p| p.started == Some(started))
-                || members.iter().any(|(pid, s)| {
-                    now.0
-                        .get(pid)
-                        .is_some_and(|p| !p.zombie && p.started == Some(*s) && p.pgid == Some(pgid))
-                });
-            let exposed = now
-                .0
-                .iter()
-                .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
-                .any(|(pid, _)| protected(&now, *pid));
-            if exposed {
-                return Err(format!(
-                    "group {pgid}: a member is covered by a keep; KILL not sent"
-                ));
-            }
-            if ours {
-                // SAFETY: as above — a pinned survivor keeps the group the recorded one.
-                unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
-                how = "KILL";
-            }
-            break;
-        }
-    }
-    Ok(format!("stopped group {pgid} {how}"))
-}
-
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-/// `du` on a big tree blocks and can take a while: `dir_bytes_wait` runs it off the runtime
-/// under `BLOCK_MAX` — a retire reports the bytes only when `du` answered in time.
-pub async fn dir_bytes_wait(dir: &Path) -> Option<u64> {
+/// The disk that removing `dir` frees (`tmpdir::Sizes::disk`), measured off the runtime under
+/// `BLOCK_MAX`; `None` when part of it could not be read or it took too long.
+pub async fn freeable_wait(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let d = dir.to_path_buf();
-    tokio::time::timeout(
+    let got = tokio::time::timeout(
         BLOCK_MAX,
-        tokio::task::spawn_blocking(move || dir_bytes(&d)),
+        tokio::task::spawn_blocking(move || crate::tmpdir::sizes(&d)),
     )
     .await
     .ok()?
-    .ok()?
-}
-
-/// The disk `dir` occupies, as `du -sk` counts it (KiB × 1024); `None` when du cannot answer.
-pub fn dir_bytes(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("du")
-        .arg("-sk")
-        .arg(dir)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| {
-            String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .next()
-                .and_then(|k| k.parse::<u64>().ok())
-                .map(|k| k * 1024)
-        })
-        .flatten()
+    .ok()?;
+    got.exact.then_some(got)
 }
 
 /// A byte count in the unit that names it best: `3.6 GB`, `412 MB`, `8 KB`, `120 B`.
@@ -3339,60 +1223,32 @@ pub fn bytes(b: u64) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// #455 follow-up: four emptied trees of a repo that never answered stayed in the state and
-    /// were asked about as orphans.
+    use super::*;
+    use crate::platform::procfs::*;
+    use crate::platform::tools::{launchd_units, parse_argvs, ps_argvs};
+
     #[test]
-    fn a_tree_is_gone_when_unlisted_or_when_its_silent_repo_left_no_git() {
-        let dir = tempfile::tempdir().unwrap();
-        let tree = |name: &str, git: bool| {
-            let p = dir.path().join(name);
-            std::fs::create_dir(&p).unwrap();
-            if git {
-                std::fs::write(p.join(".git"), "gitdir: x").unwrap();
-            }
-            p.to_string_lossy().into_owned()
-        };
-        let (live, emptied, unlisted) = (
-            tree("live", true),
-            tree("emptied", false),
-            tree("unlisted", true),
-        );
-        let removed = dir.path().join("nowhere").to_string_lossy().into_owned();
-        let known = [live.as_str(), &emptied, &unlisted, &removed];
-        assert_eq!(
-            gone_trees(known, None),
-            [emptied.clone(), removed.clone()],
-            "a repo that did not answer"
-        );
-        // A repo that answers is trusted: a listed tree with no `.git` (a submodule's or a
-        // separate git dir's main tree) is live.
-        assert_eq!(
-            gone_trees(known, Some(&[live.as_str(), &emptied])),
-            [unlisted.clone(), removed.clone()],
-            "a repo that answered"
-        );
-        // A stat error proves nothing (root reads anything: then there is nothing to check).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = dir.path().join("locked");
-            std::fs::create_dir_all(locked.join("tree")).unwrap();
-            let tree = locked.join("tree").to_string_lossy().into_owned();
-            let mode =
-                |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
-            mode(0o000);
-            let (probe, got) = (
-                Path::new(&tree).join(".git").try_exists(),
-                gone_trees([tree.as_str()], None),
-            );
-            mode(0o755);
-            if probe.is_err() {
-                assert!(got.is_empty(), "{got:?}");
-            }
+    fn entry_cased_gives_the_directory_entrys_casing() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("realwt")).unwrap();
+        assert_eq!(entry_cased(d.path(), "REALWT"), "realwt");
+        assert_eq!(entry_cased(d.path(), "realwt"), "realwt");
+        assert_eq!(entry_cased(d.path(), "gone"), "gone");
+        // Two entries differing by case (case-sensitive fs): the exact one wins.
+        if std::fs::create_dir(d.path().join("RealWt")).is_ok() {
+            assert_eq!(entry_cased(d.path(), "RealWt"), "RealWt");
         }
     }
 
-    use super::*;
+    #[test]
+    fn real_keeps_a_case_sensitive_path_as_it_is() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("Mixed").join("realwt");
+        std::fs::create_dir_all(&p).unwrap();
+        let p = real(&p.to_string_lossy());
+        assert_eq!(real(&p), p);
+        assert!(p.ends_with("Mixed/realwt"));
+    }
 
     #[test]
     fn embedded_udids_reads_ids_inside_paths_and_values() {
@@ -3441,6 +1297,7 @@ pub(crate) mod tests {
                     (
                         pid,
                         Proc {
+                            start: None,
                             ppid,
                             cpu_ms: 0,
                             rss_kb: 0,
@@ -3495,6 +1352,7 @@ pub(crate) mod tests {
         t.0.get_mut(&60).unwrap().started = Some(started);
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3542,6 +1400,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3595,6 +1454,7 @@ pub(crate) mod tests {
         let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3625,6 +1485,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_expired_keep_record_does_not_spare_its_proof() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let t = procs(&[(60, 1, 60, "worker")]);
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            start: None,
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "ui run".into(),
+            until: Some(now - chrono::Duration::minutes(1)),
+            started,
+            cwd: None,
+            since: started,
+        });
+        let mut proved = HashMap::from([(60, "orphan".to_string())]);
+        spare_kept(&s, &t, "h", &mut proved, now);
+        assert!(
+            proved.contains_key(&60),
+            "expired keep spared it: {proved:?}"
+        );
+    }
+
+    #[test]
     fn a_dead_kept_process_covers_no_descendant() {
         let now = Utc::now();
         let started = now - chrono::Duration::minutes(5);
@@ -3634,6 +1520,7 @@ pub(crate) mod tests {
         child.cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3674,6 +1561,7 @@ pub(crate) mod tests {
         t.0.get_mut(&61).unwrap().cwd = Some("/".into());
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3709,6 +1597,7 @@ pub(crate) mod tests {
             now - crate::state::KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
         );
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3730,20 +1619,6 @@ pub(crate) mod tests {
         let mut proved = HashMap::from([(61, "stray in an unheld worktree".to_string())]);
         spare_kept(&s, &t, "h", &mut proved, now);
         assert!(proved.is_empty(), "automation cover: {proved:?}");
-    }
-
-    #[test]
-    fn a_failed_cwd_read_makes_no_process_table() {
-        assert!(with_cwds(procs(&[(60, 1, 60, "server")]), || None).is_none());
-        assert!(
-            with_cwds(procs(&[(60, 1, 60, "server")]), || Some(String::new())).is_none(),
-            "an empty lsof answer is a failed read, not proof every cwd is unknown"
-        );
-        let filled = with_cwds(procs(&[(60, 1, 60, "server")]), || {
-            Some("p60\nn/repo\n".into())
-        })
-        .unwrap();
-        assert_eq!(filled.0[&60].cwd.as_deref(), Some("/repo"));
     }
 
     #[test]
@@ -3770,6 +1645,7 @@ pub(crate) mod tests {
         child.cwd = None;
         let mut s = crate::state::State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 60,
             agent: "agent:h/s/a".into(),
@@ -3808,6 +1684,7 @@ pub(crate) mod tests {
         child.started = Some(child_started);
         child.cwd = Some("/repo/backend".into());
         let keep = |pid: u32, agent: &str, started| crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid,
             agent: agent.into(),
@@ -3841,184 +1718,22 @@ pub(crate) mod tests {
         );
     }
 
+    /// A person's own capture, its shell long closed, and no fleet origin: no proof at all.
+    /// `xcodebuild` in the same shape is proved as before.
     #[test]
-    fn a_lock_reads_its_holder_and_live_waiters_and_diffs_into_changes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sim.lock");
-        assert_eq!(read_lock(&dir), Lock::default());
-        let me = std::process::id();
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("pid"), "999999999\n").unwrap();
-        assert_eq!(read_lock(&dir).holder, None, "a dead holder holds nothing");
-        std::fs::write(dir.join("owner"), format!("{me}\n")).unwrap();
-        std::fs::write(dir.join("scope"), "e2e, 3 flows\n").unwrap();
-        let q = tmp.path().join("sim.lock.waiting");
-        std::fs::create_dir(&q).unwrap();
-        std::fs::write(q.join("1700000000.1"), format!("{me}\nperf.sh\n/w/b\n")).unwrap();
-        std::fs::write(q.join("1600000000.2"), "999999999\nghost\n").unwrap();
-        let held = read_lock(&dir);
-        let h = held.holder.as_ref().unwrap();
-        assert_eq!(
-            (h.pid(), h.scope(), h.cwd()),
-            (me, Some("e2e, 3 flows"), None)
-        );
-        assert_eq!(
-            h.started(),
-            started_of(me),
-            "the seat is keyed by the process's start"
-        );
-        assert_eq!(held.waiting.len(), 1, "the dead waiter is dropped");
-        let w = &held.waiting[0];
-        assert_eq!(
-            (w.pid(), w.scope(), w.cwd()),
-            (me, Some("perf.sh"), Some("/w/b"))
-        );
-        assert_eq!(w.since().timestamp(), 1_700_000_000);
-
-        assert_eq!(
-            lock_changes(None, &held),
-            vec![
-                LockChange::ReleasedAll,
-                LockChange::Taken(h),
-                LockChange::Waiting(w)
-            ]
-        );
-        assert!(lock_changes(Some(&held), &held).is_empty());
-        let next = Lock {
-            holder: Some(Seat::Holding {
-                pid: 7,
-                started: None,
-                scope: None,
-                cwd: None,
-                since: w.since(),
-            }),
-            waiting: vec![],
-        };
-        assert_eq!(
-            lock_changes(Some(&held), &next),
-            vec![
-                // The waiter and the holder are two seats of one pid: oldest first.
-                LockChange::Released(w),
-                LockChange::Released(h),
-                LockChange::Taken(next.holder.as_ref().unwrap())
-            ]
-        );
-        assert_eq!(
-            lock_changes(Some(&next), &Lock::default()),
-            vec![LockChange::Released(next.holder.as_ref().unwrap())]
-        );
-    }
-
-    #[test]
-    fn a_dead_owner_pid_is_no_holder_while_the_pid_files_process_lives() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sim.lock");
-        std::fs::create_dir(&dir).unwrap();
-        let me = std::process::id();
-        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
-        std::fs::write(dir.join("pid"), format!("{me}\n")).unwrap();
-        let h = read_lock(&dir).holder.unwrap();
-        assert_eq!(
-            h.pid(),
-            me,
-            "the seat names the live pid, not the dead owner"
-        );
-    }
-
-    #[test]
-    fn the_lock_diff_treats_a_reused_pid_and_a_re_take_as_new_seats() {
-        let at = |s: i64| DateTime::from_timestamp(s, 0).unwrap();
-        let holding = |started, since| Seat::Holding {
-            pid: 5,
-            started: Some(at(started)),
-            scope: None,
-            cwd: None,
-            since: at(since),
-        };
-        let waiting = |started, since| Seat::Waiting {
-            pid: 5,
-            started: Some(at(started)),
-            scope: None,
-            cwd: None,
-            since: at(since),
-        };
-        // The process under pid 5 exited and a new one took the lock on the reused pid.
-        let before = Lock {
-            holder: Some(holding(10, 20)),
-            waiting: vec![waiting(10, 15)],
-        };
-        let now = Lock {
-            holder: Some(holding(30, 40)),
-            waiting: vec![waiting(10, 15)],
-        };
-        let c = lock_changes(Some(&before), &now);
-        assert_eq!(
-            c,
-            vec![
-                LockChange::Released(before.holder.as_ref().unwrap()),
-                LockChange::Taken(now.holder.as_ref().unwrap()),
-                // The wire release is pid-only and clears this waiter too: it is
-                // announced again right after the release.
-                LockChange::Waiting(now.waiting.first().unwrap())
-            ],
-            "a different start under one pid is a different seat"
-        );
-        // The same process let go and took the lock again between two reads, and the
-        // waiter is gone: releases come first, oldest seat first.
-        let next = Lock {
-            holder: Some(holding(30, 50)),
-            waiting: vec![],
-        };
-        let c = lock_changes(Some(&now), &next);
-        assert_eq!(
-            c,
-            vec![
-                LockChange::Released(now.waiting.first().unwrap()),
-                LockChange::Released(now.holder.as_ref().unwrap()),
-                LockChange::Taken(next.holder.as_ref().unwrap()),
-            ]
-        );
-        // A waiter that re-queued sits on a new seat. An old-shape release would clear
-        // the standing holder on the wire, so it is announced again — ahead of the new
-        // waiter: folded after it, the older take would be refused as a late event.
-        let prev = Lock {
-            holder: Some(holding(30, 50)),
-            waiting: vec![waiting(10, 15)],
-        };
-        let next = Lock {
-            holder: Some(holding(30, 50)),
-            waiting: vec![waiting(10, 60)],
-        };
-        let c = lock_changes(Some(&prev), &next);
-        assert_eq!(
-            c,
-            vec![
-                LockChange::Released(prev.waiting.first().unwrap()),
-                LockChange::Taken(next.holder.as_ref().unwrap()),
-                LockChange::Waiting(next.waiting.first().unwrap()),
-            ],
-            "a re-queued waiter left its old seat and joined again"
-        );
-        // The holder's own leftover waiter file vanished under a standing holder: an
-        // old-shape release would free the hold, so the surviving seat is announced
-        // again right behind it.
-        let prev = Lock {
-            holder: Some(holding(30, 50)),
-            waiting: vec![waiting(30, 45)],
-        };
-        let next = Lock {
-            holder: Some(holding(30, 50)),
-            waiting: vec![],
-        };
-        let c = lock_changes(Some(&prev), &next);
-        assert_eq!(
-            c,
-            vec![
-                LockChange::Released(prev.waiting.first().unwrap()),
-                LockChange::Taken(next.holder.as_ref().unwrap()),
-            ],
-            "a pid that still has a seat is re-announced after its release"
-        );
+    fn an_orphaned_idevicesyslog_gets_no_proof_from_its_name() {
+        let now = Utc::now();
+        let mut t = procs(&[(70, 1, 69, "idevicesyslog"), (80, 1, 79, "xcodebuild")]);
+        for p in t.0.values_mut() {
+            p.started = Some(now - chrono::Duration::hours(3));
+            p.args = Some("tool -u 00008030-000000000000002E".into());
+        }
+        assert_eq!(stray(&t, 70, Some(&HashSet::new()), now), None);
+        assert!(!may_be_stray(&t.0[&70]));
+        assert_eq!(stray(&t, 80, None, now), Some("group leader dead"));
+        // In one group with it, it is that group's live job.
+        t.0.get_mut(&70).unwrap().pgid = Some(79);
+        assert_eq!(stray(&t, 80, None, now), None);
     }
 
     #[test]
@@ -4028,6 +1743,7 @@ pub(crate) mod tests {
         // device-gone proof, orphaned all the same.
         let now = Utc::now();
         let tool = |_pid, ppid, pgid, name: &str, args: &str, m: i64| Proc {
+            start: None,
             ppid,
             cpu_ms: 0,
             rss_kb: 0,
@@ -4071,6 +1787,7 @@ pub(crate) mod tests {
             None,
             "java is a tool only when maestro's args say so"
         );
+        t.0.remove(&65814); // a live non-tool member would now shield the group (#157)
         let s = |pid, min, table: &Procs| {
             let p = tool(pid, 1, 45872, "xcodebuild", "xcodebuild test", min);
             let mut t = Procs(table.0.clone());
@@ -4109,6 +1826,12 @@ pub(crate) mod tests {
         let mut t4 = Procs(t4.0.clone());
         t4.0.insert(7, p);
         assert_eq!(stray(&t4, 7, None, now), Some("group leader dead"));
+        // #157: a live make in the dead leader's group means the job runs on.
+        let mut t5 = Procs(t4.0.clone());
+        t5.0.insert(8, tool(8, 1, 45872, "make", "make release-gate", 9));
+        assert_eq!(stray(&t5, 7, None, now), None, "live group member");
+        t5.0.get_mut(&8).unwrap().zombie = true;
+        assert_eq!(stray(&t5, 7, None, now), Some("group leader dead"));
     }
 
     #[test]
@@ -4173,56 +1896,6 @@ pub(crate) mod tests {
             None,
             "the runner names no UDID to check"
         );
-    }
-
-    #[test]
-    fn a_dead_lock_owner_with_a_reparented_holder_is_an_orphan() {
-        // 15 Nov: the shard (pid 27634, `sh scripts/e2e.sh`) held the sim lock while its
-        // recorded owner (23363) was dead and init had adopted it.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sim.lock");
-        std::fs::create_dir(&dir).unwrap();
-        let me = std::process::id();
-        let t = procs(&[
-            (27634, 1, 27634, "sh"),
-            (2, 400, 2, "sh"),
-            (23363, 1, 23363, "sh"),
-        ]);
-        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
-        std::fs::write(dir.join("pid"), "27634\n").unwrap();
-        assert_eq!(lock_orphan(&dir, &t), vec![27634]);
-        // A live owner holds the lock — nothing to prove.
-        std::fs::write(dir.join("owner"), format!("{me}\n")).unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "owner alive");
-        // A dead holder is no orphan; a holder still under a live parent is not.
-        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
-        std::fs::write(dir.join("pid"), "888888888\n").unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "holder gone too");
-        std::fs::write(dir.join("pid"), "2\n").unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "holder still parented");
-    }
-
-    #[test]
-    fn a_dead_lock_owner_orphans_its_whole_group() {
-        // The e2e shard's owner died after a maestro failure. Left under a still-held lock:
-        // the holder `sh` in its own group, the java driver and its WDA xcodebuild in the
-        // dead owner's group — all orphans by definition, no matter their age or device.
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sim.lock");
-        std::fs::create_dir(&dir).unwrap();
-        let t = procs(&[
-            (48607, 1, 48607, "sh"),             // the recorded holder, its own group
-            (65813, 1, 45872, "java"),           // a member of the dead owner's group
-            (67397, 65813, 45872, "xcodebuild"), // a member's child, same group
-            (70000, 999, 45872, "maestro"),      // a member still parented outside it
-            (999, 1, 999, "zsh"),                // that live parent, a foreign group
-        ]);
-        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
-        std::fs::write(dir.join("pid"), "48607\n").unwrap();
-        // No `pgid` file: nothing beyond the holder is proved.
-        assert_eq!(lock_orphan(&dir, &t), vec![48607]);
-        std::fs::write(dir.join("pgid"), "45872\n").unwrap();
-        assert_eq!(lock_orphan(&dir, &t), vec![48607, 65813, 67397]);
     }
 
     #[test]
@@ -4352,9 +2025,9 @@ pub(crate) mod tests {
 
     #[test]
     fn an_agent_program_is_never_a_leftover() {
-        // Every `kill::AGENTS` program is in the fleet floor: a retiring agent's leftovers
+        // Every `kill::agents` program is in the fleet floor: a retiring agent's leftovers
         // never include one, and a loose `omp` reads as an unmanaged agent, not a leftover.
-        for program in crate::kill::AGENTS {
+        for program in crate::kill::agents() {
             let s = format!(
                 "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
                  \x20   9      1      9   1024   1:00.00 Sat Nov 15 20:01:00 2025 S /usr/bin/{program}"
@@ -4362,6 +2035,44 @@ pub(crate) mod tests {
             let t = Procs(parse_ps(&s));
             assert!(fleet_pids(&t).contains(&9), "{program}");
         }
+    }
+
+    #[test]
+    fn argvs_of_answers_for_this_process_beside_a_gone_one() {
+        let me = std::process::id();
+        let program = std::env::args().next().unwrap();
+        // The real case of a gone pid: a child that ended between the two reads. macOS `ps`
+        // refuses the whole list for a pid above its largest.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        for got in [argvs_of(&[me, gone]), ps_argvs(&[me, gone])] {
+            let argv = &got.iter().find(|(p, _)| *p == me).expect("own pid").1;
+            assert_eq!(argv.first(), Some(&program), "{got:?}");
+            assert!(got.iter().all(|(p, a)| *p == me || a.is_empty()), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn one_ps_answers_the_argv_of_many_pids() {
+        assert_eq!(
+            parse_argvs("    9 /h/node /h/index.js\n10 node\n"),
+            [
+                (9, vec!["/h/node".into(), "/h/index.js".into()]),
+                (10, vec!["node".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_macos_ps_line_of_cursors_node_is_named_cursor_agent() {
+        let js = "/h/.local/share/cursor-agent/versions/1/index.js";
+        let t = parse_ps(&format!(
+            "  9 1 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/.local/bin/agent {js}\n\
+             10 9 9 1024 1:00.00 Sat Nov 15 20:01:00 2025 S /h/node {js} worker-server\n"
+        ));
+        assert_eq!(t[&9].name, "cursor-agent");
+        assert_eq!(t[&10].name, "node");
     }
 
     #[test]
@@ -4397,53 +2108,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn worktree_list_skips_bare_and_prunable() {
-        let s = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\n\
-                 worktree /w/x\nHEAD bbb\ndetached\n\n\
-                 worktree /w/gone\nHEAD ccc\nbranch refs/heads/y\nprunable gitdir file points to non-existent location\n";
-        assert_eq!(
-            parse_worktrees(s),
-            vec![
-                ("/r/main".into(), "aaa".into(), Some("main".into())),
-                ("/w/x".into(), "bbb".into(), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn status_names_take_the_new_side_of_a_rename() {
-        assert_eq!(
-            parse_status(" M src/a.ts\n?? new file.md\nR  old.ts -> new.ts\n"),
-            vec!["src/a.ts", "new file.md", "new.ts"]
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_process_running_a_binary_from_the_dir_holds_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = std::fs::canonicalize(tmp.path()).unwrap();
-        // Named `sleep`: a multicall coreutils picks its program from argv[0] and exits otherwise.
-        let bin = dir.join("sleep");
-        // A child copies it, never this process: see `write_script`.
-        let cp = std::process::Command::new("cp")
-            .arg("/bin/sleep")
-            .arg(&bin)
-            .status();
-        assert!(cp.unwrap().success());
-        let mut child = std::process::Command::new(&bin)
-            .arg("30")
-            .current_dir("/")
-            .spawn()
-            .unwrap();
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the child is still running"
-        );
-        let probe = open_in(&dir).await;
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(probe.unwrap().holders, vec![child.id()]);
+    fn a_parent_cycle_ends_the_tree_walk() {
+        let p = procs(&[
+            (1, 3, 1, "a"),
+            (2, 1, 1, "b"),
+            (3, 2, 1, "c"),
+            (4, 3, 1, "d"),
+        ]);
+        let mut t = p.tree(1);
+        t.sort();
+        assert_eq!(t, vec![1, 2, 3, 4]);
     }
 
     #[cfg(target_os = "linux")]
@@ -4456,8 +2130,9 @@ pub(crate) mod tests {
         assert!(procs.tree(u32::MAX).is_empty());
     }
 
-    fn proc(ppid: u32, cpu_ms: u64, cwd: &str, deleted: bool) -> Proc {
+    pub(super) fn proc(ppid: u32, cpu_ms: u64, cwd: &str, deleted: bool) -> Proc {
         Proc {
+            start: None,
             ppid,
             cpu_ms,
             rss_kb: 10,
@@ -4505,40 +2180,6 @@ pub(crate) mod tests {
             "nothing pinned"
         );
         assert!(!same_attempt(&with(Some(t0), false), 43, Some(t0)), "gone");
-    }
-
-    #[test]
-    fn linked_worktrees_under_finds_flat_and_nested_worktrees_but_no_main_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        for d in ["repo/wt", "flat", "repo/main", "repo/plain"] {
-            std::fs::create_dir_all(root.join(d)).unwrap();
-        }
-        std::fs::write(root.join("repo/wt/.git"), "gitdir: x").unwrap();
-        std::fs::write(root.join("flat/.git"), "gitdir: x").unwrap();
-        std::fs::create_dir(root.join("repo/main/.git")).unwrap();
-        let found = linked_worktrees_under(root);
-        let want: Vec<String> = ["flat", "repo/wt"]
-            .into_iter()
-            .map(|p| real(&root.join(p).to_string_lossy()))
-            .collect();
-        assert_eq!(found, want);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn linked_worktrees_under_never_follows_a_symlinked_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("root");
-        let outside = tmp.path().join("outside/wt");
-        std::fs::create_dir_all(root.join("repo")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join(".git"), "gitdir: x").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("repo/link")).unwrap();
-        assert!(
-            linked_worktrees_under(&root).is_empty(),
-            "a symlink can point outside the worktrees root"
-        );
     }
 
     #[test]
@@ -4639,113 +2280,6 @@ pub(crate) mod tests {
         assert_eq!(after.cpu_pct(&before, &[1, 2], 1000), 80);
     }
 
-    #[tokio::test]
-    async fn a_squash_merged_branch_holds_no_work_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let sh = |cmd: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", cmd])
-                .current_dir(dir.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{cmd}");
-        };
-        sh(
-            "git init -q --bare o.git && git init -q -b main r && cd r && git remote add origin ../o.git \
-            && git commit -q --allow-empty -m base && git push -q origin main \
-            && git worktree add -q ../sq -b sq && cd ../sq && echo v > c.txt && git add c.txt && git commit -q -m feature \
-            && cd ../r && git worktree add -q ../wip -b wip && cd ../wip && echo w > d.txt && git add d.txt && git commit -q -m wip \
-            && cd ../r && echo v > c.txt && git add c.txt && git commit -q -m 'feature (#1)' && git push -q origin main",
-        );
-        let r = dir.path().join("r");
-        let wts = worktrees("h", r.to_str().unwrap(), None).await.unwrap();
-        let by = |b: &str| wts.iter().find(|w| w.branch.as_deref() == Some(b)).unwrap();
-        assert!(
-            by("sq").in_main && by("sq").files.is_empty(),
-            "{:?}",
-            by("sq")
-        );
-        assert!(
-            !by("wip").in_main && by("wip").files == vec!["d.txt".to_string()],
-            "{:?}",
-            by("wip")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_worktree_with_unpushed_and_dirty_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("r");
-        let sh = |cmd: &str| {
-            let ok = std::process::Command::new("sh")
-                .args(["-c", cmd])
-                .current_dir(dir.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{cmd}");
-        };
-        sh(
-            "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m one \
-            && echo x > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t commit -q -m two \
-            && git worktree add -q ../w -b feat && echo y > ../w/b.txt \
-            && printf '[submodule \"lib\"]\\n\\tpath = lib\\n\\turl = x\\n' > ../w/.gitmodules && touch ../w/lib",
-        );
-        // git resolves the repo path; on macOS the temp dir is reached through a symlink.
-        let repo = repo.canonicalize().unwrap();
-        let r = repo.to_str().unwrap();
-        assert_eq!(repo_of(&format!("{}/../w", r)).await.as_deref(), Some(r));
-        let mut wts = worktrees("h", r, repo.parent()).await.unwrap();
-        wts.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(wts.len(), 2, "{wts:#?}");
-        let w = wts
-            .iter()
-            .find(|w| w.branch.as_deref() == Some("feat"))
-            .unwrap();
-        assert_eq!(
-            (w.unpushed, w.dirty, w.dirty_submodules),
-            (2, 3, 1),
-            "no remote has either commit; three files are dirty, one a submodule"
-        );
-        assert!(w.herdr, "a linked worktree under the herdr directory");
-        let main = wts.iter().find(|w| w.path == r).unwrap();
-        assert!(!main.herdr, "a main checkout is never herdr's");
-        let none = worktrees("h", r, None).await.unwrap();
-        assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
-        assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
-        assert!(
-            !w.files.contains(&"lib".to_string()),
-            "a submodule path is not work: {:?}",
-            w.files
-        );
-        assert!(w.files.contains(&".gitmodules".to_string()));
-    }
-
-    #[test]
-    fn herdrs_worktree_directory_comes_from_its_config() {
-        let home = Path::new("/u");
-        assert_eq!(herdr_dir("", home), Path::new("/u/.herdr/worktrees"));
-        assert_eq!(
-            herdr_dir("[ui]\nx = 1", home),
-            Path::new("/u/.herdr/worktrees")
-        );
-        assert_eq!(
-            herdr_dir("[worktrees]\ndirectory = \"~/wt\"", home),
-            Path::new("/u/wt")
-        );
-        assert_eq!(
-            herdr_dir("[worktrees]\ndirectory = \"/srv/wt\"", home),
-            Path::new("/srv/wt")
-        );
-    }
-
     #[test]
     fn a_programs_own_daemon_is_infrastructure_not_a_session() {
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -4773,77 +2307,6 @@ pub(crate) mod tests {
         let infra: HashSet<u32> = [1].into_iter().collect();
         assert!(t.under_any(3, &infra));
         assert!(!t.under_any(3, &HashSet::new()));
-    }
-
-    #[test]
-    fn an_unreadable_process_holds_a_dir_its_argv_or_environment_names() {
-        let dir = "/h/.cache/dv-1-shots";
-        let chrome = b"chrome\0--type=renderer\0--user-data-dir=/h/.cache/dv-1-shots/p\0";
-        assert!(blob_names_dir(chrome, dir));
-        assert!(blob_names_dir(b"HOME=/x\0XDG=/h/.cache/dv-1-shots\0", dir));
-        assert!(!blob_names_dir(b"ssh-agent\0-D\0", dir));
-        assert!(
-            !blob_names_dir(b"x\0--dir=/h/.cache/dv-1-shots-2\0", dir),
-            "a sibling is not the dir"
-        );
-    }
-
-    #[test]
-    fn an_open_file_table_without_this_process_proves_nothing() {
-        let out = "p10\nn/w/a\np42\nn/bin/x\n";
-        assert_eq!(open_in_lsof(out, "/w/a", 42), Ok(vec![10]));
-        assert!(
-            open_in_lsof(out, "/w/a", 7).is_err(),
-            "a table missing this very process is partial"
-        );
-        assert!(open_in_lsof("", "/w/a", 7).is_err());
-    }
-
-    #[test]
-    fn lsof_cwds_under_a_dir_name_their_pids() {
-        let out = "p10\nfcwd\nn/w/a\np11\nfcwd\nn/w/a/sub\np12\nfcwd\nn/w/ab\np13\nfcwd\nn/x\n";
-        assert_eq!(rooted_in_lsof(out, "/w/a"), vec![10, 11]);
-    }
-
-    #[tokio::test]
-    async fn wait_free_returns_once_the_trees_processes_are_gone_and_names_those_that_stay() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = |secs: &str| {
-            tokio::process::Command::new("sleep")
-                .arg(secs)
-                .current_dir(dir.path())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap()
-        };
-        let quick = start("1");
-        let t = std::time::Instant::now();
-        assert!(
-            wait_free(dir.path(), std::time::Duration::from_secs(8))
-                .await
-                .is_empty()
-        );
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(6),
-            "{:?}",
-            t.elapsed()
-        );
-        drop(quick);
-        let stays = start("30");
-        let left = wait_free(dir.path(), std::time::Duration::from_millis(600)).await;
-        assert_eq!(left, vec![stays.id().unwrap()]);
-    }
-
-    #[test]
-    fn lsof_is_found_by_absolute_path_when_the_supervisor_path_lacks_it() {
-        assert_eq!(pick_lsof(|p| p == "/usr/sbin/lsof"), "/usr/sbin/lsof");
-        assert_eq!(pick_lsof(|p| p == "/usr/bin/lsof"), "/usr/bin/lsof");
-        assert_eq!(
-            pick_lsof(|_| true),
-            "/usr/sbin/lsof",
-            "macOS keeps it in sbin"
-        );
-        assert_eq!(pick_lsof(|_| false), "lsof", "else whatever PATH finds");
     }
 
     #[test]
@@ -4906,6 +2369,26 @@ pub(crate) mod tests {
                 "tmux: server",
                 "zsh"
             ]
+        );
+    }
+
+    #[test]
+    fn a_proof_holds_only_for_a_process_still_in_a_live_orphan_tree() {
+        // 20 hangs off init; 21 runs under it; 30 is a person's program under a pane shell
+        // that sits under a (reparented) herdr server, which is no proof root.
+        let t = Procs(HashMap::from([
+            (20, proc(1, 0, "/w", false)),
+            (21, proc(20, 0, "/w", false)),
+            (10, proc(1, 0, "/w", false)),
+            (11, proc(10, 0, "/w", false)),
+            (30, proc(11, 0, "/w", false)),
+        ]));
+        let roots = HashSet::from([20, 21, 30]);
+        assert!(in_live_orphan_tree(&t, &roots, 20), "itself reparented");
+        assert!(in_live_orphan_tree(&t, &roots, 21), "under a proof root");
+        assert!(
+            !in_live_orphan_tree(&t, &roots, 30),
+            "attached to a live parent, its reparented ancestor proves nothing"
         );
     }
 
@@ -5214,1677 +2697,12 @@ pub(crate) mod tests {
         assert_eq!(found, HashMap::from([(30, LIVE_WHY)]));
     }
 
-    // ---------- attribution (#449) ----------
-
-    /// `(session, pane, agent, since, until)` — a `PaneSpawns` row with borrowed strings.
-    type SpawnFixture<'a> = Vec<(
-        &'a str,
-        &'a str,
-        &'a str,
-        DateTime<Utc>,
-        Option<DateTime<Utc>>,
-    )>;
-
-    /// An `Attrib` with a fixed per-pid marker fixture; `ran` is every tree a spawn
-    /// recorded for an agent (linked worktree or an in-place main checkout). Every agent
-    /// id the fixture names counts as known to the state.
-    fn attrib_of(
-        panes: Vec<(&str, &str, &str)>,
-        spawned: SpawnFixture<'_>,
-        detached: Vec<(u32, &str)>,
-        ran: Vec<(&str, &str)>,
-        marks: HashMap<u32, Option<Marks>>,
-    ) -> Attrib<'static> {
-        let mut known: HashSet<String> = HashSet::new();
-        for (_, _, a) in &panes {
-            known.insert(a.to_string());
-        }
-        for (_, _, a, ..) in &spawned {
-            known.insert(a.to_string());
-        }
-        for (_, a) in &detached {
-            known.insert(a.to_string());
-        }
-        for (_, a) in &ran {
-            known.insert(a.to_string());
-        }
-        for m in marks.values().flatten() {
-            if let Some(a) = &m.agent {
-                known.insert(a.clone());
-            }
-        }
-        Attrib {
-            panes: panes
-                .into_iter()
-                .map(|(s, p, a)| ((s.to_string(), p.to_string()), a.to_string()))
-                .collect(),
-            spawned: spawned
-                .into_iter()
-                .map(|(s, p, a, t, u)| (s.to_string(), p.to_string(), a.to_string(), t, u))
-                .collect(),
-            detached: detached
-                .into_iter()
-                .map(|(g, a)| (g, a.to_string()))
-                .collect(),
-            trees: Vec::new(),
-            ran: ran
-                .into_iter()
-                .map(|(t, a)| (t.to_string(), a.to_string()))
-                .collect(),
-            known,
-            env: Box::new(move |pid| marks.get(&pid).cloned().flatten()),
-            cache: std::cell::RefCell::new(HashMap::new()),
-            signal_cache: std::cell::RefCell::new(HashMap::new()),
-        }
-    }
-
-    fn reparented(pid: u32, now: DateTime<Utc>) -> Proc {
+    pub(super) fn reparented(pid: u32, now: DateTime<Utc>) -> Proc {
         let mut p = proc(1, 0, "/tmp/x", false);
         p.name = "node".into();
         p.pgid = Some(pid);
         p.started = Some(now - chrono::Duration::hours(1));
         p
-    }
-
-    #[test]
-    fn marks_of_env_reads_the_job_and_pane_markers() {
-        let blob = b"PATH=/bin\0AGENT_FLEET_JOB=agent:h/s/a-1\0HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0OTHER=1\0";
-        let m = marks_of_env(blob);
-        assert_eq!(m.agent.as_deref(), Some("agent:h/s/a-1"));
-        assert_eq!(m.pane, Some(("s".to_string(), "w:1".to_string())));
-        // The pane marker needs both halves.
-        assert_eq!(marks_of_env(b"HERDR_PANE_ID=w:1\0").pane, None);
-        // A non-agent value is no marker.
-        assert_eq!(marks_of_env(b"AGENT_FLEET_JOB=x\0").agent, None);
-        // `AGENT_FLEET_AGENT` is a CLI identity: it attributes nobody, whoever sets it.
-        assert_eq!(
-            marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").agent,
-            None
-        );
-    }
-
-    #[test]
-    fn an_orca_panes_terminal_handle_is_its_pane_marker() {
-        // #727: an Orca pane's child carries Orca's terminal handle (the fleet's pane id
-        // there) and the spawn's AGENT_FLEET_AGENT, never HERDR_*.
-        let blob = b"ORCA_TERMINAL_HANDLE=term_1\0AGENT_FLEET_AGENT=agent:h/s/a-1\0";
-        let m = marks_of_env(blob);
-        assert_eq!(m.pane, Some(("s".to_string(), "term_1".to_string())));
-        assert_eq!(m.agent, None, "the CLI identity still names nobody");
-        // The handle needs the session the agent id gives; the id alone is no pane.
-        assert_eq!(marks_of_env(b"ORCA_TERMINAL_HANDLE=term_1\0").pane, None);
-        assert_eq!(
-            marks_of_env(b"AGENT_FLEET_AGENT=agent:h/s/a-1\0").pane,
-            None
-        );
-        // herdr's pair wins where both are set.
-        let both = b"HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0ORCA_TERMINAL_HANDLE=term_1\0AGENT_FLEET_AGENT=agent:h/t/a\0";
-        assert_eq!(
-            marks_of_env(both).pane,
-            Some(("s".to_string(), "w:1".to_string()))
-        );
-        // Resolved like herdr's: the live holder of that pane in that session.
-        let panes: PaneOwners = HashMap::from([(
-            ("s".to_string(), "term_1".to_string()),
-            "agent:h/s/a-1".to_string(),
-        )]);
-        assert_eq!(
-            mark_owner(&m, &panes, &Vec::new(), None).as_deref(),
-            Some("agent:h/s/a-1")
-        );
-    }
-
-    #[test]
-    fn a_live_agents_marked_detached_child_is_its_owners_never_an_orphan() {
-        // The #449 incident: a live in-place agent's detached job, reparented in the main
-        // checkout, marked by the pane env it inherited. Attributed to its agent — never
-        // ORPHAN while the agent is up.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, {
-            let mut p = reparented(30, now);
-            p.cwd = Some("/repo/main".into());
-            p
-        })]));
-        let before = t.0.iter().map(|(&k, v)| (k, v.clone())).collect();
-        let before = Procs(before);
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: None,
-                pane: Some(("s".into(), "w:1".into())),
-            }),
-        )]);
-        let attrib = attrib_of(
-            vec![("s", "w:1", "agent:h/s/r-1")],
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/main", "agent:h/s/r-1")],
-            marks,
-        );
-        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
-        // The pane mark spares broadly and signals narrowly: the root's cwd is inside a
-        // tree the agent ran, so a retire may signal it — but while the agent is up no
-        // orphan proof ever lands.
-        assert_eq!(
-            attrib.signal_owner(&t, 30).as_deref(),
-            Some("agent:h/s/r-1")
-        );
-        let up: HashSet<String> = ["agent:h/s/r-1".to_string()].into_iter().collect();
-        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-        assert!(found.is_empty(), "a live agent's own is never an orphan");
-    }
-
-    #[test]
-    fn after_its_agent_retires_the_marked_leftover_is_an_orphan() {
-        // The same process, its agent gone: the pane marker resolves through the spawn
-        // record (the pane is no longer held by anyone live), and the orphan proof lands.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, {
-            let mut p = reparented(30, now);
-            p.cwd = Some("/repo/main".into());
-            p
-        })]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: None,
-                pane: Some(("s".into(), "w:1".into())),
-            }),
-        )]);
-        let attrib = attrib_of(
-            Vec::new(),
-            vec![(
-                "s",
-                "w:1",
-                "agent:h/s/r-1",
-                now - chrono::Duration::hours(3),
-                None,
-            )],
-            Vec::new(),
-            vec![("/repo/main", "agent:h/s/r-1")],
-            marks,
-        );
-        let up: HashSet<String> = HashSet::new();
-        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-        assert_eq!(
-            found,
-            HashMap::from([(30, "its agent r-1 gone".to_string())])
-        );
-    }
-
-    #[test]
-    fn attributed_idle_evidence_dies_with_the_process_attempt_it_measured() {
-        let now = Utc::now();
-        let mut p = reparented(30, now);
-        p.started = Some(now - chrono::Duration::seconds(2));
-        p.cwd = Some("/repo/main".into());
-        let t = Procs(HashMap::from([(30, p.clone())]));
-        let mut old = p.clone();
-        old.started = Some(now - chrono::Duration::seconds(30));
-        let before = Procs(HashMap::from([(30, old)]));
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: None,
-                pane: Some(("s".into(), "w:1".into())),
-            }),
-        )]);
-        let attrib = attrib_of(
-            Vec::new(),
-            vec![(
-                "s",
-                "w:1",
-                "agent:h/s/r-1",
-                now - chrono::Duration::hours(3),
-                None,
-            )],
-            Vec::new(),
-            vec![("/repo/main", "agent:h/s/r-1")],
-            marks,
-        );
-        assert!(
-            attributed_strays(
-                &t,
-                &before,
-                &attrib,
-                &HashSet::new(),
-                &HashSet::new(),
-                now,
-                ORPHAN_MIN
-            )
-            .is_empty(),
-            "a reused pid must not inherit the prior process's idle evidence"
-        );
-        let same = Procs(HashMap::from([(30, p)]));
-        assert_eq!(
-            attributed_strays(
-                &t,
-                &same,
-                &attrib,
-                &HashSet::new(),
-                &HashSet::new(),
-                now,
-                ORPHAN_MIN
-            ),
-            HashMap::from([(30, "its agent r-1 gone".to_string())])
-        );
-    }
-
-    #[test]
-    fn a_job_marked_root_outside_the_recorded_group_signals_only_where_the_agent_ran() {
-        // A daemon that inherited `AGENT_FLEET_JOB` but escaped the recorded group —
-        // gpg-agent from `git commit -S`, an sccache/gradle daemon the job started: the
-        // mark spares it broadly, and signals it only when its leaked root also ran in
-        // a tree the agent ran.
-        let now = Utc::now();
-        let root_at = |cwd: &str| {
-            Procs(HashMap::from([(30, {
-                let mut p = reparented(30, now);
-                p.cwd = Some(cwd.into());
-                p
-            })]))
-        };
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: Some("agent:h/s/r-1".into()),
-                pane: None,
-            }),
-        )]);
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/wt-1", "agent:h/s/r-1")],
-            marks.clone(),
-        );
-        let t = root_at("/var/lib/daemon");
-        // Broadly the job's — spared while it lives.
-        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
-        // Narrowly nobody's: the mark alone, out of the group and out of its trees.
-        assert_eq!(attrib.signal_owner(&t, 30), None);
-        // A member of the recorded group signals — it IS the job.
-        let grouped = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            vec![(30, "agent:h/s/r-1")],
-            vec![("/repo/wt-1", "agent:h/s/r-1")],
-            marks.clone(),
-        );
-        assert_eq!(
-            grouped.signal_owner(&t, 30).as_deref(),
-            Some("agent:h/s/r-1")
-        );
-        // So does a leaked root cwd'd inside a tree the agent ran.
-        let t = root_at("/repo/wt-1/target");
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/wt-1", "agent:h/s/r-1")],
-            marks,
-        );
-        assert_eq!(
-            attrib.signal_owner(&t, 30).as_deref(),
-            Some("agent:h/s/r-1")
-        );
-    }
-
-    #[test]
-    fn the_orphan_record_drops_a_live_owners_pids() {
-        // (#449): the `worktree.procs` record is what `doctor::killable` and `kill`'s
-        // `still_orphaned` read as actionable — a pid a live agent still owns must not
-        // be in a deleted worktree's published group.
-        let now = Utc::now();
-        let in_gone = |pid| {
-            let mut p = reparented(pid, now);
-            p.cwd = Some("/w/gone".into());
-            p
-        };
-        let t = Procs(HashMap::from([
-            (30, in_gone(30)),
-            (31, in_gone(31)),
-            (32, in_gone(32)),
-        ]));
-        let marks = HashMap::from([
-            (
-                30,
-                Some(Marks {
-                    agent: Some("agent:h/s/r-1".into()),
-                    pane: None,
-                }),
-            ),
-            (
-                32,
-                Some(Marks {
-                    agent: Some("agent:h/s/r-1".into()),
-                    pane: None,
-                }),
-            ),
-        ]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
-        let up: HashSet<String> = ["agent:h/s/r-1".to_string()].into_iter().collect();
-        let mut groups = BTreeMap::from([
-            (
-                "/w/mixed".to_string(),
-                Group {
-                    pids: vec![30, 31],
-                    orphaned: true,
-                },
-            ),
-            (
-                "/w/all-owned".to_string(),
-                Group {
-                    pids: vec![32],
-                    orphaned: true,
-                },
-            ),
-            (
-                "/w/live".to_string(),
-                Group {
-                    pids: vec![30],
-                    orphaned: false,
-                },
-            ),
-            (
-                "/w/forgotten".to_string(),
-                Group {
-                    pids: vec![30, 31],
-                    orphaned: false,
-                },
-            ),
-        ]);
-        let held: HashSet<String> = ["/w/live".to_string()].into_iter().collect();
-        drop_live_owned(&mut groups, &t, &attrib, &up, &held);
-        assert_eq!(groups["/w/mixed"].pids, vec![31]);
-        assert!(groups["/w/mixed"].orphaned, "somebody's stray still there");
-        assert!(
-            groups["/w/all-owned"].pids.is_empty() && !groups["/w/all-owned"].orphaned,
-            "nothing left to act on — not orphaned"
-        );
-        assert_eq!(
-            groups["/w/forgotten"].pids,
-            vec![31],
-            "no live agent holds the forgotten tree — the owner's pid drops like an orphan's"
-        );
-        assert_eq!(
-            groups["/w/live"].pids,
-            vec![30],
-            "a live tree's record keeps its agent's own processes"
-        );
-    }
-
-    #[test]
-    fn a_pane_marked_daemon_out_of_the_agents_trees_is_spared_never_signalled() {
-        // A shared daemon the pane's tenant started somewhere else (a build daemon, an
-        // editor service): the mark spares it from every orphan proof, but its leaked
-        // root's cwd is in no tree the agent ran — a retire must not signal it, and a
-        // dead owner never proves it.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, {
-            let mut p = reparented(30, now);
-            p.cwd = Some("/var/lib/daemon".into());
-            p
-        })]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: None,
-                pane: Some(("s".into(), "w:1".into())),
-            }),
-        )]);
-        let attrib = attrib_of(
-            vec![("s", "w:1", "agent:h/s/r-1")],
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/wt-1", "agent:h/s/r-1")],
-            marks,
-        );
-        // Broadly the pane tenant's: spared while it lives, covered like its own.
-        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/r-1"));
-        // Narrowly nobody's: no fleet-issued mark reaches it.
-        assert_eq!(attrib.signal_owner(&t, 30), None);
-        assert!(
-            attributed(&t, &attrib, "agent:h/s/r-1", &HashSet::new()).is_empty(),
-            "a retire signals it never"
-        );
-        // And with the tenant down it still proves nothing — the mark alone is no proof.
-        let found = attributed_strays(
-            &t,
-            &before,
-            &attrib,
-            &HashSet::new(),
-            &HashSet::new(),
-            now,
-            ORPHAN_MIN,
-        );
-        assert!(
-            found.is_empty(),
-            "a pane-marked out-of-tree daemon is never proved"
-        );
-    }
-
-    #[test]
-    fn a_mark_with_an_unknown_agent_id_proves_nothing() {
-        // An env any process may carry names nobody the state knows: the reparented
-        // process is not proved on it.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, reparented(30, now))]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let marks = HashMap::from([(
-            30,
-            Some(Marks {
-                agent: Some("agent:h/s/ghost".into()),
-                pane: None,
-            }),
-        )]);
-        let mut attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
-        attrib.known.clear();
-        assert_eq!(attrib.owner(&t, 30).as_deref(), Some("agent:h/s/ghost"));
-        let found = attributed_strays(
-            &t,
-            &before,
-            &attrib,
-            &HashSet::new(),
-            &HashSet::new(),
-            now,
-            ORPHAN_MIN,
-        );
-        assert!(found.is_empty(), "an unknown id is nobody's proof");
-    }
-
-    #[test]
-    fn a_pane_marker_names_the_tenant_the_process_started_under() {
-        // Pane reuse: `w:1` held r-old in `[t0, t1)`, then r-new from `t1`. A process
-        // started inside a tenancy names its holder — the live pane map is only a
-        // fallback.
-        let now = Utc::now();
-        let t0 = now - chrono::Duration::hours(5);
-        let t1 = now - chrono::Duration::hours(3);
-        let m = Marks {
-            agent: None,
-            pane: Some(("s".into(), "w:1".into())),
-        };
-        let spawned: PaneSpawns = vec![
-            (
-                "s".into(),
-                "w:1".into(),
-                "agent:h/s/r-old".into(),
-                t0,
-                Some(t1),
-            ),
-            ("s".into(), "w:1".into(), "agent:h/s/r-new".into(), t1, None),
-        ];
-        let panes: PaneOwners =
-            HashMap::from([(("s".into(), "w:1".into()), "agent:h/s/r-new".into())]);
-        assert_eq!(
-            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(4))),
-            Some("agent:h/s/r-old".to_string())
-        );
-        assert_eq!(
-            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(2))),
-            Some("agent:h/s/r-new".to_string())
-        );
-        // A start before every recorded tenancy names nobody — not the live holder.
-        assert_eq!(
-            mark_owner(&m, &panes, &spawned, Some(now - chrono::Duration::hours(9))),
-            None
-        );
-        // No start time: the live holder is the only defensible tenant.
-        assert_eq!(
-            mark_owner(&m, &panes, &spawned, None),
-            Some("agent:h/s/r-new".to_string())
-        );
-        // A pane no spawn recorded resolves to its live holder, or nobody.
-        assert_eq!(
-            mark_owner(
-                &Marks {
-                    agent: None,
-                    pane: Some(("s".into(), "w:9".into())),
-                },
-                &panes,
-                &spawned,
-                Some(now),
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_detach_group_record_attributes_its_members() {
-        // `run --detach` recorded pgid 40 for the agent: a member of that group is its
-        // owner's without any env read; the group outlives the CLI that spawned it.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([
-            (40, {
-                let mut p = reparented(40, now);
-                p.cwd = None;
-                p
-            }),
-            (41, {
-                let mut p = reparented(41, now);
-                p.pgid = Some(40);
-                p.cwd = None;
-                p
-            }),
-        ]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            vec![(40, "agent:h/s/d-1")],
-            Vec::new(),
-            HashMap::new(),
-        );
-        assert_eq!(attrib.owner(&t, 41).as_deref(), Some("agent:h/s/d-1"));
-        let up = HashSet::new();
-        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-        assert_eq!(
-            found,
-            HashMap::from([
-                (40, "its agent d-1 gone".to_string()),
-                (41, "its agent d-1 gone".to_string())
-            ])
-        );
-    }
-
-    /// A `run --detach` server that set its own process group and was reparented to init is
-    /// its agent's own job by its mark, for that agent alone.
-    #[test]
-    fn a_job_that_left_its_group_is_still_its_agents_own() {
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(41, reparented(41, now))]));
-        let env = |pid: u32| {
-            (pid == 41).then(|| Marks {
-                agent: Some("agent:h/s/d-1".into()),
-                pane: None,
-            })
-        };
-        assert!(own_job(&t, 41, "agent:h/s/d-1", env));
-        assert!(!own_job(&t, 41, "agent:h/s/x-2", env), "another agent's");
-        assert!(!own_job(&t, 41, "agent:h/s/d-1", |_| None), "no mark");
-        let mut svc = t.0[&41].clone();
-        svc.service = Some("unit".into());
-        let t = Procs(HashMap::from([(41, svc)]));
-        assert!(
-            !own_job(&t, 41, "agent:h/s/d-1", env),
-            "a service manager's own"
-        );
-    }
-
-    /// #470: a job that hides its environment (`PR_SET_DUMPABLE=0`) and left its group is its
-    /// agent's by the session it started in; never another agent's, a person's login session,
-    /// a reused session, or a process older than the job.
-    #[test]
-    fn a_job_that_hides_its_environment_is_its_agents_by_its_session() {
-        let now = Utc::now();
-        let job = now - chrono::Duration::minutes(30);
-        let mut p = reparented(41, now);
-        p.started = Some(job + chrono::Duration::seconds(1));
-        p.sid = Some(500);
-        let t = Procs(HashMap::from([(41, p.clone())]));
-        let sessions = BTreeMap::from([(
-            "h:500".to_string(),
-            crate::state::JobSession {
-                agent: "agent:h/s/b-1".into(),
-                started: job,
-            },
-        )]);
-        let own = |t: &Procs, agent: &str, logins: &[u32]| {
-            own_session_job(t, 41, agent, "h", &sessions, logins)
-        };
-        assert!(own(&t, "agent:h/s/b-1", &[]));
-        assert!(!own(&t, "agent:h/s/x-2", &[]), "another agent's");
-        assert!(
-            !own(&t, "agent:h/s/b-1", &[500]),
-            "a person's login session"
-        );
-        assert!(
-            !own_session_job(&t, 41, "agent:h/s/b-1", "h2", &sessions, &[]),
-            "another host's session"
-        );
-        let mut nosid = p.clone();
-        nosid.sid = None;
-        let t1 = Procs(HashMap::from([(41, nosid)]));
-        assert!(!own(&t1, "agent:h/s/b-1", &[]), "no session read");
-        let mut other = p.clone();
-        other.sid = Some(501);
-        let t1 = Procs(HashMap::from([(41, other)]));
-        assert!(!own(&t1, "agent:h/s/b-1", &[]), "another session");
-        let mut old = p.clone();
-        old.started = Some(job - chrono::Duration::seconds(1));
-        let t2 = Procs(HashMap::from([(41, old)]));
-        assert!(!own(&t2, "agent:h/s/b-1", &[]), "older than the job");
-        // The session's pid now leads a newer process: a reused session.
-        let mut leader = reparented(500, now);
-        leader.started = Some(now);
-        let t3 = Procs(HashMap::from([(41, p.clone()), (500, leader)]));
-        assert!(!own(&t3, "agent:h/s/b-1", &[]), "a reused session");
-        let mut zombie = p.clone();
-        zombie.zombie = true;
-        let t4 = Procs(HashMap::from([(41, zombie)]));
-        assert!(!own(&t4, "agent:h/s/b-1", &[]), "a zombie");
-        let mut svc = p.clone();
-        svc.service = Some("unit".into());
-        let t5 = Procs(HashMap::from([(41, svc)]));
-        assert!(!own(&t5, "agent:h/s/b-1", &[]), "a service manager's own");
-        // A session no live process holds has ended: its host ends the record.
-        let mut st = crate::state::State::default();
-        st.job_sessions = sessions.clone();
-        st.job_sessions.insert(
-            "h:600".into(),
-            crate::state::JobSession {
-                agent: "agent:h/s/c-1".into(),
-                started: job,
-            },
-        );
-        st.job_sessions.insert(
-            "h2:700".into(),
-            crate::state::JobSession {
-                agent: "agent:h2/s/d-1".into(),
-                started: job,
-            },
-        );
-        assert_eq!(
-            ended_sessions(&st, "h", &t, now),
-            [(600, "agent:h/s/c-1".to_string())],
-            "500 is held by pid 41; h2's is its own host's to end"
-        );
-        // A job started after the table was read is not in it yet: not ended.
-        assert!(ended_sessions(&st, "h", &t, job).is_empty());
-        // #477: a session whose pid now leads a newer process was reused: the old one ended,
-        // even though a process holds the number. Its own leader holds it as itself.
-        let mut newer = reparented(500, now);
-        newer.started = Some(now);
-        newer.sid = Some(500);
-        let mut own_leader = newer.clone();
-        own_leader.started = Some(job);
-        let reused = Procs(HashMap::from([(41, p.clone()), (500, newer)]));
-        let mut ended = ended_sessions(&st, "h", &reused, now);
-        ended.sort();
-        assert_eq!(
-            ended,
-            [
-                (500, "agent:h/s/b-1".to_string()),
-                (600, "agent:h/s/c-1".to_string())
-            ]
-        );
-        let led = Procs(HashMap::from([(41, p.clone()), (500, own_leader)]));
-        assert_eq!(
-            ended_sessions(&st, "h", &led, now),
-            [(600, "agent:h/s/c-1".to_string())]
-        );
-        let stat =
-            "1031523 (brain) S 1 1031523 1031511 0 -1 4194560 1 0 0 0 1 2 3 4 20 0 1 0 99 5 6";
-        assert_eq!(parse_stat(stat).map(|t| t.5), Some(1031511));
-    }
-
-    /// #481 review: once a job's leader exits and its group record clears, another agent's
-    /// record claiming the session (a later `started` of its own say) takes nothing: the job
-    /// that still holds it stays its owner's to kill, never the claimant's.
-    #[test]
-    fn another_agent_cannot_take_over_a_live_job_session() {
-        use crate::event::{Actor, ActorKind, Envelope, Known, ProcessDetached};
-        let now = Utc::now();
-        let t0 = now - chrono::Duration::hours(1);
-        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
-        let rec = |by: &str, agent: &str, started: Option<DateTime<Utc>>, sid| {
-            Envelope::new(
-                Actor {
-                    kind: if by.starts_with("host:") {
-                        ActorKind::Host
-                    } else {
-                        ActorKind::Agent
-                    },
-                    id: by.into(),
-                },
-                "p",
-                Known::ProcessDetached(ProcessDetached {
-                    host: "h".into(),
-                    pid: 600,
-                    agent: agent.into(),
-                    cmd: None,
-                    started,
-                    sid,
-                }),
-            )
-            .into_event()
-        };
-        let mut s = crate::state::State::default();
-        s.apply(&rec(a, a, Some(t0), Some(600)));
-        // The leader exits: the host clears the group record; the session stays a's.
-        s.apply(&rec("host:h", a, None, None));
-        s.apply(&rec(
-            b,
-            b,
-            Some(t0 + chrono::Duration::minutes(1)),
-            Some(600),
-        ));
-        assert_eq!(s.job_sessions["h:600"].agent, a);
-        // a's child still holds the session, its leader pid is gone.
-        let mut child = reparented(41, now);
-        child.started = Some(t0 + chrono::Duration::minutes(10));
-        child.sid = Some(600);
-        let procs = Procs(HashMap::from([(41, child)]));
-        assert!(ended_sessions(&s, "h", &procs, now).is_empty());
-        let own = |agent| own_session_job(&procs, 41, agent, "h", &s.job_sessions, &[]);
-        assert!(own(a), "still a's job");
-        assert!(!own(b), "never b's");
-    }
-
-    #[test]
-    fn a_subtree_under_an_attributed_root_is_the_owners() {
-        // Live case 2: a heartbeat four levels under a detached release gate. The leaf's
-        // own env and cwd show nothing — the attributed root above it owns it.
-        let now = Utc::now();
-        let mut root = reparented(50, now);
-        root.cwd = Some("/repo/main".into());
-        let mut mid = proc(50, 0, "/repo/main", false);
-        mid.pgid = Some(50);
-        mid.started = Some(now - chrono::Duration::hours(1));
-        let mut leaf = proc(51, 0, "/tmp", false);
-        leaf.pgid = Some(50);
-        leaf.started = Some(now - chrono::Duration::hours(1));
-        let t = Procs(HashMap::from([(50, root), (51, mid), (52, leaf)]));
-        let marks = HashMap::from([(
-            50,
-            Some(Marks {
-                agent: Some("agent:h/s/r-9".into()),
-                pane: None,
-            }),
-        )]);
-        let attrib = attrib_of(Vec::new(), Vec::new(), Vec::new(), Vec::new(), marks);
-        assert_eq!(attrib.owner(&t, 52).as_deref(), Some("agent:h/s/r-9"));
-        assert_eq!(attrib.owner(&t, 51).as_deref(), Some("agent:h/s/r-9"));
-    }
-
-    #[test]
-    fn a_main_checkout_cwd_attributes_to_nobody() {
-        // The shared main checkout holds nobody's processes by cwd alone: the in-place
-        // agent may leave them to the human — "unattributed, kept", never a proof.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, {
-            let mut p = reparented(30, now);
-            p.cwd = Some("/repo/main".into());
-            p
-        })]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let mut attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-        );
-        // Only LINKED trees attribute; the main checkout is not among them.
-        attrib.trees = vec![("/repo/wt-1".to_string(), "agent:h/s/a-1".to_string())];
-        assert_eq!(attrib.owner(&t, 30), None);
-        let up = HashSet::new();
-        let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-        assert!(found.is_empty());
-    }
-
-    #[test]
-    fn an_unreadable_environment_is_unknown_never_an_orphan() {
-        // env_mark's None is unknown, not "not owned": no marker attribution fires, and
-        // the process proves nothing on that strength.
-        let now = Utc::now();
-        let t = Procs(HashMap::from([(30, {
-            let mut p = reparented(30, now);
-            p.cwd = Some("/anywhere".into());
-            p
-        })]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-        );
-        assert_eq!(attrib.owner(&t, 30), None);
-        let up = HashSet::new();
-        assert!(
-            attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn attributed_collects_only_the_retiring_agents_leftovers() {
-        // Retire's share: the retiring agent's marked procs and what runs under them —
-        // reparented roots and their descendants — never another agent's, never a service's.
-        let now = Utc::now();
-        let mut root = reparented(60, now);
-        root.cwd = Some("/repo/main".into());
-        let mut kid = proc(60, 0, "/repo/main", false);
-        kid.pgid = Some(60);
-        kid.started = Some(now - chrono::Duration::hours(1));
-        let mut other = reparented(70, now);
-        other.cwd = Some("/repo/main".into());
-        // pid 81: itself marked, also under the attributed reparented root.
-        let mut marked_kid = proc(60, 0, "/repo/main", false);
-        marked_kid.pgid = Some(90);
-        marked_kid.started = Some(now - chrono::Duration::hours(1));
-        let mut svc = reparented(80, now);
-        svc.service = Some("x.service".into());
-        svc.cwd = Some("/repo/main".into());
-        let t = Procs(HashMap::from([
-            (60, root),
-            (61, kid),
-            (70, other),
-            (80, svc),
-            (81, marked_kid),
-        ]));
-        let marks = HashMap::from([
-            (
-                60,
-                Some(Marks {
-                    agent: Some("agent:h/s/a-1".into()),
-                    pane: None,
-                }),
-            ),
-            (
-                70,
-                Some(Marks {
-                    agent: Some("agent:h/s/b-2".into()),
-                    pane: None,
-                }),
-            ),
-            (
-                80,
-                Some(Marks {
-                    agent: Some("agent:h/s/a-1".into()),
-                    pane: None,
-                }),
-            ),
-            (
-                81,
-                Some(Marks {
-                    agent: Some("agent:h/s/a-1".into()),
-                    pane: None,
-                }),
-            ),
-        ]);
-        // The marked reparented roots' cwd sits in the checkout each agent ran in —
-        // the mark alone, out of it, would never signal.
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![
-                ("/repo/main", "agent:h/s/a-1"),
-                ("/repo/main", "agent:h/s/b-2"),
-            ],
-            marks,
-        );
-        let got: Vec<u32> = attributed(&t, &attrib, "agent:h/s/a-1", &HashSet::new())
-            .iter()
-            .map(|l| l.pid)
-            .collect();
-        assert_eq!(got, vec![60, 61, 81]);
-    }
-
-    #[test]
-    fn a_child_of_a_marked_root_outside_the_ran_trees_is_not_attributed() {
-        // The kill-side gap (#449): gpg-agent escapes the job's tree and scdaemon
-        // spawns under it still parented, inheriting AGENT_FLEET_JOB. kill's `marked`
-        // set is `attributed`, so the child is no more the agent's own than its
-        // correctly-spared parent — the mark alone, out of the agent's `ran` trees,
-        // signals nobody.
-        let now = Utc::now();
-        let mut root = reparented(50, now);
-        root.cwd = Some("/var/lib/daemon".into());
-        let mut kid = proc(50, 0, "/var/lib/daemon", false);
-        kid.pgid = Some(50);
-        kid.started = Some(now - chrono::Duration::minutes(5));
-        let t = Procs(HashMap::from([(50, root), (51, kid)]));
-        let marks = HashMap::from([
-            (
-                50,
-                Some(Marks {
-                    agent: Some("agent:h/s/a".into()),
-                    pane: None,
-                }),
-            ),
-            (
-                51,
-                Some(Marks {
-                    agent: Some("agent:h/s/a".into()),
-                    pane: None,
-                }),
-            ),
-        ]);
-        // The agent ran /repo/wt-1 — the escaped helper's cwd is nowhere near it.
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/wt-1", "agent:h/s/a")],
-            marks,
-        );
-        assert!(
-            attributed(&t, &attrib, "agent:h/s/a", &HashSet::new()).is_empty(),
-            "inheriting the mark under an unproved root signals nobody"
-        );
-    }
-
-    #[test]
-    fn a_chain_under_a_detached_root_is_the_owners_while_it_lives_and_orphan_after() {
-        // The live incident's shape (af-lead's case 2): heartbeat <- e2e.sh <- bun <-
-        // gate.sh, the gate reparented and marked. Owner up: no member is ORPHAN. Owner
-        // retired: the root is ORPHAN, `descendants` spreads the proof down, and retire's
-        // `attributed` takes the whole subtree.
-        let now = Utc::now();
-        let mut gate = reparented(70, now);
-        gate.cwd = Some("/repo/main".into());
-        gate.args = Some("bash release-gate.sh".into());
-        let mut bun = proc(70, 0, "/repo/main", false);
-        bun.pgid = Some(70);
-        bun.args = Some("bun run e2e".into());
-        bun.started = Some(now - chrono::Duration::hours(1));
-        let mut e2e = proc(71, 0, "/repo/main", false);
-        e2e.pgid = Some(70);
-        e2e.args = Some("e2e.sh".into());
-        e2e.started = Some(now - chrono::Duration::hours(1));
-        let mut beat = proc(72, 0, "/tmp", false);
-        beat.pgid = Some(70);
-        beat.args = Some("sim-heartbeat".into());
-        beat.started = Some(now - chrono::Duration::hours(1));
-        let t = Procs(HashMap::from([
-            (70, gate),
-            (71, bun),
-            (72, e2e),
-            (73, beat),
-        ]));
-        let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-        let marks = HashMap::from([(
-            70,
-            Some(Marks {
-                agent: Some("agent:h/s/r-9".into()),
-                pane: None,
-            }),
-        )]);
-        // The reparented gate's cwd is the checkout r-9 ran in — the mark then signals
-        // its whole leaked subtree.
-        let attrib = attrib_of(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![("/repo/main", "agent:h/s/r-9")],
-            marks,
-        );
-        // Owner up: every member attributes to it and nothing is ORPHAN.
-        for pid in [70, 71, 72, 73] {
-            assert_eq!(
-                attrib.owner(&t, pid).as_deref(),
-                Some("agent:h/s/r-9"),
-                "{pid}"
-            );
-        }
-        let up: HashSet<String> = ["agent:h/s/r-9".to_string()].into_iter().collect();
-        let mut proved =
-            attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-        // The veto stands over a maximal proof set — no leaf is orphaned on its own.
-        for &pid in t.0.keys() {
-            proved.entry(pid).or_insert_with(|| "other proof".into());
-        }
-        spare_live(&mut proved, &t, &attrib, &up);
-        assert!(
-            proved.is_empty(),
-            "a live owner's subtree is never an orphan"
-        );
-        // Owner retired: the root is proved, the proof descends, retire takes all four.
-        let found = attributed_strays(
-            &t,
-            &before,
-            &attrib,
-            &HashSet::new(),
-            &HashSet::new(),
-            now,
-            ORPHAN_MIN,
-        );
-        assert_eq!(
-            found,
-            HashMap::from([(70, "its agent r-9 gone".to_string())])
-        );
-        let mut proved = found;
-        descendants(&t, &mut proved);
-        assert_eq!(proved.len(), 4, "the whole subtree proves with the root");
-        let got: HashSet<u32> = attributed(&t, &attrib, "agent:h/s/r-9", &HashSet::new())
-            .into_iter()
-            .map(|l| l.pid)
-            .collect();
-        assert_eq!(got, [70, 71, 72, 73].into_iter().collect());
-    }
-
-    #[test]
-    fn the_invariant_holds_over_generated_forests() {
-        // The one rule, generated: ownership inherits down the process tree — broad to
-        // SPARE (any mark, record or linked-tree cwd names an owner through any ancestor),
-        // narrow to SIGNAL (a fleet-issued mark only: the job env, a group record, or a
-        // pane mark whose leaked root sits in a tree the agent ran). ORPHAN names a
-        // reparented root whose signal-owner is a known agent not up. Both owners are
-        // mirrored below straight from the generated structure, and the flagged set is
-        // asserted exactly — in both directions.
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                let mut x = self.0;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.0 = x;
-                x
-            }
-            fn below(&mut self, n: usize) -> usize {
-                (self.next() % n as u64) as usize
-            }
-        }
-        for seed in 1..400u64 {
-            let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) + 1);
-            let now = Utc::now();
-            let agents = ["agent:h/s/a", "agent:h/s/b", "agent:h/s/c"];
-            // What each agent ran in: its linked tree, and the shared main checkout for
-            // the in-place one — the pane mark signals only through these.
-            let ran: Vec<(&str, &str)> = vec![
-                ("/wt/a", "agent:h/s/a"),
-                ("/repo/main", "agent:h/s/a"),
-                ("/wt/b", "agent:h/s/b"),
-                ("/wt/c", "agent:h/s/c"),
-            ];
-            let cwds = [
-                "/wt/a",
-                "/wt/b",
-                "/wt/c",
-                "/repo/main",
-                "/var/lib/daemon",
-                "/tmp",
-            ];
-            let n = 1 + rng.below(30);
-            // Forest: pids 10..10+n; each roots at init or hangs under an earlier pid.
-            let mut t = Procs::default();
-            let mut marks: HashMap<u32, Option<Marks>> = HashMap::new();
-            let mut detached: Vec<(u32, &str)> = Vec::new();
-            for i in 0..n {
-                let pid = 10 + i as u32;
-                let ppid = if i == 0 || rng.below(4) == 0 {
-                    1
-                } else {
-                    10 + rng.below(i) as u32
-                };
-                let mut p = proc(
-                    ppid,
-                    rng.below(10) as u64,
-                    cwds[rng.below(cwds.len())],
-                    false,
-                );
-                if rng.below(8) == 0 {
-                    p.cwd = None;
-                }
-                if rng.below(10) == 0 {
-                    p.zombie = true;
-                }
-                // Fleet's own and the people's sessions show up in the table too.
-                match rng.below(12) {
-                    0 => p.name = "agent-fleet".into(),
-                    1 => p.name = "tmux".into(),
-                    2 => p.args = Some("-zsh".into()),
-                    _ => {}
-                }
-                p.started = Some(now - chrono::Duration::minutes(1 + rng.below(400) as i64));
-                // One leader per ~7 processes; members share its group id.
-                p.pgid = match rng.below(8) {
-                    0 => {
-                        detached.push((pid, agents[rng.below(agents.len())]));
-                        Some(pid)
-                    }
-                    1 if !detached.is_empty() => Some(detached[rng.below(detached.len())].0),
-                    _ => Some(pid),
-                };
-                match rng.below(5) {
-                    0 => {
-                        // A fleet job mark — one draw in five names an id the state never
-                        // minted: spared from nothing, a proof of nobody.
-                        let id = if rng.below(5) == 0 {
-                            "agent:h/s/ghost"
-                        } else {
-                            agents[rng.below(agents.len())]
-                        };
-                        marks.insert(
-                            pid,
-                            Some(Marks {
-                                agent: Some(id.to_string()),
-                                pane: None,
-                            }),
-                        );
-                    }
-                    1 => {
-                        marks.insert(
-                            pid,
-                            Some(Marks {
-                                agent: None,
-                                pane: Some(("s".into(), "w:1".into())),
-                            }),
-                        );
-                    }
-                    2 => {
-                        marks.insert(pid, Some(Marks::default()));
-                    }
-                    _ => {}
-                }
-                t.0.insert(pid, p);
-            }
-            let trees: Vec<(String, String)> = ["/wt/a", "/wt/b", "/wt/c"]
-                .iter()
-                .zip(agents.iter())
-                .map(|(t, a)| (t.to_string(), a.to_string()))
-                .collect();
-            let pane_holder = agents[rng.below(agents.len())];
-            let mut attrib = attrib_of(
-                vec![("s", "w:1", pane_holder)],
-                Vec::new(),
-                detached.clone(),
-                ran.clone(),
-                marks.clone(),
-            );
-            attrib.trees = trees.clone();
-            // The state knows the three agents — never a drawn ghost.
-            attrib.known = agents.iter().map(|a| a.to_string()).collect();
-            let up: HashSet<String> = agents
-                .iter()
-                .filter(|_| rng.below(3) > 0)
-                .map(|a| a.to_string())
-                .collect();
-
-            // --- the mirrors: the owners recomputed from the generated inputs ---
-
-            let detached_map: HashMap<u32, String> =
-                detached.iter().map(|(g, a)| (*g, a.to_string())).collect();
-            // The mark `pid` carries, broad: its job id, else the pane's live holder.
-            let mark_at = |at: u32| -> Option<String> {
-                let m = marks.get(&at).cloned().flatten()?;
-                m.agent.or(m
-                    .pane
-                    .filter(|p| p == &("s".to_string(), "w:1".to_string()))
-                    .map(|_| pane_holder.to_string()))
-            };
-            let tree_owner = |cwd: Option<&str>| -> Option<String> {
-                let c = cwd?;
-                trees
-                    .iter()
-                    .filter(|(t, _)| inside(c, t))
-                    .max_by_key(|(t, _)| t.len())
-                    .map(|(_, a)| a.clone())
-            };
-            // Broad: nearest ancestor-or-self with a mark, record or linked-tree cwd;
-            // the walk stops at ppid 1.
-            let owner_mirror = |pid: u32| -> Option<String> {
-                let mut at = pid;
-                for _ in 0..512 {
-                    let x = t.0.get(&at)?;
-                    if let Some(a) = mark_at(at)
-                        .or_else(|| x.pgid.and_then(|g| detached_map.get(&g)).cloned())
-                        .or_else(|| tree_owner(x.cwd.as_deref()))
-                    {
-                        return Some(a);
-                    }
-                    if x.ppid == at || x.ppid <= 1 {
-                        return None;
-                    }
-                    at = x.ppid;
-                }
-                None
-            };
-            // The reparented root `at` belongs to, for the pane-mark signal rule.
-            let root_of = |mut at: u32| -> Option<u32> {
-                for _ in 0..512 {
-                    let x = t.0.get(&at)?;
-                    if super::reparented(&t, at) || x.ppid == at || x.ppid <= 1 {
-                        return Some(at);
-                    }
-                    at = x.ppid;
-                }
-                None
-            };
-            // Narrow: the same walk, but only fleet-issued evidence counts — the job
-            // mark (group member, still parented, or the leaked root cwd'd in a tree
-            // its agent ran), the pane mark under the same root-cwd rule, or a group
-            // record.
-            let signal_mirror = |pid: u32| -> Option<String> {
-                let root_in_ran = |at: u32, a: &str| {
-                    root_of(at)
-                        .and_then(|r| t.0.get(&r))
-                        .and_then(|r| r.cwd.as_deref())
-                        .is_some_and(|c| ran.iter().any(|(t, o)| *o == a && inside(c, t)))
-                };
-                let mut at = pid;
-                for _ in 0..512 {
-                    let x = t.0.get(&at)?;
-                    let m = marks.get(&at).cloned().flatten();
-                    if let Some(id) = m.as_ref().and_then(|m| m.agent.clone())
-                        && (x.pgid.is_some_and(|g| detached_map.get(&g) == Some(&id))
-                            || !super::reparented(&t, at)
-                            || root_in_ran(at, &id))
-                    {
-                        return Some(id);
-                    }
-                    if m.as_ref().and_then(|m| m.pane.clone())
-                        == Some(("s".to_string(), "w:1".to_string()))
-                        && root_in_ran(at, pane_holder)
-                    {
-                        return Some(pane_holder.to_string());
-                    }
-                    if let Some(a) = x.pgid.and_then(|g| detached_map.get(&g)) {
-                        return Some(a.clone());
-                    }
-                    if x.ppid == at || x.ppid <= 1 {
-                        return None;
-                    }
-                    at = x.ppid;
-                }
-                None
-            };
-
-            // 1. Both owners equal their mirror — the attribution itself, at every pid.
-            for &pid in t.0.keys() {
-                assert_eq!(
-                    attrib.owner(&t, pid),
-                    owner_mirror(pid),
-                    "seed {seed}: owner({pid})"
-                );
-                let (want, got) = (signal_mirror(pid), attrib.signal_owner(&t, pid));
-                if want != got {
-                    eprintln!("--- seed {seed} pid {pid}: want {want:?} got {got:?}");
-                    for (&k, p) in &t.0 {
-                        eprintln!(
-                            "  {k}: ppid={} pgid={:?} cwd={:?} name={} args={:?} marks={:?}",
-                            p.ppid,
-                            p.pgid,
-                            p.cwd,
-                            p.name,
-                            p.args,
-                            marks.get(&k)
-                        );
-                    }
-                    panic!("seed {seed}: signal_owner({pid})");
-                }
-            }
-
-            // 2. The flagged set, exactly: reparented ∧ known signal-owner not up ∧
-            //    not in or under what the fleet never signals — no zombie. (Every fixture
-            //    is idle and old.)
-            let fleet = nosignal_pids(&t);
-            let before = Procs(t.0.iter().map(|(&k, v)| (k, v.clone())).collect());
-            let found =
-                attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
-            let expected: HashMap<u32, String> =
-                t.0.iter()
-                    .filter(|(pid, p)| {
-                        !p.zombie
-                            && !t.under_any(**pid, &fleet)
-                            && super::reparented(&t, **pid)
-                            && signal_mirror(**pid)
-                                .is_some_and(|o| attrib.known.contains(&o) && !up.contains(&o))
-                    })
-                    .map(|(pid, _)| {
-                        let o = signal_mirror(*pid).unwrap();
-                        (*pid, format!("its agent {} gone", crate::spawn::short(&o)))
-                    })
-                    .collect();
-            assert_eq!(found, expected, "seed {seed}: flagged set");
-
-            // 3. The veto is the host's own production path: nothing broadly owned by a
-            //    live agent keeps any proof.
-            let mut proved: HashMap<u32, String> =
-                t.0.keys().map(|&p| (p, "any proof".into())).collect();
-            spare_live(&mut proved, &t, &attrib, &up);
-            for &pid in proved.keys() {
-                let owned = attrib.owner(&t, pid);
-                assert!(
-                    owned.as_deref().is_none_or(|a| !up.contains(a)),
-                    "seed {seed}: veto kept {pid} though {owned:?} is live"
-                );
-            }
-
-            // 4. A retired owner's signal-attributed reparented subtrees are taken
-            //    whole; nobody else's is.
-            for a in agents.iter().copied() {
-                let got: HashSet<u32> = attributed(&t, &attrib, a, &HashSet::new())
-                    .into_iter()
-                    .map(|l| l.pid)
-                    .collect();
-                let expected: HashSet<u32> =
-                    t.0.iter()
-                        .filter(|(pid, p)| {
-                            if p.zombie || t.under_any(**pid, &fleet) || p.service.is_some() {
-                                return false;
-                            }
-                            if signal_mirror(**pid).as_deref() != Some(a) {
-                                return false;
-                            }
-                            let mut at = **pid;
-                            loop {
-                                let Some(x) = t.0.get(&at) else { break false };
-                                if super::reparented(&t, at) {
-                                    break signal_mirror(at).as_deref() == Some(a);
-                                }
-                                if x.ppid == at || x.ppid <= 1 {
-                                    break false;
-                                }
-                                at = x.ppid;
-                            }
-                        })
-                        .map(|(pid, _)| *pid)
-                        .collect();
-                assert_eq!(got, expected, "seed {seed}: retire set for {a}");
-            }
-        }
-    }
-
-    /// A real `run --detach`-style group: TERM takes it while the leader is the recorded
-    /// process; a group whose leader is gone is never signalled — its pgid may be a
-    /// stranger's.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_group_signals_only_while_the_recorded_leader_stands() {
-        use std::os::unix::process::CommandExt;
-        let mut c = std::process::Command::new("sleep");
-        c.arg("30")
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = c.spawn().unwrap();
-        let pid = child.id();
-        let started =
-            tokio::task::spawn_blocking(move || Procs::read().0.get(&pid).and_then(|p| p.started))
-                .await
-                .unwrap()
-                .unwrap();
-        let line = stop_group(pid, started, std::time::Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(line, format!("stopped group {pid} TERM"));
-        let _ = child.wait();
-        // The leader now gone, a second call signals nothing.
-        let err = stop_group(pid, started, std::time::Duration::from_secs(1))
-            .await
-            .unwrap_err();
-        assert!(err.contains("leader is gone"), "{err}");
-    }
-
-    /// A protected member vetoes the indivisible group signal before anything is sent.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_group_guarded_refuses_a_protected_member() {
-        use std::os::unix::process::CommandExt;
-        let mut c = std::process::Command::new("sleep");
-        c.arg("30")
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = c.spawn().unwrap();
-        let pid = child.id();
-        let started = Procs::read().0.get(&pid).and_then(|p| p.started).unwrap();
-        let protect = |_: &Procs, p: u32| p == pid;
-        let err = stop_group_guarded(pid, started, std::time::Duration::from_secs(1), &protect)
-            .await
-            .unwrap_err();
-        assert!(err.contains("covered by a keep"), "{err}");
-        assert!(alive(pid), "the protected group was not signalled");
-        let line = stop_group(pid, started, std::time::Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(line, format!("stopped group {pid} TERM"));
-        let _ = child.wait();
-    }
-
-    /// A member that ignores TERM keeps its group — and the group id — alive: the KILL
-    /// still lands, pinned by the members the TERM saw, never by a leader already gone.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_group_kills_a_term_ignoring_member_after_the_leader_falls() {
-        use std::os::unix::process::CommandExt;
-        let dir = tempfile::tempdir().unwrap();
-        let member_file = dir.path().join("member");
-        let script = format!(
-            "(trap '' TERM; exec sleep 30) & echo $! > {}; exec sleep 30",
-            member_file.display()
-        );
-        let mut c = std::process::Command::new("sh");
-        c.args(["-c", &script])
-            .process_group(0)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let mut child = c.spawn().unwrap();
-        let pid = child.id();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let member: u32 = std::fs::read_to_string(&member_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let started =
-            tokio::task::spawn_blocking(move || Procs::read().0.get(&pid).and_then(|p| p.started))
-                .await
-                .unwrap()
-                .unwrap();
-        let line = stop_group(pid, started, std::time::Duration::from_millis(800))
-            .await
-            .unwrap();
-        assert_eq!(line, format!("stopped group {pid} KILL"), "{line}");
-        let _ = child.wait();
-        // The member is init's to reap now: dead is what matters, zombie or gone.
-        for _ in 0..20 {
-            if Procs::read().0.get(&member).is_none_or(|p| p.zombie) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        panic!("member {member} ignored TERM and survived the group's KILL");
-    }
-
-    #[test]
-    fn fleet_marked_reads_the_pointer_then_the_gone_trees_admin_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let gd = repo.join(".git/worktrees/wt");
-        std::fs::create_dir_all(&gd).unwrap();
-        let wt = tmp.path().join("wt");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
-        let (w, r) = (
-            wt.to_str().unwrap().to_string(),
-            repo.to_str().unwrap().to_string(),
-        );
-        assert!(!fleet_marked(&w, Some(&r)), "no marker yet");
-        std::fs::write(gd.join(SPAWN_MARK), "agent-x").unwrap();
-        assert!(fleet_marked(&w, Some(&r)), "the pointer finds the marker");
-        std::fs::remove_dir_all(&wt).unwrap();
-        assert!(
-            !fleet_marked(&w, Some(&r)),
-            "a marker alone proves nothing: the admin dir must name the tree back"
-        );
-        std::fs::write(
-            gd.join("gitdir"),
-            format!("{}\n", wt.join(".git").display()),
-        )
-        .unwrap();
-        assert!(
-            fleet_marked(&w, Some(&r)),
-            "rm -rf of the tree leaves the marker in the admin dir"
-        );
-        assert!(
-            !fleet_marked(&w, None),
-            "without the repo there is nothing to guess from"
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_identified_terms_the_process_it_proved() {
-        // Double-forked, as a real leaked process is: the test itself is inside the fleet's
-        // tree, and a direct child must never pass the fleet-owned guard.
-        let out = std::process::Command::new("sh")
-            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let procs = Procs::read();
-        let started = procs.0.get(&pid).and_then(|p| p.started);
-        let got = stop_identified(
-            &[Leftover {
-                pid,
-                started,
-                command: "sleep 30".into(),
-            }],
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert!(got.contains(&format!("{pid} TERM")), "{got}");
-        assert!(!alive(pid), "sleep was stopped before its thirty seconds");
-    }
-
-    #[tokio::test]
-    async fn stop_identified_guarded_refuses_a_protected_target() {
-        let out = std::process::Command::new("sh")
-            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let started = Procs::read().0.get(&pid).and_then(|p| p.started);
-        let protect = |_: &Procs, p: u32| p == pid;
-        let err = stop_identified_guarded(
-            &[Leftover {
-                pid,
-                started,
-                command: "sleep".into(),
-            }],
-            std::time::Duration::from_secs(1),
-            &protect,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("covered by a keep"), "{err}");
-        assert!(alive(pid), "the protected target was not signalled");
-        let _ = stop_identified(
-            &[Leftover {
-                pid,
-                started,
-                command: "sleep".into(),
-            }],
-            std::time::Duration::from_secs(2),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn stop_identified_guarded_never_signals_a_protected_group_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let child_file = dir.path().join("child");
-        let script = format!(
-            "nohup sh -c 'sleep 30 & echo $! > {}; exec sleep 30' >/dev/null 2>&1 & echo $!",
-            child_file.display()
-        );
-        let out = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
-        let procs = Procs::read();
-        let started = procs.0.get(&pid).and_then(|p| p.started);
-        let protect = |_: &Procs, p: u32| p == child;
-        let line = stop_identified_guarded(
-            &[Leftover {
-                pid,
-                started,
-                command: "sh".into(),
-            }],
-            std::time::Duration::from_secs(2),
-            &protect,
-        )
-        .await
-        .unwrap();
-        let child_alive = alive(child);
-        // Clean the protected child up after observing the guard, whatever the assertions say.
-        let procs = Procs::read();
-        let child_started = procs.0.get(&child).and_then(|p| p.started);
-        let _ = stop_identified(
-            &[Leftover {
-                pid: child,
-                started: child_started,
-                command: "sleep".into(),
-            }],
-            std::time::Duration::from_secs(2),
-        )
-        .await;
-        assert!(line.contains(&format!("{pid} TERM")), "{line}");
-        assert!(!alive(pid));
-        assert!(
-            child_alive,
-            "a protected descendant inside the proved group is never signalled"
-        );
-    }
-
-    #[tokio::test]
-    async fn stop_identified_sweeps_a_child_inside_the_proved_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let child_file = dir.path().join("child");
-        let script = format!(
-            "nohup sh -c 'sleep 30 & echo $! > {}; exec sleep 30' >/dev/null 2>&1 & echo $!",
-            child_file.display()
-        );
-        let out = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
-        let procs = Procs::read();
-        let started = procs.0.get(&pid).and_then(|p| p.started);
-        stop_identified(
-            &[Leftover {
-                pid,
-                started,
-                command: "sh".into(),
-            }],
-            std::time::Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        assert!(!alive(pid));
-        assert!(
-            !alive(child),
-            "a fork inside the proved process group is the same leak"
-        );
     }
 
     #[test]
@@ -7044,25 +2862,45 @@ pub(crate) mod tests {
         assert_eq!(bytes(3_650_000_000), "3.6 GB");
     }
 
-    #[test]
-    fn dir_bytes_counts_what_du_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("f"), [0u8; 4096]).unwrap();
-        let n = dir_bytes(dir.path()).unwrap();
-        assert!(n >= 4096, "{n}");
-        assert!(dir_bytes(&dir.path().join("none")).is_none());
+    /// A `ps` table as `Procs::read` has it on macOS.
+    fn parse_ps(s: &str) -> HashMap<u32, Proc> {
+        named(crate::platform::tools::parse_ps(s))
     }
 
     #[test]
-    fn uid_owned_counts_only_same_uid_procs_as_unseen() {
-        let body = "Name:\tssh-agent\nUid:\t1000\t1000\t1000\t1000\n";
-        // Ours and unreadable: lands in `unseen`, keeps the tree (#438).
-        assert!(uid_owned(body, "1000"));
-        // A hardened daemon of another uid is ignored, as the orphan `judge` does.
-        assert!(!uid_owned("Uid:\t0\t0\t0\t0\n", "1000"));
-        // A setuid binary's effective owner counts, not ours.
-        assert!(!uid_owned("Uid:\t1000\t0\t0\t0\n", "1000"));
-        // No `Uid:` line at all fails closed as ours.
-        assert!(uid_owned("Name:\todd\n", "1000"));
+    fn only_the_empty_leftovers_of_ended_processes_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        let path = |name: String| t.path().join(name);
+        // A locked folder left behind would keep the temp folder for good, also after a failed
+        // assertion (#2288).
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let owner = std::fs::Permissions::from_mode(0o700);
+                let _ = std::fs::set_permissions(&self.0, owner);
+            }
+        }
+        let _unlock = Unlock(path(format!("sandbox-blocked-dir.{live}")));
+        for pid in [ended, live] {
+            std::fs::write(path(format!("sandbox-blocked.{pid}")), "").unwrap();
+            let dir = path(format!("sandbox-blocked-dir.{pid}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        let written = path(format!("sandbox-blocked.0{ended}"));
+        std::fs::write(&written, "x").unwrap();
+        let other = path(format!("config.{ended}"));
+        std::fs::write(&other, "").unwrap();
+        remove_sandbox_leftovers(t.path());
+        assert!(!path(format!("sandbox-blocked.{ended}")).exists());
+        assert!(!path(format!("sandbox-blocked-dir.{ended}")).exists());
+        assert!(path(format!("sandbox-blocked.{live}")).exists());
+        assert!(path(format!("sandbox-blocked-dir.{live}")).exists());
+        assert!(written.exists() && other.exists());
     }
 }

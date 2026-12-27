@@ -3,16 +3,31 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
+use crate::host::Counted;
 use crate::mux::Mux;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
+use crate::agent_id::agent_prefix;
 use crate::event::*;
-use crate::host::{Host, herdr_call};
-use crate::state::{Agent, Quota, State};
+use crate::fleet_config::quota_kind;
+use crate::fleet_config::{Profile, load_in};
+use crate::handoff::{hand_off, host_handoff_request};
+use crate::host::Host;
+use crate::hub::{FNV_START, fnv1a};
+use crate::mux::herdr_call;
+use crate::program::Program;
+use crate::program::account::floors;
+use crate::program::screen::{
+    Lines, SWITCH_PICKER_CAUSE, Screen, blocking_screen, chrome_lines, dialog_open, limit_reset,
+    queued_text, reset_at, retry_in, screen_reader,
+};
+use crate::spawn::{reached_working, replacement_open};
+use crate::state::{Agent, Quota, Spawn, State};
+pub(crate) use crate::state::{QUOTA_WAIT, limited, recorded_reset};
 
 /// A stuck agent's cause: `detail` as the screen showed it, `until` when it lifts.
 pub struct Cause {
@@ -30,13 +45,6 @@ impl Cause {
         }
     }
 }
-
-/// An out-of-quota agent whose reset is at most this far out is just reported; further out
-/// its work moves to the profile's `on_quota`.
-pub const QUOTA_WAIT: Duration = Duration::minutes(30);
-/// A rate-limit line without a number waits this long before the `continue`.
-pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
-
 /// The reset of the spent window that matters to this program. agy's report carries the
 /// separate Claude/GPT buckets too; they never set the deadline for a Gemini quota stop.
 fn spent_reset(
@@ -51,11 +59,11 @@ fn spent_reset(
         .filter(|w| w.used_pct >= 100.0)
         .filter_map(|w| w.resets_at)
         .filter(|r| *r > now);
-    if program == Some("agy") {
+    if let Some(floors) = program.and_then(floors) {
         return q
             .windows
             .iter()
-            .filter(|w| matches!(w.name.as_str(), "gemini 5h" | "gemini week"))
+            .filter(|w| floors.windows.iter().any(|f| f.window == w.name))
             .filter(|w| w.used_pct >= 100.0)
             .filter_map(|w| w.resets_at)
             .filter(|r| *r > now)
@@ -77,308 +85,6 @@ fn last_n(s: &str, n: usize) -> String {
         .join(" | ")
 }
 
-/// The message waiting in a Devin input box, read off the screen: the box is the
-/// rule-bounded block directly above the model footer (`… Context: …`), the message the
-/// lines from `❭` on. `None` when no box can be located; `Some("")` for an empty box.
-pub fn queued_text(screen: &str) -> Option<String> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let hold = ["Guide Devin while it works", "Ask Devin to build features"];
-    let f = lines
-        .iter()
-        .rposition(|l| l.contains("Context: ") && !l.starts_with(char::is_whitespace))?;
-    if f == 0 || !rule(lines[f - 1]) {
-        return None;
-    }
-    let t = (0..f - 1).rev().find(|&i| rule(lines[i]))?;
-    let body = &lines[t + 1..f - 1];
-    let s = body.iter().position(|l| l.trim_start().starts_with('❭'))?;
-    let first = body[s]
-        .trim_start()
-        .trim_start_matches('❭')
-        .trim()
-        .to_string();
-    if first.starts_with("Press Enter to send queued") {
-        // A busy turn holds its queued messages above the box as `○ ` lines; exactly one
-        // is the text, several are ambiguous and are not re-sent.
-        let mut ring = Vec::new();
-        for l in lines[..t].iter().rev() {
-            if let Some(m) = l.trim_start().strip_prefix("○ ") {
-                ring.push(m.trim().to_string());
-            } else if !l.trim().is_empty() {
-                break;
-            }
-        }
-        return if ring.len() == 1 {
-            Some(ring.swap_remove(0))
-        } else {
-            Some(String::new())
-        };
-    }
-    if !hold.iter().any(|h| first.starts_with(h)) {
-        let mut parts = vec![first];
-        for l in &body[s + 1..] {
-            let l = l.trim();
-            if !l.is_empty() {
-                parts.push(l.to_string());
-            }
-        }
-        return Some(parts.join(" "));
-    }
-    Some(String::new())
-}
-
-/// The program's own alert icons — `✱`/`▲`/`✗`/`✓`, or `[i]`/`[!]`/`[X]`/`[~]` on a
-/// legacy terminal. A notice opens with one of them and then its title.
-const ALERT_ICONS: [&str; 10] = ["[i]", "[!]", "[x]", "[~]", "✱", "▲", "✗", "✓", "⚠", "ℹ"];
-
-/// `line` opens with an alert icon.
-fn alert_icon(line: &str) -> bool {
-    let t = line.trim_start();
-    ALERT_ICONS
-        .iter()
-        .any(|i| t.get(..i.len()).is_some_and(|h| h.eq_ignore_ascii_case(i)))
-}
-
-/// The text past a leading alert icon — `▲ Quota exhausted` yields `Quota exhausted`;
-/// a line with no icon is itself, trimmed.
-fn notice_text(line: &str) -> &str {
-    let t = line.trim_start();
-    for icon in ALERT_ICONS {
-        if t.get(..icon.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(icon))
-        {
-            return t[icon.len()..].trim_start_matches('\u{fe0f}').trim_start();
-        }
-    }
-    t
-}
-
-/// Which lines of `screen` are the program's own UI, by position — not by first
-/// character. From the input box's top rule down (the box, the `Context:` footer, the
-/// status lines under it) everything is the program's. Above it, a `⏺`/`●`/`•`/`⎿`/`│`/
-/// `└`/`○`/`❯`/`❭`/`›`/`>` line opens an assistant or tool block that runs to the next
-/// blank line or the box; every line inside it is the agent's prose or its tool's
-/// output — a hard-wrapped line resumes at column 0 — and so is every indented line
-/// (a reply paragraph, printed file contents). The exception is a line opening with an
-/// alert icon: the program's notice keeps its shape wherever it sits.
-pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let prompt = |l: &str| {
-        let l = l.trim_start();
-        l.starts_with('❭') || l.starts_with('❯') || l.starts_with('›')
-    };
-    // the input box: the last rule directly above a ❭/❯/› prompt line; with its top
-    // scrolled off, the last rule at all still fences the footers below it
-    let top = lines
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|&(i, l)| rule(l) && lines.get(i + 1).is_some_and(|l| prompt(l)))
-        .map(|(i, _)| i)
-        .or_else(|| lines.iter().rposition(|l| rule(l)));
-    let mut out = vec![true; lines.len()];
-    let mut block = false;
-    for (i, l) in lines.iter().enumerate() {
-        if top.is_some_and(|b| i >= b) {
-            break;
-        }
-        let t = l.trim_start();
-        if t.is_empty() {
-            block = false;
-            continue;
-        }
-        if t.starts_with(['⏺', '●', '•', '⎿', '│', '└', '○', '❯', '❭', '›', '>'])
-        {
-            block = true;
-            out[i] = false;
-        } else if program.is_none_or(|p| p == "devin") && alert_icon(t) {
-            // a notice keeps its shape even inside a block
-        } else if block || l.starts_with(char::is_whitespace) {
-            out[i] = false;
-        }
-    }
-    out
-}
-
-/// "reset(s) in ~?N", "retry after N" and friends: the wait a rate-limit line names,
-/// including a compound one such as `4h2m29s`.
-/// Only a line that is itself about a limit — "git reset in 3 steps" is not one.
-pub(crate) fn retry_in(line: &str) -> Option<Duration> {
-    let low = line.to_lowercase();
-    if !(low.contains("limit") || low.contains("retry") || low.contains("quota")) {
-        return None;
-    }
-    for needle in ["reset", "retry after"] {
-        let Some(pos) = low.find(needle) else {
-            continue;
-        };
-        let rest = low[pos + needle.len()..]
-            .trim_start_matches(['s', ' '])
-            .trim_start();
-        let rest = if needle == "reset" {
-            let Some(r) = rest.strip_prefix("in") else {
-                continue;
-            };
-            r.trim_start().trim_start_matches('~').trim_start()
-        } else {
-            rest
-        };
-        let mut rest = rest;
-        let mut total = Duration::zero();
-        let mut parts = 0;
-        loop {
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 {
-                break;
-            }
-            let Ok(n) = rest[..digits].parse::<i64>() else {
-                break;
-            };
-            let after = &rest[digits..];
-            let unit = after.trim_start();
-            let letters = unit.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-            let (wait, word) = match unit.chars().next() {
-                Some('s') => (Duration::seconds(n), true),
-                Some('h') => (Duration::hours(n), true),
-                Some('m') => (Duration::minutes(n), true),
-                _ => (Duration::minutes(n), false),
-            };
-            total += wait;
-            parts += 1;
-            if !word {
-                break;
-            }
-            let letters = letters.max(1);
-            rest = unit[letters..].trim_start();
-            if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                break;
-            }
-        }
-        if parts > 0 {
-            return Some(total);
-        }
-    }
-    None
-}
-
-/// Devin's footer `Context: N / M tokens (P%)`: the percent inside the parens.
-fn devin_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = &low[low.find("context:")?..];
-    let t = rest.find("tokens")?;
-    if !rest[..t].contains('/') {
-        return None;
-    }
-    let p = rest[t..].find('(')? + t + 1;
-    rest[p..].split('%').next()?.trim().parse().ok()
-}
-
-/// Claude's `Context left until auto-compact: P%`.
-fn claude_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let rest = low.split("context left until auto-compact:").nth(1)?;
-    let rest = rest.trim_start();
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    rest[digits.len()..]
-        .trim_start()
-        .starts_with('%')
-        .then(|| digits.parse().ok())?
-}
-
-/// Codex's `P% context left` — a count DOWN, so small means full.
-fn codex_context_pct(line: &str) -> Option<f64> {
-    let low = line.to_lowercase();
-    let (before, _) = low.split_once("% context left")?;
-    let digits: Vec<char> = before
-        .trim_end()
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.into_iter().rev().collect::<String>().parse().ok()
-}
-
-/// The line's context fullness, in the program's own anchored shape only: Devin's
-/// `Context: N / M tokens (P%)` is full at ≥90%, Claude's `Context left until
-/// auto-compact: P%` and Codex's `P% context left` at ≤10%.
-fn context_full(program: Option<&str>, line: &str) -> bool {
-    let devin = devin_context_pct(line).is_some_and(|p| p >= 90.0);
-    let claude = claude_context_pct(line).is_some_and(|p| p <= 10.0);
-    let codex = codex_context_pct(line).is_some_and(|p| p <= 10.0);
-    match program {
-        Some("devin") => devin,
-        Some("claude") => claude,
-        Some("codex") => codex,
-        _ => devin || claude || codex,
-    }
-}
-
-/// The line is the program's own rate-limit line; `Some(wait)` is the parsed retry
-/// window. Devin's notices are Alert titles — a title leads its line, so a reply that
-/// mentions one mid-sentence is not a notice.
-fn rate_limit_on_screen(program: Option<&str>, line: &str) -> Option<Duration> {
-    let wait = retry_in(line);
-    if program == Some("devin") {
-        let t = notice_text(line).to_lowercase();
-        return (t.starts_with("rate limit") || t.starts_with("retry after") || wait.is_some())
-            .then(|| wait.unwrap_or(RL_DEFAULT));
-    }
-    let low = line.to_lowercase();
-    (low.contains("rate limit") || low.contains("retry after") || wait.is_some())
-        .then(|| wait.unwrap_or(RL_DEFAULT))
-}
-
-/// The line is the program's own out-of-quota banner. For Devin — the one program
-/// whose replies render as bare indented prose — the pattern is an Alert title and
-/// leads its line past the icon.
-fn quota_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let title = notice_text(line).to_lowercase();
-    let devin = ["quota exhausted", "usage limit", "usage paused"]
-        .iter()
-        .any(|p| title.starts_with(p));
-    let other = low.contains("usage limit") || low.contains("limit reached");
-    match program {
-        Some("devin") => devin,
-        Some("codex") => low.contains("usage limit"),
-        Some(_) => other,
-        None => devin || low.contains("quota exhausted") || other,
-    }
-}
-
-/// The line is the program's own error banner — for Devin an Alert title leading the
-/// line; its replies can quote one mid-sentence.
-fn error_on_screen(program: Option<&str>, line: &str) -> bool {
-    let low = line.to_lowercase();
-    let generic = low.contains("something went wrong")
-        || low.contains("send a message to continue")
-        || low.contains("api error");
-    let devin = [
-        "something went wrong",
-        "send a message to continue",
-        "api error",
-        "an internal error",
-        "an unexpected error",
-        "connection error",
-        "response truncated",
-    ]
-    .iter()
-    .any(|p| notice_text(line).to_lowercase().starts_with(p));
-    match program {
-        Some("devin") => devin,
-        Some(_) => generic,
-        None => devin || generic,
-    }
-}
-
 /// ONE cause for a stopped agent, read off `screen_tail` — only the program's own UI
 /// lines carry a signal: everything inside an assistant or tool block, a reply
 /// paragraph or a printed file is the agent's prose and never does. `None` means the
@@ -393,6 +99,7 @@ pub fn stuck_cause(
 ) -> Option<Cause> {
     let lines: Vec<&str> = screen_tail.lines().collect();
     let chrome = chrome_lines(program, screen_tail);
+    let says = Lines::of(program);
     let ui = |i: usize| chrome.get(i).copied().unwrap_or(false);
     let t6 = lines.len().saturating_sub(6);
     let t14 = lines.len().saturating_sub(14);
@@ -414,7 +121,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find_map(|(i, l)| ui(i).then(|| rate_limit_on_screen(program, l)).flatten());
+        .find_map(|(i, l)| ui(i).then(|| (says.rate_limit)(l)).flatten());
     if let Some(wait) = rl {
         return Some(Cause {
             kind: StuckCause::RateLimit,
@@ -428,7 +135,7 @@ pub fn stuck_cause(
         .iter()
         .enumerate()
         .skip(t14)
-        .any(|(i, l)| ui(i) && quota_on_screen(program, l))
+        .any(|(i, l)| ui(i) && (says.out_of_quota)(l))
     {
         let until = spent_reset(program, quota, now);
         return Some(Cause {
@@ -442,7 +149,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && context_full(program, l))
+        .find(|(i, l)| ui(*i) && (says.context_full)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -456,7 +163,7 @@ pub fn stuck_cause(
         .enumerate()
         .skip(t14)
         .rev()
-        .find(|(i, l)| ui(*i) && error_on_screen(program, l))
+        .find(|(i, l)| ui(*i) && (says.error)(l))
         .map(|(_, l)| *l)
     {
         return Some(Cause {
@@ -565,190 +272,63 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
     }
 }
 
-/// What a Devin screen says about the program, when herdr's own status cannot be trusted:
-/// after a rate-limit notice herdr may keep a Devin pane `working` (or call it `done`) while
-/// it sits at its input box. `Blocked` with the reset is the rate-limit notice as the last
-/// thing above an idle box, until the reset; past the reset, or an empty box with no spinner,
-/// is `Idle`; a spinner or the busy box is `Working`. `None`: no box found, or text typed in it.
-/// The third field says the reset is a clock time off the screen, not a countdown from `now`.
-pub(crate) fn devin_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-) -> Option<(AgentState, Option<DateTime<Utc>>, bool)> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let rule = |l: &str| l.starts_with(&"─".repeat(10));
-    let top = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
-    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
-    let spinner = lines[top.saturating_sub(4)..]
-        .iter()
-        .any(|l| l.contains("(esc"));
-    if spinner || input.starts_with("Guide Devin while it works") {
-        return Some((AgentState::Working, None, false));
+/// What a limit notice on a screen says beside the limit already recorded for its agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Limit {
+    /// Not recorded yet.
+    New,
+    /// The recorded one, before its reset.
+    Stands,
+    /// The recorded one, past its reset: the notice is only left on the screen.
+    Over,
+}
+
+impl Screen {
+    /// The limit this screen of `agent` shows; `None` when it shows none.
+    pub(crate) fn limit(&self, s: &State, agent: &str, now: DateTime<Utc>) -> Option<Limit> {
+        if self.state != AgentState::Blocked {
+            return None;
+        }
+        let Some(recorded) = recorded_limit(s, agent, self.signal) else {
+            return Some(Limit::New);
+        };
+        // The same limit as recorded keeps the recorded reset; only a clock time past it, and
+        // not that reset again a day on, proves a new one.
+        let later = |u| u > recorded + chrono::Duration::minutes(1) && !same_reset(u, recorded);
+        Some(if self.fixed && self.until.is_some_and(later) {
+            Limit::New
+        } else if now >= recorded {
+            Limit::Over
+        } else {
+            Limit::Stands
+        })
     }
-    if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
-        return None;
-    }
-    // The last block above the box: the program's notice opens it with an alert icon. Newer
-    // Devins draw the working directory (`● ~/…`) between it and the box.
-    let cwd = |l: &str| {
-        l.trim_start()
-            .strip_prefix('●')
-            .is_some_and(|p| p.trim_start().starts_with(['~', '/']))
+}
+
+/// The reset of the `signal` stop `agent`'s current episode recorded, fixed when first seen: a
+/// countdown re-read each pass would move with the clock and never lift.
+pub(crate) fn recorded_limit(s: &State, agent: &str, signal: &str) -> Option<DateTime<Utc>> {
+    let kind = match signal {
+        "rate_limit" => StuckCause::RateLimit,
+        _ => StuckCause::Quota,
     };
-    let block: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .skip_while(|l| cwd(l))
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    // A warning icon: `✓`/`ℹ` open every tool line and info, and a command may name the phrase.
-    let limited = block.last().is_some_and(|l| {
-        alert_icon(l)
-            && !["✓", "ℹ", "[i]"]
-                .iter()
-                .any(|i| l.trim_start().starts_with(i))
-    }) && block
-        .iter()
-        .any(|l| l.to_lowercase().contains("rate limit"));
-    if !limited {
-        return Some((AgentState::Idle, None, false));
-    }
-    let fixed = block.iter().find_map(|l| reset_at(l, now));
-    let until = fixed
-        .or_else(|| block.iter().find_map(|l| retry_in(l)).map(|w| now + w))
-        .unwrap_or(now + RL_DEFAULT);
-    let state = if now < until {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some((state, Some(until), fixed.is_some()))
+    let worked = s.agents.get(agent).and_then(|a| a.worked);
+    s.episodes
+        .get(agent)
+        .and_then(|e| e.program.as_ref())
+        .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
+        .map(recorded_reset)
 }
 
-/// Devin's `(at 15:01 UTC)`: the reset as a clock time, from 20 h before `now` to 4 h after.
-fn reset_at(line: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let rest = &line[line.find("(at ")? + 4..];
-    let (hm, tail) = rest.split_once(' ')?;
-    if !tail.starts_with("UTC") {
-        return None;
-    }
-    let (h, m) = hm.split_once(':')?;
-    let t = chrono::NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)?;
-    let at = now.date_naive().and_time(t).and_utc();
-    // A reset is minutes to hours ahead; one far behind is an old notice still on screen.
-    Some(if at < now - Duration::hours(20) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(4) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
-}
-
-/// What a program's screen says when herdr's status does not follow its notices: the state,
-/// the reset, whether that reset is a clock time off the screen, and the `agent.signal` its
-/// notice stands for (#310, #335).
-#[derive(Debug, PartialEq)]
-pub(crate) struct Screen {
-    pub state: AgentState,
-    pub until: Option<DateTime<Utc>>,
-    pub fixed: bool,
-    pub signal: &'static str,
-}
-
-/// A program's screen classifier, for the programs herdr calls `done`/`working` while their own
-/// notice holds them: Devin at a rate limit, Codex at its usage limit. `tz` is the host's
-/// local offset, the zone a screen's wall-clock times are in.
-pub(crate) type ScreenReader = fn(&str, DateTime<Utc>, chrono::FixedOffset) -> Option<Screen>;
-
-/// The classifier for `kind`, if it has one.
-pub(crate) fn screen_reader(kind: &str) -> Option<ScreenReader> {
-    match kind {
-        "devin" => Some(|t, now, _| {
-            devin_screen(t, now).map(|(state, until, fixed)| Screen {
-                state,
-                until,
-                fixed,
-                signal: "rate_limit",
-            })
-        }),
-        "codex" => Some(codex_screen),
-        _ => None,
-    }
-}
-
-/// A Codex screen: its usage-limit notice (`■ You've hit your usage limit. … try again at
-/// 9:26 PM.`) as the last block above an empty input box is `Blocked` on quota until the
-/// local clock time it names; past it, or with anything else above the box, `Idle`; the
-/// working line (`esc to interrupt`) is `Working`. `None`: no box found, or text typed in it.
-pub(crate) fn codex_screen(
-    screen: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<Screen> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let boxed = |l: &str| l.starts_with("› ") || l == "›";
-    let top = (0..lines.len()).rev().find(|&i| boxed(lines[i]))?;
-    // Only the footer may follow the box: a prompt line further up is the transcript.
-    if lines[top + 1..]
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .count()
-        > 3
-    {
-        return None;
-    }
-    let input = lines[top].trim_start_matches('›').trim();
-    let screen = |state, until, fixed| Screen {
-        state,
-        until,
-        fixed,
-        signal: "quota",
-    };
-    let above: Vec<&str> = lines[..top]
-        .iter()
-        .rev()
-        .skip_while(|l| l.trim().is_empty())
-        .take_while(|l| !l.trim().is_empty())
-        .copied()
-        .collect();
-    if above.iter().any(|l| l.contains("esc to interrupt")) {
-        return Some(screen(AgentState::Working, None, false));
-    }
-    if !(input.is_empty() || input.starts_with("Ask Codex to do anything")) {
-        return None;
-    }
-    // The notice is one wrapped paragraph opened by the program's `■`.
-    let notice = above.iter().rev().copied().collect::<Vec<_>>().join(" ");
-    if !(notice.starts_with('■') && notice.to_lowercase().contains("usage limit")) {
-        return Some(screen(AgentState::Idle, None, false));
-    }
-    let until = try_again_at(&notice, now, tz);
-    let state = if until.is_none_or(|u| now < u) {
-        AgentState::Blocked
-    } else {
-        AgentState::Idle
-    };
-    Some(screen(state, until, until.is_some()))
-}
-
-/// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
-/// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
-/// never held for good).
-pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
-    stop.cause.until().unwrap_or_else(|| {
-        stop.since
-            + if matches!(stop.cause, crate::state::EpisodeCause::RateLimit { .. }) {
-                RL_DEFAULT
-            } else {
-                QUOTA_WAIT
-            }
-    })
+/// Whether `screen` shows `agent` at a usage or rate limit that still stands: nothing typed
+/// there is answered.
+pub(crate) fn at_limit(s: &State, agent: &str, screen: &str, now: DateTime<Utc>) -> bool {
+    s.agents
+        .get(agent)
+        .and_then(|a| screen_reader(a.kind.as_deref()?))
+        .and_then(|read| read(screen, now, *chrono::Local::now().offset()))
+        .and_then(|screen| screen.limit(s, agent, now))
+        .is_some_and(|l| l != Limit::Over)
 }
 
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
@@ -757,67 +337,6 @@ pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
 pub(crate) fn same_reset(until: DateTime<Utc>, r: DateTime<Utc>) -> bool {
     let off = (until - r).num_minutes().rem_euclid(24 * 60);
     off <= 1 || off >= 24 * 60 - 1
-}
-
-/// Codex's `try again at 9:26 PM` (a reset today) or `try again at Dec 4th, 2026 1:15 AM` (on
-/// another day), in local wall-clock time. A bare time is the next one within 6 h before `now`
-/// to 18 h after (a 5 h window resets hours ahead; an older one is a stale notice).
-fn try_again_at(
-    notice: &str,
-    now: DateTime<Utc>,
-    tz: chrono::FixedOffset,
-) -> Option<DateTime<Utc>> {
-    let low = notice.to_lowercase();
-    let rest = &low[low.find("try again at ")? + 13..];
-    let words: Vec<&str> = rest
-        .split_whitespace()
-        .map(|w| w.trim_end_matches(['.', ',']))
-        .collect();
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let first = *words.first()?;
-    let month = MONTHS.iter().position(|m| first.starts_with(m));
-    let (date, clock) = match month {
-        Some(m) => {
-            let day: u32 = words
-                .get(1)?
-                .trim_end_matches(char::is_alphabetic)
-                .parse()
-                .ok()?;
-            let year: i32 = words.get(2)?.parse().ok()?;
-            (
-                Some(chrono::NaiveDate::from_ymd_opt(year, m as u32 + 1, day)?),
-                words.get(3..5)?,
-            )
-        }
-        None => (None, words.get(0..2)?),
-    };
-    let (h, m) = clock[0].split_once(':')?;
-    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    let h = match (clock[1], h) {
-        ("am", 12) => 0,
-        ("am", h) if h < 12 => h,
-        ("pm", 12) => 12,
-        ("pm", h) if h < 12 => h + 12,
-        _ => return None,
-    };
-    let day = date.unwrap_or_else(|| now.with_timezone(&tz).date_naive());
-    let at = day
-        .and_time(chrono::NaiveTime::from_hms_opt(h, m, 0)?)
-        .and_local_timezone(tz)
-        .single()?
-        .with_timezone(&Utc);
-    if date.is_some() {
-        return Some(at);
-    }
-    Some(if at < now - Duration::hours(6) {
-        at + Duration::days(1)
-    } else if at > now + Duration::hours(18) {
-        at - Duration::days(1)
-    } else {
-        at
-    })
 }
 
 /// The cause for a stopped agent: an intentional hold first, then herdr's `blocked` (a
@@ -1133,7 +652,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 cause.kind,
                 format!(
                     "{}: the {} act failed twice",
-                    crate::host::short(id),
+                    crate::agent_id::short(id),
                     cause.kind.name()
                 ),
             );
@@ -1163,8 +682,9 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             } else {
                 // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
                 // model-switch picker (#385) holds the agent until someone answers it: handed off too.
-                let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
-                let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
+                let picker = cause.detail == SWITCH_PICKER_CAUSE;
+                let broke = cause.detail == NO_CREDIT;
+                let far = picker || broke || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
                 let until = cause
                     .until
                     .map(|u| crate::ui::at(now, u))
@@ -1172,13 +692,22 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                 if far && c.handoff.is_some() {
                     Some(Act::Handoff {
                         to: c.handoff?.to_string(),
-                        extra: format!(
-                            "out of {} quota until {until}",
-                            a.kind.as_deref().unwrap_or("its program's")
-                        ),
+                        extra: if broke {
+                            NO_CREDIT.to_string()
+                        } else {
+                            format!(
+                                "out of {} quota until {until}",
+                                a.kind.as_deref().unwrap_or("its program's")
+                            )
+                        },
                     })
                 } else {
-                    let text = if picker {
+                    let text = if broke {
+                        format!(
+                            "{}: {NO_CREDIT} (no on_quota fallback took it)",
+                            crate::agent_id::short(id)
+                        )
+                    } else if picker {
                         // A usage-limit notice above the picker names the reset (#393); the picker alone
                         // shows before the limit.
                         let reset = cause
@@ -1187,11 +716,14 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                             .unwrap_or_default();
                         format!(
                             "{}: {}{reset} (no on_quota fallback)",
-                            crate::host::short(id),
+                            crate::agent_id::short(id),
                             cause.detail
                         )
                     } else {
-                        format!("{} is out of quota until {until}", crate::host::short(id))
+                        format!(
+                            "{} is out of quota until {until}",
+                            crate::agent_id::short(id)
+                        )
                     };
                     tell_or_fail(s, id, cause.kind, text, ep)
                 }
@@ -1206,7 +738,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                     cause.kind,
                     format!(
                         "{} is rate limited until {}; its tells wait and it is told to continue then",
-                        crate::host::short(id),
+                        crate::agent_id::short(id),
                         crate::ui::at(now, u)
                     ),
                     ep,
@@ -1229,7 +761,7 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                         s,
                         id,
                         cause.kind,
-                        format!("{} {}", crate::host::short(id), cause.detail),
+                        format!("{} {}", crate::agent_id::short(id), cause.detail),
                         ep,
                     )
                 } else {
@@ -1238,17 +770,21 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             }
         }
         // A held task and a resource wait are silent; `permission`, `waiting` and `unknown`
-        // are covered by the HUNG/STALLED push, which already names the cause.
-        StuckCause::Held | StuckCause::Permission | StuckCause::Waiting | StuckCause::Unknown => {
-            None
-        }
-        // question, context_full, error, account, unsent: one tell to the lead per episode.
+        // are covered by the HUNG/STALLED push, which already names the cause. An account
+        // stop is one login's outage: `account_notices` names every agent it stopped in one
+        // notice per host and outage (#460).
+        StuckCause::Held
+        | StuckCause::Permission
+        | StuckCause::Waiting
+        | StuckCause::Unknown
+        | StuckCause::Account => None,
+        // question, context_full, error, unsent: one tell to the lead per episode.
         _ if told => None,
         _ => tell_or_fail(
             s,
             id,
             cause.kind,
-            format!("{}: {}{}", crate::host::short(id), cause.detail, c.hint),
+            format!("{}: {}{}", crate::agent_id::short(id), cause.detail, c.hint),
             ep,
         ),
     };
@@ -1292,6 +828,9 @@ pub(crate) async fn screen(host: &Host, s: &State, id: &str) -> Option<String> {
     screen_of(host, &pane).await
 }
 
+/// What `HostStats.recent` says of a failed `agent.read`.
+const SCREEN_UNREAD: &str = "The screen of this pane could not be read.";
+
 /// As `screen`, for a herdr target: a pane id names one agent, a short name may be missing or
 /// shared. herdr answers `{type, read: {text, …}}`, as `pane.read` does (#393).
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
@@ -1303,13 +842,16 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
         .ok()
         .and_then(|v| v["read"]["text"].as_str())
         .map(str::to_string);
-    if text.is_none() {
-        host.herdr_error();
+    if text.is_some() {
+        host.answered(&host.subject_of(target), SCREEN_UNREAD);
+    } else {
+        host.failed(Counted::Herdr, host.subject_of(target), SCREEN_UNREAD);
         if let Ok(v) = &got {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {
                 eprintln!(
-                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply {v}"
+                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply, {}",
+                    crate::cmdline::unlogged(&v.to_string())
                 )
             });
         }
@@ -1344,37 +886,6 @@ pub(crate) fn background_shell(screen: &str) -> bool {
                     && w[3] == "running"
             })
     })
-}
-
-/// Whether the bottom of `screen` shows a selection dialog (a permission prompt, an
-/// `AskUserQuestion` menu, a plan approval): an Enter typed there would pick an option on
-/// the agent's behalf. Only the last lines count, so prose higher up cannot trip it.
-pub(crate) fn dialog_open(screen: &str) -> bool {
-    let tail: Vec<&str> = screen.lines().rev().take(25).collect();
-    let option = |l: &&str| {
-        let t = l
-            .trim_start()
-            .trim_start_matches(['❯', '>', '❭', '›'])
-            .trim_start();
-        t.starts_with("1.") || t.starts_with("1)")
-    };
-    // The program's own lines open with the phrase (maybe behind a box border); an agent's
-    // prose quoting it does not.
-    let phrase = |l: &&str| {
-        let t = l.trim_start_matches([' ', '│', '┃']);
-        [
-            "Do you want to",
-            "Would you like to proceed",
-            "Esc to cancel",
-            "Enter to select",
-        ]
-        .iter()
-        .any(|p| t.starts_with(p))
-    };
-    tail.iter().any(phrase)
-        || tail
-            .iter()
-            .any(|l| l.trim_start().starts_with('❯') && option(l))
 }
 
 /// The agy log scanner's memory: bytes already read per agent, and when a quota signal was last
@@ -1480,10 +991,13 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     logs.offsets.retain(|id, _| state.agents.contains_key(id));
     logs.reported.retain(|id, _| state.agents.contains_key(id));
     for (id, a) in &state.agents {
-        if a.host != host.cfg.host || a.kind.as_deref() != Some("agy") {
+        let Some(kind) = a.kind.as_deref().filter(|k| *k == "agy") else {
+            continue;
+        };
+        if a.host != host.cfg.host {
             continue;
         }
-        let path = crate::host::agy_log_path(&host.cfg.data_dir, crate::host::short(id));
+        let path = crate::host::log_path(&host.cfg.data_dir, kind, crate::agent_id::short(id));
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -1560,6 +1074,137 @@ pub async fn agy_logs(host: &Host, state: &State, logs: &mut AgyLogs) {
     }
 }
 
+/// What `devin_logs` remembers between passes: the bytes read of each (agent, pid) log, and the
+/// reset already reported per agent.
+#[derive(Default)]
+pub struct DevinLogs {
+    offsets: HashMap<(String, u32), u64>,
+    reported: HashMap<String, DateTime<Utc>>,
+}
+
+/// The reset a devin log line proves, when it is the CLI's own `ACP: agent error` about the
+/// free model's rate limit, written at or after `since` and not yet over at `now`. The line
+/// opens with an RFC 3339 time; its `(at HH:MM UTC)` is the reset, else its `reset in N minutes`.
+fn devin_log_reset(line: &str, since: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if !line.contains("ACP: agent error") || !line.to_lowercase().contains("rate limit") {
+        return None;
+    }
+    let at: DateTime<Utc> = line.split_whitespace().next()?.parse().ok()?;
+    if at < since {
+        return None;
+    }
+    let until = reset_at(line, at).or_else(|| retry_in(line).map(|w| at + w))?;
+    (until > now).then_some(until)
+}
+
+/// The log of devin process `pid` in `dir`: its `devin_<start>_<pid>.log`, found by the pid alone.
+fn devin_log_of(dir: &std::path::Path, pid: u32) -> Option<std::path::PathBuf> {
+    let tail = format!("_{pid}.log");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("devin_") && n.ends_with(&tail))
+        })
+}
+
+/// A devin whose model rate limit is only in the CLI's log (the notice is not on its screen)
+/// still stops every prompt. Read the new bytes of the log of each `devin` process under the
+/// agent's pane, by pid and no other attribution, and publish the `rate_limit` signal the screen
+/// path publishes, so `quota_block_reason` holds every devin on the host until the reset (#1045).
+pub async fn devin_logs(host: &Host, state: &State, logs: &mut DevinLogs) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(dir) = crate::quota::devin_logs() else {
+        return;
+    };
+    let devins: Vec<(&String, &Agent)> = state
+        .agents
+        .iter()
+        .filter(|(_, a)| a.host == host.cfg.host && a.kind.as_deref() == Some("devin"))
+        .collect();
+    if devins.is_empty() {
+        return;
+    }
+    let Ok(shells) = host.pane_shells().await else {
+        return;
+    };
+    let procs = crate::scan::Procs::read();
+    let now = Utc::now();
+    logs.offsets
+        .retain(|(id, _), _| state.agents.contains_key(id));
+    logs.reported.retain(|id, _| state.agents.contains_key(id));
+    for (id, a) in devins {
+        let Some((_, shell)) = shells.iter().find(|(agent, _)| agent == id) else {
+            continue;
+        };
+        for pid in procs
+            .tree(*shell)
+            .into_iter()
+            .filter(|p| procs.0.get(p).is_some_and(|p| p.name == "devin"))
+        {
+            let Some(mut file) = devin_log_of(&dir, pid).and_then(|p| std::fs::File::open(p).ok())
+            else {
+                continue;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            // A first sight reads the last 256 KiB: a limit older than that is long over.
+            let key = (id.clone(), pid);
+            let from = logs
+                .offsets
+                .get(&key)
+                .copied()
+                .filter(|o| *o <= len)
+                .unwrap_or(len.saturating_sub(256 * 1024));
+            let mut bytes = Vec::new();
+            if file.seek(SeekFrom::Start(from)).is_err() || file.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            // Only complete lines count; a half-written one is read again next pass.
+            let Some(end) = bytes.iter().rposition(|b| *b == b'\n').map(|p| p + 1) else {
+                continue;
+            };
+            let until = String::from_utf8_lossy(&bytes[..end])
+                .lines()
+                .filter_map(|l| devin_log_reset(l, a.since, now))
+                .max();
+            let mut consumed = true;
+            if let Some(until) = until
+                && logs
+                    .reported
+                    .get(id)
+                    .is_none_or(|r| until > *r + Duration::minutes(1))
+            {
+                let mins = ((until - now).num_seconds() + 59) / 60;
+                let detail = format!(
+                    "rate limit resets in {mins} minutes (at {} UTC)",
+                    until.format("%H:%M")
+                );
+                let sent = host
+                    .publish(host.presence(Known::AgentSignal(AgentSignal {
+                        agent: id.clone(),
+                        program: "devin".into(),
+                        signal: "rate_limit".into(),
+                        detail: Some(detail),
+                    })))
+                    .await;
+                if sent {
+                    logs.reported.insert(id.clone(), until);
+                } else {
+                    consumed = false;
+                }
+            }
+            if consumed {
+                logs.offsets.insert(key, from + end as u64);
+            }
+        }
+    }
+}
+
 async fn self_publish_signal(host: &Host, id: &str, detail: &str) -> bool {
     host.publish(host.presence(Known::AgentSignal(AgentSignal {
         agent: id.to_string(),
@@ -1575,22 +1220,36 @@ fn minute(t: Option<DateTime<Utc>>) -> Option<i64> {
     t.map(|t| t.timestamp() / 60)
 }
 
-/// The quota-account key an agent is read under. Only claude splits accounts today, and only a
-/// spawned agent's profile says which one; anything else is its program's stock account. A
+/// The quota-account key an agent is read under. Only a spawned agent's profile says which one
+/// (`quota_kind`); anything else is its program's stock account. A
 /// fleet.toml that changed under the agent cannot rewrite history, so a missing or mismatched
 /// profile falls back.
 fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
-    if program != "claude" {
-        return program.to_string();
-    }
     let account = (|| {
         let sp = s.spawn_of(id)?;
         let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-        let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let (cfg, _) =
+            crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
         let prof = cfg.profiles.get(&sp.request.profile)?;
-        (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
+        (prof.kind == program).then(|| crate::fleet_config::quota_kind(prof))
     })();
     account.unwrap_or_else(|| program.to_string())
+}
+
+/// The cause of an agent whose API key has nothing left: no reset is known.
+const NO_CREDIT: &str = "the API key is out of credit";
+
+/// How long after it stopped an agent's account may still be read as out: the balance is asked
+/// for every few minutes, not at the stop.
+const BALANCE_LAG: Duration = Duration::minutes(6);
+
+/// Whether `id`'s last turn was refused for payment. Claude Code names OpenRouter's 402 no kind
+/// of its own (`error: "unknown"`), so its message is what tells.
+fn refused_payment(s: &State, id: &str) -> bool {
+    s.episodes
+        .get(id)
+        .and_then(|e| e.program.as_ref())
+        .is_some_and(|p| p.detail.contains("API Error: 402"))
 }
 
 /// The `on_quota` profile `id` may be handed to, when this host can use it: never a profile
@@ -1601,16 +1260,17 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     if crate::spawn::replacement_open(s, id) {
         return None;
     }
-    let sp = s.spawn_of(id)?;
+    // A handoff closes the pane: never one a person opened (#1382).
+    let sp = s.spawn_of(id).filter(|sp| !sp.adopted)?;
     if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Quota) {
         return None;
     }
     let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
-    let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
     let prof = cfg.profiles.get(&sp.request.profile)?;
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
-    if crate::spawn::quota_kind(target) == crate::spawn::quota_kind(prof)
+    if crate::fleet_config::quota_kind(target) == crate::fleet_config::quota_kind(prof)
         || target
             .host
             .as_ref()
@@ -1618,7 +1278,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
         || crate::spawn::quota_block_reason(
             s,
             &host.cfg.host,
-            &crate::spawn::quota_kind(target),
+            &crate::fleet_config::quota_kind(target),
             now,
         )
         .is_some()
@@ -1651,6 +1311,10 @@ pub async fn check(
     a: &Agent,
     now: DateTime<Utc>,
 ) -> Option<(Cause, String)> {
+    // A restart's shell says nothing about the agent.
+    if a.pane.as_deref().is_some_and(|p| host.restart_holds(p)) {
+        return None;
+    }
     let stall = Duration::minutes(host.cfg.stall_min as i64);
     let deaf = crate::doctor::deaf(s, id, a, now, stall);
     // The stretch's start: the unread tell's send for a deaf agent, else its state's own.
@@ -1661,7 +1325,15 @@ pub async fn check(
     // too, and stopped only on a blocking startup screen (#368) or that quota notice.
     let reader = a.kind.as_deref().and_then(screen_reader);
     let done_read = a.state == AgentState::Done && reader.is_some();
-    if !eligible && !done_read {
+    // A claude done at a refused payment, and any agent done while a key here is out, is read
+    // too: `no_credit` below says whether it is this one's.
+    let key_rows = format!("{}:{}", host.cfg.host, crate::fleet_config::KEY_ACCOUNT);
+    let may_be_broke = a.state == AgentState::Done
+        && (refused_payment(s, id)
+            || s.quotas
+                .iter()
+                .any(|(k, q)| k.starts_with(&key_rows) && q.exhausted_at(now)));
+    if !eligible && !done_read && !may_be_broke {
         not_stuck(host, s, eps, id).await;
         return None;
     }
@@ -1679,17 +1351,29 @@ pub async fn check(
         });
     // codex's pre-limit model-switch picker (#385) shows mid-run too, on a worked agent: unlike a
     // startup screen it reads as quota, handed off at once, never answered.
-    let on_screen = crate::spawn::blocking_screen(a.kind.as_deref(), &screen);
-    let picker = on_screen == Some(crate::spawn::SWITCH_PICKER_CAUSE);
+    let on_screen = blocking_screen(a.kind.as_deref(), &screen);
+    let picker = on_screen == Some(SWITCH_PICKER_CAUSE);
     let startup = on_screen.filter(|_| !picker);
-    if !eligible && notice.is_none() && !picker && (a.worked.is_some() || startup.is_none()) {
-        not_stuck(host, s, eps, id).await;
-        return None;
-    }
     let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
     let quota = quota_key
         .as_deref()
         .and_then(|k| s.quotas.get(&format!("{}:{k}", host.cfg.host)));
+    let pays_by_key = quota_key
+        .as_deref()
+        .is_some_and(|k| k.starts_with(crate::fleet_config::KEY_ACCOUNT));
+    // As devin's rule: only an agent that stopped inside the outage stopped for it.
+    let broke = pays_by_key
+        && (refused_payment(s, id)
+            || quota.is_some_and(|q| q.stopped_by_outage(a.since + BALANCE_LAG, now)));
+    if !eligible
+        && notice.is_none()
+        && !picker
+        && !broke
+        && (a.worked.is_some() || startup.is_none())
+    {
+        not_stuck(host, s, eps, id).await;
+        return None;
+    }
     // The screen read is a hint only: it may ride along in the message to the lead, never
     // decide the cause or drive an action.
     let hint = stuck_cause(a.kind.as_deref(), &screen, quota, now);
@@ -1710,6 +1394,10 @@ pub async fn check(
     if let Some(why) = blocked {
         cause = Cause::simple(StuckCause::Permission, why);
     }
+    // An idle pane with a selection dialog up is waiting on an answer, not idle (#832).
+    if matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown) && dialog_open(&screen) {
+        cause = Cause::simple(StuckCause::Permission, "dialog open");
+    }
     // Without the host's `quota` signal (#335), the notice itself names the cause.
     if let Some(sc) = &notice
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -1729,16 +1417,24 @@ pub async fn check(
         )
     {
         // codex shows the picker below its usage-limit notice too (#393): its reset rides along.
-        let until = screen.rfind('■').and_then(|i| {
-            let notice = screen[i..].split("\n\n").next().unwrap_or_default();
-            let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
-            try_again_at(&notice, a.since, *chrono::Local::now().offset())
-        });
+        let until = limit_reset(&screen, a.since, *chrono::Local::now().offset());
         cause = Cause {
             kind: StuckCause::Quota,
-            detail: crate::spawn::SWITCH_PICKER_CAUSE.into(),
+            detail: SWITCH_PICKER_CAUSE.into(),
             until: until.filter(|u| now < *u),
         };
+    }
+    if broke
+        && matches!(
+            cause.kind,
+            StuckCause::Waiting
+                | StuckCause::Unknown
+                | StuckCause::Error
+                | StuckCause::Account
+                | StuckCause::Quota
+        )
+    {
+        cause = Cause::simple(StuckCause::Quota, NO_CREDIT);
     }
     if let Some((_, d)) = &deaf
         && matches!(cause.kind, StuckCause::Waiting | StuckCause::Unknown)
@@ -1793,17 +1489,19 @@ pub async fn check(
     // agy's quota line and Codex's usage-limit notice (#335) are the program's own final
     // answer for the turn: unlike a screen hint, waiting out the usual stall grace only leaves
     // the issue parked.
+    let program = a.kind.as_deref().and_then(Program::of);
+    let ends_turn = program.and_then(|p| p.ends_turn_with);
     let immediate = cause.kind == StuckCause::Quota
         && (notice.is_some()
             || picker
-            || matches!(a.kind.as_deref(), Some("agy" | "codex"))
+            || ends_turn == Some(StuckCause::Quota)
                 && s.episodes.get(id).and_then(|e| e.program.as_ref()).is_some_and(|p| {
                     matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
                         && a.worked.is_none_or(|w| p.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
-        || (cause.kind == StuckCause::RateLimit && a.kind.as_deref() == Some("devin"));
+        || (cause.kind == StuckCause::RateLimit && ends_turn == Some(StuckCause::RateLimit));
     if closed || busy || (blocked.is_none() && !immediate && now - start < stall) {
         return Some((cause, tail));
     }
@@ -1821,7 +1519,7 @@ pub async fn check(
                 s,
                 id,
                 cause.kind,
-                format!("{}: {why}", crate::host::short(id)),
+                format!("{}: {why}", crate::agent_id::short(id)),
             ) {
                 Some(act) => {
                     ep.begin(cause.kind);
@@ -1891,7 +1589,7 @@ fn downgrade(
     if act_ok && in_tree {
         return Some(act);
     }
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let text = match act {
         Act::Tell { .. } => return Some(act),
         Act::Handoff { to, extra } => format!("{name} would be handed to {to} ({extra})"),
@@ -1917,7 +1615,7 @@ async fn run(
     cause: &Cause,
     act: &Act,
 ) -> bool {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     match act {
         Act::Continue => {
             // The log is the dedupe across restarts: one `continue` per episode, like a tell.
@@ -1945,8 +1643,12 @@ async fn run(
             // same-short-name agents on two hosts never suppress each other and `handoffs()`'s
             // full-id `QUOTA` tell is recognized here too.
             let host_actor_id = host.actor().id;
+            // A rate-limit notice names its reset, and `a.since` moves with every state flap of a
+            // retrying agent: the same notice (same text) is the dedupe, whenever it was sent (#1069).
+            let same_notice = |m: &MsgSent| *kind == "RATE_LIMIT" && m.text == *text;
             if events.iter().any(|e| {
-                e.ts > a.since
+                (e.ts > a.since
+                    || matches!(&e.body, Body::Known(Known::MsgSent(m)) if same_notice(m)))
                     && matches!(&e.body,
                         Body::Known(Known::MsgSent(m))
                             if m.kind == *kind
@@ -1975,7 +1677,7 @@ async fn run(
             let Some((old_spawn, sp)) = s.spawn_entry_of(id) else {
                 return false;
             };
-            match crate::spawn::hand_off(
+            match crate::handoff::hand_off(
                 host,
                 s,
                 old_spawn,
@@ -2008,7 +1710,8 @@ pub const COMPACTIONS: u32 = 3;
 /// cut), a spawn record to hand over, no replacement open (also what keeps a host restart from
 /// handing it off twice), its tasks not all finished, no PR of its `READY` merged and no retire
 /// under way. One that its lead was already
-/// asked about (`HANDOFF?` since its latest compaction) is left out.
+/// asked about (`HANDOFF?` since its latest compaction) is left out. An adopted one is in: its
+/// host only asks its lead.
 pub fn worn_out<'a>(
     s: &'a State,
     events: &[Event],
@@ -2022,7 +1725,10 @@ pub fn worn_out<'a>(
             c.count >= COMPACTIONS
                 && id.starts_with(prefix)
                 && s.agents.get(id).is_some_and(|a| {
-                    a.host == host && matches!(a.state, AgentState::Idle | AgentState::Done)
+                    a.host == host
+                        && matches!(a.state, AgentState::Idle | AgentState::Done)
+                        // A handoff closes the pane, and its running job with it.
+                        && !crate::idle::job_holds(a, now)
                 })
                 && s.roles
                     .get(*id)
@@ -2044,10 +1750,7 @@ pub fn worn_out<'a>(
                 // Finished work, a merged PR, or a retire under way is nobody's to continue.
                 && !task_closed(s, id)
                 && !merged(s, events, id)
-                && !s
-                    .retires
-                    .values()
-                    .any(|r| &r.request.agent == *id && r.open())
+                && !s.retire_open(id)
         })
         .map(|(id, _)| id)
         .collect()
@@ -2055,7 +1758,7 @@ pub fn worn_out<'a>(
 
 /// Whether a rate limit that has not reset yet holds `id`: its own signal or stuck record, or
 /// (`quota_block_reason`) its account's, which for devin any agent of the host may have shown.
-fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
+pub(crate) fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     s.episodes.get(id).is_some_and(|e| {
         matches!(e.cause, crate::state::EpisodeCause::RateLimit { until } if until.is_none_or(|u| u > now))
             || e.program.as_ref().is_some_and(|p| {
@@ -2069,15 +1772,14 @@ fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
     })
 }
 
-/// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
-/// is delivered and merged, whatever its task's state says.
+/// Whether a PR `id` sent a `READY` for has merged: its work is delivered and merged, whatever its task's state says.
 fn merged(s: &State, events: &[Event], id: &str) -> bool {
     events.iter().any(|e| {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
-                    && crate::review::pr_of(&m.reference, &m.text)
-                        .is_some_and(|(slug, n)| s.pr_ended(&State::verdict_key(&slug, n))))
+                    && s.pr_in(&m.reference, &m.text)
+                        .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
 
@@ -2085,7 +1787,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
 /// host does not: no `--stuck-act`, or its own handoff failed. `cmd` is the handoff command,
 /// named only when the host proved it builds (#743); without one, `why` says what stands in the way.
 pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> MsgSent {
-    let name = crate::host::short(id);
+    let name = crate::agent_id::short(id);
     let n = s.compactions.get(id).map_or(0, |c| c.count);
     MsgSent {
         to: crate::doctor::escalate(s, id)
@@ -2096,6 +1798,32 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
         text: format!(
             "{name} compacted its context {n} times on one PR: hand it to a fresh session{}; {why}",
             cmd.map_or_else(String::new, |c| format!(" (`{c}`)"))
+        ),
+        closes: Vec::new(),
+        group: None,
+    }
+}
+
+/// #458: the tell that asks domain lead `agent` to hand itself over.
+fn rotate_tell(s: &State, agent: &str, tokens: u64, session: &str, threshold: u64) -> MsgSent {
+    let name = s
+        .spawn_of(agent)
+        .map_or(agent, |sp| sp.request.name.as_str());
+    // The host never hands an adopted lead over itself (#1382).
+    let else_host = if s.adopted(agent) {
+        String::new()
+    } else {
+        format!(
+            ". Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
+            2 * threshold
+        )
+    };
+    MsgSent {
+        to: agent.to_string(),
+        kind: "ROTATE".into(),
+        reference: crate::rotate::lead_rotate_ref(session),
+        text: format!(
+            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`{else_host}"
         ),
         closes: Vec::new(),
         group: None,
@@ -2145,7 +1873,7 @@ pub fn account_resumes(
             if !fixed || sent {
                 return None;
             }
-            let name = crate::host::short(id);
+            let name = crate::agent_id::short(id);
             Some(if act {
                 MsgSent {
                     to: id.clone(),
@@ -2172,10 +1900,713 @@ pub fn account_resumes(
         })
         .collect()
 }
+/// The `ref` of the one `ACCOUNT` notice per host and login (`<host>:<program>`).
+fn account_ref(host: &str, program: &str) -> String {
+    format!("account:{host}:{program}")
+}
+
+/// #460: one `ACCOUNT` notice per host and outage, in place of one per agent. An outage is one
+/// login's (the same program on the same host, `State::turns`) since its last turn ended; it
+/// names every agent of this host process (`prefix`) in the fleet tree it stopped, to the root
+/// coordinator: only a human `/login` fixes it, and `account_resumes` then resumes them. An
+/// agent the outage stops after a notice went is named in one more notice, so each stopped
+/// agent is named once per outage.
+pub fn account_notices(s: &State, events: &[Event], host: &str, prefix: &str) -> Vec<MsgSent> {
+    let mut stopped: BTreeMap<&str, Vec<(&String, DateTime<Utc>)>> = BTreeMap::new();
+    for (id, a) in &s.agents {
+        if a.host != host || !id.starts_with(prefix) || !s.in_tree(id) || !s.stopped_on_account(id)
+        {
+            continue;
+        }
+        let Some(stop) = s.episodes.get(id).and_then(|e| e.program.as_ref()) else {
+            continue;
+        };
+        // A turn of the same login since the stop: fixed, `account_resumes`' business.
+        if s.turns
+            .get(&format!("{host}:{}", stop.name))
+            .is_some_and(|t| *t > stop.since)
+        {
+            continue;
+        }
+        stopped
+            .entry(stop.name.as_str())
+            .or_default()
+            .push((id, stop.since));
+    }
+    let to = s
+        .coordinator()
+        .unwrap_or(crate::event::COORDINATOR)
+        .to_string();
+    stopped
+        .into_iter()
+        .filter_map(|(program, agents)| {
+            let reference = account_ref(host, program);
+            // The outage began after the login's last turn: earlier notices were another's.
+            let began = s.turns.get(&format!("{host}:{program}"));
+            let last = events
+                .iter()
+                .filter(|e| {
+                    began.is_none_or(|t| e.ts > *t)
+                        && matches!(&e.body, Body::Known(Known::MsgSent(m))
+                        if m.kind == "ACCOUNT" && m.reference == reference)
+                })
+                .map(|e| e.ts)
+                .max();
+            let new: Vec<String> = agents
+                .iter()
+                .filter(|(_, since)| last.is_none_or(|l| l < *since))
+                .map(|(id, _)| crate::agent_id::short(id).to_string())
+                .collect();
+            if new.is_empty() {
+                return None;
+            }
+            let more = if last.is_some() { " more" } else { "" };
+            Some(MsgSent {
+                to: to.clone(),
+                kind: "ACCOUNT".into(),
+                reference,
+                text: format!(
+                    "the {program} login on {host} stopped {}{more} agent{}: {}. Run /login in any {program} pane there; the host resumes them once a turn of that login ends",
+                    new.len(),
+                    if new.len() == 1 { "" } else { "s" },
+                    new.join(", ")
+                ),
+                closes: Vec::new(),
+                group: None,
+            })
+        })
+        .collect()
+}
+
+/// Why an agent that never reached `working` needs a look, or None. An agent that worked,
+/// is working or done, or whose task closed is never reported — an idle agent that finished
+/// its work stays put. The cause mirrors a stuck signal's: `quota` when the program's
+/// account is out on this host (the reset comes from the spent window), `unknown` when it
+/// simply never started.
+fn never_started(
+    state: &State,
+    events: &[Event],
+    a: &crate::state::Agent,
+    sp: &Spawn,
+    prof: &Profile,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Option<(StuckCause, Option<DateTime<Utc>>, String)> {
+    let id = &sp.request.agent;
+    let task_done = sp
+        .request
+        .issue
+        .map(|i| crate::state::task_id(&sp.request.repo, i))
+        .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
+        .is_some_and(|st| st.is_terminal());
+    if state
+        .never_started
+        .get(id)
+        .is_some_and(crate::stall::NeverStarted::has_started)
+        // Its record began when it was adopted, not when it started.
+        || sp.adopted
+        || a.worked.is_some()
+        || reached_working(events, id, sp.since)
+        || a.state == AgentState::Working
+        || a.state == AgentState::Done
+        || task_done
+    {
+        return None;
+    }
+    // The idle must postdate the outage: an agent already stopped when the account ran out
+    // did not stop for quota — it is the plain never-started case below.
+    if let Some(q) = state
+        .quotas
+        .get(&format!("{host}:{}", quota_kind(prof)))
+        .filter(|q| q.stopped_by_outage(a.since, now))
+    {
+        let until = q
+            .windows
+            .iter()
+            .filter(|w| w.used_pct >= 100.0)
+            .filter_map(|w| w.resets_at)
+            .filter(|r| *r > now)
+            .min();
+        return Some((
+            StuckCause::Quota,
+            until,
+            format!("{} quota on {host} is exhausted", quota_kind(prof)),
+        ));
+    }
+    let min = chrono::Duration::minutes(prof.handoff_min.unwrap_or(5) as i64);
+    if sp.answered().is_some_and(|t| now - t > min) {
+        return Some((
+            StuckCause::Unknown,
+            None,
+            format!(
+                "{} within {}m",
+                crate::stall::NEVER_WORKED,
+                prof.handoff_min.unwrap_or(5)
+            ),
+        ));
+    }
+    None
+}
+
+/// The never-started scan: a spawned agent that never reached `working` is reported to the
+/// lead — except the one case the fleet acts on: its program is out of quota with the reset
+/// far out, so the work moves to the profile's `on_quota` (deduped through `replaces`).
+pub(crate) async fn handoffs(
+    host: &Arc<Host>,
+    state: &State,
+    events: &[Event],
+    warned: &mut HashSet<String>,
+) {
+    let Some(_busy) = host.busy_guard("handoffs") else {
+        return;
+    };
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    // A config that cannot be read fails the spawn that needs it, which says why; here the
+    // flags' checkouts still serve.
+    let checkouts = host
+        .cfg
+        .checkouts_now()
+        .unwrap_or_else(|_| host.cfg.checkouts.clone());
+    for (id, a) in &state.agents {
+        if !id.starts_with(&prefix) {
+            continue;
+        }
+        let Some((old_spawn, sp)) = state
+            .spawns
+            .iter()
+            .filter(|(_, s)| s.request.agent == *id && s.result().is_some_and(|r| r.ok))
+            .max_by_key(|(_, s)| s.since)
+        else {
+            continue;
+        };
+        if replacement_open(state, id) {
+            continue;
+        }
+        let Some(checkout) = checkouts.get(&sp.request.repo) else {
+            continue;
+        };
+        let (cfg, _) = match load_in(checkout, host.cfg.config_dir.as_deref()) {
+            Ok(x) => x,
+            Err(e) => {
+                if warned.insert(id.clone()) {
+                    eprintln!("agent-fleet host: handoff for {id}: {e:#}");
+                }
+                continue;
+            }
+        };
+        let Some(prof) = cfg.profiles.get(&sp.request.profile) else {
+            continue;
+        };
+        let now = Utc::now();
+        let Some((cause, until, why)) =
+            never_started(state, events, a, sp, prof, &host.cfg.host, now)
+        else {
+            continue;
+        };
+        let name = crate::agent_id::short(id);
+        let broke = cause == StuckCause::Quota
+            && crate::fleet_config::quota_kind(prof).starts_with(crate::fleet_config::KEY_ACCOUNT);
+        let mut text = match cause {
+            _ if broke => format!("{name}: {NO_CREDIT}"),
+            StuckCause::Quota => format!(
+                "{name} is out of quota until {}",
+                until
+                    .map(|u| crate::ui::at(now, u))
+                    .unwrap_or_else(|| "an unknown time".into())
+            ),
+            _ => format!("{name} {why}"),
+        };
+        if cause == StuckCause::Quota {
+            // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved.
+            let far = broke || until.is_some_and(|u| u - now > crate::stuck::QUOTA_WAIT);
+            if far && let Some(to) = crate::stuck::on_quota(host, state, id, now) {
+                if host.cfg.stuck_act {
+                    match hand_off(
+                        host,
+                        state,
+                        old_spawn,
+                        sp,
+                        &to,
+                        &why,
+                        crate::handoff::Why::Quota,
+                    )
+                    .await
+                    {
+                        Ok(()) => continue,
+                        // The lead hears why and the way through, once, as the QUOTA tell.
+                        Err(e) => {
+                            if warned.insert(id.clone()) {
+                                eprintln!("agent-fleet host: handoff for {id}: {e:#}");
+                            }
+                            text = format!("{text}; its handoff to {to} failed: {e:#}");
+                        }
+                    }
+                } else {
+                    // --stuck-act off: the handoff becomes a would-be tell, deduped in the log
+                    // like every tell.
+                    text = format!(
+                        "{name} would be handed to {to} ({why}) — stuck actions are off (--stuck-act)"
+                    );
+                }
+            }
+        }
+        // Everything else is a tell: deduped through the folded `State.never_started` state
+        // machine (keyed by full agent id and session), so an unwritten tell is retried and
+        // same-short-name agents on two hosts never suppress each other.
+        let ns = state.never_started.get(id);
+        let already_sent = |kind: &str| match kind {
+            "QUOTA" => ns.is_some_and(crate::stall::NeverStarted::quota_told),
+            "SPAWN-FAILED" => ns.is_some_and(crate::stall::NeverStarted::requester_told),
+            "NEVER_STARTED" => ns.is_some_and(crate::stall::NeverStarted::lead_told),
+            _ => false,
+        };
+        let mut tells: Vec<(String, &str)> = Vec::new();
+        // The requester may be watching nothing (`--no-wait`): a spawn that never worked is its
+        // failure, whether or not the agent has a lead. It gets SPAWN-FAILED instead of the lead's kind.
+        // A requester outside the fleet tree is never rung: the coordinator hears instead.
+        let requester = (cause != StuckCause::Quota)
+            .then(|| state.outcome_recipient_for_work(&sp.by, id, Utc::now()));
+        let requester_rerouted = requester
+            .as_ref()
+            .is_some_and(|to| *to != state.outcome_recipient(&sp.by));
+        if let Some(r) = &requester {
+            tells.push((r.clone(), "SPAWN-FAILED"));
+        }
+        if let Some(to) = crate::doctor::escalate(state, id)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
+            && requester.as_deref() != Some(to)
+        {
+            let kind = match cause {
+                StuckCause::Quota => "QUOTA",
+                _ => "NEVER_STARTED",
+            };
+            tells.push((to.to_string(), kind));
+        }
+        let session = state.session_of(id);
+        for (to, kind) in tells {
+            if already_sent(kind) {
+                continue;
+            }
+            let mut env = host.presence(Known::MsgSent(MsgSent {
+                to,
+                kind: kind.into(),
+                reference: id.clone(),
+                text: if kind == "SPAWN-FAILED" && requester_rerouted {
+                    format!("{text} {}", crate::state::REROUTED)
+                } else {
+                    text.clone()
+                },
+                closes: Vec::new(),
+                group: None,
+            }));
+            if let Some(s) = &session {
+                env = env.re(s);
+            }
+            host.publish(env).await;
+        }
+    }
+}
+
+/// One `PROFILE-HELD` to the coordinator for each outage of a profile on this host (#1881). The
+/// id is made of the profile and when the outage began, so a probe that fails, a later pass and
+/// a restarted host add nothing to the log.
+pub(crate) async fn tell_held_profiles(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let Some(to) = state.coordinator() else {
+        return;
+    };
+    let mine = format!("{}:", host.cfg.host);
+    for (key, breaker) in &state.breakers {
+        let (Some(profile), Some(opened)) = (key.strip_prefix(&mine), breaker.opened()) else {
+            continue;
+        };
+        let at = u64::try_from(opened.timestamp_millis()).unwrap_or_default();
+        let hash = fnv1a(FNV_START, key.as_bytes());
+        let id = ulid::Ulid::from_parts(at, hash.into()).to_string();
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: TellKind::ProfileHeld.wire().into(),
+            reference: profile.to_string(),
+            text: format!(
+                "profile {profile} on {}: its last agents came up and never started work, so none \
+                 is spawned with it there; one spawn is tried again every {} min. See what one of \
+                 them shows.",
+                host.cfg.host,
+                crate::stall::BREAKER_WAIT.num_minutes()
+            ),
+            closes: Vec::new(),
+            group: None,
+        }));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
+        }
+    }
+}
+
+/// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
+/// whoever a stuck agent on this host reports to: its lead, else an up root-coordinator, else
+/// nobody. The ladder (`Classified -> Pushed -> Escalated`) is folded into `State.stalls` keyed
+/// by full agent id and guarded by `agent.up` session, so a restart does not re-report, an
+/// unwritten push retries on the next pass, and agents sharing a short name on different hosts
+/// never suppress each other.
+pub(crate) async fn stuck(
+    host: &Arc<Host>,
+    state: &State,
+    events: &[Event],
+    seen: &mut crate::stuck::Seen,
+) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let min = chrono::Duration::minutes(host.cfg.stall_min as i64);
+    let now = Utc::now();
+    for m in
+        crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
+            .into_iter()
+            .chain(crate::stuck::account_notices(
+                state,
+                events,
+                &host.cfg.host,
+                &prefix,
+            ))
+    {
+        host.publish(host.presence(Known::MsgSent(m))).await;
+    }
+    // #457: a fresh session of its profile takes over an implementer worn out by compactions.
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
+        // #1382: a handoff closes the pane somebody opened by hand: its lead decides that.
+        let adopted = state.adopted(id);
+        if adopted || !host.cfg.stuck_act {
+            // #743: the ring names only a command its host could run now.
+            let why = if adopted {
+                "it was started by hand, so its host does not hand it over itself"
+            } else {
+                "this host does not act, no --stuck-act"
+            };
+            let cmd = match state.spawn_entry_of(id) {
+                None => Err("it has no spawn record".to_string()),
+                Some((_, sp))
+                    if !crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Manual) =>
+                {
+                    Err(format!("its handoff is {:?}", sp.handoff))
+                }
+                Some((_, sp)) => {
+                    let to = &sp.request.profile;
+                    host_handoff_request(host, state, sp, to, "")
+                        .await
+                        .map(|_| format!("agent-fleet handoff {} --to {to}", sp.request.name))
+                        .map_err(|e| format!("{e:#}"))
+                }
+            };
+            let m = match cmd {
+                Ok(cmd) => crate::stuck::handoff_suggestion(state, id, Some(&cmd), why),
+                Err(e) => crate::stuck::handoff_suggestion(
+                    state,
+                    id,
+                    None,
+                    &format!("{why}; `agent-fleet handoff` would fail: {e}"),
+                ),
+            };
+            host.publish(host.presence(Known::MsgSent(m))).await;
+            continue;
+        }
+        let Some((old_spawn, sp)) = state.spawn_entry_of(id) else {
+            continue;
+        };
+        let n = state.compactions.get(id).map_or(0, |c| c.count);
+        let note = format!("its context was compacted {n} times; a fresh session continues");
+        if let Err(err) = hand_off(
+            host,
+            state,
+            old_spawn,
+            sp,
+            &sp.request.profile,
+            &note,
+            crate::handoff::Why::Worn,
+        )
+        .await
+        {
+            // The lead decides instead: one HANDOFF? naming why the host could not.
+            eprintln!("agent-fleet host: {id}: handoff after {n} compactions: {err:#}");
+            let why = format!("the host's own handoff failed: {err:#}");
+            let m = crate::stuck::handoff_suggestion(state, id, None, &why);
+            host.publish(host.presence(Known::MsgSent(m))).await;
+        }
+    }
+    // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
+    // that, or idle 4 h past it, its host hands it over.
+    let threshold = host.cfg.config_dir.as_deref().and_then(|d| {
+        crate::fleet_config::coordinator_rotate_at_tokens(d)
+            .ok()
+            .flatten()
+    });
+    if let Some(threshold) = threshold {
+        let now = chrono::Utc::now();
+        let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);
+        let due = crate::rotate::lead_rotations(
+            state,
+            events,
+            &sizes,
+            &host.cfg.host,
+            &prefix,
+            threshold,
+            now,
+        );
+        for r in due {
+            match r {
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } if host.cfg.stuck_act => {
+                    let Some((old_spawn, sp)) = state.spawn_entry_of(&agent) else {
+                        continue;
+                    };
+                    let note = format!("{why}; a fresh session continues from its handover");
+                    if let Err(err) = hand_off(
+                        host,
+                        state,
+                        old_spawn,
+                        sp,
+                        &sp.request.profile,
+                        &note,
+                        crate::handoff::Why::Worn,
+                    )
+                    .await
+                    {
+                        eprintln!("agent-fleet host: {agent}: lead handoff: {err:#}");
+                        let why = format!("{why}; the host's own handoff failed: {err:#}");
+                        let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                        host.publish(host.presence(Known::MsgSent(m))).await;
+                    }
+                }
+                crate::rotate::LeadRotation::HandOff { agent, why, .. } => {
+                    let why = format!("{why}; this host does not act, no --stuck-act");
+                    let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+                crate::rotate::LeadRotation::Nudge {
+                    agent,
+                    tokens,
+                    session,
+                } => {
+                    let m = rotate_tell(state, &agent, tokens, &session, threshold);
+                    host.publish(host.presence(Known::MsgSent(m))).await;
+                }
+            }
+        }
+    }
+    for (id, a) in &state.agents {
+        if !id.starts_with(&prefix) {
+            continue;
+        }
+        // Why the agent is stopped: read its screen, record `agent.stuck`, act once per episode.
+        let cause = crate::stuck::check(host, state, events, &mut seen.episodes, id, a, now).await;
+        // An intentional hold and a resource wait are no stall, and an agent stopped on its
+        // account waits on a login (#460): no push, no escalation. Its ACCOUNT notice says so.
+        let suppressed = state.stopped_on_account(id)
+            // Parked on a rate limit or quota that has not lifted: nothing to page (#808).
+            || crate::stuck::limited(state, id, now)
+            || cause
+                .as_ref()
+                .is_some_and(|(c, _)| matches!(c.kind, StuckCause::Held | StuckCause::Resource));
+        if suppressed {
+            continue;
+        }
+        let Some(ladder) = state.stalls.get(id) else {
+            continue;
+        };
+        // A cause first classified this pass earns no push yet: a hold or queue record landing
+        // between the verdict and the next pass turns the page into one a wait never earned.
+        // Only a cause already folded into `State.stalls` on an earlier pass may page a lead.
+        if let crate::stall::Ladder::Classified {
+            cause: recorded, ..
+        } = ladder
+            && cause.as_ref().is_none_or(|(c, _)| c.kind != *recorded)
+        {
+            continue;
+        }
+        let deaf = crate::doctor::deaf(state, id, a, now, min);
+        let Some((kind, mut text)) = crate::doctor::hung(state, id, a, now)
+            .map(|d| ("HUNG", d))
+            .or_else(|| crate::doctor::stalled(a, now, min).map(|d| ("STALLED", d)))
+            .map(|(k, d)| match &deaf {
+                Some((_, t)) => (k, format!("{d}; {t}")),
+                None => (k, d),
+            })
+            .or_else(|| deaf.map(|(_, d)| ("STALLED", d)))
+        else {
+            continue;
+        };
+        if let Some((c, tail)) = &cause {
+            text = match c.kind {
+                StuckCause::Permission | StuckCause::Waiting | StuckCause::Unknown
+                    if !tail.is_empty() =>
+                {
+                    format!("{text}; {} — {tail}", c.kind.name())
+                }
+                _ => format!("{text}; {}", c.kind.name()),
+            };
+        }
+        let session = state.session_of(id);
+        match ladder {
+            crate::stall::Ladder::None { .. } => {}
+            crate::stall::Ladder::Classified { .. } => {
+                let Some(to) = crate::doctor::escalate(state, id) else {
+                    continue;
+                };
+                // State advances only when the `msg.sent` folds, so an unwritten push retries.
+                let mut env = host.presence(Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: id.clone(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                }));
+                if let Some(s) = &session {
+                    env = env.re(s);
+                }
+                host.publish(env).await;
+            }
+            crate::stall::Ladder::Pushed { .. } | crate::stall::Ladder::Escalated { .. } => {
+                if let Some(to) = next_escalation(state, id, min, now) {
+                    let mut env = host.presence(Known::MsgSent(MsgSent {
+                        to,
+                        kind: "ESCALATED".into(),
+                        reference: id.clone(),
+                        text: format!("{text}; its lead did not react"),
+                        closes: Vec::new(),
+                        group: None,
+                    }));
+                    if let Some(s) = &session {
+                        env = env.re(s);
+                    }
+                    host.publish(env).await;
+                }
+            }
+        }
+    }
+}
+
+/// The next lead up `id`'s chain to tell: the standing `HUNG`/`STALLED` push or `ESCALATED`
+/// rung was delivered (`msg.delivered` matched by its `msg_id`) at least `min` ago, its
+/// recipient has not worked strictly after that delivery, and the next live link up the chain
+/// exists and has not already been told in this episode. `None` while the current recipient
+/// may still react or the chain ended at the root.
+fn next_escalation(
+    state: &State,
+    id: &str,
+    min: chrono::Duration,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let ladder = state.stalls.get(id)?;
+    let (lead, delivered_at) = ladder.current_delivery()?;
+    if now - delivered_at < min {
+        return None;
+    }
+    if state.agents.get(lead).is_some_and(|l| {
+        l.state == AgentState::Working || l.worked.is_some_and(|w| w > delivered_at)
+    }) {
+        return None;
+    }
+    let next = crate::doctor::escalate(state, lead)?;
+    (next != id && !ladder.already_told(next) && state.agents.contains_key(next))
+        .then(|| next.to_string())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::spawn::tests::{
+        CFG, actor, agy_valid, cfg, checkout, host_actor, msgs, pane_read, req, run, run_act,
+        run_with, signal, stalled_state,
+    };
     use crate::state::Quota;
+    use chrono::TimeZone;
+    use std::path::Path;
+
+    const DEVIN_LOG_LIMIT: &str = "2026-12-19T08:42:03.123456Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits. Your limit will reset in 19 minutes (at 09:01 UTC).";
+
+    #[tokio::test]
+    async fn the_coordinator_hears_of_a_held_profile_once_per_outage() {
+        use crate::spawn::tests::{checkout, msgs, run};
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "x".into(),
+                since: Utc::now(),
+            },
+        );
+        s.agents
+            .insert("agent:h/s/root".into(), crate::spawn::tests::live_agent());
+        let opened = Utc::now();
+        for (key, since) in [("h:devin", opened), ("other:devin", opened)] {
+            s.breakers
+                .insert(key.into(), crate::stall::Breaker::Open { opened, since });
+        }
+        let mut told = HashSet::new();
+        tell_held_profiles(&host, &s, &mut told).await;
+        // A probe failed, and then the host restarted: still the same outage.
+        s.breakers.insert(
+            "h:devin".into(),
+            crate::stall::Breaker::Open {
+                opened,
+                since: opened + Duration::minutes(40),
+            },
+        );
+        tell_held_profiles(&host, &s, &mut told).await;
+        tell_held_profiles(&host, &s, &mut HashSet::new()).await;
+        let got: Vec<_> = msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "PROFILE-HELD")
+            .collect();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].reference, "devin");
+    }
+
+    #[test]
+    fn a_devin_log_rate_limit_line_names_its_reset() {
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 12, 19, h, m, 0).unwrap();
+        let (since, now) = (at(8, 0), at(8, 43));
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, since, now), Some(at(9, 1)));
+        // No clock time: the countdown counts from the line's own time.
+        let counted = DEVIN_LOG_LIMIT.replace(" (at 09:01 UTC)", "");
+        assert_eq!(
+            devin_log_reset(&counted, since, now),
+            Some(
+                at(8, 42)
+                    + Duration::minutes(19)
+                    + Duration::seconds(3)
+                    + Duration::microseconds(123456)
+            )
+        );
+        // Over, older than the agent, or not the ACP error: nothing.
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, since, at(9, 2)), None);
+        assert_eq!(devin_log_reset(DEVIN_LOG_LIMIT, at(8, 50), now), None);
+        let other = DEVIN_LOG_LIMIT.replace("ACP: agent error", "reading about rate limit");
+        assert_eq!(devin_log_reset(&other, since, now), None);
+    }
+
+    #[test]
+    fn a_devin_log_is_found_by_its_pid_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [
+            "devin_20261219-084201_4242.log",
+            "devin_20261219-084201_14242.log",
+            "other_42.log",
+        ] {
+            std::fs::write(dir.path().join(n), "").unwrap();
+        }
+        let found = devin_log_of(dir.path(), 4242).unwrap();
+        assert!(found.ends_with("devin_20261219-084201_4242.log"));
+        assert!(devin_log_of(dir.path(), 42).is_none());
+    }
 
     /// #460: a claude agent herdr shows `done` after its turn failed on its account is read,
     /// so its ACCOUNT tell goes; a plain `done` one is not.
@@ -2226,9 +2657,12 @@ profile = "work"
             checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
             config_dir: Some(machine),
             locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Host::new(
             cfg,
@@ -2259,7 +2693,9 @@ profile = "work"
                     in_place: false,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     expect: None,
+                    mcp: Vec::new(),
                     why: String::new(),
                 },
                 "agent:h/s/lead".into(),
@@ -2354,7 +2790,9 @@ profile = "work"
                     worktree: None,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     in_place: false,
+                    mcp: Vec::new(),
                     why: "t".into(),
                 })),
             )
@@ -2376,6 +2814,7 @@ profile = "work"
                 mins,
                 "host:h",
                 Known::AgentState(AgentStateChanged {
+                    bg_job: None,
                     agent: id.into(),
                     state: st,
                     session: None,
@@ -2407,6 +2846,15 @@ profile = "work"
         assert!(worn(&log).is_empty(), "mid-turn: no work in flight is cut");
         log.push(state(4, a, AgentState::Done));
         assert_eq!(worn(&log), [a]);
+        // #1221: a running background job is work in flight too.
+        let mut busy = State::fold(&log);
+        let mut running = busy.agents[a].clone();
+        running.bg_job = true;
+        busy.agents.insert(a.into(), running);
+        assert!(worn_out(&busy, &log, "h", "agent:h/s/", Utc::now()).is_empty());
+        // A job that never ends holds it no longer than `HELD_CAP` of idling.
+        let later = busy.agents[a].since + crate::idle::HELD_CAP;
+        assert_eq!(worn_out(&busy, &log, "h", "agent:h/s/", later), [a]);
         // #651: devin's `PreCompact` fires for every background attempt, retries under a
         // rate limit included; only its `PostCompaction` is a compaction.
         let devin = |mins, signal: &str| {
@@ -2545,7 +2993,7 @@ profile = "work"
                 repo: "o/r".into(),
                 pr: 12,
                 sha: "s".into(),
-                commit: None,
+                commit: Some("m".into()),
                 skip_review: None,
             }),
         ));
@@ -2571,6 +3019,7 @@ profile = "work"
             4,
             "host:h",
             Known::SpawnResult(crate::event::SpawnResult {
+                branch: None,
                 agent: "agent:h/s/a-2".into(),
                 ok: false,
                 pane: None,
@@ -2625,6 +3074,134 @@ profile = "work"
         ));
         log.push(up(a));
         assert!(!State::fold(&log).compactions.contains_key(a));
+    }
+
+    /// #460: one ACCOUNT notice per host and outage goes to the coordinator, naming every agent
+    /// the outage stopped; a later outage is a new one.
+    #[test]
+    fn one_account_notice_per_host_and_outage_names_every_agent_it_stopped() {
+        use crate::event::{Actor, ActorKind, AgentSignal, AgentUp, Envelope};
+        let t0 = Utc::now() - Duration::minutes(30);
+        let ev = |mins: i64, actor: (ActorKind, &str), body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: actor.0,
+                    id: actor.1.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + Duration::minutes(mins);
+            e
+        };
+        let up = |name: &str| {
+            ev(
+                0,
+                (ActorKind::Host, "host:h"),
+                Known::AgentUp(AgentUp {
+                    agent: format!("agent:h/s/{name}"),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Done,
+                    pane: None,
+                }),
+            )
+        };
+        let sig = |mins, agent: &str, signal: &str| {
+            ev(
+                mins,
+                (ActorKind::Agent, agent),
+                Known::AgentSignal(AgentSignal {
+                    agent: agent.into(),
+                    program: "claude".into(),
+                    signal: signal.into(),
+                    detail: None,
+                }),
+            )
+        };
+        let (a, b, l, c) = ("agent:h/s/a", "agent:h/s/b", "agent:h/s/l", "agent:h/s/c");
+        let role = |agent: &str, level, lead: Option<&str>| {
+            ev(
+                0,
+                (ActorKind::Agent, c),
+                Known::AgentRole(crate::event::AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(str::to_string),
+                    domain: None,
+                }),
+            )
+        };
+        use crate::event::Level;
+        let mut log = vec![
+            up("a"),
+            up("b"),
+            up("l"),
+            up("c"),
+            role(c, Level::RootCoordinator, None),
+            role(l, Level::DomainLead, Some(c)),
+            role(a, Level::Implementer, Some(l)),
+            role(b, Level::Implementer, Some(l)),
+        ];
+        log.push(sig(1, c, "turn_end"));
+        log.push(sig(2, a, "account"));
+        log.push(sig(2, b, "account"));
+        log.push(sig(2, l, "account"));
+        let notices = |log: &[Event]| account_notices(&State::fold(log), log, "h", "agent:h/s/");
+        let got = notices(&log);
+        assert_eq!(got.len(), 1, "one notice for the outage: {got:?}");
+        assert_eq!((got[0].to.as_str(), got[0].kind.as_str()), (c, "ACCOUNT"));
+        for name in ["a", "b", "l"] {
+            assert!(got[0].text.contains(name), "{}", got[0].text);
+        }
+        assert!(got[0].text.contains("stopped 3 agents"), "{}", got[0].text);
+        // The per-agent step says nothing of its own.
+        let s = State::fold(&log);
+        let ag = &s.agents[a];
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(ag, ag.since, StuckCause::Account);
+        let ctx = Ctx {
+            s: &s,
+            id: a,
+            a: ag,
+            hint: "",
+            now: Utc::now(),
+            handoff: None,
+        };
+        let cause = Cause {
+            kind: StuckCause::Account,
+            detail: String::new(),
+            until: None,
+        };
+        assert!(step(&ctx, &cause, ep).is_none());
+        // Sent: nothing again for the same agents.
+        log.push(ev(
+            3,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(got[0].clone()),
+        ));
+        assert!(notices(&log).is_empty());
+        // The coordinator itself stops later in the same outage: named once, as "more".
+        log.push(sig(4, c, "account"));
+        let more = notices(&log);
+        assert_eq!(more.len(), 1, "{more:?}");
+        assert!(more[0].text.contains("1 more agent: c"), "{}", more[0].text);
+        log.push(ev(
+            5,
+            (ActorKind::Host, "host:h"),
+            Known::MsgSent(more[0].clone()),
+        ));
+        assert!(notices(&log).is_empty());
+        // A turn of the login fixes the outage: no notice; `account_resumes` takes over.
+        log.push(sig(6, "agent:h/s/l", "turn_end"));
+        let fixed = State::fold(&log);
+        assert!(account_notices(&fixed, &log, "h", "agent:h/s/").is_empty());
+        // A later outage is a new one: its stops are named again.
+        log.push(sig(7, a, "account"));
+        let again = notices(&log);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(again[0].text.contains("1 agent: a"), "{}", again[0].text);
     }
 
     /// #460: after a login expiry, an agent stopped on its account gets one CONTINUE once a turn
@@ -2740,16 +3317,16 @@ profile = "work"
     }
 
     /// A Devin screen: `above` the input box, `input` in it.
-    fn devin(above: &str, input: &str) -> String {
+    pub(crate) fn devin(above: &str, input: &str) -> String {
         let r = "─".repeat(60);
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 164k / 262k tokens (62%)\n"
         )
     }
 
-    const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
+    pub(crate) const LIMIT: &str = " ✓ Read lines 1-300 in ./scripts/x.ts\n\n ▲ Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 10 minutes (at 15:01 UTC). Send a message to retry\n";
 
-    fn utc(h: u32, m: u32) -> DateTime<Utc> {
+    pub(crate) fn utc(h: u32, m: u32) -> DateTime<Utc> {
         chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
             .unwrap()
             .and_hms_opt(h, m, 0)
@@ -2758,82 +3335,13 @@ profile = "work"
     }
 
     /// A Codex pane as it shows its usage limit (layout from a live pane; text made generic).
-    fn codex(above: &str, input: &str) -> String {
+    pub(crate) fn codex(above: &str, input: &str) -> String {
         format!(
             "› [agent-fleet lead→x-1] TASK 7: do the thing (event 01ABC; ack:\n  agent-fleet read)\n\n\n{above}\n\n\n› {input}\n\n  gpt medium · ~/w/x-1 · x-1 · Ready · Context 22% left · 5h 0% left · Main [default]\n  ← for agents · ? for shortcuts      ⚠ 6 warnings · f2 to view\n"
         )
     }
 
-    const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
-
-    #[test]
-    fn a_codex_usage_limit_screen_is_blocked_on_quota_until_its_local_reset() {
-        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
-        let s = codex(CODEX_LIMIT, "Ask Codex to do anything");
-        // 9:26 PM CET is 20:26 UTC.
-        let reset = Some(utc(20, 26));
-        let at = |now| codex_screen(&s, now, cet).unwrap();
-        assert_eq!(
-            at(utc(17, 15)),
-            Screen {
-                state: AgentState::Blocked,
-                until: reset,
-                fixed: true,
-                signal: "quota"
-            }
-        );
-        assert_eq!(at(utc(20, 27)).state, AgentState::Idle, "past its reset");
-        // An empty box and a wrapped notice read the same.
-        let wrapped = CODEX_LIMIT.replacen(" visit", "\nvisit", 1);
-        assert_eq!(
-            codex_screen(&codex(&wrapped, ""), utc(17, 15), cet)
-                .unwrap()
-                .until,
-            reset
-        );
-        // Early morning, the time names this evening... and just after midnight, last night's.
-        assert_eq!(at(utc(4, 0)).until, reset);
-        assert_eq!(at(utc(23, 30)).state, AgentState::Idle);
-        // Working, idle at the box, and text typed into it.
-        let busy = codex(
-            "• Working (12s • esc to interrupt)",
-            "Ask Codex to do anything",
-        );
-        assert_eq!(
-            codex_screen(&busy, utc(17, 0), cet).unwrap().state,
-            AgentState::Working
-        );
-        let idle = codex("• Done: the PR is open.", "Ask Codex to do anything");
-        assert_eq!(
-            codex_screen(&idle, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert_eq!(
-            codex_screen(&codex(CODEX_LIMIT, "half a reply"), utc(17, 0), cet),
-            None
-        );
-        // A reply that mentions the phrase is not the notice.
-        let prose = codex("• the usage limit is per user", "");
-        assert_eq!(
-            codex_screen(&prose, utc(17, 0), cet).unwrap().state,
-            AgentState::Idle
-        );
-        assert!(screen_reader("codex").is_some() && screen_reader("claude").is_none());
-        // A reset on another day names its date; none at all is still the limit.
-        let dated = CODEX_LIMIT.replace("9:26 PM", "Dec 4th, 2026 1:15 AM");
-        let d = codex_screen(&codex(&dated, ""), utc(22, 0), cet).unwrap();
-        assert_eq!(
-            (d.state, d.until, d.fixed),
-            (
-                AgentState::Blocked,
-                Some(utc(0, 15) + Duration::days(1)),
-                true
-            )
-        );
-        let later = "■ You’ve hit your usage limit. Upgrade to Pro or try again later.";
-        let l = codex_screen(&codex(later, ""), utc(22, 0), cet).unwrap();
-        assert_eq!((l.state, l.until), (AgentState::Blocked, None));
-    }
+    pub(crate) const CODEX_LIMIT: &str = "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 9:26 PM.";
 
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
@@ -2860,116 +3368,6 @@ profile = "work"
     }
 
     #[test]
-    fn a_devin_rate_limit_above_its_working_directory_line_is_blocked() {
-        // Devin 2026-12 draws the working directory between its last block and the box.
-        let s = " \u{25b2} Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 49 minutes (at 15:01 UTC). Send a message to retry\n\n \u{25cf} ~/worktrees/app/dv-1\n────────────────────\n\u{276d} Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2.1 Medium \u{b7} bypass";
-        assert_eq!(
-            devin_screen(s, utc(14, 12)),
-            Some((AgentState::Blocked, Some(utc(15, 1)), true))
-        );
-        // The line alone is a pane at its prompt.
-        let idle =
-            " \u{25cf} /work/app/dv-1\n────────────────────\n\u{276d} \n────────────────────";
-        assert_eq!(
-            devin_screen(idle, utc(14, 12)),
-            Some((AgentState::Idle, None, false))
-        );
-    }
-
-    #[test]
-    fn a_devin_rate_limit_screen_is_blocked_until_its_reset_then_idle() {
-        let s = devin(LIMIT, "Ask Devin to build features");
-        let reset = Some(utc(15, 1));
-        assert_eq!(
-            devin_screen(&s, utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Past the reset the same screen is a pane at its prompt.
-        assert_eq!(
-            devin_screen(&s, utc(15, 2)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // A notice left on screen half a day after its reset is old, not tomorrow's.
-        assert_eq!(
-            devin_screen(&s, utc(23, 30)),
-            Some((AgentState::Idle, reset, true))
-        );
-        // An empty box reads the same.
-        assert_eq!(
-            devin_screen(&devin(LIMIT, ""), utc(14, 51)),
-            Some((AgentState::Blocked, reset, true))
-        );
-        // Without the clock time the countdown counts from now.
-        let rel = devin(
-            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry",
-            "",
-        );
-        assert_eq!(
-            devin_screen(&rel, utc(14, 0)),
-            Some((AgentState::Blocked, Some(utc(14, 10)), false))
-        );
-    }
-
-    #[test]
-    fn a_devin_at_its_prompt_is_idle_and_one_with_a_spinner_is_working() {
-        let idle = devin(
-            " ✓ Edited ./a.rs +1\n\nDone: the PR is open.\n",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&idle, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        let busy = devin(
-            " ✓ Edited ./a.rs +1\n\n⠈⠃ Thinking · 2m 45s (esc twice to interrupt)",
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&busy, utc(14, 0)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice above a busy box is history: the turn resumed.
-        let resumed = devin(
-            &format!("{LIMIT}\n⠈⠃ Thinking · 5s (esc twice to interrupt)"),
-            "Guide Devin while it works",
-        );
-        assert_eq!(
-            devin_screen(&resumed, utc(14, 51)),
-            Some((AgentState::Working, None, false))
-        );
-        // A notice further up, the agent's later work below it: not limited.
-        let later = devin(
-            &format!("{LIMIT}\n ✓ Ran agent-fleet read\n"),
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&later, utc(14, 51)),
-            Some((AgentState::Idle, None, false))
-        );
-        // A tool line naming the phrase is no notice.
-        let tool = devin(" ✓ Ran rg 'rate limit' src", "Ask Devin to build features");
-        assert_eq!(
-            devin_screen(&tool, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-        // Text typed in the box, or no box: nothing to say.
-        assert_eq!(
-            devin_screen(&devin("x", "half a sentence"), utc(14, 0)),
-            None
-        );
-        assert_eq!(devin_screen("plain output\n", utc(14, 0)), None);
-        // Prose quoting the phrase is not a notice.
-        let prose = devin(
-            "The rate limit resets in 3 minutes, I said.",
-            "Ask Devin to build features",
-        );
-        assert_eq!(
-            devin_screen(&prose, utc(14, 0)),
-            Some((AgentState::Idle, None, false))
-        );
-    }
-
-    #[test]
     fn a_claude_footer_with_a_running_shell_is_background_work() {
         let box_ = "─".repeat(40);
         let screen = |footer: &str| {
@@ -2992,6 +3390,7 @@ profile = "work"
     fn agent(state: AgentState, worked: bool) -> Agent {
         let now = Utc::now();
         Agent {
+            bg_job: false,
             life: String::new(),
             host: "h".into(),
             kind: Some("devin".into()),
@@ -3022,23 +3421,6 @@ profile = "work"
 
     fn kind(c: Option<Cause>) -> Option<StuckCause> {
         c.map(|c| c.kind)
-    }
-
-    #[test]
-    fn retry_in_reads_compound_durations() {
-        assert_eq!(
-            retry_in("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s."),
-            Some(Duration::hours(4) + Duration::minutes(2) + Duration::seconds(29))
-        );
-        assert_eq!(
-            retry_in("rate limit, retry after 30s"),
-            Some(Duration::seconds(30))
-        );
-        assert_eq!(
-            retry_in("quota resets in ~45 minutes"),
-            Some(Duration::minutes(45))
-        );
-        assert_eq!(retry_in("git reset in 3 steps"), None);
     }
 
     #[test]
@@ -3364,17 +3746,6 @@ profile = "work"
         );
     }
 
-    #[test]
-    fn the_input_box_holds_the_queued_and_the_pasted() {
-        let screen = "○ do the thing\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(screen).as_deref(), Some("do the thing"));
-        let two = "○ one\n○ two\n──────────────\n❭ Press Enter to send queued\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(two).as_deref(), Some(""));
-        let empty = "──────────────\n❭ Guide Devin while it works\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
-        assert_eq!(queued_text(empty).as_deref(), Some(""));
-        assert!(queued_text("no box here").is_none());
-    }
-
     fn cause(k: StuckCause, until: Option<DateTime<Utc>>) -> Cause {
         Cause {
             kind: k,
@@ -3607,13 +3978,12 @@ profile = "work"
         ));
         assert!(go(&ctx("", later, None), &rl, ep4).is_none());
         // an unknown rate-limit wait defaults to 5 min — the caller sets `until`
-        // error, question, context_full, account, unsent: one tell each, never a keystroke,
+        // error, question, context_full, unsent: one tell each, never a keystroke,
         // never a handoff — even with a target on the context
         for k in [
             StuckCause::Error,
             StuckCause::Question,
             StuckCause::ContextFull,
-            StuckCause::Account,
             StuckCause::Unsent,
         ] {
             let mut e = Episode::default();
@@ -3665,6 +4035,7 @@ profile = "work"
                 what: "ships with the next release".into(),
                 owner: None,
                 unblocks_when: None,
+                wake_at: None,
                 pid: None,
                 started: None,
                 by: "agent:h/s/x".into(),
@@ -3742,6 +4113,7 @@ profile = "work"
             procs: None,
             cwd: Some("/w/a".into()),
             ts: now,
+            behind: None,
         });
         let c = cause_of(&s2, id, &aq, None);
         assert_eq!(c.kind, StuckCause::Resource);
@@ -3896,5 +4268,2397 @@ profile = "work"
                 "{screen}"
             );
         }
+    }
+
+    #[test]
+    fn a_done_or_worked_or_finished_agent_is_never_handed_off() {
+        let c = cfg(CFG).unwrap();
+        let prof = c.profiles["devin"].clone();
+        let mk = |state: &mut State, st: AgentState| {
+            let r = req(None);
+            state.agents.insert(
+                r.agent.clone(),
+                crate::state::Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    pane: None,
+                    state: st,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+            crate::state::Spawn::requested(
+                r,
+                "agent:h/s/me".into(),
+                "p".into(),
+                Utc::now() - chrono::Duration::hours(1),
+            )
+            .with_answer_for_test(
+                Some(SpawnResult {
+                    branch: None,
+                    agent: "agent:h/s/dv-7".into(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: Some("/w".into()),
+                    error: None,
+                }),
+                Some(Utc::now() - chrono::Duration::minutes(30)),
+            )
+        };
+        let mut s = State::default();
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now()),
+            },
+        );
+        let sp = mk(&mut s, AgentState::Done);
+        let a = s.agents["agent:h/s/dv-7"].clone();
+        assert_eq!(
+            never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()),
+            None,
+            "a Done agent is never reported"
+        );
+        // idle, never worked, quota out → the quota cause
+        s.agents.get_mut("agent:h/s/dv-7").unwrap().state = AgentState::Idle;
+        let a = s.agents["agent:h/s/dv-7"].clone();
+        let (kind, _, why) = never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()).unwrap();
+        assert_eq!(kind, StuckCause::Quota, "{why}");
+        assert!(why.contains("quota"), "{why}");
+        // … unless the agent was already stopped when the account ran out: then the
+        // outage explains nothing and the plain never-started report stands
+        s.quotas.get_mut("h:devin").unwrap().exhausted_since =
+            Some(Utc::now() + chrono::Duration::minutes(1));
+        let (kind, _, why) = never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()).unwrap();
+        assert_eq!(kind, StuckCause::Unknown, "{why}");
+        assert!(why.contains("never reached working"), "{why}");
+        s.quotas.get_mut("h:devin").unwrap().exhausted_since = Some(Utc::now());
+        // an agent that ever reached working is never reported — even via agent.up
+        let up = Envelope::new(
+            actor(),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/dv-7".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            }),
+        )
+        .into_event();
+        assert_eq!(
+            never_started(&s, &[up], &a, &sp, &prof, "h", Utc::now()),
+            None
+        );
+        // a completed task is never reported
+        s.tasks.insert(
+            crate::state::task_id("o/r", 7),
+            crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
+        );
+        assert_eq!(
+            never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()),
+            None,
+            "a finished task is never reported"
+        );
+        s.tasks.clear();
+        s.quotas.clear();
+        let (kind, _, why) = never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()).unwrap();
+        assert_eq!(kind, StuckCause::Unknown, "{why}");
+        assert!(why.contains("never reached working"), "{why}");
+        // An adopted agent's record began when it was adopted: it says nothing of its start.
+        let mut adopted = sp.clone();
+        adopted.adopted = true;
+        assert_eq!(
+            never_started(&s, &[], &a, &adopted, &prof, "h", Utc::now()),
+            None,
+            "adopted"
+        );
+        // a.worked set (kept across a host re-up) counts as reached working, events or not
+        let mut a2 = a.clone();
+        a2.worked = Some(Utc::now() - chrono::Duration::minutes(3));
+        assert_eq!(
+            never_started(&s, &[], &a2, &sp, &prof, "h", Utc::now()),
+            None,
+            "an agent that ever worked is never reported"
+        );
+    }
+
+    /// A working-40m agent at 0% CPU, with `lead` optional.
+    fn hung_state(lead: Option<&str>) -> State {
+        let mut s = stalled_state(lead);
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.state = AgentState::Working;
+        a.since = Utc::now() - chrono::Duration::minutes(40);
+        a.usage = Some(crate::state::Usage {
+            rss_kb: Some(1024),
+            cpu_pct: Some(0),
+            procs: Some(1),
+            cwd: None,
+            ts: Utc::now(),
+            behind: None,
+        });
+        s.episodes.get_mut("agent:h/s/a").unwrap().cause = crate::state::EpisodeCause::Unknown;
+        if let Some(crate::stall::Ladder::Classified { cause, .. }) =
+            s.stalls.get_mut("agent:h/s/a")
+        {
+            *cause = crate::event::StuckCause::Unknown;
+        }
+        s.hung.insert(
+            "h:9".into(),
+            crate::event::ProcessHung {
+                host: "h".into(),
+                pid: 9,
+                pids: vec![],
+                agent: Some("agent:h/s/a".into()),
+                command: None,
+                started: None,
+                evidence: None,
+                since: None,
+                checked: Some(Utc::now()),
+                notice: None,
+            },
+        );
+        s
+    }
+
+    /// An up root-coordinator — the fallback a leadless stuck agent is reported to.
+    fn up_root(s: &mut State) {
+        s.agents.insert(
+            "agent:h/s/root".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Working,
+                since: Utc::now(),
+                worked: Some(Utc::now()),
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/x".into(),
+                since: Utc::now(),
+            },
+        );
+    }
+
+    /// #460: an agent stopped on its account gets exactly its ACCOUNT tell: no STALLED push,
+    /// also when herdr shows it `blocked` or every task it owns is closed.
+    #[tokio::test]
+    async fn an_agent_stopped_on_its_account_gets_only_its_account_tell() {
+        for case in ["idle", "blocked", "closed", "resource"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = run(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some("claude".into());
+            if case == "blocked" {
+                a.state = AgentState::Blocked;
+            }
+            s.episodes.insert(
+                "agent:h/s/a".into(),
+                crate::state::signalled(
+                    "account",
+                    Some("authentication_failed"),
+                    "claude",
+                    Utc::now() - chrono::Duration::minutes(20),
+                )
+                .unwrap(),
+            );
+            if case == "closed" {
+                s.tasks.insert(
+                    "t1".into(),
+                    crate::state::task_for_test(
+                        "p",
+                        "T",
+                        crate::event::TaskState::Completed,
+                        Some("agent:h/s/a".into()),
+                        Utc::now() - chrono::Duration::hours(1),
+                    ),
+                );
+            }
+            if case == "resource" {
+                // Its worktree holds a resource: a resource wait, were the login not broken.
+                let now = Utc::now();
+                s.agents.get_mut("agent:h/s/a").unwrap().usage = Some(crate::state::Usage {
+                    rss_kb: None,
+                    cpu_pct: None,
+                    procs: None,
+                    cwd: Some("/w/a".into()),
+                    ts: now,
+                    behind: None,
+                });
+                s.worktrees.insert(
+                    crate::state::worktree_key("h", "/w/a"),
+                    crate::state::Worktree {
+                        state: crate::event::WorktreeState {
+                            host: "h".into(),
+                            path: "/w/a".into(),
+                            repo: "/r/main".into(),
+                            branch: Some("b".into()),
+                            head: "abc".into(),
+                            unpushed: 0,
+                            dirty: 0,
+                            files: vec![],
+                            last_commit: now,
+                            in_main: false,
+                            herdr: false,
+                            dirty_submodules: 0,
+                        },
+                        since: now - chrono::Duration::minutes(40),
+                        orphaned: None,
+                    },
+                );
+                s.resources.insert(
+                    "h:sim".into(),
+                    crate::state::Resource {
+                        host: "h".into(),
+                        resource: "sim".into(),
+                        holder: Some(crate::state::Hold {
+                            pid: 9,
+                            started: None,
+                            cwd: Some("/w/a".into()),
+                            scope: None,
+                            since: now,
+                        }),
+                        waiting: vec![],
+                    },
+                );
+                assert!(crate::doctor::resource_wait(&s, &s.agents["agent:h/s/a"]).is_some());
+            }
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            let kinds: Vec<String> = msgs(&host).into_iter().map(|m| m.kind).collect();
+            assert_eq!(kinds, ["ACCOUNT"], "{case}");
+        }
+    }
+
+    /// #457: an implementer worn out by 3 compactions is handed to a fresh session of its own
+    /// profile (`<name>-2`, same worktree) under --stuck-act, and its lead is asked
+    /// (`HANDOFF?`) without it, and for an adopted one (#1430).
+    #[tokio::test]
+    async fn a_worn_out_implementer_goes_to_a_fresh_session_of_its_profile() {
+        for (act, adopted) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(
+                co.join(".agent-fleet/fleet.toml"),
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.cl]\nkind = \"claude\"\nprefix = \"cl-\"\n[[rules]]\nprofile = \"cl\"\n",
+            )
+            .unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_with(dir.path(), &[], act).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "cl-a".into();
+            r.profile = "cl".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            for sp in s.spawns.values_mut() {
+                sp.adopted = adopted;
+            }
+            s.compactions.insert(
+                "agent:h/s/a".into(),
+                crate::state::Compactions {
+                    count: 3,
+                    last: Utc::now() - chrono::Duration::minutes(10),
+                },
+            );
+            let mut seen = crate::stuck::Seen::default();
+            stuck(&host, &s, &[], &mut seen).await;
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let handed: Vec<_> = all
+                .iter()
+                .filter_map(|e| match &e.body {
+                    Body::Known(Known::SpawnRequested(r)) if r.replaces.is_some() => {
+                        Some(r.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let asked: Vec<_> = msgs(&host)
+                .into_iter()
+                .filter(|m| m.kind == "HANDOFF?")
+                .collect();
+            if act && !adopted {
+                assert_eq!(handed.len(), 1, "{handed:?}");
+                assert_eq!(handed[0].name, "cl-a-2");
+                // The old wire shape: an old peer refuses a new field or a spawn id (#640).
+                assert_eq!(handed[0].replaces.as_deref(), Some("agent:h/s/a"));
+                assert_eq!(handed[0].handoff, None);
+                assert_eq!(
+                    handed[0].worktree,
+                    Some(crate::scan::real(&co.to_string_lossy()))
+                );
+                assert!(
+                    handed[0].why.contains("compacted 3 times"),
+                    "{}",
+                    handed[0].why
+                );
+                assert!(asked.is_empty());
+            } else {
+                assert!(handed.is_empty(), "{handed:?}");
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].to, "agent:h/s/lead");
+                assert_eq!(
+                    asked[0].text.contains("started by hand"),
+                    adopted,
+                    "{}",
+                    asked[0].text
+                );
+            }
+        }
+    }
+
+    /// #1430: the host never hands an adopted lead over, so its ROTATE does not say it will.
+    #[test]
+    fn a_rotate_tell_promises_a_handover_only_to_a_lead_the_fleet_started() {
+        let mut s = stalled_state(None);
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "cl-a".into();
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for adopted in [false, true] {
+            for sp in s.spawns.values_mut() {
+                sp.adopted = adopted;
+            }
+            let m = rotate_tell(&s, "agent:h/s/a", 160_000, "cs1", 150_000);
+            assert!(m.text.contains("agent-fleet handoff cl-a"), "{}", m.text);
+            assert_eq!(
+                m.text.contains("your host hands you over itself"),
+                !adopted,
+                "{}",
+                m.text
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agy_quota_signal_hands_off_without_the_stall_grace() {
+        quota_hands_off(
+            "agy",
+            AgentState::Idle,
+            "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 4h2m29s.",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_codex_at_its_usage_limit_hands_off_without_the_stall_grace() {
+        // #335: the host blocks the pane on its notice and writes this signal.
+        quota_hands_off(
+            "codex",
+            AgentState::Blocked,
+            "usage limit resets in 183 minutes (at 20:26 UTC)",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_grok_at_its_usage_limit_is_told_to_its_lead_without_the_stall_grace() {
+        // #1693: its screen names no reset, so nothing is moved on a guess.
+        let (handoffs, told) = quota_acts(
+            "grok",
+            AgentState::Blocked,
+            "usage limit reached; no reset time on screen",
+        )
+        .await;
+        assert_eq!((handoffs, told.as_slice()), (0, &["QUOTA".to_string()][..]));
+    }
+
+    async fn quota_hands_off(kind: &str, state: AgentState, detail: &str) {
+        let (handoffs, _) = quota_acts(kind, state, detail).await;
+        assert_eq!(
+            handoffs, 1,
+            "a far {kind} quota reset hands off immediately"
+        );
+    }
+
+    /// One stuck pass over a `kind` agent just stopped at `detail`: the handoffs it asks for and
+    /// the kinds it tells.
+    async fn quota_acts(kind: &str, state: AgentState, detail: &str) -> (usize, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            format!("session = \"s\"\nbrief = \"b.md\"\n[profiles.ag]\nkind = \"{kind}\"\non_quota = \"dv\"\nprefix = \"ag-\"\n[profiles.dv]\nkind = \"devin\"\nprefix = \"dv-\"\n[[rules]]\nprofile = \"ag\"\n"),
+        )
+        .unwrap();
+        std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        {
+            let a = s.agents.get_mut("agent:h/s/a").unwrap();
+            a.kind = Some(kind.into());
+            a.state = state;
+            // Freshly stopped: without the exception the stall grace would defer every action.
+            a.since = Utc::now() - chrono::Duration::minutes(1);
+        }
+        s.episodes.clear();
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::signalled("quota", Some(detail), kind, Utc::now()).unwrap(),
+        );
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        r.profile = "ag".into();
+        r.issue = None;
+        r.worktree = Some(co.to_string_lossy().into_owned()); // live: a gone tree is refused (#779)
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let written = host.replica.lock().unwrap().all().unwrap();
+        let handoffs = written
+            .iter()
+            .filter(
+                |e| matches!(&e.body, Body::Known(Known::SpawnRequested(sp)) if sp.profile == "dv"),
+            )
+            .count();
+        let told = written
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            })
+            .collect();
+        (handoffs, told)
+    }
+
+    #[tokio::test]
+    async fn a_stall_is_reported_once_per_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut old = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "STALLED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "idle".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        old.ts = Utc::now() - chrono::Duration::minutes(10);
+        // Episode 1 (idle since 30m ago, classified 15m ago): folding the earlier STALLED moves the ladder to Pushed.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+        s.apply(&old);
+        stuck(
+            &host,
+            &s,
+            &[old.clone()],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        assert!(msgs(&host).is_empty(), "one report per episode");
+        // Episode 2: the agent worked and went idle again — classified fresh, reports again.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.since = Utc::now() - chrono::Duration::minutes(20);
+        a.worked = Some(Utc::now() - chrono::Duration::minutes(22));
+        stuck(
+            &host,
+            &s,
+            &[old.clone()],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "a new episode reports again");
+        let m = &got[0];
+        assert_eq!(m.to, "agent:h/s/lead");
+        assert_eq!(m.kind, "STALLED");
+        assert_eq!(m.reference, "agent:h/s/a");
+        assert!(m.text.contains("idle for 20m"), "{}", m.text);
+        // Folding the replica's own msg.sent moves the ladder to Pushed, deduping the next pass.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(msgs(&host).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_done_agent_deaf_to_a_rung_tell_is_stalled_once_through_its_flips() {
+        // #348 x-4042 (codex): each ring flipped it `working` for a second, then `done`, so its
+        // state clock restarted every few minutes and `done` was never stall-eligible. A tell
+        // rung again and still unread `stall_min` after its send is the stall, whatever the flips.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.kind = Some("codex".into());
+        a.state = AgentState::Done;
+        a.since = now - chrono::Duration::minutes(1);
+        a.finished = Some(now - chrono::Duration::minutes(1));
+        a.worked = Some(now - chrono::Duration::minutes(1));
+        s.mail.insert(
+            "ask".into(),
+            crate::tell::Mail::delivered(
+                crate::state::Msg {
+                    from: "agent:h/s/lead".into(),
+                    to: "agent:h/s/a".into(),
+                    kind: "ASK".into(),
+                    reference: "4045".into(),
+                    text: "status?".into(),
+                    since: now - chrono::Duration::minutes(20),
+                },
+                now - chrono::Duration::minutes(1),
+                3,
+            ),
+        );
+        // A claude pane takes rings mid-turn (queued input): rings piled up while it worked
+        // prove nothing until it has sat stopped `stall_min` itself.
+        let min = chrono::Duration::minutes(15);
+        let mut claude = s.agents["agent:h/s/a"].clone();
+        claude.kind = Some("claude".into());
+        assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_none());
+        claude.since = now - min;
+        assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_some());
+        // Pass 1: `done` was never stall-eligible; deaf, it is classified (no push yet).
+        s.episodes.clear();
+        s.stalls.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).is_empty(), "first seen this pass: no push");
+        let pass1 = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let recorded = pass1.iter().find_map(|e| match &e.body {
+            Body::Known(Known::AgentStuck(st)) if st.agent == "agent:h/s/a" => Some(st.clone()),
+            _ => None,
+        });
+        let recorded = recorded.expect("agent.stuck recorded");
+        assert_eq!(recorded.cause, Some(crate::event::StuckCause::Waiting));
+        assert!(recorded.detail.contains("ASK 4045"), "{}", recorded.detail);
+        for e in &pass1 {
+            s.apply(e);
+        }
+        // Pass 2: the lead is told.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "STALLED");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        assert!(got[0].text.contains("ASK 4045"), "{}", got[0].text);
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        // Another ring flips it Working -> Done: same episode, no second push.
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
+                    agent: "agent:h/s/a".into(),
+                    state: AgentState::Working,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentState(crate::event::AgentStateChanged {
+                    bg_job: None,
+                    agent: "agent:h/s/a".into(),
+                    state: AgentState::Done,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(msgs(&host).len(), 1, "one push per unread episode");
+        // Read: not stalled any more (a `done` agent with nothing unread is parked).
+        s.mail
+            .retain(|_, m| !matches!(m.state(), crate::tell::MailState::Delivered { .. }));
+        s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(30);
+        assert!(
+            crate::doctor::deaf(
+                &s,
+                "agent:h/s/a",
+                &s.agents["agent:h/s/a"],
+                now,
+                chrono::Duration::minutes(15)
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_classification_earns_no_push() {
+        // A hold or queue record can land between the verdict and the event fold: only a
+        // cause `agent.stuck` already shows — one a previous pass classified — may page.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.episodes.clear();
+        s.stalls.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).is_empty(), "first seen this pass: no push");
+        // The record folds: the next pass tells the lead once.
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, "STALLED");
+    }
+
+    #[tokio::test]
+    async fn a_wait_landing_between_passes_never_pages() {
+        // 15 Nov o-2927: HUNG went out 15s before its sim-queue record folded. The first
+        // pass classifies but pushes nothing; the next sees the wait and stays silent.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = hung_state(Some("agent:h/s/lead"));
+        s.episodes.clear();
+        s.stalls.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).is_empty());
+        // The queue record lands: the agent waits on `sim` from its worktree.
+        let now = Utc::now();
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
+        s.worktrees.insert(
+            crate::state::worktree_key("h", "/w/a"),
+            crate::state::Worktree {
+                state: crate::event::WorktreeState {
+                    host: "h".into(),
+                    path: "/w/a".into(),
+                    repo: "/r/main".into(),
+                    branch: Some("b".into()),
+                    head: "abc".into(),
+                    unpushed: 0,
+                    dirty: 0,
+                    files: vec![],
+                    last_commit: now,
+                    in_main: false,
+                    herdr: false,
+                    dirty_submodules: 0,
+                },
+                since: now - chrono::Duration::minutes(40),
+                orphaned: None,
+            },
+        );
+        s.agents
+            .get_mut("agent:h/s/a")
+            .unwrap()
+            .usage
+            .as_mut()
+            .unwrap()
+            .cwd = Some("/w/a".into());
+        s.resources.insert(
+            "h:sim".into(),
+            crate::state::Resource {
+                host: "h".into(),
+                resource: "sim".into(),
+                holder: Some(crate::state::Hold {
+                    pid: 9,
+                    started: None,
+                    cwd: Some("/w/b".into()),
+                    scope: Some("~5m".into()),
+                    since: now,
+                }),
+                waiting: vec![crate::state::Hold {
+                    pid: 11,
+                    started: None,
+                    cwd: Some("/w/a".into()),
+                    scope: None,
+                    since: now,
+                }],
+            },
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            msgs(&host).is_empty(),
+            "a resource wait is no hang: {:?}",
+            msgs(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_agent_is_reported_once_per_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let now = Utc::now();
+        // Earlier stretch: classified and pushed HUNG, then the agent turned Idle and Working
+        // again — that earlier report must not dedupe the new stretch.
+        let mut s = hung_state(Some("agent:h/s/lead"));
+        let mut old = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "HUNG".into(),
+                reference: "agent:h/s/a".into(),
+                text: "hung".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        old.ts = now - chrono::Duration::minutes(10);
+        s.apply(&old);
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed { .. })
+        ));
+        let mut idle = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                session: None,
+            }),
+        )
+        .into_event();
+        idle.ts = now - chrono::Duration::minutes(8);
+        s.apply(&idle);
+        let mut working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Working,
+                session: None,
+            }),
+        )
+        .into_event();
+        working.ts = now - chrono::Duration::minutes(7);
+        s.apply(&working);
+        // Simulate the new working stretch having lasted 40m and already classified on a prior pass.
+        s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(40);
+        let mut reclassified = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Unknown),
+                detail: "no known cause".into(),
+                until: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        reclassified.ts = now - chrono::Duration::minutes(5);
+        s.apply(&reclassified);
+        stuck(
+            &host,
+            &s,
+            &[old.clone()],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1);
+        let m = &got[0];
+        assert_eq!((m.to.as_str(), m.kind.as_str()), ("agent:h/s/lead", "HUNG"));
+        assert_eq!(m.reference, "agent:h/s/a");
+        assert!(m.text.contains("0% CPU"), "{}", m.text);
+        // Folding the replica's own msg.sent dedupes a second pass in the same stretch.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(msgs(&host).len(), 1);
+    }
+
+    /// #808: an agent whose account is out of quota on its host gets no STALLED; with the
+    /// quota back, it does.
+    #[tokio::test]
+    async fn a_stall_of_an_agent_out_of_quota_pages_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let now = Utc::now();
+        let quota = |exhausted: bool| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now - chrono::Duration::hours(1)),
+        };
+        s.quotas.insert("h:devin".into(), quota(true));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            !msgs(&host).iter().any(|m| m.kind == "STALLED"),
+            "{:?}",
+            msgs(&host)
+        );
+        s.quotas.insert("h:devin".into(), quota(false));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).iter().any(|m| m.kind == "STALLED"));
+    }
+
+    #[tokio::test]
+    async fn a_stall_goes_to_the_lead_else_the_root_else_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // A declared lead is told first, even with a root coordinator up.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        up_root(&mut s);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!((got.len(), got[0].to.as_str()), (1, "agent:h/s/lead"));
+        // No lead: the up root-coordinator is told.
+        let mut s = stalled_state(None);
+        up_root(&mut s);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!((got.len(), got[1].to.as_str()), (2, "agent:h/s/root"));
+        // No lead and no up root: nobody.
+        let s = stalled_state(None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(msgs(&host).len(), 2);
+        // The stalled root coordinator itself is never told — never by itself.
+        let mut s = stalled_state(None);
+        let r = s.agents.remove("agent:h/s/a").unwrap();
+        s.roles.remove("agent:h/s/a");
+        s.agents.insert("agent:h/s/root".into(), r);
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/x".into(),
+                since: Utc::now(),
+            },
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(msgs(&host).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_stall_msg_without_a_recipient_or_a_worked_stretch() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // no role at all and no root up
+        let s = stalled_state(None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        // role but never worked
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        // role, worked, but idle only 5m — under --stall-min
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.since = Utc::now() - chrono::Duration::minutes(5);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        // an agent of another session is not this host's
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let a = s.agents.remove("agent:h/s/a").unwrap();
+        s.roles.remove("agent:h/s/a");
+        s.agents.insert("agent:h/other/a".into(), a);
+        s.roles.insert(
+            "agent:h/other/a".into(),
+            crate::state::Role {
+                level: Level::Implementer,
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+                by: "agent:h/s/x".into(),
+                since: Utc::now(),
+            },
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(msgs(&host).is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_tell_escalates_one_link_up() {
+        let now = Utc::now();
+        let min = chrono::Duration::minutes(15);
+        let mut s = State::default();
+        let role = |lead: Option<&str>| crate::state::Role {
+            level: Level::Implementer,
+            lead: lead.map(str::to_string),
+            domain: None,
+            by: "agent:h/s/x".into(),
+            since: now,
+        };
+        s.roles
+            .insert("agent:h/s/a".into(), role(Some("agent:h/s/l1")));
+        s.roles
+            .insert("agent:h/s/l1".into(), role(Some("agent:h/s/l2")));
+        // the stalled agent, idle since before the tell
+        let mut up_a = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: None,
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        )
+        .into_event();
+        up_a.ts = now - chrono::Duration::minutes(60);
+        let ses_a = up_a.id.clone();
+        s.apply(&up_a);
+        // l1: idle — the real ordering is send → lead working (the ring) → delivered →
+        // lead idle again; the ring's own working turn is no reaction.
+        s.agents.insert(
+            "agent:h/s/l1".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now - chrono::Duration::minutes(15),
+                worked: Some(now - min - chrono::Duration::seconds(90)),
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.agents.insert(
+            "agent:h/s/l2".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: now,
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let mut classified = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle".into(),
+                until: None,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        classified.ts = now - min - chrono::Duration::minutes(5);
+        s.apply(&classified);
+        let mut send = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/l1".into(),
+                kind: "STALLED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "idle for 20m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .re(&ses_a)
+        .into_event();
+        send.ts = now - min - chrono::Duration::minutes(2);
+        s.apply(&send);
+        // Undelivered push does not escalate yet.
+        assert_eq!(next_escalation(&s, "agent:h/s/a", min, now), None);
+        let mut del = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/l1".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+                taken: false,
+            }),
+        )
+        .re(&send.id)
+        .into_event();
+        del.ts = now - min - chrono::Duration::minutes(1);
+        let del_ts = del.ts;
+        s.apply(&del);
+        // l1's delivery turn predates the delivery event; nothing since — escalate to l2
+        assert_eq!(
+            next_escalation(&s, "agent:h/s/a", min, now),
+            Some("agent:h/s/l2".to_string())
+        );
+        // inside the stall window, nobody is escalated to
+        assert_eq!(
+            next_escalation(
+                &s,
+                "agent:h/s/a",
+                min,
+                del_ts + min - chrono::Duration::seconds(1)
+            ),
+            None,
+            "the lead still has time to react"
+        );
+        // a lead that worked after the delivery reacted: no escalation
+        s.agents.get_mut("agent:h/s/l1").unwrap().worked = Some(now);
+        assert_eq!(next_escalation(&s, "agent:h/s/a", min, now), None);
+        // the next hop must be up: l2 down ends it
+        let l2 = s.agents.remove("agent:h/s/l2").unwrap();
+        s.agents.get_mut("agent:h/s/l1").unwrap().worked = None;
+        assert_eq!(
+            next_escalation(&s, "agent:h/s/a", min, now),
+            None,
+            "l2 is down"
+        );
+        // Re-insert l2 so the next check cannot pass vacuously on a missing hop.
+        s.agents.insert("agent:h/s/l2".into(), l2);
+        // a new episode (agent worked -> idle -> classified -> pushed) refuses a late delivery of the old push
+        let mut working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Working,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        working.ts = now - chrono::Duration::minutes(10);
+        s.apply(&working);
+        let mut idle = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        idle.ts = now - chrono::Duration::minutes(9);
+        s.apply(&idle);
+        let mut classified2 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle again".into(),
+                until: None,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        classified2.ts = now - chrono::Duration::minutes(8);
+        s.apply(&classified2);
+        let mut send2 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/l1".into(),
+                kind: "STALLED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "idle again".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .re(&ses_a)
+        .into_event();
+        send2.ts = now - chrono::Duration::minutes(1);
+        s.apply(&send2);
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed {
+                msg_id,
+                delivered: None,
+                ..
+            }) if msg_id == &send2.id
+        ));
+        // Re-delivering the OLD push's msg_id does not mark send2 delivered or re-open escalation.
+        let mut late_del = del;
+        late_del.ts = now - chrono::Duration::seconds(10);
+        s.apply(&late_del);
+        assert_eq!(s.stalls["agent:h/s/a"].current_delivery(), None);
+        assert_eq!(
+            next_escalation(&s, "agent:h/s/a", min, now + min),
+            None,
+            "a late delivery of an older episode's push is refused"
+        );
+    }
+
+    /// #832: an idle pane with a selection dialog up is a permission-kind stop, not `waiting`.
+    #[tokio::test]
+    async fn an_idle_pane_with_a_dialog_open_is_not_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[(
+                "agent.read",
+                vec![pane_read(
+                    "Which?\n❯ 1. A\n  2. B\n\nEnter to select · Esc to cancel",
+                )],
+            )],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.episodes.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            evs.iter().any(|e| matches!(&e.body,
+                Body::Known(Known::AgentStuck(st))
+                    if st.cause == Some(crate::event::StuckCause::Permission) && st.detail == "dialog open")),
+            "{evs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_state_is_classified_but_never_acted_on() {
+        // Idle 5m < --stall-min 15: the cause lands in agent.stuck, but no keystroke and
+        // no tell fire inside the grace stretch.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, stub) = run_act(
+            dir.path(),
+            &[("agent.read", vec![pane_read("Press Enter to send queued")])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(5);
+        s.episodes.clear();
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            evs.iter().any(|e| matches!(&e.body,
+                Body::Known(Known::AgentStuck(st)) if st.cause == Some(crate::event::StuckCause::Waiting))),
+            "the cause is still recorded — the screen's unsent read is a hint only"
+        );
+        assert!(
+            !stub.calls().iter().any(|m| m == "agent.send_keys"),
+            "no Enter inside the grace stretch: {:?}",
+            stub.calls()
+        );
+        assert!(msgs(&host).is_empty(), "no tell inside the grace stretch");
+    }
+
+    /// #1694: an agent on an API key with nothing left moves to `on_quota`, whether Claude Code
+    /// said 402 or the key's balance did; another failure of its account does not.
+    #[tokio::test]
+    async fn an_agent_out_of_credit_is_handed_to_on_quota() {
+        let cfg = "session = \"s\"\nbrief = \"b.md\"\n[profiles.or]\nkind = \"claude\"\non_quota = \"sub\"\nenv_file = { ANTHROPIC_AUTH_TOKEN = \"~/k\" }\nprefix = \"or-\"\n[profiles.sub]\nkind = \"claude\"\n[[rules]]\nprofile = \"or\"\n";
+        for (why, signal_name, detail, balance_out, moved) in [
+            (
+                "Claude Code's 402",
+                Some("error"),
+                Some("API Error: 402 Insufficient credits"),
+                false,
+                true,
+            ),
+            ("an empty balance", None, None, true, true),
+            (
+                "a refused key",
+                Some("account"),
+                Some("API Error: 401 No auth credentials found"),
+                false,
+                false,
+            ),
+            (
+                "another error",
+                Some("error"),
+                Some("API Error: 529"),
+                false,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            if balance_out {
+                s.quotas.insert(
+                    "h:key@~/k".into(),
+                    crate::state::Quota {
+                        windows: Vec::new(),
+                        plan: Some("no credit".into()),
+                        exhausted: true,
+                        read_at: Utc::now(),
+                        ts: Utc::now(),
+                        exhausted_since: Some(Utc::now() - chrono::Duration::hours(1)),
+                    },
+                );
+            }
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "or".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            if let Some(name) = signal_name {
+                signal(&mut s, "agent:h/s/a", name, detail);
+            }
+            stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+            let asked: Vec<_> = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::SpawnRequested(r)) => Some(r.profile),
+                    _ => None,
+                })
+                .collect();
+            let want: &[&str] = if moved { &["sub"] } else { &[] };
+            assert_eq!(asked, want, "{why}: {:?}", msgs(&host));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_quota_handoff_never_targets_the_same_account() {
+        let cfg = |to: &str, kind: &str| {
+            format!(
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.sonnet]\nkind = \"claude\"\non_quota = \"{to}\"\n[profiles.{to}]\nkind = \"{kind}\"\nprefix = \"{to}-\"\n[[rules]]\nprofile = \"sonnet\"\n"
+            )
+        };
+        let scene = |dir: &Path, cfg: &str| {
+            let co = checkout(dir);
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), cfg).unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+        };
+        let quota_state = |dir: &Path| {
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            s.agents.get_mut("agent:h/s/a").unwrap().kind = Some("claude".into());
+            // The spent window's far reset is what makes the quota cause a handoff.
+            s.quotas.insert(
+                "h:claude".into(),
+                crate::state::Quota {
+                    windows: vec![QuotaWindow {
+                        name: "5h".into(),
+                        used_pct: 100.0,
+                        resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                    }],
+                    plan: None,
+                    exhausted: true,
+                    read_at: Utc::now(),
+                    ts: Utc::now(),
+                    exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
+                },
+            );
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "sonnet".into();
+            r.issue = None;
+            // The handoff hands over a live tree (#779).
+            r.worktree = Some(dir.join("co").to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            s
+        };
+        let reqs = |host: &Host| {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))))
+                .count()
+        };
+        // haiku is claude too — the same account, never a quota handoff
+        let dir = tempfile::tempdir().unwrap();
+        scene(dir.path(), &cfg("haiku", "claude"));
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = quota_state(dir.path());
+        signal(&mut s, "agent:h/s/a", "quota", None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(reqs(&host), 0, "no handoff onto the same account");
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "QUOTA" && m.text.contains("out of quota until")),
+            "the lead is told instead: {got:?}"
+        );
+        // a different kind with quota free is handed to
+        let dir = tempfile::tempdir().unwrap();
+        scene(dir.path(), &cfg("dv", "devin"));
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = quota_state(dir.path());
+        signal(&mut s, "agent:h/s/a", "quota", None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(reqs(&host), 1, "the handoff went to the other account");
+        // A target pinned elsewhere cannot take the worktree: the lead is told instead.
+        let pinned = cfg("dv", "devin").replace("[profiles.dv]", "[profiles.dv]\nhost = \"other\"");
+        let dir = tempfile::tempdir().unwrap();
+        scene(dir.path(), &pinned);
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = quota_state(dir.path());
+        signal(&mut s, "agent:h/s/a", "quota", None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(
+            reqs(&host),
+            0,
+            "no handoff onto a host the worktree cannot move to"
+        );
+        // agy as the target obeys the same login/freshness gate as a spawn: no report, no handoff.
+        let dir = tempfile::tempdir().unwrap();
+        scene(dir.path(), &cfg("ag", "agy"));
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = quota_state(dir.path());
+        signal(&mut s, "agent:h/s/a", "quota", None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(
+            reqs(&host),
+            0,
+            "agy without a fresh quota report is not a target"
+        );
+        // With a fresh report the same target is eligible.
+        let dir = tempfile::tempdir().unwrap();
+        scene(dir.path(), &cfg("ag", "agy"));
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = quota_state(dir.path());
+        s.quotas.insert("h:agy".into(), agy_valid("h"));
+        signal(&mut s, "agent:h/s/a", "quota", None);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert_eq!(reqs(&host), 1, "agy with fresh quota is a target");
+    }
+
+    #[tokio::test]
+    async fn a_just_handed_agent_is_busy_in_the_same_pass() {
+        // #779: with its tree gone the handoff is refused and the QUOTA tell says why.
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let tree = if gone {
+                dir.path().join("gone")
+            } else {
+                co.clone()
+            };
+            std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\non_quota = \"sonnet\"\nprefix = \"dv-\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            // a: up 20m, never worked, spawn answered 10m ago, devin quota out with a far
+            // reset — handoffs() hands it to on_quota. It also carries a quota signal — check
+            // would hand it off AGAIN without the just-handed set.
+            let (host, _stub) = run_act(dir.path(), &[]).await;
+            let mut s = State::default();
+            s.roles.insert(
+                "agent:h/s/a".into(),
+                crate::state::Role {
+                    level: Level::Implementer,
+                    lead: Some(crate::event::COORDINATOR.into()),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+            s.quotas.insert(
+                "h:devin".into(),
+                crate::state::Quota {
+                    windows: vec![QuotaWindow {
+                        name: "day".into(),
+                        used_pct: 100.0,
+                        resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                    }],
+                    plan: None,
+                    exhausted: true,
+                    read_at: Utc::now(),
+                    ts: Utc::now(),
+                    exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
+                },
+            );
+            s.agents.insert(
+                "agent:h/s/a".into(),
+                crate::state::Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: Some("devin".into()),
+                    pane: None,
+                    state: AgentState::Idle,
+                    since: Utc::now() - chrono::Duration::minutes(20),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.issue = None;
+            r.worktree = Some(tree.to_string_lossy().into_owned());
+            let req_ev =
+                Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+            let mut res_ev = Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    branch: None,
+                    agent: "agent:h/s/a".into(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: Some(tree.to_string_lossy().into_owned()),
+                    error: None,
+                }),
+            )
+            .re(&req_ev.id)
+            .into_event();
+            res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+            let events = [req_ev, res_ev];
+            for e in &events {
+                s.apply(e);
+                host.replica.lock().unwrap().append(e).unwrap();
+            }
+            signal(&mut s, "agent:h/s/a", "quota", None);
+            let count = |host: &Host| {
+                host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    matches!(&e.body, Body::Known(Known::SpawnRequested(r)) if r.replaces.is_some())
+                })
+                .count()
+            };
+            handoffs(&host, &s, &events, &mut HashSet::new()).await;
+            if gone {
+                assert_eq!(count(&host), 0, "no request for a gone tree");
+                let got = msgs(&host);
+                assert!(
+                    got.iter().any(|m| m.kind == "QUOTA"
+                        && m.text.contains("its handoff to sonnet failed")
+                        && m.text.contains("`--fresh`")),
+                    "{got:?}"
+                );
+                continue;
+            }
+            assert_eq!(count(&host), 1);
+            stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+            assert_eq!(count(&host), 1, "no second handoff in the same pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_actions_wait_for_stuck_act() {
+        // A rate_limit signal whose wait is already past earns a `continue` doorbell —
+        // but only with --stuck-act; off, the lead gets a tell of what would be done.
+        let signal_past = |s: &mut State| {
+            s.episodes.insert(
+                "agent:h/s/a".into(),
+                crate::state::signalled(
+                    "rate_limit",
+                    None,
+                    "claude",
+                    Utc::now() - chrono::Duration::minutes(10),
+                )
+                .unwrap(),
+            );
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        signal_past(&mut s);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter().any(|m| m.kind == "RATE_LIMIT"
+                && m.to == "agent:h/s/lead"
+                && m.text.contains("would get a `continue`")),
+            "a tell says what would be done: {got:?}"
+        );
+        assert!(!got.iter().any(|m| m.kind == "CONTINUE"), "no act: {got:?}");
+        // On: the `continue` doorbell goes to the agent itself.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        signal_past(&mut s);
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "CONTINUE" && m.to == "agent:h/s/a"),
+            "with --stuck-act the continue is sent: {got:?}"
+        );
+        // A restart forgets the episode: the log alone keeps the `continue` once.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        signal_past(&mut s);
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter()
+                .filter(|m| m.kind == "CONTINUE" && m.to == "agent:h/s/a")
+                .count(),
+            1,
+            "the continue is deduped in the log, not only in memory: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_notice_is_sent_once_per_reset_even_after_the_agent_flaps() {
+        // The agent's `since` moves with each state flap; the same notice must not ring again (#1069).
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let cause = cause(StuckCause::RateLimit, None);
+        let act = |text: &str| Act::Tell {
+            to: "agent:h/s/lead".into(),
+            kind: "RATE_LIMIT".into(),
+            text: text.into(),
+        };
+        let a = s.agents["agent:h/s/a"].clone();
+        assert!(
+            super::run(
+                &host,
+                &s,
+                &[],
+                "agent:h/s/a",
+                &a,
+                &cause,
+                &act("limited until 13:01")
+            )
+            .await
+        );
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() + chrono::Duration::minutes(1);
+        let a = s.agents["agent:h/s/a"].clone();
+        for t in ["limited until 13:01", "limited until 14:30"] {
+            assert!(super::run(&host, &s, &events, "agent:h/s/a", &a, &cause, &act(t)).await);
+        }
+        let got = msgs(&host);
+        let texts: Vec<_> = got
+            .iter()
+            .filter(|m| m.kind == "RATE_LIMIT")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["limited until 13:01", "limited until 14:30"],
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_unmanaged_pane_is_never_typed_into() {
+        // a is `agent.up` only — no spawn record, no role. Even with --stuck-act, a rate
+        // limit's `continue` becomes a tell about it, never a doorbell into the pane.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        up_root(&mut s);
+        s.episodes.insert(
+            "agent:h/s/a".into(),
+            crate::state::signalled(
+                "rate_limit",
+                None,
+                "claude",
+                Utc::now() - chrono::Duration::minutes(10),
+            )
+            .unwrap(),
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert!(
+            !got.iter().any(|m| m.to == "agent:h/s/a"),
+            "no doorbell and no push to the pane: {got:?}"
+        );
+        assert!(
+            got.iter().any(|m| m.kind == "RATE_LIMIT"
+                && m.to == "agent:h/s/root"
+                && m.text.contains("outside the tree")),
+            "the escalation hears instead: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_never_started_agent_is_told_not_handed_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let events = [req_ev, res_ev];
+        for e in &events {
+            s.apply(e);
+        }
+        let reqs = |host: &Host| {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))))
+                .count()
+        };
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        assert_eq!(reqs(&host), 0);
+        let got = msgs(&host);
+        assert!(
+            got.iter().any(|m| m.kind == "NEVER_STARTED"
+                && m.to == "agent:h/s/lead"
+                && m.text.contains("never reached working")),
+            "the lead is told: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "SPAWN-FAILED" && m.to == "agent:h/s/x"),
+            "the requester is told too: {got:?}"
+        );
+        // folding the emitted tells into State dedupes a second pass of the same episode
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        assert_eq!(msgs(&host).len(), got.len());
+    }
+
+    #[tokio::test]
+    async fn a_never_started_spawn_never_rings_an_outside_tree_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        // The requester pane is `agent.up` only — no spawn record, no role: outside the tree.
+        s.agents.insert(
+            "agent:h/s/stray".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now(),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let stray = || Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/stray".into(),
+        };
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(stray(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let events = [req_ev, res_ev];
+        for e in &events {
+            s.apply(e);
+        }
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter().all(|m| m.to != "agent:h/s/stray"),
+            "the pane is never rung on the fleet's own initiative: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "SPAWN-FAILED" && m.to == "coordinator"),
+            "the coordinator hears instead: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_never_started_agent_with_no_lead_still_rings_its_requester() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(None);
+        s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let events = [req_ev, res_ev];
+        for e in &events {
+            s.apply(e);
+        }
+        let reqs = |host: &Host| {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))))
+                .count()
+        };
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        assert_eq!(reqs(&host), 0);
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "SPAWN-FAILED" && m.to == "agent:h/s/x"),
+            "the requester is told too: {got:?}"
+        );
+        // folding the emitted tells into State dedupes a second pass of the same episode
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        assert_eq!(msgs(&host).len(), got.len());
+    }
+
+    #[tokio::test]
+    async fn a_never_started_quota_handoff_waits_for_stuck_act() {
+        // Same setup as the same-pass handoff test, but the host runs without
+        // --stuck-act: the quota handoff becomes a would-be tell, log-deduped.
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\non_quota = \"sonnet\"\nprefix = \"dv-\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = State::default();
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "day".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(Utc::now() + chrono::Duration::hours(2)),
+                }],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
+            },
+        );
+        s.agents.insert(
+            "agent:h/s/a".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: Utc::now() - chrono::Duration::minutes(20),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        r.issue = None;
+        r.worktree = Some("/w/a".into());
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let events = [req_ev, res_ev];
+        for e in &events {
+            s.apply(e);
+        }
+        // a role for the tell to reach, its chain ending at the root
+        for (id, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/root", Level::RootCoordinator, None),
+        ] {
+            s.roles.insert(
+                id.into(),
+                crate::state::Role {
+                    level,
+                    lead: lead.map(Into::into),
+                    domain: None,
+                    by: "agent:h/s/x".into(),
+                    since: Utc::now(),
+                },
+            );
+        }
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        let reqs = |host: &Host| {
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_))))
+                .count()
+        };
+        assert_eq!(reqs(&host), 0, "no handoff without --stuck-act");
+        let got = msgs(&host);
+        assert!(
+            got.iter().any(|m| m.kind == "QUOTA"
+                && m.to == "agent:h/s/lead"
+                && m.text.contains("would be handed to sonnet")
+                && m.text.contains("--stuck-act")),
+            "one would-be tell: {got:?}"
+        );
+        // folding the emitted tell into State dedupes the next pass
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        handoffs(&host, &s, &events, &mut HashSet::new()).await;
+        assert_eq!(msgs(&host).len(), got.len(), "the would-be tell is once");
+    }
+
+    #[tokio::test]
+    async fn a_signal_beats_the_screen_hint() {
+        // The screen shows a quota line but the program signaled an error: the recorded
+        // cause is the signal's, and the screen read rides the tell as a hint only.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(
+            dir.path(),
+            &[("agent.read", vec![pane_read("▲ Quota exhausted")])],
+        )
+        .await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        signal(&mut s, "agent:h/s/a", "error", Some("HTTP 500"));
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            evs.iter().any(|e| matches!(&e.body,
+                Body::Known(Known::AgentStuck(st)) if st.cause == Some(crate::event::StuckCause::Error))),
+            "the signal names the cause: {evs:?}"
+        );
+        let got = msgs(&host);
+        assert!(
+            got.iter().any(|m| m.kind == "ERROR"
+                && m.text.contains("HTTP 500")
+                && m.text.contains("screen hints")),
+            "the hint rides the tell: {got:?}"
+        );
+        assert!(!got.iter().any(|m| m.kind == "QUOTA"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn devins_exhausted_account_is_the_quota_signal() {
+        // Devin emits no hooks; an idle devin agent plus an exhausted <host>:devin quota
+        // IS the structured quota signal — the screen stays a hint.
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "cycle".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(Utc::now() + chrono::Duration::minutes(10)),
+                }],
+                plan: None,
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now() - chrono::Duration::minutes(30)),
+            },
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            evs.iter().any(|e| matches!(&e.body,
+                Body::Known(Known::AgentStuck(st)) if st.cause == Some(crate::event::StuckCause::Quota))),
+            "agent.quota + idle is the quota signal: {evs:?}"
+        );
+        // a near reset: a tell, no handoff
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "QUOTA" && m.text.contains("out of quota until")),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_full_tells_and_never_hands_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        // Even with an on_quota target configured, context_full earns only a tell.
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\non_quota = \"sonnet\"\nfallback = \"sonnet\"\nprefix = \"dv-\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n",
+        )
+        .unwrap();
+        let (host, stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        signal(
+            &mut s,
+            "agent:h/s/a",
+            "context_full",
+            Some("context 95% used"),
+        );
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let evs = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::SpawnRequested(_)))),
+            "no automatic handoff"
+        );
+        assert!(
+            !stub.calls().iter().any(|m| m == "agent.send_keys"),
+            "no keystrokes"
+        );
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "CONTEXT_FULL" && m.text.contains("context nearly full")),
+            "the lead is told: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_agents_with_same_short_name_on_two_hosts_do_not_suppress_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let now = Utc::now();
+
+        // Both agent:other/s/a and agent:h/s/a share short name "a" and report to one lead.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.insert(
+            "agent:other/s/a".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "other".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: now - chrono::Duration::minutes(25),
+                worked: Some(now - chrono::Duration::minutes(40)),
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.stalls.insert(
+            "agent:other/s/a".into(),
+            crate::stall::Ladder::Classified {
+                session: String::new(),
+                cause: StuckCause::Waiting,
+                since: now - chrono::Duration::minutes(20),
+            },
+        );
+        // The other host already pushed STALLED for its `a` to the shared lead.
+        let other_push = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "STALLED".into(),
+                reference: "agent:other/s/a".into(),
+                text: "idle for 25m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        s.apply(&other_push);
+
+        // Host `h` still pushes STALLED for its own `agent:h/s/a`.
+        stuck(&host, &s, &[other_push], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "STALLED" && m.reference == "agent:h/s/a"),
+            "other host's push must not suppress this host's agent: {got:?}"
+        );
+
+        // Same isolation for never_started: other host's NEVER_STARTED does not suppress `h`'s.
+        let dir2 = tempfile::tempdir().unwrap();
+        let _co2 = checkout(dir2.path());
+        let (host2, _stub2) = run_act(dir2.path(), &[]).await;
+        let mut s2 = stalled_state(Some("agent:h/s/lead"));
+        s2.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        s2.agents.insert(
+            "agent:other/s/a".into(),
+            crate::state::Agent {
+                bg_job: false,
+                life: String::new(),
+                host: "other".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: now - chrono::Duration::minutes(20),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = now - chrono::Duration::minutes(10);
+        let other_ns = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "NEVER_STARTED".into(),
+                reference: "agent:other/s/a".into(),
+                text: "a never reached working".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        let evs = [req_ev, res_ev, other_ns];
+        for e in &evs {
+            s2.apply(e);
+        }
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        let got2 = msgs(&host2);
+        assert!(
+            got2.iter()
+                .any(|m| m.kind == "NEVER_STARTED" && m.reference == "agent:h/s/a"),
+            "other host's NEVER_STARTED must not suppress this host's agent: {got2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_stall_push_retries_until_folded_and_a_partial_never_started_retries_the_missing_tell()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let mut seen = crate::stuck::Seen::default();
+
+        // Pass 1 publishes STALLED; without folding it (simulating an unwritten push),
+        // Pass 2 retries instead of being trapped by a process-local set.
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 1);
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 2, "unfolded push retries on next pass");
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 2, "folded push does not repeat");
+
+        // Partial never_started: fold ONLY SPAWN-FAILED (as if NEVER_STARTED failed to publish).
+        let dir2 = tempfile::tempdir().unwrap();
+        let _co2 = checkout(dir2.path());
+        let (host2, _stub2) = run_act(dir2.path(), &[]).await;
+        let mut s2 = stalled_state(Some("agent:h/s/lead"));
+        s2.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let partial = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/x".into(),
+                kind: "SPAWN-FAILED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "a never reached working within 5m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        let evs = [req_ev, res_ev, partial];
+        for e in &evs {
+            s2.apply(e);
+        }
+        assert!(matches!(
+            s2.never_started.get("agent:h/s/a"),
+            Some(crate::stall::NeverStarted::RequesterTold { .. })
+        ));
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        let got = msgs(&host2);
+        assert_eq!(
+            got.len(),
+            1,
+            "only the missing lead tell is retried: {got:?}"
+        );
+        assert_eq!(got[0].kind, "NEVER_STARTED");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        for e in host2.replica.lock().unwrap().all().unwrap() {
+            s2.apply(&e);
+        }
+        assert!(matches!(
+            s2.never_started.get("agent:h/s/a"),
+            Some(crate::stall::NeverStarted::Reported { .. })
+        ));
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        assert_eq!(msgs(&host2).len(), 1, "Reported sends nothing more");
+    }
+
+    #[tokio::test]
+    async fn a_reset_stall_ladder_reclassifies_even_when_episode_is_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // `episodes` is already recorded:true (e.g. after a Blocked -> Idle transition or a
+        // pre-#659 snapshot), while `stalls` is reset/floored None.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stalls.insert(
+            "agent:h/s/a".into(),
+            crate::stall::Ladder::None {
+                session: String::new(),
+                floor: Some(Utc::now() - chrono::Duration::minutes(1)),
+            },
+        );
+        // Pass 1: stuck::check must republish agent.stuck so the ladder re-enters Classified.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            msgs(&host).is_empty(),
+            "reclassification pass does not push"
+        );
+        let pass1 = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            pass1.iter().any(|e| matches!(
+                &e.body,
+                Body::Known(Known::AgentStuck(st))
+                    if st.agent == "agent:h/s/a" && st.cause == Some(StuckCause::Waiting)
+            )),
+            "agent.stuck must be republished when stalls is inactive: {pass1:?}"
+        );
+        for e in &pass1 {
+            s.apply(e);
+        }
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Classified { .. })
+        ));
+        // Pass 2: now classified, the lead is told STALLED.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "STALLED");
+        assert_eq!(got[0].reference, "agent:h/s/a");
+    }
+
+    #[tokio::test]
+    async fn stuck_tell_dedupes_full_id_quota_and_does_not_suppress_across_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let now = Utc::now();
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "cycle".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(now + chrono::Duration::minutes(10)),
+                }],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now - chrono::Duration::minutes(30)),
+            },
+        );
+        // Another host's QUOTA tell for its own `a` to the same lead must NOT suppress `h`'s `a`.
+        let other_quota = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "QUOTA".into(),
+                reference: "agent:other/s/a".into(),
+                text: "a is out of quota".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        stuck(
+            &host,
+            &s,
+            &[other_quota],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter()
+                .filter(|m| m.kind == "QUOTA" && m.reference == "agent:h/s/a")
+                .count(),
+            1,
+            "other host's QUOTA must not suppress this host's agent: {got:?}"
+        );
+        // A full-id QUOTA tell already in the log (e.g. from handoffs()) IS recognized by stuck::run.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(
+            msgs(&host).iter().filter(|m| m.kind == "QUOTA").count(),
+            1,
+            "existing full-id QUOTA tell prevents duplicate"
+        );
     }
 }

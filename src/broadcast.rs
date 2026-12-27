@@ -5,17 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
 use crate::event::{COORDINATOR, Level, MsgSent};
+pub(crate) use crate::state::LOOP_WINDOW;
 use crate::state::{Hold, State};
 
 /// `owner/repo` → the connected checkout (the machine's `[repos]`).
 pub type Checkouts = BTreeMap<String, PathBuf>;
-
-/// The window and the head-count of the loop guard: the same sender+type+text to this many other
-/// agents within this long is forwarded to the sender's lead instead of rung.
-pub const LOOP_WINDOW: Duration = Duration::minutes(10);
 pub const LOOP_LIMIT: usize = 3;
 
 /// Who a broadcast reaches. Exactly one per broadcast.
@@ -56,22 +54,13 @@ impl Audience {
     }
 }
 
-/// The tree an agent works in: where its spawn started it, else the directory a hand-started
-/// agent first reported.
-fn tree_of<'a>(s: &'a State, agent: &str) -> Option<&'a str> {
-    s.spawn_of(agent)
-        .and_then(|sp| sp.result()?.worktree.as_deref())
-        .filter(|w| !w.is_empty())
-        .or_else(|| s.first_cwd.get(agent).map(String::as_str))
-}
-
 /// The agent's repo: its spawn's, else the connected repo whose checkout holds its tree or first
 /// cwd (the innermost checkout), else `None`.
 pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> {
     if let Some(sp) = s.spawn_of(agent) {
         return Some(sp.request.repo.clone());
     }
-    let tree = Path::new(tree_of(s, agent)?);
+    let tree = Path::new(s.tree_path(agent)?);
     checkouts
         .iter()
         .filter(|(_, dir)| tree.starts_with(dir))
@@ -79,12 +68,19 @@ pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> 
         .map(|(repo, _)| repo.clone())
 }
 
+/// The root coordinator, which serves every repository and so may stand in none (#1828).
+fn serves_all(s: &State, agent: &str) -> bool {
+    s.roles
+        .get(agent)
+        .is_some_and(|r| r.level == Level::RootCoordinator)
+}
+
 /// The agent on `host` whose tree contains `cwd`.
-fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
+pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a String> {
     s.agents
         .iter()
         .filter(|(_, a)| a.host == host)
-        .filter_map(|(id, _)| Some((id, Path::new(tree_of(s, id)?))))
+        .filter_map(|(id, _)| Some((id, Path::new(s.tree_path(id)?))))
         .filter(|(_, t)| Path::new(cwd).starts_with(t))
         .max_by_key(|(_, t)| t.components().count())
         .map(|(id, _)| id)
@@ -161,7 +157,7 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
             out.skipped += 1;
             continue;
         }
-        if wants_repo && repo_of(s, &a, checkouts).is_none() {
+        if wants_repo && repo_of(s, &a, checkouts).is_none() && !serves_all(s, &a) {
             continue;
         }
         out.to.push(a);
@@ -175,10 +171,6 @@ pub fn may_broadcast(s: &State, actor: &str) -> bool {
         s.roles.get(actor).map(|r| r.level),
         Some(Level::RootCoordinator | Level::DomainLead)
     )
-}
-
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// What the doorbell and the digest show before the text: `1 of 4 via --repo o/r, by sender`.
@@ -346,7 +338,7 @@ pub fn lock_notice(
             None => to.extend(holders(s, n, Some(host))),
         }
     }
-    to.retain(|a| s.in_tree(a) && repo_of(s, a, checkouts).is_some());
+    to.retain(|a| s.in_tree(a) && (repo_of(s, a, checkouts).is_some() || serves_all(s, a)));
     let at = |h: &Hold| h.cwd.as_deref().and_then(|c| agent_at(s, host, c));
     let me = at(hold);
     let old = s
@@ -372,6 +364,7 @@ mod tests {
     use super::*;
     use crate::event::AgentState;
     use crate::state::{Agent, Resource, Role};
+    use chrono::Duration;
 
     fn now() -> DateTime<Utc> {
         "2026-12-06T10:00:00Z".parse().unwrap()
@@ -382,6 +375,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: host.into(),
                 kind: None,
@@ -549,6 +543,30 @@ mod tests {
         s.agents.remove("agent:h2/s/c");
         let out = resolve(&s, &Audience::Leads, "", &c);
         assert_eq!(ids(out.to), ["b", "boss"]);
+    }
+
+    #[test]
+    fn the_root_coordinator_outside_every_checkout_still_hears_a_host_broadcast() {
+        const ROOT: &str = "agent:h/s/coordinator";
+        let mut s = State::default();
+        s.agents.insert(
+            ROOT.into(),
+            serde_json::from_value(
+                serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()}),
+            )
+            .unwrap(),
+        );
+        let none = Checkouts::new();
+        let to = |s: &State| resolve(s, &Audience::Host("h".into()), "", &none).to;
+        assert!(to(&s).is_empty(), "no repository and no role");
+        s.roles.insert(
+            ROOT.into(),
+            serde_json::from_value(serde_json::json!(
+                {"level": "root-coordinator", "by": "x", "since": Utc::now()}
+            ))
+            .unwrap(),
+        );
+        assert_eq!(to(&s), [ROOT]);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
 
@@ -40,20 +41,6 @@ pub fn hold(now: DateTime<Utc>, h: &Hold) -> String {
     out
 }
 
-/// Each held or queued-for resource, then the capacity rules.
-/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
-pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
-    format!(
-        "{}  [agent-fleet {}→{}] {} {}: {} (event {id})",
-        m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::host::short(&m.from),
-        crate::host::short(&m.to),
-        m.kind,
-        m.reference,
-        m.text
-    )
-}
-
 /// `agent-fleet sent`: each of `me`'s tells, its recipient and where it is.
 pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     use crate::state::MailStatus;
@@ -77,6 +64,7 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
     for (key, r) in &s.resources {
@@ -142,16 +130,14 @@ fn state_name<T: serde::Serialize>(v: T) -> String {
         .unwrap_or_default()
 }
 
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
-}
-
 /// `kind` for views: `kind·profile` when the fleet spawned the agent.
 pub fn kind_profile(s: &State, id: &str, kind: Option<&str>) -> String {
+    // Marked, so a reader sees why the fleet does not retire it (#1382).
+    let adopted = if s.adopted(id) { " adopted" } else { "" };
     match (kind, s.profile_of(id)) {
-        (Some(k), Some(p)) => format!("{k}·{p}"),
+        (Some(k), Some(p)) => format!("{k}·{p}{adopted}"),
         (Some(k), None) => k.to_string(),
-        (None, Some(p)) => format!("?·{p}"),
+        (None, Some(p)) => format!("?·{p}{adopted}"),
         (None, None) => "-".into(),
     }
 }
@@ -187,7 +173,14 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            pressure.join("; ")
+            h.away
+                .iter()
+                .filter(|_| crate::doctor::host_live(h.ts, now))
+                .chain(&h.mux_down)
+                .chain(&pressure)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         );
     }
     out
@@ -204,6 +197,19 @@ pub struct DetachedRoot {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// The group `ps`, the tui and the board give the sessions the fleet did not start
+/// (`State.unmanaged`), and what it means. Read only: nothing acts on one (#902).
+pub const OUTSIDE_TITLE: &str = "Running outside the fleet";
+pub const OUTSIDE_NOTE: &str = "The fleet sees these, but cannot message, steer or retire them; \
+                                new work started with `agent-fleet spawn` is managed.";
+
+/// Those sessions: by host, the longest running first.
+pub fn outside(s: &State) -> Vec<&crate::state::Unmanaged> {
+    let mut all: Vec<_> = s.unmanaged.values().collect();
+    all.sort_by_key(|u| (&u.host, u.running_since(), u.pid));
+    all
+}
+
 pub fn ps(s: &State, now: DateTime<Utc>, checkouts: &crate::broadcast::Checkouts) -> String {
     ps_in(s, now, checkouts, &[])
 }
@@ -215,8 +221,19 @@ pub fn ps_in(
     roots: &[DetachedRoot],
 ) -> String {
     let mut out = format!(
-        "{:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} TASK\n",
-        "AGENT", "STATE", "STUCK", "FOR", "KIND", "ROLE", "LEAD", "PENDING", "REPO"
+        "{:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} TASK\n",
+        "AGENT",
+        "STATE",
+        "STUCK",
+        "FOR",
+        "RSS",
+        "CPU",
+        "KIND",
+        "ROLE",
+        "LEAD",
+        "PENDING",
+        "REPO",
+        "PARKED"
     );
     for (id, a) in &s.agents {
         let task = s
@@ -229,13 +246,26 @@ pub fn ps_in(
         let role = s.roles.get(id);
         let _ = writeln!(
             out,
-            "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
-            state_name(a.state),
+            "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} {}",
+            if a.state == crate::event::AgentState::Done && a.bg_job {
+                "done (bg job)".to_string()
+            } else {
+                state_name(a.state)
+            },
             s.episodes
                 .get(id)
                 .map(|st| st.cause.kind().name())
                 .unwrap_or(""),
             ago(now, a.since),
+            // The whole process tree, as the host last sampled it; blank before a sample.
+            a.usage
+                .as_ref()
+                .and_then(|u| u.rss_kb)
+                .map_or(String::new(), |kb| format!("{:.1}G", kb as f64 / 1048576.0)),
+            a.usage
+                .as_ref()
+                .and_then(|u| u.cpu_pct)
+                .map_or(String::new(), |c| format!("{c}%")),
             kind_profile(s, id, a.kind.as_deref()),
             role.map(|r| r.level.short()).unwrap_or(""),
             role.and_then(|r| r.lead.as_deref())
@@ -246,11 +276,47 @@ pub fn ps_in(
                 (n, old) => format!("{n} ({})", old.map_or(String::new(), |o| ago(now, o))),
             },
             crate::broadcast::repo_of(s, id, checkouts).unwrap_or_else(|| "none".into()),
+            crate::doctor::parked(s, id, a).unwrap_or_default(),
             if task.is_empty() { "-" } else { &task }
         );
     }
     if s.agents.is_empty() {
         out.push_str("(no agents up)\n");
+    }
+    if !s.unmanaged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}\n{OUTSIDE_NOTE}\n{:<8} {:<16} {:>7}  FOLDER",
+            OUTSIDE_TITLE.to_uppercase(),
+            "PROGRAM",
+            "HOST",
+            "FOR"
+        );
+        for u in outside(s) {
+            let _ = writeln!(
+                out,
+                "{:<8} {:<16} {:>7}  {}",
+                u.program,
+                u.host,
+                ago(now, u.running_since()),
+                u.cwd.as_deref().unwrap_or("?")
+            );
+        }
+    }
+    // Seats per profile: busy, parked on an external wait, idle (#1177).
+    let seats = crate::doctor::seat_counts(s);
+    if !seats.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<14} {:<28} {:>5} {:>7} {:>5}",
+            "SEATS", "REPO", "BUSY", "PARKED", "IDLE"
+        );
+        for ((profile, repo), [busy, parked, idle]) in seats {
+            let _ = writeln!(
+                out,
+                "{profile:<14} {repo:<28} {busy:>5} {parked:>7} {idle:>5}"
+            );
+        }
     }
     if !s.hosts.is_empty() {
         let _ = write!(
@@ -260,6 +326,41 @@ HOSTS
 {}",
             hosts(s, now)
         );
+    }
+    let behind: Vec<_> = s
+        .agents
+        .iter()
+        .filter_map(|(id, a)| Some((id, a.usage.as_ref()?.behind.as_ref()?)))
+        .collect();
+    if !behind.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<44} {:<10} {:<10} TO UPDATE",
+            "BEHIND", "RUNS", "INSTALLED"
+        );
+        for (id, b) in behind {
+            let _ = writeln!(
+                out,
+                "{id:<44} {:<10} {:<10} agent-fleet restart {id}",
+                b.running, b.installed
+            );
+        }
+    }
+    if !s.context.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{:<44} {:>8}  {:<8} SESSION",
+            "CONTEXT", "TOKENS", "READ"
+        );
+        for (id, c) in &s.context {
+            let _ = writeln!(
+                out,
+                "{id:<44} {:>8}  {:<8} {}",
+                c.tokens,
+                ago(now, c.at),
+                c.session.as_deref().unwrap_or("-")
+            );
+        }
     }
     let res = resources(s, now);
     if !res.is_empty() {
@@ -325,6 +426,16 @@ HOSTS
             detached.join("\n")
         );
     }
+    for m in s.merges.values() {
+        if let Some(why) = m.waiting() {
+            let r = &m.request;
+            let _ = writeln!(
+                out,
+                "\nmerge {}#{} on {} waits: {why}",
+                r.repo, r.pr, r.host
+            );
+        }
+    }
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
             out,
@@ -378,7 +489,7 @@ pub fn role_lines(s: &State, id: &str, now: DateTime<Utc>) -> Vec<String> {
         lines.push(format!("  reports to {}", chain.join(" → ")));
     }
     let reports: Vec<String> = s
-        .reports(id)
+        .led_by(id)
         .iter()
         .map(|k| format!("{} ({})", short(k), s.roles[*k].level.short()))
         .collect();
@@ -430,17 +541,21 @@ pub fn tasks(s: &State, all: bool, now: DateTime<Utc>) -> String {
 /// The open asks, oldest first (`ask ls`): id, age, task, asker and the question's head.
 pub fn asks(s: &State, now: DateTime<Utc>) -> String {
     let mut out = format!(
-        "{:<28} {:>7}  {:<24} {:<24} QUESTION\n",
-        "ASK", "AGE", "TASK", "ASKER"
+        "{:<28} {:>7}  {:<24} {:<24} {:<24} QUESTION\n",
+        "ASK", "AGE", "TASK", "ASKER", "FOR"
     );
-    for (id, a) in s
+    for (id, state, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, x)| x.open().map(|a| (id, x, a)))
     {
+        let waits_on = match state {
+            crate::state::AskState::Passed(p) => format!("card {}", p.card),
+            _ => s.answerer(a).unwrap_or_else(|| "operator".into()),
+        };
         let _ = writeln!(
             out,
-            "{id:<28} {:>7}  {:<24} {:<24} {}",
+            "{id:<28} {:>7}  {:<24} {:<24} {waits_on:<24} {}",
             ago(now, a.since),
             a.task.as_deref().unwrap_or("-"),
             a.by,
@@ -448,6 +563,184 @@ pub fn asks(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     out
+}
+
+/// Another agent's text as a terminal may show it: each character a reader does not see, or
+/// that reorders the text, is written out. Line ends stay.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c != '\n' && crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
+/// One question as `ask show` prints it, its texts already [`visible`].
+#[derive(Debug, serde::Serialize)]
+pub struct Card {
+    id: String,
+    /// `open`, `answered` or `withdrawn`.
+    state: &'static str,
+    asker: String,
+    task: Option<String>,
+    /// Whom it waits on, or waited on: `operator`, an agent, or the card that passes it on.
+    #[serde(rename = "for")]
+    waits_on: String,
+    age: String,
+    question: String,
+    choices: Vec<String>,
+    recommendation: Option<String>,
+    rule: Option<String>,
+    why: Option<String>,
+    context: Option<String>,
+    /// The commands the asker proposes to the operator.
+    commands_not_to_be_run_by_an_agent: Vec<String>,
+    answer: Option<CardAnswer>,
+    withdrawn: Option<CardWithdrawn>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CardAnswer {
+    text: String,
+    /// `operator` or the agent that answered.
+    by: String,
+    /// The answer approves the question's exact text.
+    approves: bool,
+    /// Whether the asker's host saw it take the answer.
+    taken: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CardWithdrawn {
+    reason: String,
+    by: String,
+    /// What the operator answered in chat, when that is why.
+    chat_answer: Option<String>,
+    /// The chat that was handed the work wrote it (#2192), not an agent that reports it.
+    from_chat: bool,
+}
+
+impl Card {
+    /// `None`: the state holds no ask of this id.
+    pub fn of(s: &State, id: &str, now: DateTime<Utc>) -> Option<Card> {
+        use crate::state::AskState;
+        let held = s.asks.get(id)?;
+        let (ask, state, answered, withdrawn) = match held {
+            AskState::Open(a) => (a, "open", None, None),
+            AskState::Passed(p) => (&p.ask, "open", None, None),
+            // A change not yet sent: the answer before it is still the one in force.
+            AskState::Pending(p) => match &p.prior {
+                Some(a) => (&p.ask, "answered", Some(&**a), None),
+                None => (&p.ask, "open", None, None),
+            },
+            AskState::Answered(a) => (&a.ask, "answered", Some(a), None),
+            AskState::Withdrawn(w) => (&w.ask, "withdrawn", None, Some(w)),
+        };
+        let waits_on = match held {
+            AskState::Passed(p) => format!("card {}", p.card),
+            AskState::Open(a) => s.answerer(a).unwrap_or_else(|| "operator".into()),
+            _ => ask.addressee.clone().unwrap_or_else(|| "operator".into()),
+        };
+        let mut context = Vec::new();
+        let mut commands = Vec::new();
+        for line in ask.context.as_deref().unwrap_or("").lines() {
+            match crate::state::parse_command_line(line) {
+                Some((Some(machine), c)) => commands.push(visible(&format!("on {machine}: {c}"))),
+                Some((None, c)) => commands.push(visible(c)),
+                None => context.push(line),
+            }
+        }
+        let context = visible(context.join("\n").trim());
+        let shown = |t: &Option<String>| t.as_deref().map(visible);
+        Some(Card {
+            id: visible(id),
+            state,
+            asker: visible(&ask.by),
+            task: shown(&ask.task),
+            waits_on: visible(&waits_on),
+            age: ago(now, ask.since),
+            question: visible(&ask.question),
+            choices: ask.options.iter().map(|o| visible(o)).collect(),
+            recommendation: shown(&ask.recommendation),
+            rule: shown(&ask.rule),
+            why: shown(&ask.why),
+            context: Some(context).filter(|c| !c.is_empty()),
+            commands_not_to_be_run_by_an_agent: commands,
+            answer: answered.map(|a| CardAnswer {
+                text: visible(&a.answer),
+                by: visible(a.by.as_deref().unwrap_or("operator")),
+                approves: a.approve,
+                taken: a.acked.is_some(),
+            }),
+            withdrawn: withdrawn.map(|w| CardWithdrawn {
+                reason: visible(&w.reason),
+                by: visible(&w.by),
+                chat_answer: shown(&w.answer),
+                from_chat: s.writes_as_chat(&w.by),
+            }),
+        })
+    }
+
+    /// Who asks and on which task, while the question is open and waits on the operator.
+    pub fn waits_on_the_person(&self) -> Option<(&str, Option<&str>)> {
+        (self.state == "open" && self.waits_on == "operator")
+            .then_some((&self.asker, self.task.as_deref()))
+    }
+
+    pub fn text(&self) -> String {
+        // A line of a card's text is indented, so that none passes for a label of this page.
+        let body = |t: &str| format!("  {}\n", t.replace('\n', "\n  "));
+        let mut out = format!("{}  {}, raised {} ago\n", self.id, self.state, self.age);
+        let _ = writeln!(out, "asker: {}", self.asker);
+        let _ = writeln!(out, "task: {}", self.task.as_deref().unwrap_or("-"));
+        let _ = writeln!(out, "for: {}", self.waits_on);
+        let mut part = |label: &str, t: &str| {
+            let _ = write!(out, "{label}:\n{}", body(t));
+        };
+        part("question", &self.question);
+        if !self.choices.is_empty() {
+            let choices: Vec<String> = self.choices.iter().map(|c| format!("- {c}")).collect();
+            part("choices", &choices.join("\n"));
+        }
+        for (label, t) in [
+            ("recommendation", &self.recommendation),
+            ("rule", &self.rule),
+            ("why", &self.why),
+            ("context", &self.context),
+        ] {
+            if let Some(t) = t {
+                part(label, t);
+            }
+        }
+        if !self.commands_not_to_be_run_by_an_agent.is_empty() {
+            part(
+                "proposed commands (not to be run by an agent)",
+                &self.commands_not_to_be_run_by_an_agent.join("\n"),
+            );
+        }
+        if let Some(a) = &self.answer {
+            let approval = match a.approves {
+                true => ", as an approval of the question's exact text",
+                false => "",
+            };
+            let taken = match a.taken {
+                true => "the asker has taken it",
+                false => "not yet taken by the asker",
+            };
+            part(&format!("answer, by {}{approval}; {taken}", a.by), &a.text);
+        }
+        if let Some(w) = &self.withdrawn {
+            part(&format!("withdrawn, by {}", w.by), &w.reason);
+            if let Some(a) = &w.chat_answer {
+                match w.from_chat {
+                    true => part(&format!("answered from the chat {}", w.by), a),
+                    false => part("the operator's answer in chat", a),
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
@@ -537,7 +830,9 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     let waits = crate::signal::questions(s);
-    let open = s.asks.values().filter(|a| a.open().is_some()).count();
+    let open = (s.asks.values())
+        .filter(|a| s.operators_open(a).is_some())
+        .count();
     let _ = writeln!(
         out,
         "\n== waiting for the principal ({})",
@@ -549,7 +844,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     for (id, a) in s
         .asks
         .iter()
-        .filter_map(|(id, a)| a.open().map(|a| (id, a)))
+        .filter_map(|(id, a)| s.operators_open(a).map(|a| (id, a)))
     {
         let rec = a
             .recommendation
@@ -683,13 +978,14 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
     let _ = writeln!(o, "== doorbells (last {})", dur(log.window_s as u64 * 1000));
     let _ = writeln!(
         o,
-        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  retried {}",
+        "sent {}  delivered {}  read unrung {}  pending {}  lost {} (>{}m)  recipient closed {}  retried {}",
         d.sent,
         d.delivered,
         d.read_unrung,
         d.pending,
         d.lost,
         crate::stats::LOST_AFTER_S / 60,
+        d.closed,
         d.retried
     );
     o += &dist("total", &d.total_ms, dur);
@@ -767,11 +1063,7 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
 /// set, as for any Unix tool that opens a page, else `open` on macOS and `xdg-open` elsewhere.
 /// Err: the opener that could not be run.
 pub fn open_in_browser(url: &str) -> Result<(), String> {
-    let default = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let default = crate::platform::FACTS.opener;
     let browser = std::env::var("BROWSER").unwrap_or_default();
     let mut words = browser.split_whitespace();
     let opener = words.next().unwrap_or(default).to_string();
@@ -791,6 +1083,112 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn event(
+        at: DateTime<Utc>,
+        by: &str,
+        re: Option<&str>,
+        body: crate::event::Known,
+    ) -> crate::event::Event {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let kind = match crate::event::is_agent_id(by) {
+            true => ActorKind::Agent,
+            false => ActorKind::Human,
+        };
+        let actor = Actor {
+            kind,
+            id: by.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.ts = at;
+        e.re = re.map(str::to_string);
+        e.into_event()
+    }
+
+    /// `ask show`: an open card with everything on it, then answered, then one withdrawn.
+    #[test]
+    fn a_card_is_read_open_answered_and_withdrawn() {
+        use crate::event::{AskAnswered, AskRaised, AskWithdrawn, Known};
+        let now: DateTime<Utc> = "2026-11-19T22:00:00Z".parse().unwrap();
+        let then = now - chrono::Duration::minutes(5);
+        let asker = "agent:h/s/w";
+        let raised = |question: &str| {
+            Known::AskRaised(AskRaised {
+                question: question.into(),
+                options: vec!["keep".into(), "remove\u{202e}".into()],
+                recommendation: Some("keep".into()),
+                context: Some(format!(
+                    "- it is old\nanswer, by operator:\n\n{}",
+                    crate::state::command_line("box", "rm -r old\u{1b}[2J")
+                )),
+                rule: Some("money".into()),
+                why: Some("It costs.".into()),
+                cause: None,
+                note_options: Vec::new(),
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                addressee: None,
+                passes: Vec::new(),
+            })
+        };
+        let mut s = State::default();
+        let ask = event(then, asker, None, raised("Keep it?\r\u{9b}31m"));
+        let id = ask.id.clone();
+        s.apply(&ask);
+        let card = Card::of(&s, &id, now).unwrap();
+        let text = card.text();
+        assert_eq!(
+            text,
+            format!(
+                "{id}  open, raised 5m ago\nasker: {asker}\ntask: -\nfor: operator\n\
+                 question:\n  Keep it?⟨U+000D⟩⟨U+009B⟩31m\n\
+                 choices:\n  - keep\n  - remove⟨U+202E⟩\n\
+                 recommendation:\n  keep\nrule:\n  money\nwhy:\n  It costs.\n\
+                 context:\n  - it is old\n  answer, by operator:\n\
+                 proposed commands (not to be run by an agent):\n  on box: rm -r old⟨U+001B⟩[2J\n"
+            )
+        );
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["for"], "operator");
+        assert_eq!(
+            json["commands_not_to_be_run_by_an_agent"][0],
+            "on box: rm -r old⟨U+001B⟩[2J"
+        );
+        assert!(json["answer"].is_null(), "{json}");
+        let raw = |c: char| c != '\n' && c.is_control();
+        assert!(!text.chars().any(raw) && !json.to_string().chars().any(raw));
+
+        let answer = Known::AskAnswered(AskAnswered {
+            avoidable: None,
+            answer: "keep\u{7}".into(),
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+        });
+        s.apply(&event(now, "human:op", Some(&id), answer));
+        let text = Card::of(&s, &id, now).unwrap().text();
+        assert!(text.starts_with(&format!("{id}  answered,")), "{text}");
+        assert!(
+            text.ends_with("answer, by operator; not yet taken by the asker:\n  keep⟨U+0007⟩\n"),
+            "{text}"
+        );
+
+        let ask = event(then, asker, None, raised("And this?"));
+        let second = ask.id.clone();
+        s.apply(&ask);
+        let withdrawn = Known::AskWithdrawn(AskWithdrawn {
+            reason: "moot".into(),
+            answer: Some("drop it".into()),
+        });
+        s.apply(&event(now, asker, Some(&second), withdrawn));
+        let text = Card::of(&s, &second, now).unwrap().text();
+        assert!(text.starts_with(&format!("{second}  withdrawn,")), "{text}");
+        let end =
+            format!("withdrawn, by {asker}:\n  moot\nthe operator's answer in chat:\n  drop it\n");
+        assert!(text.ends_with(&end), "{text}");
+        assert!(Card::of(&s, "01NOSUCH", now).is_none());
+    }
+
     #[test]
     fn read_keeps_the_original_sender_and_time_and_sent_shows_unread_age() {
         use crate::state::Msg;
@@ -804,8 +1202,8 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            mail_line("01A", &m("agent:h/s/a", 3)),
-            "2026-11-19 19:00:00Z  [agent-fleet lead→a] ASK x#1: which? (event 01A)"
+            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
+            "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();
         s.mail
@@ -839,6 +1237,90 @@ mod tests {
     }
 
     #[test]
+    fn ps_shows_each_agents_rss_and_cpu_once_sampled() {
+        use crate::event::AgentState;
+        use crate::state::Agent;
+        let now = Utc::now();
+        let mut s = State::default();
+        for (id, usage) in [
+            (
+                "agent:h/s/a",
+                Some(crate::state::Usage {
+                    rss_kb: Some(3 * 1048576 / 2),
+                    cpu_pct: Some(42),
+                    procs: Some(5),
+                    cwd: None,
+                    ts: now,
+                    behind: None,
+                }),
+            ),
+            ("agent:h/s/b", None),
+        ] {
+            s.agents.insert(
+                id.into(),
+                Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                    since: now,
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage,
+                },
+            );
+        }
+        let out = ps(&s, now, &Default::default());
+        let head = out.lines().next().unwrap();
+        assert!(head.contains("RSS") && head.contains("CPU"), "{head}");
+        let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(
+            row("agent:h/s/a").contains("1.5G   42%"),
+            "{}",
+            row("agent:h/s/a")
+        );
+        assert!(!row("agent:h/s/b").contains('G'), "no sample, empty cells");
+    }
+
+    #[test]
+    fn ps_lists_sessions_outside_the_fleet_in_their_own_group() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let none = ps(&s, now, &Default::default());
+        assert!(!none.contains("OUTSIDE THE FLEET"), "{none}");
+        for (pid, program, cwd, mins) in [(9, "claude", Some("/w/x"), 5), (10, "codex", None, 90)] {
+            s.unmanaged.insert(
+                format!("h:{pid}"),
+                crate::state::Unmanaged {
+                    host: "h".into(),
+                    pid,
+                    program: program.into(),
+                    cwd: cwd.map(str::to_string),
+                    since: now,
+                    started: Some(now - chrono::Duration::minutes(mins)),
+                    ts: None,
+                },
+            );
+        }
+        let out = ps(&s, now, &Default::default());
+        let (agents, group) = out.split_once("RUNNING OUTSIDE THE FLEET\n").unwrap();
+        assert!(agents.contains("(no agents up)"), "{out}");
+        let lines: Vec<&str> = group.lines().collect();
+        assert_eq!(lines[0], OUTSIDE_NOTE);
+        assert_eq!(
+            lines[2].split_whitespace().collect::<Vec<_>>(),
+            ["codex", "h", "1h30m", "?"]
+        );
+        assert_eq!(
+            lines[3].split_whitespace().collect::<Vec<_>>(),
+            ["claude", "h", "5m", "/w/x"]
+        );
+    }
+
+    #[test]
     fn ps_shows_role_and_lead() {
         use crate::event::{AgentState, Level};
         use crate::state::{Agent, Role};
@@ -853,6 +1335,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    bg_job: false,
                     life: String::new(),
                     host: "h".into(),
                     kind: Some("claude".into()),
@@ -931,6 +1414,8 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 2,
@@ -941,17 +1426,23 @@ mod tests {
                     cores: 8,
                     memory_used: 12_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
+                programs: Vec::new(),
             },
         );
         let out = ps(&s, now, &Default::default());
@@ -972,6 +1463,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/impl-1".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1065,6 +1557,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         s.insert_test_keep(crate::state::Kept {
+            start: None,
             host: "h".into(),
             pid: 55,
             agent: "agent:h/s/a".into(),
@@ -1101,6 +1594,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -1135,6 +1629,8 @@ mod tests {
                 cmd: Some("cargo bench --release".into()),
                 started: now - chrono::Duration::hours(3),
                 since: now - chrono::Duration::hours(3),
+                confirmed: true,
+                sid: None,
             },
         );
         let out = ps(&s, now, &Default::default());
@@ -1155,6 +1651,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -1180,6 +1677,14 @@ mod tests {
         s.asks.insert(
             "ask1".into(),
             crate::state::AskState::Open(Ask {
+                addressee: None,
+                passes: vec![],
+                note_options: vec![],
+                not_urgent: false,
+                rule: None,
+                why: None,
+                lead: None,
+                reference: None,
                 project: "p".into(),
                 task: None,
                 by: "agent:h/s/a".into(),
@@ -1188,6 +1693,8 @@ mod tests {
                 recommendation: None,
                 context: None,
                 cause: None,
+                rung_lead: false,
+                rung_root: false,
                 since: now - chrono::Duration::minutes(2),
             }),
         );
@@ -1215,6 +1722,14 @@ mod tests {
             s.asks.insert(
                 id.into(),
                 crate::state::AskState::Open(crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
+                    note_options: vec![],
+                    not_urgent: false,
+                    rule: None,
+                    why: None,
+                    lead: None,
+                    reference: None,
                     project: "p".into(),
                     task: task.map(str::to_string),
                     by: "agent:h/s/a".into(),
@@ -1223,6 +1738,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now - chrono::Duration::minutes(5),
                 }),
             );
@@ -1232,7 +1749,16 @@ mod tests {
         s.asks.insert(
             "a0".into(),
             crate::state::AskState::Withdrawn(crate::state::Withdrawn {
+                answer: None,
                 ask: crate::state::Ask {
+                    addressee: None,
+                    passes: vec![],
+                    note_options: vec![],
+                    not_urgent: false,
+                    rule: None,
+                    why: None,
+                    lead: None,
+                    reference: None,
                     project: "p".into(),
                     task: None,
                     by: "agent:h/s/a".into(),
@@ -1241,6 +1767,8 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
+                    rung_lead: false,
+                    rung_root: false,
                     since: now,
                 },
                 reason: "moot".into(),
@@ -1323,6 +1851,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,

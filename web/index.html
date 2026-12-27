@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- The hub writes here which page this is, to compare with the one it serves later (#1963). -->
+    <meta name="board-page" content="__BOARD_PAGE__" />
+    <script>
+      // Asks for the board while the rest of the page still downloads; useBoard takes the answer (#1534).
+      try {
+        const hash = new URLSearchParams(location.hash.slice(1));
+        const code = hash.get('code');
+        const token = code ? null : hash.get('token') || localStorage.getItem('agent-fleet-token');
+        if (code) {
+          // A one-time sign-in code (#2170): out of the address before anything else, then swapped for
+          // the token. main.tsx draws once that is over; a code that fails leaves an old sign-in as it is.
+          history.replaceState(null, '', location.pathname + location.search);
+          window.signingIn = fetch('/ui/sign-in', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code}), cache: 'no-store', signal: AbortSignal.timeout(30000)})
+            // What it resolves to is what the sign-in page says: nothing, a 403, a 409 (another user's link), a 410 (a dead link), or no answer.
+            .then(async reply => {
+              const answer = reply.ok ? await reply.json() : null;
+              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : reply.status === 409 ? 'other-user' : 'unanswered';
+              localStorage.setItem('agent-fleet-token', answer.token);
+            })
+            .catch(() => 'unanswered');
+        }
+        if (token) {
+          const early = {token, askedAt: Date.now(), answeredAt: 0};
+          early.reply = fetch('/board', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});
+          early.reply.then(() => (early.answeredAt = Date.now()), () => {});
+          window.early = early;
+        }
+      } catch {
+        // No storage: the script below asks as usual.
+      }
+      // The page's script is a file: a hub updated between this page and it no longer has it. Nothing
+      // is typed yet, so load again. Only a first load does: a reload, or a browser that does not say
+      // which this is, says so instead, so it never loops.
+      addEventListener('error', event => {
+        if (!event.target.src?.includes('/board/app/')) return;
+        if (performance.getEntriesByType('navigation')[0]?.type === 'navigate') return location.reload();
+        document.getElementById('root').textContent = 'The board did not load. Reload the page.';
+      }, true);
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>agent-fleet board</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%236a78ff'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -7,7 +7,8 @@
 # chain to the first program that is there. These are the machine's rules: every connected
 # repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
 # replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A commented-out key shows its default or an example: uncomment it to use it.
+# machine's file). A repository file with only `ready`, `retire`, `[sweep]` and `[heavy]` adds to
+# this file instead. A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # mux = "herdr"                     # herdr (default), orca, tmux or herdr-app; only this machine file sets it
@@ -17,16 +18,25 @@
 # min_disk_free_gb = 5           # and when its last statvfs sample leaves less free on the worktree volume
 # min_memory_free_gb = 2         # and when its last heartbeat leaves less memory available
 # max_swap_used_gb = 1           # off by default; set to refuse a host past this much swap in use
+# [review]
+# max_waiting = 3                # queue a new implementer spawn while this many PRs of the repo wait for review.
+#                                # Set it only after every host and the hub run a build that knows [review]:
+#                                # fleet.toml refuses unknown keys, so an older host cannot read the file.
+# release = "keep"              # "keep" (default) or "ready" (#566): close a finished implementer's pane once its reviewer works in its tree
+#                                # (clean, pushed; the tree stays). A review with findings then spawns one fix agent into that tree. Try it on one project first.
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
+# `ready` and `retire` take arguments too (`"./dev ready"`): split at spaces, no shell, the
+# fleet's own after them.
 # ready = "scripts/worktree-ready.sh"   # run inside a NEW worktree with its path as $1, before the agent starts
 #                                       # absent: the new tree's .agent-fleet/ready.sh, as committed on origin/HEAD
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;
 #                                       # `--decide=delete` follows when uncommitted changes were accepted,
 #                                       # and AGENT_FLEET_RETIRE_LOCK_FD names the repo lock it may re-enter;
-#                                       # absent: `agent-fleet retire` runs `git worktree remove`, and a
-#                                       # closed pane leaves its tree
+#                                       # absent: the repository's .agent-fleet/retire.sh, as committed
+#                                       # on origin/HEAD; with none, `agent-fleet retire` runs
+#                                       # `git worktree remove`, and a closed pane leaves its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
 # [retire]                            # the table form: `script` is the scalar `retire` above;
@@ -37,7 +47,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                     # leftover folders under its agent-tree roots
 
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
-# digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
+# digest_sec = 300               # seconds between root digests; BLOCKED, ASK, STOP, HOLD and humans bypass it
 
 # [sweep]                        # stale cargo target caches under ~/.cache; only this machine file sets it
 # target_cache_free_gb = 15      # removed only while free disk is under this
@@ -46,7 +56,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # dead_tree_after = "6h"         # a dead agent's own worktree retires once it is down this long
 # detached_tree_globs = []       # dir names of detached check trees the orphan sweep may take
 #                                # outside the scratch and temp roots, e.g. ["merge-gate.*",
-#                                # "*-check.*"]; only clean, pushed (or a closed PR's head),
+#                                # "*-check.*"]; only clean, pushed (or in a closed PR),
 #                                # 6 h idle trees nothing has open
 # every = "3h"                   # how often the regular disk sweep runs (<n>d or <n>h, >= 1h);
 #                                # every removal is proved, so more often only costs walks and
@@ -57,19 +67,63 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (never volumes); machine-wide, local builds are lost
 #
 #                                # (a checkout's own .agent-fleet/fleet.toml may also set
-#                                # `clean = ["./dev", "clean", "--yes"]`: its own cleanup, read
-#                                # as committed on the default branch and run by the disk sweep
-#                                # under pressure — never run from this file)
+#                                # `clean`: its own cleanup, read as committed on the default branch
+#                                # and run by the disk sweep under pressure — never run from this
+#                                # file; with no key, its committed .agent-fleet/clean.sh)
+
+# [heavy]                        # the machine-wide heavy-job queue (`agent-fleet run --heavy`);
+#                                # read from this root fleet.toml — the default instance's config
+#                                # dir — shared by every instance; absent, --heavy runs at once
+# max_load_per_core = 0.0        # a job beyond the first is admitted only while the 1-minute
+#                                # load per core is under this, the last admission is 60 s old
+#                                # and memory is not under the floor: the machine report's floor
+#                                # available, and, on Linux, swap under 90% full (counted only while
+#                                # less than a quarter of the memory is available), or, on macOS, no
+#                                # memory pressure the system itself reports. The first job waits for
+#                                # the floor too, for 15 minutes at most;
+#                                # 0.0, the default, runs one job at a time
+#                                # (a --heavy run inside an admitted job runs at once)
+#                                # (an older binary refuses this table: remove it before a rollback)
+# commands = ["node scripts/fit.mjs", "test:e2e"]
+#                                # in a repository's own .agent-fleet/fleet.toml: its heavy commands,
+#                                # which `hook bash` refuses outside the queue on a machine with
+#                                # [heavy]. A pattern is the words a command starts with; the first
+#                                # is the program, by name or the end of its path; `*` stands for any
+#                                # characters. (A binary from before this key refuses the whole file:
+#                                # set it only once the hub and every host run one that knows it)
+
+# [phones]                       # the hub's port for paired phones (docs/GUIDE.md, A phone); only
+#                                # this machine file sets it, and without it there is none.
+#                                # A paired phone is as good as a shell on this machine
+# listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
+# address = "hub.example:7443"   # what `agent-fleet pair` names instead, if phones use another
+#                                # (an older binary refuses this table: remove it before a rollback)
+# name = "home-server"           # what the app calls this hub: 1-32 of A-Za-z0-9 . _ -
+#                                # [default: the host name up to its first dot]
 
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
+# pane_message_field = false     # a message field under each terminal of the board's Panes tab on a computer
+#                                # (a phone has it either way); read when the hub starts
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
-# rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
-#                                # (once per claude session); off when absent
+# rotate_at_tokens = 400000      # context tokens at which the host tells the coordinator to rotate
+#                                # and domain-leads (once per claude session); default 400000
 # model = "opus"                 # the model every Claude coordinator starts on (--model);
 #                                # claude's own default when absent
+# cwd = "/path/to/repos"         # the folder `coordinator claude` and `coordinator rotate` start
+#                                # it in; absolute; absent = where the pane's shell stands. An
+#                                # older binary refuses the whole file: set it only once every
+#                                # agent-fleet here runs a build that knows it
+
+# [doctor]                       # set only after the hub and every host run a build that knows it
+#                                # (an older binary refuses this table: remove it before a rollback)
+#                                # where `doctor` calls an agent or a stray process group `heavy`
+# temp_min_mb = 500              # smallest temp folder doctor lists
+# heavy_rss_gb = 4               # resident memory of the agent's whole process tree
+# heavy_cpu_pct = 200            # CPU, 100 = one core
+# swap_used_gb = 2               # report a host with more swap in use, naming the top 3 holders; off when absent
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
 # prs = true                     # include open PR state for every connected repository
@@ -85,9 +139,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [vars]                         # extra brief tokens: @@ORG@@ renders "example"
 # ORG = "example"
+# host_tick = "off"              # the host does not run `coordinator tick` itself (machine's file)
 
 # Profiles: how to start one agent program. Keys:
-#   kind        the program: claude, codex, devin, agy or omp (agent.start's kind)
+#   kind        the program: claude, codex, devin, agy, omp, cursor or grok (agent.start's kind)
 #   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
 #               not choose --log-file, because the host assigns one it can watch
 #               (a codex spawn always gets -c projects=... trusting its worktree)
@@ -101,6 +156,15 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               after a restart is a fresh shell without these exports. Upgrade every host and CLI
 #               before adding env: an older binary refuses the whole file. TMPDIR, TMP and
 #               TEMP are overridden afterwards by the agent's scratch isolation
+#   env_file    for an API key: variable name = a file that holds its value, e.g.
+#               env_file = { OPENROUTER_API_KEY = "~/.config/agent-fleet/openrouter.key" }.
+#               The pane's shell reads the file, so the key is never in this file or on the screen.
+#               The path starts with / or ~/; the file is on the host that runs the agent, holds
+#               one line and is closed to other users (chmod 600), else the spawn is refused. A
+#               variable may not also be in env or unset_env. Upgrade every host and CLI before
+#               adding env_file: an older binary refuses the whole file. Such a profile's quota
+#               account is its key file, not your subscription; for OpenRouter the fleet reads
+#               what the key may still spend and moves work to on_quota when it is nothing
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap
 #   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
@@ -109,8 +173,16 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               own quota account still has quota on this host
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
 #   review      a reviewer profile spawned at the agent's READY, only for a program that cannot
-#               run review subagents (devin, codex): it opens in the author's own worktree on the
-#               author's host, never a new one. A claude author reviews with its own subagents
+#               run review subagents (devin, codex): it borrows the author's tree while that
+#               tree's HEAD is the PR's head commit, and otherwise gets a light detached
+#               worktree at the PR head where the ready hook does not run. A claude author
+#               reviews with its own subagents. A list, review = ["reviewer", "codex"], names
+#               candidates in order: the first that is not the author's profile and has a
+#               seat under its cap, quota and trust takes it, and the lead gets a BLOCKED
+#               naming each when none can. Use the list only once every host runs a build
+#               that reads it: an older one fails to load the file
+#   review_ready  on a reviewer profile, default false: true runs the repository's ready hook
+#               in the reviewer's light tree, for a review that must build or run the gates
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
 #               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
 #   browser     default true: the agent keeps its browser tools (Claude in Chrome, browser MCP
@@ -118,7 +190,41 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               servers of its .claude.json (--strict-mcp-config), codex with each browser
 #               server of its config.toml disabled; other kinds as is. With false, args may
 #               not set those switches
+#   mcp         claude only: the MCP servers its agents keep, by exact name, from the user scope
+#               or the local scope of the worktree or the main checkout; the others are dropped
+#               (browser ones aside). An unknown name fails the spawn. An older build refuses
+#               the key: set it only once every host runs one that reads it
 #
+# Agents paid by API key (OpenRouter): docs/GUIDE.md, "Pay with an API key". Use a key made for the
+# fleet, with a spending cap set at the provider, and uncomment what you want.
+#
+# [profiles.openrouter]
+# kind = "claude"
+# args = ["--model", "sonnet", "--dangerously-skip-permissions"]
+# prefix = "or-"
+# cap = 2
+# env_file = { ANTHROPIC_AUTH_TOKEN = "~/.config/agent-fleet/openrouter.key" }
+# [profiles.openrouter.env]
+# ANTHROPIC_BASE_URL = "https://openrouter.ai/api"   # not /api/v1: claude appends /v1/messages
+# ANTHROPIC_API_KEY = ""                             # set and empty, not unset
+# CLAUDE_CONFIG_DIR = "~/.claude-openrouter"         # its own login, apart from yours: see the guide
+# ANTHROPIC_DEFAULT_OPUS_MODEL = "~anthropic/claude-opus-latest"
+# ANTHROPIC_DEFAULT_SONNET_MODEL = "~anthropic/claude-sonnet-latest"
+# ANTHROPIC_DEFAULT_HAIKU_MODEL = "~anthropic/claude-haiku-latest"
+#
+# [profiles.openrouter-codex]
+# kind = "codex"
+# args = ["--dangerously-bypass-approvals-and-sandbox",
+#   "-c", "model_provider=openrouter",
+#   "-c", "model_providers.openrouter.name=openrouter",
+#   "-c", "model_providers.openrouter.base_url=https://openrouter.ai/api/v1",
+#   "-c", "model_providers.openrouter.env_key=OPENROUTER_API_KEY",
+#   "-c", "model=~openai/gpt-sol-latest"]
+# env_file = { OPENROUTER_API_KEY = "~/.config/agent-fleet/openrouter.key" }
+# env = { CODEX_HOME = "~/.codex-openrouter" }       # its session logs stay out of your codex quota
+# prefix = "orx-"
+# cap = 2
+
 # The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
 # handoff steps down to. opus stands aside — nothing substitutes for it but itself.
 
@@ -170,6 +276,25 @@ prefix = "omp-"
 # Oh My Pi uses its own settings. Select it with --profile omp; it is outside the fallback
 # chain. When omp is the only program on PATH, init makes it the default.
 
+[profiles.cursor]
+kind = "cursor"
+args = ["--force"]                  # unattended, as above; a spawn adds --trust for its worktree
+prefix = "cu-"
+# Cursor's CLI, the executable `cursor-agent`. On the host that runs it: install it, sign in there
+# once with `cursor-agent login`, and run `herdr integration install cursor`. Select it with
+# --profile cursor; it reports no quota, so it is outside the fallback chain. When it is the only
+# program on PATH, init makes it the default. It needs herdr: tmux cannot read its screen yet.
+
+[profiles.grok]
+kind = "grok"
+args = ["--permission-mode", "auto"]
+prefix = "gk-"
+# xAI's Grok Build. On the host that runs it: install it and sign in once with `grok login`; the
+# fleet does the rest. `args` may pick the model, the reasoning effort and --permission-mode:
+# auto, where Grok's own review stops what looks dangerous to it, or default, also used when no
+# mode is named, where Grok asks before most commands. The fleet's guard and sandbox hold in
+# both. It reports no quota, so it is outside the fallback chain.
+
 [profiles.opus]
 kind = "claude"
 args = ["--model", "opus", "--dangerously-skip-permissions"]
@@ -183,6 +308,10 @@ prefix = "o-"
 #   host   the host to spawn on (default: the host running the CLI), or an ordered list: the first
 #          is preferred, the others may take it when the first is over the load/disk limit
 #   level  the agent.role level of the new agent (default implementer)
+#   repos  the repositories the rule applies to, e.g. ["owner/repo"], each one in [repos]; absent =
+#          every repository. With `match`, both must hold; without, it is those repositories' own
+#          default and goes before the general one. Set it only once every host that reads this
+#          file runs a build that knows it: an older one refuses the whole file.
 # `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
 # seat (`cap`) and quota; list order breaks ties.
 
@@ -244,12 +373,24 @@ profile = ["devin", "sonnet", "haiku"]
 # [chores.sweep]                 # a command run in this checkout, without a shell
 # run = ["./scripts/clean"]
 # every_min = 5
+# also = ["~/code/other-checkout"]  # run it in these checkouts too (set only after every host runs this build)
+# [chores.watch.refresh]         # doctor shows it while its last log line holds `bad`.
+#                                # Set it only after EVERY host serving this repo runs this build:
+#                                # an older host refuses the whole fleet.toml (unknown field).
+# log = "~/.cache/refresh.log"
+# bad = "refused"                # or: unit = "my-unit.service" (not ok while failed)
 
 # `agent-fleet merge`, in a repository's own .agent-fleet/fleet.toml: read from the PR's base
-# branch, so a PR cannot change its own gate.
+# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] applies to a
+# repository with no .agent-fleet/fleet.toml on its base branch (a repository file wins).
 # [merge]
 # gate = "scripts/merge-gate.sh"  # run in the base branch's tree (a detached origin/<base> worktree when the checkout is not on it) with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
+# The machine file can name [merge] per repository (a listed repository gets only its own table; an
+# unlisted one gets the machine-wide keys above). Set it on a host only once that host runs a
+# binary that knows it: an older one refuses the table.
+# [merge.repos."owner/repo"]
+# gate = "scripts/merge-gate.sh"
 
 # Compiled-in check presets, all off by default. A host applies one when any repository it
 # serves turns it on.

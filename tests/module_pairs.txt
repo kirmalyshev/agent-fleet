@@ -1,0 +1,30 @@
+# Modules that used each other on 24 Dec 2026 (#1720). Lines here are only ever deleted.
+doctor ui
+event handoff
+event state
+fleet_config state
+handoff host
+handoff state
+host retire
+host stuck
+idle recommend
+idle retire
+idle stuck
+job merge
+kill mux
+kill scan
+merge red_main
+merge update
+orphanpr watch
+presence state
+queued state
+retire sweep
+retire worktree
+rotate stuck
+state tell
+sweep treelock
+sweep worktree
+tui worktree
+update watch
+
+# Exceptions, each with its reason (a b: why)

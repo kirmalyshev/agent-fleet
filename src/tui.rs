@@ -2,6 +2,7 @@
 //! write goes through the same commands as the CLI, and every action asks first. The command
 //! line (`:`) runs the CLI itself, this binary with the screen's own flags, in the background.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -16,15 +17,21 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::doctor::{Finding, findings, worktree_of};
+use crate::agent_id::short;
+use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
-use crate::state::{State, worktree_key};
+use crate::flow::ProjectFlow;
+use crate::state::{State, worktree_key, worktree_of};
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
 pub trait Fleet {
     /// The state, and a warning when it is not live (the hub unreachable, a replica instead).
     async fn snapshot(&self) -> Result<(State, Option<String>)>;
+    /// Per-project flow; empty where the instance cannot say.
+    async fn flow(&self) -> Result<BTreeMap<String, ProjectFlow>> {
+        Ok(BTreeMap::new())
+    }
     /// An ownership write on `task`, sent with `attempt`: the one the operator decided on, read
     /// from the screen's snapshot, so a newer claim made since refuses it.
     async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String>;
@@ -36,9 +43,28 @@ pub trait Fleet {
     fn instance(&self) -> &str;
     fn hub(&self) -> String;
     fn host(&self) -> String;
+    /// The state of each other instance on this machine that has a fleet, by name.
+    async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
+        Ok(Vec::new())
+    }
+    /// The extra trees every instance on this machine attributes to its agents
+    /// (`sweep::Attribution`).
+    fn attribution(&self) -> Result<crate::sweep::Attribution> {
+        Ok(Default::default())
+    }
+    /// The checkout of every repository connected on this machine, by any instance.
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+    /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
+    fn never_had_fleet(&self) -> bool {
+        false
+    }
 }
 
 const REFRESH: Duration = Duration::from_secs(2);
+/// The flow folds the log on the hub: read only while the Flow tab is shown.
+const FLOW_REFRESH: Duration = Duration::from_secs(300);
 const ZEBRA: Color = Color::Indexed(236);
 const DIM: Color = Color::Indexed(244);
 
@@ -51,9 +77,11 @@ enum Tab {
     Resources,
     Asks,
     Hosts,
+    Flow,
+    Usage,
 }
 
-const TABS: [(Tab, &str); 7] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Agents, "1 Agents"),
     (Tab::Worktrees, "2 Worktrees"),
     (Tab::Tasks, "3 Tasks"),
@@ -61,16 +89,14 @@ const TABS: [(Tab, &str); 7] = [
     (Tab::Resources, "5 Resources"),
     (Tab::Asks, "6 Asks"),
     (Tab::Hosts, "7 Hosts"),
+    (Tab::Flow, "8 Flow"),
+    (Tab::Usage, "9 Usage"),
 ];
 
 /// An action waiting for `y`.
 enum Pending {
-    Kill(Vec<u32>, String),
-    Remove {
-        repo: String,
-        path: String,
-        branch: Option<String>,
-    },
+    Kill(Vec<u32>, String, Option<chrono::DateTime<Utc>>),
+    Remove(Removal),
     /// The task, the write, its verb and the attempt the screen showed when it was asked.
     Task(String, Box<Known>, &'static str, Option<String>),
     /// A CLI command, run in the background.
@@ -80,6 +106,138 @@ enum Pending {
         text: String,
         approve: bool,
     },
+}
+
+/// The `x` of one worktree, run between keys: the check before the question, then, after `y`,
+/// the check again and the removal.
+#[derive(Clone)]
+struct Removal {
+    /// The instance it runs on: an index into the fleets.
+    at: usize,
+    repo: String,
+    path: String,
+    step: Step,
+}
+
+#[derive(Clone)]
+enum Step {
+    Check,
+    /// The branch and tip the question was asked about.
+    Remove(Option<String>, String),
+}
+
+impl Removal {
+    fn label(&self) -> String {
+        format!("remove {}", home(&self.path))
+    }
+}
+
+/// What a step of a removal ended in.
+enum Stepped {
+    /// Nothing stands against it: ask.
+    Ask(String, Removal),
+    /// The outcome line: removed, or why it stays.
+    Done(String),
+}
+
+async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
+    let kept = |why: String| {
+        Stepped::Done(format!(
+            "kept {}: {why}; press x again once that is cleared",
+            home(&r.path)
+        ))
+    };
+    let (repo, path) = (r.repo.clone(), r.path.clone());
+    let (branch, tip) = match &r.step {
+        Step::Remove(branch, tip) => (branch.clone(), tip.clone()),
+        Step::Check => {
+            let read = move || crate::worktree::head(Path::new(&repo), &path);
+            match tokio::task::spawn_blocking(read).await {
+                Ok(Ok(head)) => head,
+                Ok(Err(why)) => return kept(why),
+                Err(e) => return kept(format!("the check failed: {e}")),
+            }
+        }
+    };
+    // The same check as `dev clean` (`worktree::removable`), on a state read now.
+    let here = std::env::current_dir().unwrap_or_default();
+    let was = (branch.as_deref(), tip.as_str());
+    let checked = crate::worktree::recheck(fleet, Path::new(&r.repo), &r.path, was, &here).await;
+    let procs = match checked {
+        Ok((_, procs)) => procs,
+        Err(why) => return kept(why),
+    };
+    if matches!(r.step, Step::Check) {
+        let how = if hook(&r.repo).is_some() {
+            "the repository's own retire hook"
+        } else {
+            // lint-allow(proof): the question's wording; `retire` removes, after the check above.
+            "git worktree remove"
+        };
+        let mut ask = format!("remove {} through {how}?", home(&r.path));
+        if !procs.is_empty() {
+            let pids: Vec<String> = procs.iter().map(|p| p.pid.to_string()).collect();
+            ask += &format!(
+                " (processes {} run in it and are left running: K kills them after)",
+                pids.join(" ")
+            );
+        }
+        r.step = Step::Remove(branch, tip);
+        return Stepped::Ask(ask, r);
+    }
+    // `retire` reads git as it locks: off the screen's thread too.
+    let (repo, path) = (r.repo.clone(), r.path.clone());
+    let rt = tokio::runtime::Handle::current();
+    let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
+    match removed {
+        Ok(Ok(())) => {
+            let gh = crate::forge::program();
+            Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
+        }
+        Ok(Err(e)) => Stepped::Done(e),
+        Err(e) => Stepped::Done(format!("the removal failed: {e}")),
+    }
+}
+
+/// A step ended. A question is asked only over the instance's own screen with nothing else open.
+fn stepped(app: &mut App, got: Stepped) {
+    let Some(r) = app.removal.take() else {
+        return;
+    };
+    let label = format!("{}{}", app.label_at(r.at), r.label());
+    if let Some(i) = app.jobs.iter().position(|j| *j == label) {
+        app.jobs.remove(i);
+    }
+    match got {
+        Stepped::Ask(ask, next) if next.at == app.on && matches!(app.mode, Mode::Normal) => {
+            app.note = None;
+            app.mode = Mode::Confirm(ask, Pending::Remove(next));
+        }
+        Stepped::Ask(..) => app.say(format!("{label}: not asked, press x there again")),
+        Stepped::Done(line) => {
+            app.say(format!("{}{line}", app.label_at(r.at)));
+            app.loaded = None;
+        }
+    }
+}
+
+/// Hands `r` to the main loop, which runs it.
+fn begin(app: &mut App, r: Removal) {
+    let label = format!("{}{}", app.label_at(r.at), r.label());
+    app.say(match r.step {
+        Step::Check => format!("checking {label}"),
+        Step::Remove(..) => format!("running {label}"),
+    });
+    app.jobs.push(label);
+    app.removal = Some(r);
+}
+
+/// Whether an agent that is up works in the tree, on the screen's instance or another.
+fn agent_in(app: &App, host: &str, path: &str) -> bool {
+    let key = worktree_key(host, path);
+    (app.instances.iter()).any(|i| i.busy.iter().any(|(h, p)| h == host && p == path))
+        || (app.state.agents.values())
+            .any(|a| worktree_of(&app.state, a).is_some_and(|(k, _)| *k == key))
 }
 
 /// What a line of text is typed for.
@@ -172,7 +330,7 @@ fn summary(name: String, got: &Result<(State, Option<String>)>, now: DateTime<Ut
 
 struct App {
     tab: Tab,
-    tables: [TableState; 7],
+    tables: [TableState; 9],
     state: State,
     found: Vec<Finding>,
     warn: Option<String>,
@@ -188,6 +346,11 @@ struct App {
     on: usize,
     /// Every instance, in the order of the fleets; more than one only under `tui --all`.
     instances: Vec<Summary>,
+    /// The instance on screen's per-project flow (#568), read when the Flow tab is shown, at most every `FLOW_REFRESH`: it folds
+    /// the log, so it is not read with the state.
+    flow: BTreeMap<String, ProjectFlow>,
+    /// The removal running; one at a time.
+    removal: Option<Removal>,
 }
 
 /// The home directory as `~`, also inside `<host>:<path>` keys.
@@ -196,10 +359,6 @@ fn home(p: &str) -> String {
         Ok(h) if !h.is_empty() => p.replace(&format!("{h}/"), "~/"),
         _ => p.to_string(),
     }
-}
-
-fn short(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
 }
 
 fn state_name<T: serde::Serialize>(v: T) -> String {
@@ -252,6 +411,8 @@ impl App {
             rx,
             on: 0,
             instances: Vec::new(),
+            flow: BTreeMap::new(),
+            removal: None,
         }
     }
 
@@ -270,6 +431,12 @@ impl App {
         }
     }
 
+    fn label_at(&self, at: usize) -> String {
+        self.instances
+            .get(at)
+            .map_or_else(String::new, |i| self.label(&i.name))
+    }
+
     /// Puts the next (or previous) instance on screen. Its rows replace the last one's only once
     /// its own state is read, so no row of one instance is ever shown or acted on under another.
     fn switch(&mut self, forward: bool) {
@@ -280,6 +447,7 @@ impl App {
         self.on = (self.on + if forward { 1 } else { n - 1 }) % n;
         self.state = State::default();
         self.found.clear();
+        self.flow.clear();
         self.warn = None;
         self.tables = Default::default();
         self.loaded = None;
@@ -306,6 +474,8 @@ impl App {
             }
             Tab::Asks => self.state.inbox().len(),
             Tab::Hosts => self.state.hosts.len(),
+            Tab::Flow => self.flow.values().map(|f| f.waiting.len()).sum(),
+            Tab::Usage => usage_agents(&self.state).len(),
         }
     }
 
@@ -370,9 +540,41 @@ async fn main_loop<F: Fleet>(term: &mut DefaultTerminal, fleets: &[F], on: usize
     // Each instance's read in flight. They are polled between keys, never awaited, so a hub that
     // is slow to answer holds up neither the keys nor the other instances.
     let mut reading: Vec<_> = fleets.iter().map(|_| None).collect();
+    let mut flowing = None;
+    let mut removing = None;
+    let mut flow_at: Option<(usize, Instant)> = None;
     loop {
+        if flowing.is_none()
+            && app.tab == Tab::Flow
+            && flow_at.is_none_or(|(i, t)| i != app.on || t.elapsed() >= FLOW_REFRESH)
+        {
+            flow_at = Some((app.on, Instant::now()));
+            flowing = Some((app.on, Box::pin(fleets[app.on].flow())));
+        }
+        if let Some((i, f)) = flowing.as_mut()
+            && let Some(got) = f.now_or_never()
+        {
+            // A read for the instance left since is dropped: its rows never show under another.
+            if *i == app.on
+                && let Ok(got) = got
+            {
+                app.flow = got;
+            }
+            flowing = None;
+        }
         while let Ok(done) = app.rx.try_recv() {
             finished(&mut app, done);
+        }
+        if removing.is_none()
+            && let Some(r) = app.removal.clone()
+        {
+            // Unconstrained: this loop never yields, so tokio's budget would never refill.
+            let run = step(&fleets[r.at], r);
+            removing = Some(Box::pin(tokio::task::unconstrained(run)));
+        }
+        if let Some(got) = removing.as_mut().and_then(|f| f.now_or_never()) {
+            removing = None;
+            stepped(&mut app, got);
         }
         if app.loaded.is_none_or(|t| t.elapsed() >= REFRESH) {
             app.loaded = Some(Instant::now());
@@ -467,6 +669,14 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
         Mode::Confirm(_, Pending::Run(args)) if code == KeyCode::Char('y') => {
             start(app, fleet, args, None)
         }
+        Mode::Confirm(_, Pending::Remove(r)) if code == KeyCode::Char('y') => {
+            // An agent may have come up there while the question was open.
+            if agent_in(app, &fleet.host(), &r.path) {
+                app.say("an agent works there now: nothing removed");
+            } else {
+                begin(app, r);
+            }
+        }
         Mode::Confirm(_, pending) if code == KeyCode::Char('y') => {
             let msg = act(fleet, pending).await;
             app.say(format!("{}{msg}", app.label(fleet.instance())));
@@ -507,6 +717,19 @@ async fn press<F: Fleet>(app: &mut App, fleets: &[F], code: KeyCode) -> bool {
         },
         Mode::Normal if app.multi() && matches!(code, KeyCode::Char('[' | ']')) => {
             app.switch(code == KeyCode::Char(']'))
+        }
+        // Quitting would drop the locks of a removal under way (ctrl-c still quits).
+        Mode::Normal
+            if code == KeyCode::Char('q')
+                && matches!(
+                    &app.removal,
+                    Some(Removal {
+                        step: Step::Remove(..),
+                        ..
+                    })
+                ) =>
+        {
+            app.say("a removal is running: q again once it ends")
         }
         Mode::Normal => return key(app, code, fleet).await,
     }
@@ -574,7 +797,7 @@ fn plan(args: Vec<String>) -> Result<Plan, String> {
         "task" if matches!(w(1), "ls" | "show") => Plan::Read(args),
         "ask" if w(1) == "ls" => Plan::Read(args),
         "repo" if w(1) == "ls" => Plan::Read(args),
-        "dev" if matches!(w(1), "ls" | "clean") && !has("--execute") => Plan::Read(args),
+        "dev" if w(1) == "ls" => Plan::Read(args),
         "role" if args.len() == 2 => Plan::Read(args),
         _ => Plan::Write(args),
     })
@@ -611,7 +834,9 @@ fn start(app: &mut App, fleet: &impl Fleet, args: Vec<String>, then: Option<Vec<
     app.jobs.push(label.clone());
     app.say(format!("running {label}"));
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&argv[0])
+        let mut cmd = std::process::Command::new(&argv[0]);
+        crate::seat::hand_on(&mut cmd);
+        let out = cmd
             .args(&argv[1..])
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -676,7 +901,7 @@ fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
     let mut all: Vec<String> = if buf.contains(' ') {
         let s = &app.state;
-        let profiles: Vec<String> = crate::spawn::find(instance)
+        let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
             .unwrap_or_default();
         (s.agents.keys().map(|a| short(a).to_string()))
@@ -759,7 +984,7 @@ async fn key(app: &mut App, code: KeyCode, fleet: &impl Fleet) -> bool {
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
             app.tab = TABS[(app.tab as usize + TABS.len() - 1) % TABS.len()].0
         }
-        KeyCode::Char(c @ '1'..='7') => app.tab = TABS[(c as u8 - b'1') as usize].0,
+        KeyCode::Char(c @ '1'..='9') => app.tab = TABS[(c as u8 - b'1') as usize].0,
         KeyCode::Enter if app.tab == Tab::Findings => jump(app),
         KeyCode::Char(c) => action(app, c, fleet).await,
         _ => {}
@@ -881,11 +1106,11 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             );
         }
         (Tab::Asks, 'a' | 'A') => {
-            let Some(item) = app.state.inbox().into_iter().nth(at) else {
+            let Some(item) = app.state.inbox_ordered().into_iter().nth(at) else {
                 return;
             };
             if item.answer.is_some() {
-                return app.say("already answered");
+                return app.say("answered — change it on the board");
             }
             let what = Input::Answer {
                 ask: item.id,
@@ -947,7 +1172,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                     p.procs.names.join(", "),
                     home(&p.procs.path)
                 ),
-                Pending::Kill(pids, p.procs.path.clone()),
+                Pending::Kill(pids, p.procs.path.clone(), p.procs.read_at),
             );
         }
         (Tab::Worktrees, 'x') => {
@@ -964,30 +1189,20 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if st.path == st.repo {
                 return app.say("a main checkout is never removed");
             }
-            let elsewhere = (app.instances.iter())
-                .any(|i| i.busy.iter().any(|(h, p)| *h == st.host && *p == st.path));
-            if elsewhere
-                || app
-                    .state
-                    .agents
-                    .values()
-                    .any(|a| worktree_of(&app.state, a).is_some_and(|(k, _)| *k == key))
-            {
+            if agent_in(app, &st.host, &st.path) {
                 return app.say("an agent works there");
             }
-            let how = if hook(&st.repo).is_some() {
-                "the repository's own retire hook"
-            } else {
-                "git worktree remove"
+            if let Some(r) = &app.removal {
+                let busy = format!("still busy: {}", r.label());
+                return app.say(busy);
+            }
+            let r = Removal {
+                at: app.on,
+                repo: st.repo.clone(),
+                path: st.path.clone(),
+                step: Step::Check,
             };
-            app.mode = Mode::Confirm(
-                format!("remove {} through {how}?", home(&st.path)),
-                Pending::Remove {
-                    repo: st.repo.clone(),
-                    path: st.path.clone(),
-                    branch: st.branch.clone(),
-                },
-            );
+            begin(app, r);
         }
         (_, ':') => command(app, ""),
         (_, 'S') => command(app, "spawn "),
@@ -1033,18 +1248,21 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Ok(id) => format!("answered {}: {id}", short(&ask)),
             Err(e) => format!("answer failed: {e:#}"),
         },
-        Pending::Kill(pids, dir) => {
+        Pending::Kill(pids, dir, read_at) => {
             let host = fleet.host();
             let (state, _) = match fleet.snapshot().await {
                 Ok(x) => x,
                 Err(e) => return format!("kill skipped: no proof state: {e:#}"),
             };
-            let live = crate::scan::Procs::read();
+            // The scan's own table: cwds come from lsof on macOS, where /proc does not exist.
+            let Some(live) = crate::scan::table_wait().await else {
+                return "kill skipped: process table unreadable".into();
+            };
             let now = Utc::now();
             let mut out = Vec::new();
             for pid in pids {
                 // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is deleted, inside `dir`, which is itself gone; never herdr or a
+                // directory is deleted (Linux) and inside `dir`, which is itself gone; never herdr or a
                 // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
                 // that state machine is the permission even though this group record is the
                 // legacy cwd-backed proof; a live keep's cover vetoes either proof.
@@ -1052,23 +1270,31 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
                 let proof_permits =
                     crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
                 let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
-                let link = std::fs::read_link(format!("/proc/{pid}/cwd"))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let comm =
-                    |p: u32| std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default();
-                let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|s| crate::scan::parse_stat(&s))
-                    .map_or(0, |(ppid, ..)| ppid);
-                let terminal = comm(pid).trim() == "herdr" || comm(ppid).trim() == "herdr";
+                let cwd = live.0.get(&pid).and_then(|p| p.cwd.as_deref());
+                // Linux marks a removed cwd; macOS has no such marker, so there the gone `dir`
+                // alone is the proof.
+                let removed =
+                    live.0.get(&pid).is_some_and(|p| p.deleted) || !cfg!(target_os = "linux");
+                let comm = |p: u32| live.0.get(&p).map_or("", |p| p.name.as_str());
+                let ppid = live.0.get(&pid).map_or(0, |p| p.ppid);
+                let terminal = comm(pid) == "herdr" || comm(ppid) == "herdr";
+                // `dir` gone and the cwd inside it, and on Linux the cwd marked deleted.
+                // The attempt bound `agent-fleet kill` applies to this group evidence.
+                let attempt = crate::doctor::proof_attempt(
+                    &crate::doctor::Killable {
+                        dir: Some(dir.clone()),
+                        scan_proof: None,
+                        evidence_at: read_at,
+                    },
+                    started,
+                );
                 let here = proof_permits
+                    && attempt
                     && !keep_covered
                     && !terminal
+                    && removed
                     && !Path::new(&dir).exists()
-                    && link
-                        .strip_suffix(" (deleted)")
-                        .is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
+                    && cwd.is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
                 if !here {
                     out.push(format!("{pid} skipped (no longer there)"));
                     continue;
@@ -1083,34 +1309,44 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             }
             out.join(", ")
         }
-        Pending::Remove { repo, path, branch } => match retire(&repo, &path).await {
-            Ok(()) => {
-                let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-                removed_line(fleet, &gh, &repo, &path, branch.as_deref()).await
-            }
-            Err(e) => e,
-        },
+        Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
 
 /// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `git worktree remove` (which refuses uncommitted or untracked files). `Err` is the line
-/// to show.
+/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
+/// clean, pushed submodules. `Err` is the line to show.
 pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
-    let out = match hook(repo) {
-        Some(h) => {
-            tokio::process::Command::new(h)
-                .args(["retire", path])
-                .output()
-                .await
-        }
-        None => {
-            tokio::process::Command::new("git")
-                .args(["-C", repo, "worktree", "remove", path])
-                .output()
-                .await
-        }
+    // Locked, and refused over real uncommitted changes, as every other removal (#120).
+    let hook = hook(repo);
+    let base = crate::fleet_config::load_in(Path::new(repo), None)
+        .map_or_else(|_| "origin/main".into(), |(c, _)| c.base);
+    let Some(_held) = crate::retire::hold(
+        Path::new(repo),
+        path,
+        &base,
+        hook.is_some(),
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|why| format!("refused: {why}"))?
+    else {
+        return Ok(());
     };
+    let Some(hook) = hook else {
+        let tree = Path::new(path);
+        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|why| format!("refused: {why}"))?;
+        return crate::sweep::remove_tree(tree, head.trim())
+            .await
+            .map_err(|why| format!("refused: {why}"));
+    };
+    let _lock = crate::treelock::lift(Path::new(path));
+    let out = tokio::process::Command::new(hook)
+        .args(["retire", path])
+        .output()
+        .await;
     match out {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
@@ -1165,8 +1401,10 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     }
     // A pane id is herdr's per session: another session's agent is not this socket's pane.
     let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
-        && s != here
+    if let (Some(s), Some(here)) = (
+        session,
+        crate::agent_id::session_here(|k| std::env::var(k).ok()),
+    ) && s != here
     {
         return format!(
             "{} runs in herdr session {s}; focus it from there",
@@ -1177,7 +1415,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
         return "focus works from inside the agent's herdr session".into();
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
+    match crate::mux::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }
@@ -1276,6 +1514,8 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         Tab::Resources => resources(app, now),
         Tab::Asks => asks(app, now),
         Tab::Hosts => hosts(app, now),
+        Tab::Flow => flow(app),
+        Tab::Usage => usage(app, now),
     };
     let rows: Vec<Row> = rows
         .into_iter()
@@ -1283,6 +1523,25 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         .map(|(i, r)| if i % 2 == 1 { r.bg(ZEBRA) } else { r })
         .collect();
     let empty = rows.is_empty();
+    // The sessions outside the fleet go right under the agents, apart from the table: no
+    // row of theirs can be selected, so no key reaches one.
+    let group = match app.tab {
+        // The table keeps its header and three rows.
+        Tab::Agents => outside_group(&app.state, now, table.width, table.height.saturating_sub(4)),
+        _ => Vec::new(),
+    };
+    let mut table = table;
+    if !group.is_empty() {
+        let height = group.len() as u16;
+        let own = (rows.len().max(1) as u16 + 1).min(table.height.saturating_sub(height));
+        let under = Rect {
+            y: table.y + own,
+            height,
+            ..table
+        };
+        f.render_widget(Paragraph::new(group), under.intersection(table));
+        table.height = own;
+    }
     let t = Table::new(rows, widths)
         .header(Row::new(header).style(Style::new().fg(DIM)))
         .row_highlight_style(Style::new().fg(Color::Black).bg(Color::White))
@@ -1355,7 +1614,7 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
                 Tab::Findings => "Enter Go to · K Kill · ",
                 Tab::Resources => "L Limit · U Unlimit · ",
                 Tab::Asks => "a Answer · A Approve · ",
-                Tab::Hosts => "",
+                Tab::Hosts | Tab::Flow | Tab::Usage => "",
             };
             let switch = if app.multi() { "[ ] Instance · " } else { "" };
             Line::from(vec![
@@ -1517,6 +1776,52 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// The group of sessions outside the fleet (`ui::outside`), in at most `height` lines, the
+/// ones that do not fit counted; empty when there are none, or no room for one row.
+fn outside_group(s: &State, now: DateTime<Utc>, width: u16, height: u16) -> Vec<Line<'static>> {
+    let all = crate::ui::outside(s);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::styled(crate::ui::OUTSIDE_TITLE, Style::new().bold()),
+    ];
+    // The note on one line where it fits, else broken after its first clause.
+    let note = crate::ui::OUTSIDE_NOTE;
+    let parts = match note.split_once("; ") {
+        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
+        _ => vec![note.to_string()],
+    };
+    lines.extend(
+        parts
+            .into_iter()
+            .map(|p| Line::styled(p, Style::new().fg(DIM))),
+    );
+    let room = (height as usize).saturating_sub(lines.len());
+    if all.is_empty() || room == 0 {
+        return Vec::new();
+    }
+    let shown = if all.len() <= room {
+        all.len()
+    } else {
+        room - 1
+    };
+    lines.extend(all.iter().take(shown).map(|u| {
+        Line::raw(format!(
+            "  {:<8} {:<16} {:>7}  {}",
+            u.program,
+            u.host,
+            ago(now, u.running_since()),
+            u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
+        ))
+    }));
+    if shown < all.len() {
+        lines.push(Line::styled(
+            format!("  and {} more: agent-fleet ps", all.len() - shown),
+            Style::new().fg(DIM),
+        ));
+    }
+    lines
+}
+
 fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
     let s = &app.state;
     let busy = |key: &str| {
@@ -1634,11 +1939,14 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             let pressure = h.pressure(&crate::state::Limits::default());
             let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
-                m.cores > 0 && m.load5 > crate::spawn::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
+                m.cores > 0
+                    && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
             });
             let disk_bad = h.disk_total > 0
                 && h.disk_free
-                    < crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB);
+                    < crate::fleet_config::disk_floor_bytes(
+                        crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+                    );
             let (load, mem) = h.machine.as_ref().map_or_else(
                 || ("-".into(), "-".into()),
                 |m| {
@@ -2012,12 +2320,35 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
+/// reader would not see; any other line is as the asker wrote it.
+fn context_line(line: &str) -> Line<'static> {
+    let Some((machine, command)) = crate::state::parse_command_line(line) else {
+        return Line::raw(line.to_string());
+    };
+    let shown: String = command
+        .chars()
+        .map(|c| match crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect();
+    let on = machine.map_or("run:".into(), |m| format!("run on {m}:"));
+    Line::from(vec![
+        Span::styled(format!("{on}  "), Style::new().fg(DIM)),
+        Span::styled(shown, Style::new().bold()),
+    ])
+}
+
+/// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
 fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let inbox = app.state.inbox();
+    let inbox = app.state.inbox_ordered();
     let rows = inbox
         .iter()
         .map(|i| {
             let (state, color) = match &i.answer {
+                None if i.blocks => ("blocks", Color::Red),
+                None if i.ask.not_urgent => ("later", DIM),
                 None => ("open", Color::Yellow),
                 Some(a) if a.acked.is_some() => ("seen", DIM),
                 Some(_) => ("answered", Color::Green),
@@ -2040,14 +2371,53 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 i.ask.task.as_deref().unwrap_or("no task")
             )),
         ])];
-        for (n, o) in i.ask.options.iter().enumerate() {
-            l.push(Line::raw(format!("  {}. {o}", n + 1)));
+        if i.blocks {
+            l.push(Line::styled(
+                "blocks work: answer this first",
+                Style::new().fg(Color::Red),
+            ));
+        } else if i.ask.not_urgent {
+            l.push(Line::raw("not urgent").fg(DIM));
         }
-        if let Some(r) = &i.ask.recommendation {
-            l.push(Line::raw(format!("recommends: {r}")));
-        }
+        // The context keeps the asker's lines and paragraphs.
         if let Some(c) = &i.ask.context {
-            l.push(Line::raw(c.clone()).fg(DIM));
+            l.extend(c.lines().map(context_line));
+        }
+        for (n, o) in i.ask.options.iter().enumerate() {
+            let rec = i.ask.recommendation.as_deref().is_some_and(|r| {
+                r == o
+                    || o.split(" — ").next() == Some(r)
+                    || r.trim().parse::<usize>().ok() == Some(n + 1)
+            });
+            let note = if i.ask.note_options.contains(o) {
+                "  (answer with a note)"
+            } else {
+                ""
+            };
+            let line = format!(
+                "  {}. {o}{note}{}",
+                n + 1,
+                if rec { "  ← recommended" } else { "" }
+            );
+            l.push(if rec {
+                Line::styled(line, Style::new().bold())
+            } else {
+                Line::raw(line)
+            });
+        }
+        if let Some(r) = &i.ask.recommendation
+            && !i
+                .ask
+                .options
+                .iter()
+                .any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
+            // A number marks its option above; one with no such option is shown as written.
+            && !r
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=i.ask.options.len()).contains(&n))
+        {
+            l.push(Line::raw(format!("recommends: {r}")));
         }
         if let Some(a) = &i.answer {
             let how = if a.approve { "approved" } else { "answered" };
@@ -2066,6 +2436,153 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
             Constraint::Length(9),
             Constraint::Length(7),
             Constraint::Min(20),
+        ],
+        rows,
+        about,
+    )
+}
+
+/// One row per PR waiting for a review, oldest first; the pane summarises each project.
+fn flow(app: &App) -> View<'_> {
+    let age = |s: i64| match s {
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    };
+    let mut waits: Vec<_> = (app.flow.iter())
+        .flat_map(|(p, f)| f.waiting.iter().map(move |w| (p, w)))
+        .collect();
+    waits.sort_by_key(|(_, w)| std::cmp::Reverse(w.age_s));
+    let rows = waits
+        .iter()
+        .map(|(p, w)| {
+            let color = if w.state == "InReview" {
+                Color::Reset
+            } else {
+                Color::Yellow
+            };
+            Row::new(vec![
+                Cell::from(p.to_string()),
+                Cell::from(format!("#{}", w.pr)),
+                Cell::from(w.state.clone()).fg(color),
+                Cell::from(age(w.age_s)),
+                Cell::from(w.why.clone().unwrap_or_default()),
+            ])
+        })
+        .collect();
+    let about = app
+        .flow
+        .iter()
+        .map(|(p, f)| {
+            let lead = if f.lead_min.n == 0 {
+                "none merged".to_string()
+            } else {
+                format!(
+                    "p50 {}m p90 {}m n={} fix rounds {}",
+                    f.lead_min.p50, f.lead_min.p90, f.lead_min.n, f.fix_rounds
+                )
+            };
+            let split = [
+                ("released", &f.lead_released_min),
+                ("kept", &f.lead_kept_min),
+            ]
+            .iter()
+            .filter(|(_, d)| d.n > 0)
+            .map(|(n, d)| format!(" · author {n} p50 {}m n={}", d.p50, d.n))
+            .collect::<String>();
+            Line::raw(format!(
+                "{p}: READY→merged 7d {lead}{split} · idle seat-hours today {:.1}",
+                f.idle_seat_s as f64 / 3600.0
+            ))
+        })
+        .collect();
+    (
+        vec!["PROJECT", "PR", "STATE", "WAITING", "WHY NO REVIEWER"],
+        vec![
+            Constraint::Length(28),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(8),
+            Constraint::Min(20),
+        ],
+        rows,
+        about,
+    )
+}
+
+/// The agents with a usage sample, the heaviest resident memory first: the Usage tab's rows.
+fn usage_agents(s: &State) -> Vec<(&String, &crate::state::Agent)> {
+    let mut v: Vec<_> = s.agents.iter().filter(|(_, a)| a.usage.is_some()).collect();
+    v.sort_by_key(|(_, a)| std::cmp::Reverse(a.usage.as_ref().and_then(|u| u.rss_kb)));
+    v
+}
+
+/// What each agent's process tree holds (#245), the heaviest first; the detail line is its host's
+/// totals and disk share. `agent-fleet top` has the per-kind breakdown, which needs the live
+/// process table.
+fn usage(app: &App, now: DateTime<Utc>) -> View<'_> {
+    let s = &app.state;
+    let rows = usage_agents(s)
+        .into_iter()
+        .filter_map(|(id, a)| {
+            let u = a.usage.as_ref()?;
+            let heavy = u.rss_kb.is_some_and(|r| r >= crate::doctor::HEAVY_RSS_KB);
+            Some(Row::new(vec![
+                Cell::from(short(id).to_string()),
+                Cell::from(a.host.clone()),
+                Cell::from(u.rss_kb.map(mb).unwrap_or_default()).fg(if heavy {
+                    Color::Red
+                } else {
+                    Color::Reset
+                }),
+                Cell::from(u.cpu_pct.map(|c| format!("{c}%")).unwrap_or_default()),
+                Cell::from(u.procs.map(|p| p.to_string()).unwrap_or_default()),
+                Cell::from(ago(now, u.ts)),
+            ]))
+        })
+        .collect();
+    let about = usage_agents(s).get(app.at()).map_or(vec![], |(id, a)| {
+        let mut l = vec![Line::from(Span::styled((*id).clone(), Style::new().bold()))];
+        if let Some(h) = s.hosts.get(&a.host) {
+            let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+            if let Some(m) = &h.machine {
+                l.push(Line::raw(format!(
+                    "{}: load {:.1} {:.1} {:.1} · memory {:.1}/{:.1} GB · swap {:.1}/{:.1} GB",
+                    a.host,
+                    m.load1,
+                    m.load5,
+                    m.load15,
+                    gb(m.memory_used),
+                    gb(m.memory_total),
+                    gb(m.swap_used),
+                    gb(m.swap_total)
+                )));
+            }
+            if h.disk_total > 0 {
+                l.push(Line::raw(format!(
+                    "disk {:.1}/{:.1} GB free",
+                    gb(h.disk_free),
+                    gb(h.disk_total)
+                )));
+            }
+            if let Some(d) = crate::top::disk_by_agent(s, &a.host).get(*id) {
+                l.push(Line::raw(format!(
+                    "this agent's disk: {:.1} GB ({:.1}%)",
+                    *d as f64 / (1u64 << 30) as f64,
+                    *d as f64 * 100.0 / h.disk_total.max(1) as f64
+                )));
+            }
+        }
+        l
+    });
+    (
+        vec!["AGENT", "HOST", "RSS", "CPU", "PROCS", "SAMPLED"],
+        vec![
+            Constraint::Length(30),
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(7),
+            Constraint::Length(7),
+            Constraint::Min(8),
         ],
         rows,
         about,
@@ -2095,7 +2612,9 @@ fn help(f: &mut Frame) {
         Line::raw(
             "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
         ),
-        Line::raw("Worktrees     x remove one no agent works in (.agent-fleet/hook retire, else"),
+        Line::raw(
+            "Worktrees     x remove one no agent or spawn holds (.agent-fleet/hook retire, else",
+        ),
         Line::raw("                git worktree remove) · K kill the processes left in it"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
         Line::raw("              b block · B unblock · p dep add · P dep rm"),
@@ -2160,7 +2679,6 @@ fn output(f: &mut Frame, out: &Output, scroll: u16) {
 mod tests {
     use super::*;
     use crate::state::Agent;
-    use clap::Parser;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -2214,13 +2732,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn x_refuses_a_tree_with_uncommitted_work_and_removes_a_clean_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let wt = dir.path().join("wt");
+        let g = |d: &Path, a: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(a)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{a:?}");
+        };
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        g(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w", wt.to_str().unwrap()],
+        );
+        std::fs::write(wt.join("work.txt"), "x").unwrap();
+        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("work.txt")).unwrap();
+        // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
+        let up = dir.path().join("up");
+        std::fs::create_dir(&up).unwrap();
+        g(&up, &["init", "-q", "-b", "main"]);
+        g(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let allow = "protocol.file.allow=always";
+        let url = up.to_str().unwrap();
+        g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
+        g(&wt, &["commit", "-q", "-m", "sub"]);
+        std::fs::write(wt.join("s/work.txt"), "x").unwrap();
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("s/work.txt")).unwrap();
+        retire(r, w).await.unwrap();
+        assert!(!wt.exists());
+    }
+
+    /// Runs the removal step under way, as the main loop does between keys.
+    async fn settle<F: Fleet>(app: &mut App, fleets: &[F]) {
+        let r = app.removal.clone().expect("a removal under way");
+        let got = step(&fleets[r.at], r).await;
+        stepped(app, got);
+    }
+
+    #[tokio::test]
+    async fn x_checks_ownership_before_it_asks_and_again_after_the_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (repo, wt) = (root.join("repo"), root.join("wt"));
+        let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
+        let g = |d: &str, a: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let args = [&id[..], &["-c", "commit.gpgsign=false"], a].concat();
+            crate::worktree::git(Path::new(d), &args).unwrap_or_else(|| panic!("{a:?}"));
+        };
+        std::fs::create_dir(&repo).unwrap();
+        g(r, &["init", "-q", "-b", "main"]);
+        g(r, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        g(r, &["worktree", "add", "-q", "-b", "w", w]);
+        let tree: crate::state::Worktree = serde_json::from_value(serde_json::json!({
+            "state": {
+                "host": "h", "path": w, "repo": r, "head": "abc",
+                "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now(),
+            },
+            "since": Utc::now(),
+        }))
+        .unwrap();
+        let mut state = State::default();
+        state.worktrees.insert(worktree_key("h", w), tree);
+        let fleets = [Inst::new("alpha", Some(state), None)];
+        let mut app = App {
+            tab: Tab::Worktrees,
+            ..App::new()
+        };
+        refresh(&mut app, &fleets).await;
+        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
+        let mark = crate::scan::worktree_gitdir(w)
+            .unwrap()
+            .join(crate::scan::SPAWN_MARK);
+
+        // A booting spawn: its marker is in the tree, no agent is up, the state has not heard.
+        std::fs::write(&mark, "agent:h/s/new").unwrap();
+        press(&mut app, &fleets, KeyCode::Char('x')).await;
+        settle(&mut app, &fleets).await;
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(note(&app).contains("marked for new"), "{}", note(&app));
+        std::fs::remove_file(&mark).unwrap();
+
+        // The tree changes while the question is open: a spawn moves in, a file, a commit.
+        type Change<'a> = (&'a dyn Fn(), &'a str);
+        let spawn = || std::fs::write(&mark, "agent:h/s/new").unwrap();
+        let file = || std::fs::write(wt.join("work.txt"), "x").unwrap();
+        let commit = || g(w, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let changes: [Change; 3] = [
+            (&spawn, "marked for new"),
+            (&file, "1 uncommitted files"),
+            (&commit, "it moved since it was checked"),
+        ];
+        for (change, why) in changes {
+            press(&mut app, &fleets, KeyCode::Char('x')).await;
+            settle(&mut app, &fleets).await;
+            assert!(matches!(app.mode, Mode::Confirm(..)), "{}", note(&app));
+            change();
+            press(&mut app, &fleets, KeyCode::Char('y')).await;
+            // No quitting over a removal under way.
+            assert!(press(&mut app, &fleets, KeyCode::Char('q')).await);
+            settle(&mut app, &fleets).await;
+            assert!(note(&app).contains(why) && wt.exists(), "{}", note(&app));
+            assert!(app.jobs.is_empty() && app.removal.is_none());
+            let _ = std::fs::remove_file(&mark);
+            let _ = std::fs::remove_file(wt.join("work.txt"));
+        }
+
+        // Nothing stands against it: asked, then removed.
+        press(&mut app, &fleets, KeyCode::Char('x')).await;
+        settle(&mut app, &fleets).await;
+        press(&mut app, &fleets, KeyCode::Char('y')).await;
+        settle(&mut app, &fleets).await;
+        assert!(!wt.exists(), "{}", note(&app));
+        assert!(note(&app).starts_with("removed "), "{}", note(&app));
+    }
+
+    #[tokio::test]
     async fn a_retired_worktree_with_an_open_pr_says_so_and_tells_the_root() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         for args in [
             vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://host.example/o/r"],
+            vec!["remote", "add", "origin", "https://github.com/o/r"],
         ] {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -2292,6 +2940,7 @@ mod tests {
         state.agents.insert(
             "agent:h/s/builder".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
@@ -2386,7 +3035,7 @@ mod tests {
         .map(ev)
         .collect();
         let state = State::fold(&events);
-        let mut tables: [TableState; 7] = Default::default();
+        let mut tables: [TableState; 9] = Default::default();
         tables[Tab::Resources as usize].select(Some(1));
         let mut app = App {
             tab: Tab::Resources,
@@ -2485,6 +3134,7 @@ mod tests {
                     what: "CI".into(),
                     owner: None,
                     unblocks_when: None,
+                    wake_at: None,
                     pid: None,
                     started: None,
                 }),
@@ -2501,6 +3151,14 @@ mod tests {
             ),
             ev(
                 Known::AskRaised(AskRaised {
+                    addressee: None,
+                    passes: vec![],
+                    note_options: vec![],
+                    not_urgent: false,
+                    rule: None,
+                    why: None,
+                    lead: None,
+                    reference: None,
                     question: "ship it?".into(),
                     options: vec!["yes".into(), "no".into()],
                     recommendation: Some("yes".into()),
@@ -2523,6 +3181,7 @@ mod tests {
         s.agents.insert(
             lead.into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2691,16 +3350,12 @@ mod tests {
             plan(w("spawn o/r#5")),
             Ok(Plan::DryRun(w("spawn o/r#5 --dry-run"), w("spawn o/r#5")))
         );
-        assert_eq!(
-            plan(w("dev clean --execute")),
-            Ok(Plan::Write(w("dev clean --execute")))
-        );
+        assert_eq!(plan(w("dev clean")), Ok(Plan::Write(w("dev clean"))));
         for read in [
             "help",
             "api schema",
             "task add --help",
             "block -h",
-            "dev clean",
             "dev ls",
             "ask ls",
         ] {
@@ -2818,6 +3473,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/builder".into(),
             Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -2833,6 +3489,41 @@ mod tests {
         s
     }
 
+    #[test]
+    fn the_usage_tab_lists_sampled_agents_heaviest_first() {
+        let mut state = one_agent();
+        let base = state.agents["agent:h/s/builder"].clone();
+        for (id, kb) in [("small", 1024u64), ("big", 6 * 1024 * 1024)] {
+            let mut a = base.clone();
+            a.usage = Some(crate::state::Usage {
+                rss_kb: Some(kb),
+                cpu_pct: Some(7),
+                procs: Some(3),
+                cwd: None,
+                ts: Utc::now(),
+                behind: None,
+            });
+            state.agents.insert(format!("agent:h/s/{id}"), a);
+        }
+        let order: Vec<_> = usage_agents(&state)
+            .iter()
+            .map(|(i, _)| i.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["agent:h/s/big", "agent:h/s/small"],
+            "builder has no sample"
+        );
+        let app = App {
+            tab: Tab::Usage,
+            state,
+            ..App::new()
+        };
+        assert_eq!(app.rows(), 2);
+        let out = screen(&app, &[Inst::new("a", Some(app.state.clone()), None)]);
+        assert!(out.contains("9 Usage") && out.contains("6.0G"), "{out}");
+    }
+
     fn screen<F: Fleet>(app: &App, fleets: &[F]) -> String {
         let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
         term.draw(|f| draw(f, app, fleets, Utc::now())).unwrap();
@@ -2845,6 +3536,38 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         cells.chunks(w).map(|l| l.concat() + "\n").collect()
+    }
+
+    #[test]
+    fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_none() {
+        let fleets = [Told(Default::default())];
+        let mut app = App::new();
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
+        for pid in 0..40u32 {
+            app.state.unmanaged.insert(
+                format!("h:{pid}"),
+                crate::state::Unmanaged {
+                    host: "h".into(),
+                    pid,
+                    program: "claude".into(),
+                    cwd: Some(format!("/w/x{pid}")),
+                    since: Utc::now() - chrono::Duration::minutes(i64::from(100 - pid)),
+                    started: None,
+                    ts: None,
+                },
+            );
+        }
+        let out = screen(&app, &fleets);
+        assert!(out.contains(crate::ui::OUTSIDE_TITLE), "{out}");
+        assert!(out.contains(crate::ui::OUTSIDE_NOTE), "{out}");
+        assert!(
+            out.contains("/w/x0") && out.contains("more: agent-fleet ps"),
+            "{out}"
+        );
+        assert!(out.contains("0 agents, 0 working"), "{out}");
+        assert_eq!(app.rows(), 0, "no row of theirs can be selected");
+        app.tab = Tab::Tasks;
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
     }
 
     #[tokio::test]
@@ -3066,6 +3789,7 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/x/src".into()),
                 ts: Utc::now(),
+                behind: None,
             })
         });
         let fleets = [
@@ -3128,8 +3852,8 @@ mod tests {
             "6 Asks",
             "open",
             "ship it?",
-            "1. yes",
-            "recommends: yes",
+            // #1239: the recommended option is marked on it, not repeated below.
+            "1. yes  ← recommended",
             "A Approve",
         ] {
             assert!(screen(&term).contains(want), "missing {want:?}");

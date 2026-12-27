@@ -1,5 +1,7 @@
 //! The event envelope and the v1 core types. Strict on write, tolerant on read.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,6 +34,9 @@ pub struct Actor {
     /// `agent:<host>/<session>/<name>`, `host:<name>`, `human:<handle>`.
     pub id: String,
 }
+
+/// Who the hub writes the operator's answers as.
+pub const BOARD_ACTOR: &str = "human:board";
 
 /// An agent's lifecycle state, as the terminal multiplexer reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -181,6 +186,8 @@ pub struct Envelope<B> {
 /// An event as read from a log: a core type, or anything else kept verbatim.
 pub type Event = Envelope<Body>;
 
+// Nearly every body is a `Known`: a box would save nothing and cost an allocation per event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Body {
     Known(Known),
@@ -254,6 +261,14 @@ pub enum Known {
     KillRefused(KillRefused),
     #[serde(rename = "pane.refused")]
     PaneRefused(PaneRefused),
+    #[serde(rename = "task.assessed")]
+    TaskAssessed(TaskAssessed),
+    #[serde(rename = "watch.reported")]
+    WatchReported(WatchReported),
+    #[serde(rename = "lead.declared")]
+    LeadDeclared(LeadDeclared),
+    #[serde(rename = "lead.stopped")]
+    LeadStopped(LeadStopped),
     #[serde(rename = "task.created")]
     TaskCreated(TaskCreated),
     #[serde(rename = "task.assigned")]
@@ -278,6 +293,10 @@ pub enum Known {
     AskAnswered(AskAnswered),
     #[serde(rename = "ask.withdrawn")]
     AskWithdrawn(AskWithdrawn),
+    #[serde(rename = "answer.held")]
+    AnswerHeld(AnswerHeld),
+    #[serde(rename = "answer.undone")]
+    AnswerUndone(AnswerUndone),
     #[serde(rename = "msg.sent")]
     MsgSent(MsgSent),
     #[serde(rename = "msg.delivered")]
@@ -302,20 +321,38 @@ pub enum Known {
     RetireRequested(RetireRequested),
     #[serde(rename = "retire.result")]
     RetireResult(RetireResult),
+    #[serde(rename = "restart.requested")]
+    RestartRequested(RestartRequested),
+    #[serde(rename = "restart.result")]
+    RestartResult(RestartResult),
+    #[serde(rename = "giveup.requested")]
+    GiveupRequested(GiveupRequested),
+    #[serde(rename = "giveup.result")]
+    GiveupResult(GiveupResult),
     #[serde(rename = "trees.requested")]
     TreesRequested(TreesRequested),
     #[serde(rename = "trees.result")]
     TreesResult(TreesResult),
     #[serde(rename = "merge.requested")]
     MergeRequested(MergeRequested),
+    #[serde(rename = "merge.waiting")]
+    MergeWaiting(MergeWaiting),
+    #[serde(rename = "merge.started")]
+    MergeStarted(MergeStarted),
     #[serde(rename = "merge.result")]
     MergeResult(MergeResult),
     #[serde(rename = "merge.done")]
     MergeDone(MergeDone),
+    #[serde(rename = "merge.batch")]
+    MergeBatch(BatchStep),
     #[serde(rename = "review.verdict")]
     ReviewVerdict(ReviewVerdict),
     #[serde(rename = "review.posted")]
     ReviewPosted(ReviewPosted),
+    #[serde(rename = "review.named")]
+    ReviewerNamed(ReviewerNamed),
+    #[serde(rename = "review.handoff")]
+    ReviewHandoff(ReviewHandoff),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -328,6 +365,12 @@ pub enum Known {
     ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
+    #[serde(rename = "tree.claim")]
+    TreeClaim(TreeClaim),
+    #[serde(rename = "agent.adopted")]
+    AgentAdopted(AgentAdopted),
+    #[serde(rename = "proc.killed")]
+    ProcessKilled(ProcessKilled),
     #[serde(rename = "proc.hog")]
     ProcessHog(ProcessHog),
     #[serde(rename = "proc.hung")]
@@ -344,12 +387,724 @@ pub enum Known {
     SweepRequested(SweepRequested),
     #[serde(rename = "sweep.result")]
     SweepResult(SweepResult),
+    #[serde(rename = "sweep.kept")]
+    SweepKept(SweepKept),
+    #[serde(rename = "disk.freed")]
+    DiskFreed(DiskFreed),
+    #[serde(rename = "tokens.used")]
+    TokensUsed(TokensUsed),
     #[serde(rename = "rotate.nudged")]
     RotateNudged(RotateNudged),
     #[serde(rename = "rotate.started")]
     RotateStarted(RotateStarted),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
+    #[serde(rename = "pr.state")]
+    PrState(PrState),
+    #[serde(rename = "gate.started")]
+    GateStarted(GateStarted),
+    #[serde(rename = "gate.lane")]
+    GateLane(GateLane),
+    #[serde(rename = "gate.finished")]
+    GateFinished(GateFinished),
+    #[serde(rename = "job.started")]
+    JobStarted(JobStarted),
+    #[serde(rename = "job.ended")]
+    JobEnded(JobEnded),
+    #[serde(rename = "goal.created")]
+    GoalCreated(GoalCreated),
+    #[serde(rename = "goal.changed")]
+    GoalChanged(GoalChanged),
+    #[serde(rename = "goal.change_proposed")]
+    GoalChangeProposed(GoalChangeProposed),
+    #[serde(rename = "goal.change_accepted")]
+    GoalChangeAccepted(GoalChangeAccepted),
+    #[serde(rename = "goal.change_refused")]
+    GoalChangeRefused(GoalChangeRefused),
+    #[serde(rename = "goal.accepted")]
+    GoalAccepted(GoalAccepted),
+    #[serde(rename = "goal.given")]
+    GoalGiven(GoalGiven),
+    #[serde(rename = "goal.confirmed")]
+    GoalConfirmed(GoalConfirmed),
+    #[serde(rename = "goal.moved")]
+    GoalMoved(GoalMoved),
+    #[serde(rename = "goal.said")]
+    GoalSaid(GoalSaid),
+    #[serde(rename = "goal.wait_added")]
+    GoalWaitAdded(GoalWaitAdded),
+    #[serde(rename = "goal.wait_ended")]
+    GoalWaitEnded(GoalWaitEnded),
+    #[serde(rename = "goal.close_proposed")]
+    GoalCloseProposed(GoalCloseProposed),
+    #[serde(rename = "goal.returned")]
+    GoalReturned(GoalReturned),
+    #[serde(rename = "goal.closed")]
+    GoalClosed(GoalClosed),
+    #[serde(rename = "goal.reopened")]
+    GoalReopened(GoalReopened),
+    #[serde(rename = "task.goal")]
+    TaskGoalSet(TaskGoalSet),
+    #[serde(rename = "task.looked")]
+    TaskLooked(TaskLooked),
+    #[serde(rename = "answer.marked")]
+    AnswerMarked(AnswerMarked),
+    #[serde(rename = "decision.noted")]
+    DecisionNoted(DecisionNoted),
+    #[serde(rename = "decision.struck")]
+    DecisionStruck(DecisionStruck),
+    #[serde(rename = "decision.restored")]
+    DecisionRestored(DecisionRestored),
+}
+
+// The limits of the texts of goal events, in characters. What they say stays in the state: a lead
+// cannot put a whole plan in there.
+
+/// A goal's text, "how we will know it", a why, a wait's `what`, what is left, the words of a no.
+pub const MAX_GOAL_WORDS: usize = 500;
+/// The lead's own sentences on where the goal stands.
+pub const MAX_GOAL_SAID: usize = 300;
+/// A name: a project, whom a wait is on, its PR.
+pub const MAX_GOAL_NAME: usize = 100;
+/// What a proposal to close says was reached: this many lines, each this long.
+pub const MAX_REACHED: usize = 10;
+pub const MAX_REACHED_LINE: usize = 200;
+
+/// The first field of a goal event that is over its limit, and the limit. The hub refuses it,
+/// and the fold changes nothing for it.
+pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
+    fn long(field: &'static str, text: &str, max: usize) -> Option<(&'static str, usize)> {
+        (text.chars().count() > max).then_some((field, max))
+    }
+    fn words(field: &'static str, text: &Option<String>) -> Option<(&'static str, usize)> {
+        long(field, text.as_deref()?, MAX_GOAL_WORDS)
+    }
+    match k {
+        Known::GoalCreated(d) => long("text", &d.text, MAX_GOAL_WORDS)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| long("project", &d.project, MAX_GOAL_NAME)),
+        Known::GoalChanged(d) => words("text", &d.text)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| words("why", &d.why)),
+        Known::GoalChangeProposed(d) => words("text", &d.text)
+            .or_else(|| words("known", &d.known))
+            .or_else(|| long("why", &d.why, MAX_GOAL_WORDS)),
+        Known::GoalChangeRefused(d) => words("words", &d.words),
+        Known::GoalMoved(d) => long("project", &d.project, MAX_GOAL_NAME),
+        Known::GoalSaid(d) => long("text", &d.text, MAX_GOAL_SAID),
+        Known::GoalWaitAdded(d) => long("what", &d.what, MAX_GOAL_WORDS)
+            .or_else(|| long("on", &d.on, MAX_GOAL_NAME))
+            .or_else(|| long("pr", d.pr.as_deref()?, MAX_GOAL_NAME)),
+        Known::GoalCloseProposed(d) => (d.reached.len() > MAX_REACHED)
+            .then_some(("reached", MAX_REACHED))
+            .or_else(|| (d.reached.iter()).find_map(|l| long("reached", l, MAX_REACHED_LINE)))
+            .or_else(|| words("left", &d.left)),
+        Known::GoalReturned(d) => words("words", &d.words),
+        Known::GoalClosed(d) => words("why", &d.why),
+        Known::DecisionNoted(d) => long("words", &d.words, MAX_GOAL_WORDS)
+            .or_else(|| words("question", &d.question))
+            .or_else(|| long("said", &d.said, MAX_GOAL_NAME)),
+        _ => None,
+    }
+}
+
+/// `goal:<slug>`, the slug of `a-z`, `0-9` and `-`. One name in the whole fleet.
+pub fn is_goal_id(id: &str) -> bool {
+    id.strip_prefix("goal:").is_some_and(|slug| {
+        !slug.is_empty()
+            && slug.len() <= MAX_GOAL_NAME
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// A goal (#2130): what should be true in the end. Its words are version 1; the fold numbers
+/// every later one. The envelope's `re` is the text from Start new it came from, if it did:
+/// that the words are really that text's is the hub's to check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCreated {
+    pub goal: String,
+    pub project: String,
+    pub text: String,
+    /// How we will know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    /// Written for work that was already open: the person accepts it or leaves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proposed: bool,
+}
+
+/// New words for a goal. A missing `text` or `known` stays as it is, an empty `known` takes it
+/// away, an empty `text` is refused. `again` names an older version that is taken again: the hub
+/// copies its words into `text` and `known` (empty when it had none). The fold takes the words as
+/// they stand here; that they are those of that version is the hub's to check.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalChanged {
+    pub goal: String,
+    /// The version it stands on: on any but the newest it changes nothing.
+    pub on: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// A change of the person's words that the goal's lead or the coordinator asks for. Its fields
+/// read as those of `goal.changed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalChangeProposed {
+    pub goal: String,
+    pub on: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<u32>,
+    pub why: String,
+}
+
+/// The person takes the change `re` names: its words are the next version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalChangeAccepted {
+    pub goal: String,
+}
+
+/// The change `re` names is not taken: the person keeps the words, or its writer takes it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalChangeRefused {
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// The person makes `version` theirs: a lead's words, or a goal proposed for old work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalAccepted {
+    pub goal: String,
+    pub version: u32,
+}
+
+/// Who answers for the goal from now on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalGiven {
+    pub goal: String,
+    pub lead: String,
+}
+
+/// The goal's lead works to `version`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalConfirmed {
+    pub goal: String,
+    pub version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalMoved {
+    pub goal: String,
+    pub project: String,
+}
+
+/// The lead's one or two sentences on where the goal stands, at most `MAX_GOAL_SAID` characters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalSaid {
+    pub goal: String,
+    pub text: String,
+}
+
+/// Something the goal waits for with no agent on it. Its event id names the wait.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalWaitAdded {
+    pub goal: String,
+    pub what: String,
+    /// `operator`, or a name in words.
+    pub on: String,
+    /// `owner/repo#n`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    /// Since when; absent: since this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The wait `re` names is over.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalWaitEnded {}
+
+/// The goal's lead says it is reached. Its event id names the proposal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCloseProposed {
+    pub goal: String,
+    pub version: u32,
+    pub reached: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+/// "Not yet" to the proposal to close that `re` names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalReturned {
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalOutcome {
+    Reached,
+    Dropped,
+}
+
+/// The goal ends; `re` is the proposal to close, if there was one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalClosed {
+    pub goal: String,
+    pub outcome: GoalOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// An ended goal is open again. `re` is the `goal.closed` it undoes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalReopened {
+    pub goal: String,
+}
+
+/// `task.goal`: the envelope's task hangs on `goal`, or on none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGoalSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LookOutcome {
+    Kept,
+    Changed,
+    /// The task leaves the goal; it is not cancelled.
+    Dropped,
+}
+
+/// What the goal's lead says of the envelope's task after a change to the words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLooked {
+    pub goal: String,
+    pub version: u32,
+    pub outcome: LookOutcome,
+}
+
+/// Whether the answer `re` names is a decision, or only a question or a comment (#2130).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerMarked {
+    pub decision: bool,
+}
+
+/// What the person said in a chat, written down by an agent; no question had to be asked. It is
+/// never an approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionNoted {
+    pub words: String,
+    /// What it answers, if somebody asked it in the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// None: the whole project of the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// `chat`, or the id of the Start new text.
+    pub said: String,
+    /// The writer's own earlier note that this one puts right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<String>,
+    /// The earlier decision, a note or an answer, that no longer holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
+}
+
+/// The person strikes out the note `re` names. It is not deleted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionStruck {}
+
+/// The person takes back the strike `re` names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRestored {}
+
+/// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
+/// `gate.finished` of that run carry it as `re`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateStarted {
+    /// Which gate, e.g. `release`; a project may have more than one.
+    pub gate: String,
+}
+
+/// How one lane of a gate ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LaneResult {
+    Green,
+    Red,
+    /// Skipped on purpose; counts as no failure.
+    Waived,
+}
+
+/// One lane of a gate run finished (`re` = its `gate.started`). A later report of the same
+/// lane name replaces the earlier one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateLane {
+    pub name: String,
+    pub result: LaneResult,
+    /// How long the lane ran, in seconds.
+    pub secs: u64,
+}
+
+/// A gate run's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GateVerdict {
+    Green,
+    Red,
+}
+
+/// A gate run ended at `sha` with `verdict` (`re` = its `gate.started`). The first
+/// `gate.finished` of a run is final.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateFinished {
+    /// The commit the gate ran against.
+    pub sha: String,
+    pub verdict: GateVerdict,
+}
+
+/// A host detached long work from itself (#1412). Its event id names the job: its `job.ended`
+/// carries it as `re`. This event's `re`, when set, is the request the job serves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobStarted {
+    /// What runs, e.g. `gate`.
+    pub kind: String,
+    /// What it runs for, e.g. `owner/repo#7@<sha>`.
+    pub target: String,
+    pub pid: u32,
+    /// When `pid` started: a reused pid started later.
+    pub started: DateTime<Utc>,
+    /// The file on the host that takes the job's output.
+    pub output: String,
+}
+
+/// A job ended (`re` = its `job.started`). The first end of a job is final.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobEnded {
+    /// Its exit code; absent when the process is gone and left none (lost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+}
+
+/// #456 point 8: the tell kinds the fleet writes or classifies, in one list. `msg.sent` `kind`
+/// stays a free string on the wire, and a kind this list lacks parses as `Other`, which reads
+/// exactly as before. `tell` and `broadcast` send only an agent's kind (`is_agent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellKind {
+    Ready,
+    Done,
+    Merged,
+    Report,
+    Retire,
+    Open,
+    Fix,
+    Ack,
+    Info,
+    Fyi,
+    Note,
+    Ask,
+    Answer,
+    Decide,
+    Decision,
+    Blocked,
+    Handoff,
+    HandoffAsk,
+    Continue,
+    Resume,
+    Idle,
+    Slow,
+    Stalled,
+    Hung,
+    Orphan,
+    Unread,
+    StillWaiting,
+    Unblocked,
+    Deadletter,
+    TellDigest,
+    Tick,
+    Rotate,
+    Account,
+    Quota,
+    RateLimit,
+    SpawnFailed,
+    NeverStarted,
+    ProfileHeld,
+    Escalated,
+    Update,
+    Held,
+    Unmanaged,
+    Review,
+    Go,
+    Changes,
+    Question,
+    Chain,
+    Digest,
+    Approved,
+    Stop,
+    Hold,
+    OrphanPr,
+    /// #848: the coordinator tick's word to a PR's agent that its checks ended.
+    Checks,
+    /// #2173: a card that waits on the operator, brought to the coordinator's conversation.
+    Card,
+    /// #2367: a machine that stays overloaded while a heavy job runs (`load_watch`).
+    HighLoad,
+    Other,
+}
+
+impl TellKind {
+    /// Every named kind and its wire spelling.
+    pub const NAMED: [(TellKind, &'static str); 55] = [
+        (Self::Ready, "READY"),
+        (Self::Done, "DONE"),
+        (Self::Merged, "MERGED"),
+        (Self::Report, "REPORT"),
+        (Self::Retire, "RETIRE"),
+        (Self::Open, "OPEN"),
+        (Self::Fix, "FIX"),
+        (Self::Ack, "ACK"),
+        (Self::Info, "INFO"),
+        (Self::Fyi, "FYI"),
+        (Self::Note, "NOTE"),
+        (Self::Ask, "ASK"),
+        (Self::Answer, "ANSWER"),
+        (Self::Decide, "DECIDE"),
+        (Self::Decision, "DECISION"),
+        (Self::Blocked, "BLOCKED"),
+        (Self::Handoff, "HANDOFF"),
+        (Self::HandoffAsk, "HANDOFF?"),
+        (Self::Continue, "CONTINUE"),
+        (Self::Resume, "RESUME"),
+        (Self::Idle, "IDLE"),
+        (Self::Slow, "SLOW"),
+        (Self::Stalled, "STALLED"),
+        (Self::Hung, "HUNG"),
+        (Self::Orphan, "ORPHAN"),
+        (Self::Unread, "UNREAD"),
+        (Self::StillWaiting, "STILL-WAITING"),
+        (Self::Unblocked, "UNBLOCKED"),
+        (Self::Deadletter, "DEADLETTER"),
+        (Self::TellDigest, "TELL-DIGEST"),
+        (Self::Tick, "TICK"),
+        (Self::Rotate, "ROTATE"),
+        (Self::Account, "ACCOUNT"),
+        (Self::Quota, "QUOTA"),
+        (Self::RateLimit, "RATE_LIMIT"),
+        (Self::SpawnFailed, "SPAWN-FAILED"),
+        (Self::NeverStarted, "NEVER_STARTED"),
+        (Self::ProfileHeld, "PROFILE-HELD"),
+        (Self::Escalated, "ESCALATED"),
+        (Self::Update, "UPDATE"),
+        (Self::Held, "HELD"),
+        (Self::Unmanaged, "UNMANAGED"),
+        (Self::Review, "REVIEW"),
+        (Self::Go, "GO"),
+        (Self::Changes, "CHANGES"),
+        (Self::Question, "QUESTION"),
+        (Self::Chain, "CHAIN"),
+        (Self::Digest, "DIGEST"),
+        (Self::Approved, "APPROVED"),
+        (Self::Stop, "STOP"),
+        (Self::Hold, "HOLD"),
+        (Self::OrphanPr, "orphan-pr"),
+        (Self::Checks, "CHECKS"),
+        (Self::Card, "CARD"),
+        (Self::HighLoad, "HIGH-LOAD"),
+    ];
+
+    /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
+    pub const fn wire(self) -> &'static str {
+        let mut i = 0;
+        while i < Self::NAMED.len() {
+            if Self::NAMED[i].0 as u8 == self as u8 {
+                return Self::NAMED[i].1;
+            }
+            i += 1;
+        }
+        panic!("TellKind::Other has no wire spelling")
+    }
+
+    /// A kind an agent sends with `tell` or `broadcast`. The rest are the fleet's own (host
+    /// notices, digests, dead letters, the tick, the hub's answers), written by the fleet
+    /// directly and never through the CLI.
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::Ready
+                | Self::Done
+                | Self::Merged
+                | Self::Report
+                | Self::Retire
+                | Self::Open
+                | Self::Fix
+                | Self::Ack
+                | Self::Info
+                | Self::Fyi
+                | Self::Note
+                | Self::Ask
+                | Self::Answer
+                | Self::Decide
+                | Self::Blocked
+                | Self::Handoff
+                | Self::Review
+                | Self::Go
+                | Self::Changes
+                | Self::Question
+                | Self::Stop
+                | Self::Hold
+        )
+    }
+
+    /// The wire spelling of a kind an agent typed (any case), or why it is refused: one the
+    /// list lacks, or one only the fleet sends.
+    pub fn named(kind: &str) -> Result<&'static str, String> {
+        let upper = kind.trim().to_ascii_uppercase();
+        let agents = Self::NAMED.iter().filter(|(k, _)| k.is_agent());
+        match agents.clone().find(|(_, k)| *k == upper) {
+            Some((_, k)) => Ok(k),
+            None => Err(format!(
+                "tell kind `{kind}` refused: not an agent's; use one of: {}",
+                agents.map(|(_, k)| *k).collect::<Vec<_>>().join(" ")
+            )),
+        }
+    }
+
+    /// The kind a wire string names; exact, as the fold compares kinds.
+    pub fn parse(kind: &str) -> Self {
+        Self::NAMED
+            .iter()
+            .find(|(_, k)| *k == kind)
+            .map_or(Self::Other, |(t, _)| *t)
+    }
+
+    /// A status report: nothing for the recipient to act on now, nor for its sender if unread.
+    pub fn is_status(self) -> bool {
+        matches!(
+            self,
+            Self::Merged | Self::Done | Self::Retire | Self::Open | Self::Fix
+        )
+    }
+
+    /// Informational: nothing for the recipient to act on, nor for its sender if unread.
+    pub fn is_informational(self) -> bool {
+        matches!(self, Self::Ack | Self::Info | Self::Fyi)
+    }
+
+    /// Reports the work finished: refused from an agent that skipped its mail.
+    pub fn is_report(self) -> bool {
+        matches!(self, Self::Done | Self::Merged | Self::Ready | Self::Report)
+    }
+}
+
+/// #456: what a PR looked like on GitHub when the writer read it, so the coordinator's tick can
+/// wake on a state transition instead of a text diff. The coordinator tick writes one when an
+/// open PR's observation changes, and the merged or closed one when it leaves the open list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrState {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    pub state: PrPhase,
+    /// The head commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<PrChecks>,
+    /// GitHub's review decision, e.g. `approved`, `changes_requested`, `review_required`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<bool>,
+    /// #2012: how long `head`'s checks took, once all are green. Absent otherwise and from older
+    /// writers; no writer sets it yet (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiTimes>,
+}
+
+/// How long one head's checks took, in seconds: from the first check's start to the end of the
+/// last required one, and each job's own run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CiTimes {
+    pub secs: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrPhase {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+}
+
+impl PrPhase {
+    /// The phase table: open and draft move freely and end merged or closed; a closed PR may
+    /// reopen (or merge after a reopen no tick saw); merged is terminal.
+    pub fn may_become(self, next: PrPhase) -> bool {
+        use PrPhase::*;
+        match (self, next) {
+            (Open | Draft, _) => true,
+            (Closed, _) => true,
+            (Merged, Merged) => true,
+            (Merged, Open | Draft | Closed) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrChecks {
+    Pending,
+    Pass,
+    Fail,
 }
 
 /// The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for
@@ -415,6 +1170,10 @@ pub struct AgentStateChanged {
     /// session's (#455). Absent from older writers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The agent's screen says its own background shell still runs, so a `done` is not a stop
+    /// (#853). Absent from older writers; no writer sets it yet (wire rule, step 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_job: Option<bool>,
 }
 
 /// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the
@@ -443,6 +1202,10 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+    /// Rule `succeed` (#1356): the id an earlier incarnation of `agent` keeps its own session and
+    /// spawn records under. No other rule has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<String>,
 }
 
 /// The conversation that was rung is over: the program changed session in place (`/clear`) or
@@ -481,16 +1244,23 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskReport>,
     /// Repositories this host serves (`[repos]` merged with its `--repo` flags), so routing can
-    /// tell whether another host can take a spawn.
+    /// tell whether another host can take a spawn. Empty with no `claude_untrusted`: not known
+    /// yet, so the ones reported before stand (#1332).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
     /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you
-    /// trust?") for one of the repository's claude profiles: the fleet never answers it, so no
-    /// claude reviewer of that repository is placed on this host (#487). Sent by every host that
-    /// can read its config, empty or not: absent (an older host) proves nothing, so no reviewer
-    /// is moved there.
+    /// trust?") for one of the repository's claude review profiles, or whose fleet.toml does not
+    /// load: the fleet never answers it, so no claude reviewer of that repository is placed on
+    /// this host (#487, #489). Sent, empty or not, by every host that can read its home and its
+    /// connected repositories: absent (an older host, or one that could not read them) proves
+    /// nothing, so no reviewer is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
+    /// Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an
+    /// issue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it
+    /// yet (wire rule, step 1, #2141).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numbers_apart: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<HostStats>,
     /// The commit the host's binary was built from; absent when built outside a git checkout.
@@ -504,6 +1274,39 @@ pub struct HostHealth {
     /// record of it. Absent from an older host, whose agents the hub does not rename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renames: Option<bool>,
+    /// The host follows `agent.renamed` of rule `succeed` (#1356). Absent from an older host,
+    /// whose replica would keep two ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succeeds: Option<bool>,
+    /// When the host's last worktree scan began, sent after that scan's `worktree.state` and
+    /// `worktree.gone` events (#801): a scanned tree missing from the fold then is gone. Absent
+    /// from an older host; no writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<DateTime<Utc>>,
+    /// How many jobs of the machine's heavy queue run now (#1646); absent from an older host,
+    /// one with no `[heavy]` section, or one that could not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_running: Option<u32>,
+    /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
+    /// Absent from every other host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homebrew: Option<bool>,
+    /// The connected repositories whose default branch has cleanup scripts of its own, so the
+    /// board offers none (#1902). None: this report did not look, and the last answer stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_cleanup: Option<Vec<String>>,
+    /// The agent programs the host knows, and where each comes from (#2007). Absent from an
+    /// older host: the list reported before stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub programs: Option<Vec<HostProgram>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostProgram {
+    pub kind: String,
+    /// `built-in`, `shipped` or `local`.
+    pub source: String,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
@@ -544,8 +1347,11 @@ pub struct DiskEntry {
 #[serde(deny_unknown_fields)]
 pub struct DiskReport {
     pub sampled_at: DateTime<Utc>,
+    /// When `breakdown` was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakdown_at: Option<DateTime<Utc>>,
+    /// Empty with the `breakdown_at` of the report before: left out, and the fold keeps the
+    /// list it has (#1526). Empty with another `breakdown_at`: measured, and nothing found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakdown: Vec<DiskEntry>,
 }
@@ -570,13 +1376,35 @@ pub struct HostStats {
     pub write_failures: u64,
     /// Events this host sent to the spool instead of the hub.
     pub spooled: u64,
+    /// The last things that failed, newest last, at most 10. Empty from a host that sends
+    /// only the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<HostError>,
+}
+
+/// One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's
+/// answer goes in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostError {
+    pub at: DateTime<Utc>,
+    /// The counter it is of: `ring`, `herdr` or `write`.
+    pub kind: String,
+    /// The agent or the command that failed.
+    pub subject: String,
+    /// What happened, in plain words.
+    pub text: String,
+    /// When a later try of it ended well; absent while none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<DateTime<Utc>>,
 }
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentUsage {
     pub agent: String,
-    /// Memory, CPU and process count are measured on Linux only; elsewhere just `cwd` is sent.
+    /// Memory, CPU and process count, from `/proc` on Linux and one `ps` call on macOS; absent
+    /// when the pane has no process tree, and then just `cwd` is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_kb: Option<u64>,
     /// CPU since the previous sample, in percent of one core.
@@ -591,6 +1419,25 @@ pub struct AgentUsage {
     /// Absent from older writers: then whichever session is up takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// #458: the program's live context size in tokens (claude: the last request's input).
+    /// The host's usage scan sets it from the agent's fresh statusline snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// #458: the program's own session id (claude's `session_id`) the context size is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_session: Option<String>,
+    /// #1968: the program runs an older version than the one installed. Absent when it runs the
+    /// installed one, when that cannot be told, and from older writers. The host's scan sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Behind>,
+}
+
+/// The version an agent's program runs and the newer one installed for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Behind {
+    pub running: String,
+    pub installed: String,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is
@@ -618,7 +1465,7 @@ pub struct AgentRole {
 pub struct AgentQuota {
     pub host: String,
     /// The quota account key: usually the agent program (`claude`); a claude profile with its own
-    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.
+    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`, and a profile that pays with its own key (`env_file`) as `key@<the key files, encoded so>`. A plain string, so a new program needs no schema change.
     pub kind: String,
     pub windows: Vec<QuotaWindow>,
     /// The account's plan, when the program reports it, e.g. `plus`, `Pro`.
@@ -766,6 +1613,42 @@ pub struct KillRefused {
     pub reason: String,
 }
 
+/// The usual time of some finished tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Times {
+    pub n: usize,
+    /// The median, in seconds.
+    pub usual_s: u64,
+    /// Three in four took no longer than this.
+    pub slow_s: u64,
+}
+
+/// What `assess` said of the task when it was given out, and the kind a person or an agent gave
+/// it (#2198). The log alone keeps it: the fold holds nothing of it. No title and no text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAssessed {
+    /// The kind its writer gave: they know the work. The last one given counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The kind the rules read off the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_kind: Option<String>,
+    /// The repository's usual time, as said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_times: Option<Times>,
+    /// That of the tasks alike it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alike_times: Option<Times>,
+    /// That of the tasks of its kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_times: Option<Times>,
+    /// The tasks alike it: their issue or pull request, else their id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alike: Vec<String>,
+}
+
 /// `agent-fleet hook bash` refused `command` (the herdr argv it found, joined): it types into
 /// `pane` on `host`, which `agent` holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -775,6 +1658,47 @@ pub struct PaneRefused {
     pub pane: String,
     pub agent: String,
     pub command: String,
+}
+
+/// A host's latest read of one thing it watches (a log's last refusal line, a unit's state):
+/// `ok` false is a finding until a later report of the same `name` says `ok`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatchReported {
+    pub host: String,
+    pub name: String,
+    pub ok: bool,
+    pub line: String,
+}
+
+/// A host's whole set of standing leads, as its machine fleet.toml `[leads]` declares them
+/// (#1265). It replaces that host's earlier set, so a removed declaration goes with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadDeclared {
+    pub host: String,
+    pub leads: Vec<DeclaredLead>,
+}
+
+/// The declaring host stops starting a standing lead (#1265): it kept going down, so a person
+/// looks first. It holds until the lead comes up or its declaration changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadStopped {
+    pub host: String,
+    pub repo: String,
+    pub why: String,
+}
+
+/// One standing lead: the repository it leads, its agent id on the declaring host, the profile
+/// it starts with and the brief file it is given there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredLead {
+    pub repo: String,
+    pub agent: String,
+    pub profile: String,
+    pub brief: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -874,6 +1798,10 @@ pub struct BlockerRaised {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unblocks_when: Option<String>,
+    /// When the hold ends, as an instant (#183). Readers only for now: no writer sets it until
+    /// the hub and every host read it, so an older binary never meets the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at: Option<DateTime<Utc>>,
     /// A process on the raiser's host the block waits on (a lock holder). That host resolves
     /// the blocker once the pid is gone or no longer started at `started`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -906,10 +1834,42 @@ pub struct AskRaised {
     /// One open ask per cause; the host withdraws it when the cause clears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// The options that are sent only with the operator's note (#1239): the board opens a text
+    /// field for one and never sends it bare. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_options: Vec<String>,
+    /// The asker's mark that the answer can wait (#1239): the card sits under "Not urgent".
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_urgent: bool,
+    /// The lead who runs the work the question is about (#1252), an agent id: most asks are
+    /// raised by the root coordinator for somebody else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The work the question is about (#1252), `owner/repo#n`: its task names the lead when
+    /// `lead` does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The name of the rule by which this is the operator's decision (#1741), grouped on as
+    /// written. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// One sentence: why the rule applies here (#1741). Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The agent this question is for (#1750), a lead's id or `coordinator`; absent: the
+    /// operator. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addressee: Option<String>,
+    /// The questions this card to the operator passes on (#1750), by their `ask.raised` ids.
+    /// Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<String>,
 }
 
-/// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
-/// the asker as the `msg.sent` named by `msg`, written in the same step.
+/// The answer to the `ask.raised` named by `re`: the operator's, given on the board, or, for a
+/// question with an `addressee`, that agent's or the root coordinator's (#1750). The answer
+/// reaches the asker as the `msg.sent` named by `msg`, written in the same step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskAnswered {
@@ -923,6 +1883,10 @@ pub struct AskAnswered {
     pub approves: Option<String>,
     /// The `msg.sent` that carries the answer to the asker.
     pub msg: String,
+    /// The operator's tick "the asker should have answered this without me" (#1741); absent: not
+    /// asked, which is neither yes nor no. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
 }
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
@@ -934,6 +1898,42 @@ pub struct AskAnswered {
 pub struct AskWithdrawn {
     /// Why the ask no longer needs an answer.
     pub reason: String,
+    /// What the operator answered in chat, when that is why (#1741). A record: it decides nothing
+    /// by itself. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
+/// (#1269): the hub sends it at `until`, unless an `answer.undone` names this event first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerHeld {
+    /// A chosen option or free text.
+    pub answer: String,
+    /// An approval, not just an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approve: bool,
+    /// For a change of an answer already given: the answer it replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
+    /// The page's own id of the press: the same one again is the same press.
+    pub press: String,
+    /// When the hub sends it, by the hub's clock.
+    pub until: DateTime<Utc>,
+    /// The tick of `ask.answered` (#1741), held with the answer. Read now, written once every
+    /// host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoidable: Option<bool>,
+}
+
+/// The operator took back the held answer `held` of the ask named by `re` before it was sent
+/// (#1269): the ask is open again, or has the answer it had before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerUndone {
+    /// The id of the `answer.held`.
+    pub held: String,
 }
 
 /// A doorbell: a short prompt pointing at an event or a task.
@@ -981,6 +1981,12 @@ pub struct MsgDelivered {
     /// later): an older one refuses the whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The ring is proven taken: its program reported a `prompt` holding this doorbell's id after
+    /// the ring, or a mailbox doorbell was read at a tool call, so the agent holds the text and
+    /// `hook unread` need not print it again (#811). The fold ignores it when a compaction, a
+    /// reset or a new program came after `rung`. The host sets it; see PROTOCOL.md.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 /// The recipient read the `msg.sent` named by `re` itself (`agent-fleet read`): its ack. Only
@@ -1124,6 +2130,10 @@ pub struct ProcessKept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
     pub started: DateTime<Utc>,
+    /// The start's boot identity (boot id and ticks): a wall-clock step cannot move it.
+    /// `agent-fleet keep` sets it from the same process-table read as `started` (Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<crate::proof::BootStart>,
     /// Where the process ran when declared. Descendant cover walks parentage instead:
     /// a descendant of the kept process is covered whatever its cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1167,6 +2177,70 @@ pub struct ProcessDetached {
     /// unreadable (#470).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<u32>,
+    /// Written by the host alone, with `started`: its scan found the leader alive at that start
+    /// and, where its environment reads, carrying the job mark of `agent` (#483). Readers only
+    /// until every host runs this; no writer sets it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
+}
+
+/// A worktree an agent made on `host` — often not its own host, over ssh — claimed as its own
+/// (#884). Only the agent it names writes it, and it names, never proves: retire lists the
+/// claimed trees in its answer and removes nothing on a claim. `agent-fleet claim-tree` writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TreeClaim {
+    pub agent: String,
+    /// The host the tree is on.
+    pub host: String,
+    /// The tree's absolute path on `host`.
+    pub tree: String,
+}
+
+/// An agent somebody started by hand joins the fleet (#1382): what a spawn would have recorded.
+/// Folds as an answered spawn of its own, so its READY starts a reader and every check sees its
+/// work. Its lead, itself, the root coordinator or its host writes it, for an agent that is up
+/// and that no spawn record describes. The fleet never retires or hands it off on its own, and
+/// never removes its worktree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAdopted {
+    pub agent: String,
+    /// The repository it works on, `<owner>/<repo>`.
+    pub repo: String,
+    /// The profile of that repository's fleet.toml it counts as: it names the reader.
+    pub profile: String,
+    /// The linked worktree it works in, absolute. Absent when it works in the main checkout or
+    /// in none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// That worktree's branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Whom it reports to. Absent when its role names a lead already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+}
+
+/// The process tree an agent's `agent-fleet kill` signalled on `host` (#143): the named pids
+/// and every descendant the process table showed just before the signal. A leftover of that
+/// tree that reparented to init is still the actor's own. `agent-fleet kill` writes it after it signals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessKilled {
+    pub host: String,
+    pub pids: Vec<KilledPid>,
+}
+
+/// The most pids one `proc.killed` carries.
+pub const MAX_KILLED_PIDS: usize = 256;
+
+/// One process of a killed tree: `started` pins it against pid reuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KilledPid {
+    pub pid: u32,
+    pub started: DateTime<Utc>,
 }
 
 /// A process group on the writer's host that stayed at or over 50% CPU for three scans and at
@@ -1201,6 +2275,10 @@ pub struct ProcessHog {
     pub stopped: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<DateTime<Utc>>,
+    /// Every member runs as another uid or from an OS path: `doctor` gives it one info line, not
+    /// a hog finding (#263).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 /// Why an agent on the writer's host is stopped, read off its screen. Sent when the cause
@@ -1233,7 +2311,8 @@ pub struct AgentSignal {
     /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
     pub program: String,
     /// What the program said: `rate_limit`, `error`, `account`, `permission`, `idle`,
-    /// `question`, `quota`, `resumed`, `compacting`, `context_full`, `prompt`, `turn_end`.
+    /// `question`, `quota`, `resumed`, `compacting`, `compacted`, `context_reset`, `context_full`, `prompt`,
+    /// `turn_end`.
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -1286,10 +2365,18 @@ pub struct SpawnRequested {
     /// before #640.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<crate::handoff::Why>,
+    /// `Some(true)`: once it runs, the new agent takes the name of the one it `replaces`
+    /// (#1356); until then it works under `agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes_name: Option<bool>,
     /// How long the task is expected to stay open; fixed here so a later config or profile
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
+    /// MCP servers the agent keeps besides its profile's `mcp`, by exact name (#1271); the host
+    /// looks them up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
     pub why: String,
 }
@@ -1328,6 +2415,10 @@ pub struct SpawnResult {
     pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The branch the spawn used, when not the requested one: the request's was taken
+    /// (`<branch>-2`, #1219). `None` otherwise, and on a failed answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host
@@ -1405,7 +2496,8 @@ pub struct RetireRequested {
     /// `delete`, `keep` or `stash`: what to do with real uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide: Option<String>,
-    /// The rule that asked, when a rule and not a person did: `idle.auto_retire`.
+    /// The rule that asked, when a rule and not a person did: `idle.auto_retire` or
+    /// `review.recorded`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     /// `--replace-lead <reason>`: why a standing lead may be retired.
@@ -1474,6 +2566,60 @@ pub struct RetireResult {
     pub text: String,
 }
 
+/// A give-up of a tree nobody owns (#1830), asked of the host the tree is on. That host checks
+/// the event's actor against its own record, as for `retire --worktree --give-up` run there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupRequested {
+    pub host: String,
+    /// The tree, as that host spells it.
+    pub path: String,
+}
+
+/// The `giveup.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GiveupResult {
+    /// Whether the tree is gone.
+    pub ok: bool,
+    /// What `retire` prints on that host.
+    pub text: String,
+}
+
+/// `agent-fleet restart` asks the agent's host to end its program and resume the same session
+/// in the same pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestartRequested {
+    /// The agent's full id: `agent:<host>/<session>/<name>`.
+    pub agent: String,
+    /// The host that runs it: the agent's.
+    pub host: String,
+    /// MCP servers the agent gets besides the ones it runs with, by exact name (#1271).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+}
+
+/// How a restart ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartOutcome {
+    Restarted,
+    /// The agent was left as it was.
+    Refused,
+    /// The agent did not come back; `text` says how to recover it.
+    Failed,
+}
+
+/// The `restart.requested` named by `re`, answered by the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestartResult {
+    pub agent: String,
+    pub outcome: RestartOutcome,
+    pub text: String,
+}
+
 /// A retire asks each other up host to take the trees the retired agent left there (its gates
 /// run on another host over ssh): linked worktrees of any clone of `repo` that host knows, whose
 /// directory name is the agent's (`cache::tree_owner`).
@@ -1519,6 +2665,51 @@ pub struct MergeRequested {
     pub skip_review: Option<String>,
 }
 
+/// The gate of the merge asked by `re` started on the host it names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeStarted {}
+
+/// Why the merge asked by `re` has not started. The host that is to run it says so when the
+/// reason appears or changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeWaiting {
+    pub why: MergeWait,
+}
+
+/// A reader that does not know a `kind` cannot read a state that holds it: a later reason is
+/// `other` until every reader has its own kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MergeWait {
+    /// A due self-update of the host, to `target`, goes first.
+    SelfUpdate {
+        target: String,
+    },
+    /// The gate of another PR runs.
+    Gate {
+        pr: u64,
+    },
+    Other {
+        text: String,
+    },
+}
+
+impl std::fmt::Display for MergeWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SelfUpdate { target } => write!(
+                f,
+                "a self-update of its host to {} goes first",
+                target.chars().take(12).collect::<String>()
+            ),
+            Self::Gate { pr } => write!(f, "the merge gate of #{pr} runs first"),
+            Self::Other { text } => f.write_str(text),
+        }
+    }
+}
+
 /// The `merge.requested` named by `re`, answered by the host that ran it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1527,6 +2718,56 @@ pub struct MergeResult {
     pub ok: bool,
     /// What `agent-fleet merge` prints on that host: its last 4 KiB.
     pub text: String,
+}
+
+/// A PR of a batch merge and the approved head it is merged at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchMember {
+    pub pr: u64,
+    pub sha: String,
+}
+
+/// One step of a batch merge (#2006). `started` opens it and its event id is the batch's; every
+/// later step has `re` = that id. Which step may follow which: `batch::Batch::apply`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BatchStep {
+    /// `members` in merge order.
+    Started {
+        /// `owner/repo`.
+        repo: String,
+        members: Vec<BatchMember>,
+    },
+    LeftOut {
+        pr: u64,
+        why: String,
+    },
+    /// Check number `round` of the stack `prs`, the front of the queued ones, whose tree is
+    /// `tree`.
+    Checking {
+        round: u32,
+        prs: Vec<u64>,
+        tree: String,
+    },
+    Checked {
+        round: u32,
+        ok: bool,
+    },
+    Merged {
+        pr: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+    },
+    /// The PR that breaks the check, with the failing step's output.
+    Broke {
+        pr: u64,
+        report: String,
+    },
+    Stopped {
+        why: String,
+    },
+    Done {},
 }
 
 /// A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.
@@ -1587,6 +2828,38 @@ pub struct ReviewPosted {
     pub findings: u64,
 }
 
+/// A lead or the root names the reviewer of a PR (#1265). It holds for every later head of
+/// that PR until it ends; a later naming replaces it. The fold keeps it only from a lead or the
+/// root, and never names the PR's implementer, a predecessor of it, its READY writer or the
+/// namer itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerNamed {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The full agent id of the reviewer.
+    pub reviewer: String,
+}
+
+/// A host hands a PR's new sha to the reviewer that already reviewed it (#454): the reviewer is
+/// still up, so it reviews the delta instead of a cold spawn. The lifecycle moves a `Due`
+/// review at `sha` to `Running` naming `reviewer`; the earlier ok spawn `spawn` is its proof.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewHandoff {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The new head sha (7 to 40 hex digits) the reviewer now reviews.
+    pub sha: String,
+    /// The standing reviewer's agent id.
+    pub reviewer: String,
+    /// The earlier spawn that made `reviewer` for this PR, and its task.
+    pub spawn: String,
+    pub task: String,
+}
+
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
 /// restart when the pulled commits change the binary; a host's own timer asks only itself, with
 /// `host`.
@@ -1621,6 +2894,169 @@ pub struct SweepResult {
     pub report: String,
 }
 
+/// One item a host's disk sweep kept instead of removing: a clone or a tree, with why. One
+/// event per kept item, so "what did the sweep keep, and was it only regenerable data" is a
+/// query on the log. Only the host it names writes it; nothing writes it yet (readers first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SweepKept {
+    pub host: String,
+    /// The kept clone or tree.
+    pub path: String,
+    /// A short code for why it was kept (`agent_up`, `down_too_short`, `cache_timeout`, ...).
+    pub reason: String,
+    /// Its size in bytes, when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Of `bytes`, what is ignored or regenerable (build output, caches), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regenerable: Option<u64>,
+}
+
+/// What one cleanup freed, by kind of data: the detail of the `retire.result` or sweep notice
+/// (`msg.sent`) that `re` names, which alone says how much was freed. A sweep that freed in more
+/// than one repository writes one per repository. Only the host it names writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiskFreed {
+    pub host: String,
+    /// The repository the bytes came from; absent when they belong to none or it is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub bytes: FreedKinds,
+}
+
+fn none_freed(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Bytes freed of each kind; a kind left out freed none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct FreedKinds {
+    /// A removed worktree's own files: what is none of the kinds below.
+    #[serde(skip_serializing_if = "none_freed")]
+    pub worktree_files: u64,
+    #[serde(skip_serializing_if = "none_freed")]
+    pub build_output: u64,
+    #[serde(skip_serializing_if = "none_freed")]
+    pub packages: u64,
+    #[serde(skip_serializing_if = "none_freed")]
+    pub caches: u64,
+    #[serde(skip_serializing_if = "none_freed")]
+    pub temporary: u64,
+    #[serde(skip_serializing_if = "none_freed")]
+    pub transcripts: u64,
+}
+
+/// The tokens a host counted for one agent, on one task or on none, over the answers of one day:
+/// the total so far, never what is new, so a report sent again adds nothing. The task is the
+/// envelope's `task`. Only the host it names writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensUsed {
+    pub host: String,
+    /// The agent whose answers these are.
+    pub agent: String,
+    /// The day of the answers, UTC.
+    pub day: chrono::NaiveDate,
+    #[serde(default)]
+    pub models: Vec<ModelTokens>,
+    /// Why the counts are partial; empty when they are whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<TokenGap>,
+}
+
+/// One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program
+/// does not tell it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTokens {
+    pub model: String,
+    /// The reasoning effort the answers ran at; absent when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Input read for the first time: neither written to the cache nor read from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+    /// What a price needs beyond the four counts. Absent: whoever counted these did not say, so
+    /// their price is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<TokenBilling>,
+}
+
+/// How a provider bills the counts beside it. The counts less the parts in `off_list` are at
+/// list price; `cache_write_long` and `above` speak of those alone, so nothing is taken off
+/// twice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenBilling {
+    /// The part of the list-price `cache_write` kept for the longer of the provider's two
+    /// lifetimes; absent when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    /// For each prompt size the provider prices apart, the part of the list-price counts from
+    /// requests above it. A size with zero counts says that no request was above it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub above: Vec<TokensAbove>,
+    /// The part of the counts not at list price, one per reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_list: Vec<TokensOffList>,
+}
+
+/// The counts of the requests whose prompt (all input, cached or not) was above `prompt_over`
+/// tokens: part of the counts beside it, not more.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensAbove {
+    pub prompt_over: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+/// The counts of the answers not at list price for one reason: part of the counts beside it,
+/// not more. An answer with two reasons is in one part only, the first of `batch`, `fast`,
+/// `region`. A reader prices none of them, whether it knows the word or not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensOffList {
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+/// Why a token count is partial.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenGap {
+    /// Some of the work is in no file the host counts.
+    Program,
+    /// Some session file could not be read, or was gone.
+    Unread,
+}
+
 /// One host's answer to the `update.requested` named by `re`.
 ///
 /// Written as `{host, outcome}` since every hub and host reads it; a legacy
@@ -1647,7 +3083,7 @@ impl UpdateResult {
         match &self.outcome {
             UpdateOutcome::Current { commit } => Some(commit),
             UpdateOutcome::Skipped { running, .. } => Some(running),
-            UpdateOutcome::Replaced { commit } => commit.as_deref(),
+            UpdateOutcome::Replaced { commit } => Some(commit.as_str()).filter(|c| !c.is_empty()),
             UpdateOutcome::Failed { running, .. } => running.as_deref(),
         }
     }
@@ -1656,7 +3092,7 @@ impl UpdateResult {
     #[allow(dead_code)]
     pub fn error(&self) -> Option<&str> {
         match &self.outcome {
-            UpdateOutcome::Failed { error, .. } => error.as_deref(),
+            UpdateOutcome::Failed { error, .. } => Some(error.as_str()).filter(|e| !e.is_empty()),
             _ => None,
         }
     }
@@ -1671,19 +3107,22 @@ pub enum UpdateOutcome {
     Current { commit: String },
     /// `target` changed nothing the binary is built from; it still runs `running`.
     Skipped { running: String, target: String },
-    /// Built and installed; the host restarts onto `commit`. Absent only when a legacy `ok`
-    /// answer named none.
+    /// Built and installed; the host restarts onto `commit`. Always written, because a deployed
+    /// reader refuses the shape without it; empty only when a legacy `ok` answer named none.
     Replaced {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit: Option<String>,
+        #[serde(default)]
+        #[schemars(required)]
+        commit: String,
     },
     /// It did not get there: `running` is the commit it still runs (absent when the binary
-    /// cannot say it) and `error` what stopped it (absent only in a legacy answer).
+    /// cannot say it) and `error` what stopped it. `error` is always written, because a deployed
+    /// reader refuses the shape without it; empty only when a legacy answer named none.
     Failed {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
+        #[serde(default)]
+        #[schemars(required)]
+        error: String,
     },
 }
 
@@ -1720,11 +3159,13 @@ impl<'de> Deserialize<'de> for UpdateResult {
             UpdateResultWire::Now(r) => Self {
                 host: r.host,
                 outcome: if r.ok {
-                    UpdateOutcome::Replaced { commit: r.commit }
+                    UpdateOutcome::Replaced {
+                        commit: r.commit.unwrap_or_default(),
+                    }
                 } else {
                     UpdateOutcome::Failed {
                         running: r.commit,
-                        error: r.error,
+                        error: r.error.unwrap_or_default(),
                     }
                 },
             },
@@ -1754,6 +3195,28 @@ pub struct Handoff {
 impl Known {
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::GoalCreated(_) => "goal.created",
+            Self::GoalChanged(_) => "goal.changed",
+            Self::GoalChangeProposed(_) => "goal.change_proposed",
+            Self::GoalChangeAccepted(_) => "goal.change_accepted",
+            Self::GoalChangeRefused(_) => "goal.change_refused",
+            Self::GoalAccepted(_) => "goal.accepted",
+            Self::GoalGiven(_) => "goal.given",
+            Self::GoalConfirmed(_) => "goal.confirmed",
+            Self::GoalMoved(_) => "goal.moved",
+            Self::GoalSaid(_) => "goal.said",
+            Self::GoalWaitAdded(_) => "goal.wait_added",
+            Self::GoalWaitEnded(_) => "goal.wait_ended",
+            Self::GoalCloseProposed(_) => "goal.close_proposed",
+            Self::GoalReturned(_) => "goal.returned",
+            Self::GoalClosed(_) => "goal.closed",
+            Self::GoalReopened(_) => "goal.reopened",
+            Self::TaskGoalSet(_) => "task.goal",
+            Self::TaskLooked(_) => "task.looked",
+            Self::AnswerMarked(_) => "answer.marked",
+            Self::DecisionNoted(_) => "decision.noted",
+            Self::DecisionStruck(_) => "decision.struck",
+            Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
@@ -1775,6 +3238,10 @@ impl Known {
             Self::ResourceLimit(_) => "resource.limit",
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
+            Self::TaskAssessed(_) => "task.assessed",
+            Self::WatchReported(_) => "watch.reported",
+            Self::LeadDeclared(_) => "lead.declared",
+            Self::LeadStopped(_) => "lead.stopped",
             Self::TaskCreated(_) => "task.created",
             Self::TaskRenamed(_) => "task.renamed",
             Self::TaskAssigned(_) => "task.assigned",
@@ -1787,6 +3254,8 @@ impl Known {
             Self::AskRaised(_) => "ask.raised",
             Self::AskAnswered(_) => "ask.answered",
             Self::AskWithdrawn(_) => "ask.withdrawn",
+            Self::AnswerHeld(_) => "answer.held",
+            Self::AnswerUndone(_) => "answer.undone",
             Self::MsgSent(_) => "msg.sent",
             Self::MsgDelivered(_) => "msg.delivered",
             Self::MsgRead(_) => "msg.read",
@@ -1799,19 +3268,31 @@ impl Known {
             Self::SpawnRetry(_) => "spawn.retry",
             Self::RetireRequested(_) => "retire.requested",
             Self::RetireResult(_) => "retire.result",
+            Self::RestartRequested(_) => "restart.requested",
+            Self::RestartResult(_) => "restart.result",
+            Self::GiveupRequested(_) => "giveup.requested",
+            Self::GiveupResult(_) => "giveup.result",
             Self::TreesRequested(_) => "trees.requested",
             Self::TreesResult(_) => "trees.result",
             Self::MergeRequested(_) => "merge.requested",
+            Self::MergeWaiting(_) => "merge.waiting",
+            Self::MergeStarted(_) => "merge.started",
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
+            Self::MergeBatch(_) => "merge.batch",
             Self::ReviewVerdict(_) => "review.verdict",
             Self::ReviewPosted(_) => "review.posted",
+            Self::ReviewerNamed(_) => "review.named",
+            Self::ReviewHandoff(_) => "review.handoff",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
             Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
+            Self::TreeClaim(_) => "tree.claim",
+            Self::AgentAdopted(_) => "agent.adopted",
+            Self::ProcessKilled(_) => "proc.killed",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
             Self::AgentStuck(_) => "agent.stuck",
@@ -1820,15 +3301,24 @@ impl Known {
             Self::UpdateResult(_) => "update.result",
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
+            Self::SweepKept(_) => "sweep.kept",
+            Self::DiskFreed(_) => "disk.freed",
+            Self::TokensUsed(_) => "tokens.used",
             Self::RotateNudged(_) => "rotate.nudged",
             Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
+            Self::GateStarted(_) => "gate.started",
+            Self::GateLane(_) => "gate.lane",
+            Self::GateFinished(_) => "gate.finished",
+            Self::JobStarted(_) => "job.started",
+            Self::JobEnded(_) => "job.ended",
+            Self::PrState(_) => "pr.state",
         }
     }
 
     /// Actor kinds allowed to write this type. `human` appears only where the board's answer
-    /// channel writes it (`ask.answered`, and the `msg.sent` that carries it); `POST /events`
-    /// refuses every human actor.
+    /// channel writes it (`ask.answered`, the `msg.sent` that carries it, `answer.held` and
+    /// `answer.undone`); `POST /events` refuses every human actor.
     pub fn writers(&self) -> &'static [ActorKind] {
         use ActorKind::*;
         match self {
@@ -1854,41 +3344,112 @@ impl Known {
             | Self::ProcessUnkept(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
+            | Self::WatchReported(_)
+            | Self::LeadDeclared(_)
+            | Self::LeadStopped(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
             | Self::SpawnResult(_)
             | Self::SpawnRetry(_)
             | Self::RetireResult(_)
+            | Self::RestartResult(_)
             | Self::TreesResult(_)
+            | Self::MergeWaiting(_)
+            | Self::MergeStarted(_)
             | Self::MergeResult(_)
+            | Self::ReviewHandoff(_)
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
-            | Self::SweepResult(_) => &[Host],
+            | Self::SweepResult(_)
+            | Self::GiveupResult(_)
+            | Self::SweepKept(_)
+            | Self::DiskFreed(_)
+            | Self::TokensUsed(_)
+            | Self::JobStarted(_)
+            | Self::JobEnded(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
+            Self::RestartRequested(_) | Self::GiveupRequested(_) => &[Agent, Host],
             Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
+            | Self::TreeClaim(_)
+            | Self::ProcessKilled(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
+            | Self::ReviewerNamed(_)
             | Self::RotateStarted(_) => &[Agent],
             Self::RotateNudged(_) => &[Host],
+            Self::GateStarted(_) | Self::GateLane(_) | Self::GateFinished(_) => &[Agent],
             // The rotating session reports its own failures; its host may report the one
             // failure the session cannot — the detached finish process is already gone.
             Self::RotateFailed(_) => &[Agent, Host],
+            // The coordinator's tick reads GitHub as the coordinator or its host.
+            Self::PrState(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
-            Self::AskAnswered(_) => &[Human],
+            // An agent answers only a question for it: the hub and the fold check which (#1750).
+            Self::AskAnswered(_) => &[Human, Agent],
+            Self::AnswerHeld(_) | Self::AnswerUndone(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
+            Self::AgentAdopted(_) => &[Agent, Host],
             Self::TaskRenamed(_) => &[Agent],
+            // Goals (#2130). The fold says which agent and which person: these are the kinds.
+            Self::GoalCreated(_)
+            | Self::GoalChanged(_)
+            | Self::GoalChangeRefused(_)
+            | Self::GoalGiven(_)
+            | Self::GoalMoved(_)
+            | Self::GoalWaitAdded(_)
+            | Self::GoalReturned(_)
+            | Self::GoalClosed(_)
+            | Self::TaskGoalSet(_) => &[Agent, Human],
+            Self::GoalChangeProposed(_)
+            | Self::GoalConfirmed(_)
+            | Self::GoalSaid(_)
+            | Self::GoalCloseProposed(_)
+            | Self::TaskLooked(_) => &[Agent],
+            Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
+            Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
+            // A note is an agent's, striking it out the person's: no page shows one as pressed.
+            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
+            Self::AnswerMarked(_) => &[Agent, Human],
+            Self::TaskAssessed(_) => &[Agent, Human],
             _ => &[Agent, Host],
         }
+    }
+
+    /// The goal the event's data names.
+    pub(crate) fn goal(&self) -> Option<&str> {
+        Some(match self {
+            Self::GoalCreated(d) => &d.goal,
+            Self::GoalChanged(d) => &d.goal,
+            Self::GoalChangeProposed(d) => &d.goal,
+            Self::GoalChangeAccepted(d) => &d.goal,
+            Self::GoalChangeRefused(d) => &d.goal,
+            Self::GoalAccepted(d) => &d.goal,
+            Self::GoalGiven(d) => &d.goal,
+            Self::GoalConfirmed(d) => &d.goal,
+            Self::GoalMoved(d) => &d.goal,
+            Self::GoalSaid(d) => &d.goal,
+            Self::GoalWaitAdded(d) => &d.goal,
+            Self::GoalCloseProposed(d) => &d.goal,
+            Self::GoalReturned(d) => &d.goal,
+            Self::GoalClosed(d) => &d.goal,
+            Self::GoalReopened(d) => &d.goal,
+            Self::TaskGoalSet(d) => return d.goal.as_deref(),
+            Self::TaskLooked(d) => &d.goal,
+            Self::DecisionNoted(d) => return d.goal.as_deref(),
+            _ => return None,
+        })
     }
 
     fn needs_task(&self) -> bool {
         matches!(
             self,
             Self::TaskCreated(_)
+                | Self::TaskAssessed(_)
                 | Self::TaskRenamed(_)
                 | Self::TaskAssigned(_)
                 | Self::TaskUnassigned(_)
@@ -1898,6 +3459,8 @@ impl Known {
                 | Self::BlockerRaised(_)
                 | Self::AskRaised(_)
                 | Self::Handoff(_)
+                | Self::TaskGoalSet(_)
+                | Self::TaskLooked(_)
         )
     }
 
@@ -1907,6 +3470,8 @@ impl Known {
             Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
                 | Self::AskWithdrawn(_)
+                | Self::AnswerHeld(_)
+                | Self::AnswerUndone(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
                 | Self::SpawnStarted(_)
@@ -1914,10 +3479,34 @@ impl Known {
                 | Self::SpawnUnqueued(_)
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
+                | Self::GiveupResult(_)
                 | Self::TreesResult(_)
+                | Self::MergeWaiting(_)
+                | Self::MergeStarted(_)
                 | Self::MergeResult(_)
+                | Self::MergeBatch(
+                    BatchStep::LeftOut { .. }
+                        | BatchStep::Checking { .. }
+                        | BatchStep::Checked { .. }
+                        | BatchStep::Merged { .. }
+                        | BatchStep::Broke { .. }
+                        | BatchStep::Stopped { .. }
+                        | BatchStep::Done {}
+                )
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
+                | Self::DiskFreed(_)
+                | Self::GateLane(_)
+                | Self::GateFinished(_)
+                | Self::JobEnded(_)
+                | Self::GoalChangeAccepted(_)
+                | Self::GoalChangeRefused(_)
+                | Self::GoalWaitEnded(_)
+                | Self::GoalReturned(_)
+                | Self::GoalReopened(_)
+                | Self::AnswerMarked(_)
+                | Self::DecisionStruck(_)
+                | Self::DecisionRestored(_)
         )
     }
 }
@@ -1981,6 +3570,13 @@ pub enum Reject {
 
 /// Strict validation for writes: a known type at a known version, no unknown fields, an allowed
 /// actor, and the envelope fields the type needs.
+/// Whether `id` is a ULID in its one canonical spelling (upper case). The parser accepts lower
+/// case too, but the log compares ids by bytes and a case-insensitive disk maps two spellings
+/// to one path (#766).
+pub fn is_canonical_ulid(id: &str) -> bool {
+    ulid::Ulid::from_string(id).is_ok_and(|u| u.to_string() == id)
+}
+
 pub fn parse_strict(raw: &Value) -> Result<Envelope<Known>, Reject> {
     parse(raw, false)
 }
@@ -2015,8 +3611,11 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     }
     let e: Envelope<Known> =
         serde_json::from_value(raw.clone()).map_err(|err| Reject::BadRequest(err.to_string()))?;
-    if ulid::Ulid::from_string(&e.id).is_err() {
-        return Err(Reject::BadRequest(format!("id {:?} is not a ULID", e.id)));
+    if !is_canonical_ulid(&e.id) {
+        return Err(Reject::BadRequest(format!(
+            "id {:?} is not a ULID in upper case",
+            e.id
+        )));
     }
     if e.v != TYPE_VERSION {
         return Err(Reject::BadRequest(format!(
@@ -2051,6 +3650,8 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     let evidence_sha = match &e.body {
         Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
         Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
+        Known::ReviewHandoff(r) => Some((e.body.type_name(), r.sha.as_str())),
+        Known::GateFinished(g) => Some((e.body.type_name(), g.sha.as_str())),
         _ => None,
     };
     if let Some((kind, sha)) = evidence_sha
@@ -2068,7 +3669,8 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         )));
     }
     let recipients: Vec<&String> = match &e.body {
-        Known::MsgSent(m) if m.to == COORDINATOR => vec![],
+        // The board is told only the answer to a task; `State::refuses_board_answer` says which.
+        Known::MsgSent(m) if m.to == COORDINATOR || m.to == BOARD_ACTOR => vec![],
         Known::MsgSent(m) => vec![&m.to],
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],
@@ -2080,7 +3682,11 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::ProcessHung(h) => h.agent.iter().collect(),
         Known::ProcessKept(k) => vec![&k.agent],
         Known::ProcessDetached(d) => vec![&d.agent],
+        Known::TreeClaim(c) => vec![&c.agent],
+        Known::AgentAdopted(a) => a.lead.iter().chain([&a.agent]).collect(),
         Known::AgentSignal(s) => vec![&s.agent],
+        Known::TokensUsed(t) => vec![&t.agent],
+        Known::GoalGiven(g) => vec![&g.lead],
         _ => vec![],
     };
     if let Some(to) = recipients.into_iter().find(|to| !is_agent_id(to)) {
@@ -2098,6 +3704,35 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "replaces {r:?} is neither a spawn id nor an agent id"
         )));
     }
+    if let Some(goal) = e.body.goal()
+        && !is_goal_id(goal)
+    {
+        return Err(Reject::BadRequest(format!(
+            "{goal:?} is not a goal id (goal:<slug> of a-z, 0-9 and -)"
+        )));
+    }
+    if let Known::DecisionNoted(d) = &e.body {
+        for (field, id) in [("corrects", &d.corrects), ("changes", &d.changes)] {
+            if let Some(id) = id
+                && !is_canonical_ulid(id)
+            {
+                return Err(Reject::BadRequest(format!(
+                    "{field} {id:?} is not an event id"
+                )));
+            }
+        }
+    }
+    if let Some((field, max)) = over_goal_limit(&e.body) {
+        let what = if field == "reached" && max == MAX_REACHED {
+            "lines"
+        } else {
+            "characters"
+        };
+        return Err(Reject::BadRequest(format!(
+            "{}: `{field}` is at most {max} {what}",
+            e.body.type_name()
+        )));
+    }
     // A host's escalation is about a cause, not one task (#567), and only a host writes one.
     let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
     if escalation && e.actor.kind != ActorKind::Host {
@@ -2105,7 +3740,25 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "ask.raised `cause` is a host's escalation: only a host sets it".into(),
         ));
     }
-    if e.body.needs_task() && e.task.is_none() && !escalation {
+    // A question is for one agent or for the operator; only an operator card passes others on.
+    if let Known::AskRaised(a) = &e.body
+        && let Some(to) = &a.addressee
+    {
+        if !is_agent_id(to) && to != COORDINATOR {
+            return Err(Reject::BadRequest(format!(
+                "addressee {to:?} is neither an agent id nor {COORDINATOR}"
+            )));
+        }
+        if a.cause.is_some() || !a.passes.is_empty() {
+            return Err(Reject::BadRequest(
+                "a host's escalation and a card that passes questions on are for the operator: no `addressee`".into(),
+            ));
+        }
+    }
+    // An agent's own `wait` (#254) is a blocker on no task and no owner.
+    let wait = matches!(&e.body, Known::BlockerRaised(b) if b.owner.is_none())
+        && e.actor.kind == ActorKind::Agent;
+    if e.body.needs_task() && e.task.is_none() && !escalation && !wait {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()
@@ -2137,6 +3790,73 @@ pub fn api_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #456 point 8: every named kind reads back as itself, no spelling is listed twice, and a
+    /// free-form kind still reads, as `Other`, classified as nothing.
+    #[test]
+    fn pr_phase_table_lists_every_legal_move() {
+        use PrPhase::*;
+        // docs/STATE-MACHINES.md: open and draft move freely, closed may reopen, merged is
+        // terminal; the written list of what is refused is the three moves out of merged.
+        let all = [Open, Draft, Merged, Closed];
+        let refused = [(Merged, Open), (Merged, Draft), (Merged, Closed)];
+        for from in all {
+            for to in all {
+                assert_eq!(
+                    from.may_become(to),
+                    !refused.contains(&(from, to)),
+                    "{from:?}->{to:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tell_kinds_parse_from_their_wire_spelling_and_an_unknown_one_still_reads() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, wire) in TellKind::NAMED {
+            assert_eq!(TellKind::parse(wire), k, "{wire}");
+            assert!(seen.insert(wire), "{wire} twice");
+        }
+        let other = TellKind::parse("SOMETHING-NEW");
+        assert_eq!(other, TellKind::Other);
+        assert!(!other.is_status() && !other.is_informational() && !other.is_report());
+        assert_eq!(
+            TellKind::parse("ready"),
+            TellKind::Other,
+            "exact, as the fold compares"
+        );
+        assert_eq!(
+            TellKind::named(" ready "),
+            Ok("READY"),
+            "tell sends the wire spelling"
+        );
+        assert_eq!(TellKind::named("stop"), Ok("STOP"), "the merge brake");
+        assert_eq!(TellKind::named("HOLD"), Ok("HOLD"));
+        let refused = TellKind::named("PING").unwrap_err();
+        assert!(
+            refused.contains("`PING`") && refused.contains(" GO "),
+            "{refused}"
+        );
+        for fleet in [
+            "TELL-DIGEST",
+            "DEADLETTER",
+            "TICK",
+            "IDLE",
+            "HELD",
+            "HANDOFF?",
+            "orphan-pr",
+            "CHECKS",
+        ] {
+            let refused = TellKind::named(fleet).unwrap_err();
+            assert!(!refused.contains(&format!(" {fleet} ")), "{refused}");
+        }
+        let m: MsgSent = serde_json::from_value(serde_json::json!({
+            "to": "coordinator", "kind": "SOMETHING-NEW", "ref": "r", "text": "t"
+        }))
+        .unwrap();
+        assert_eq!(m.kind, "SOMETHING-NEW", "the wire keeps a free string");
+    }
 
     #[test]
     fn both_shapes_of_an_update_answer_and_ask_parse_and_the_new_one_is_written() {
@@ -2195,14 +3915,14 @@ mod tests {
             ),
             (
                 UpdateOutcome::Replaced {
-                    commit: Some("def".into()),
+                    commit: "def".into(),
                 },
                 serde_json::json!({"status": "replaced", "commit": "def"}),
             ),
             (
                 UpdateOutcome::Failed {
                     running: Some("abc".into()),
-                    error: Some("boom".into()),
+                    error: "boom".into(),
                 },
                 serde_json::json!({"status": "failed", "running": "abc", "error": "boom"}),
             ),
@@ -2217,12 +3937,75 @@ mod tests {
                 host: "h".into(),
                 outcome: UpdateOutcome::Failed {
                     running: None,
-                    error: None
+                    error: String::new()
                 }
             }
             .error()
             .is_none()
         );
+        // The reader still accepts an outcome with neither field (wire rule).
+        for (data, want) in [
+            (
+                serde_json::json!({"status": "replaced"}),
+                UpdateOutcome::Replaced {
+                    commit: String::new(),
+                },
+            ),
+            (
+                serde_json::json!({"status": "failed"}),
+                UpdateOutcome::Failed {
+                    running: None,
+                    error: String::new(),
+                },
+            ),
+        ] {
+            let r: UpdateResult =
+                serde_json::from_value(serde_json::json!({"host": "h", "outcome": data})).unwrap();
+            assert_eq!(r.outcome, want);
+        }
+        // A legacy answer naming no commit or error reads, then writes the fields a deployed
+        // reader requires.
+        let legacy: UpdateResult =
+            serde_json::from_value(serde_json::json!({"host": "h", "ok": true})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"host": "h", "outcome": {"status": "replaced", "commit": ""}})
+        );
+        let legacy: UpdateResult =
+            serde_json::from_value(serde_json::json!({"host": "h", "ok": false})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"host": "h", "outcome": {"status": "failed", "error": ""}})
+        );
+    }
+
+    #[test]
+    fn host_stats_read_with_and_without_the_recent_failures() {
+        let old = json!({"uptime_s": 1, "max_rss_kb": 1, "cpu_ms": 1, "rings": 1,
+            "ring_failures": 1, "herdr_errors": 0, "write_failures": 0, "spooled": 0});
+        let stats: HostStats = serde_json::from_value(old.clone()).unwrap();
+        assert!(stats.recent.is_empty());
+        assert_eq!(serde_json::to_value(&stats).unwrap(), old);
+
+        let mut new = old;
+        new["recent"] = json!([{"at": "2026-01-01T00:00:00Z", "kind": "ring",
+            "subject": "w", "text": "the agent did not start working"}]);
+        let stats: HostStats = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&stats).unwrap(), new);
+    }
+
+    #[test]
+    fn a_blocker_reads_the_old_shape_and_wake_at_stays_absent_when_unset() {
+        let old: BlockerRaised =
+            serde_json::from_value(serde_json::json!({"what": "w", "unblocks_when": "19:00"}))
+                .unwrap();
+        assert!(old.wake_at.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("wake_at"));
+        let new: BlockerRaised = serde_json::from_value(
+            serde_json::json!({"what": "w", "wake_at": "2025-01-01T19:00:00Z"}),
+        )
+        .unwrap();
+        assert!(new.wake_at.is_some());
     }
 
     #[test]
@@ -2396,6 +4179,7 @@ mod tests {
             human.clone(),
             "p",
             Known::AskAnswered(AskAnswered {
+                avoidable: None,
                 answer: "a".into(),
                 approve: false,
                 approves: None,
@@ -2409,10 +4193,11 @@ mod tests {
             "not on POST /events"
         );
         assert!(parse_human(&v).is_ok());
-        // An agent cannot speak as the operator, and a human writes nothing else.
+        // An agent's `ask.answered` parses (#1750): which question it may answer is the hub's and
+        // the fold's to say. A human writes nothing else.
         let mut v2 = v.clone();
         v2["actor"] = json!({"kind": "agent", "id": "agent:h/s/a"});
-        assert!(matches!(parse_human(&v2), Err(Reject::Forbidden(_))));
+        assert!(parse_strict(&v2).is_ok());
         let down = Envelope::new(
             human,
             "p",
@@ -2454,6 +4239,7 @@ mod tests {
                 actor,
                 "p",
                 Known::ProcessKept(ProcessKept {
+                    start: None,
                     host: "h".into(),
                     pid: 42,
                     agent: "agent:h/s/a".into(),
@@ -2594,6 +4380,26 @@ mod tests {
             Err(Reject::BadRequest(_))
         ));
         assert!(parse_strict(&verdict("abcdef1")).is_ok());
+    }
+
+    /// #1271, wire phase 1: `mcp` is read, and an empty one is not written.
+    #[test]
+    fn a_spawn_and_a_restart_request_without_mcp_keep_the_old_shape() {
+        let old = serde_json::json!({ "agent": "agent:h/s/a", "host": "h" });
+        let mut r: RestartRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        r.mcp = vec!["db".into()];
+        let new = serde_json::to_value(&r).unwrap();
+        assert_eq!(new["mcp"], serde_json::json!(["db"]));
+        assert_eq!(serde_json::from_value::<RestartRequested>(new).unwrap(), r);
+
+        let old = serde_json::json!({ "name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "b", "profile": "p", "brief": "x",
+            "why": "w" });
+        let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert!(r.mcp.is_empty());
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
     }
 
     #[test]

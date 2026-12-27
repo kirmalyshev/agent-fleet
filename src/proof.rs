@@ -5,6 +5,7 @@
 //! attempt, and a same-attempt event older than the state's latest write are refused. A keep
 //! is the exception to the last: an agent's write is never stale against the host's clock.
 
+pub use crate::platform::BootStart;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,34 @@ pub struct Service {
     pub since: DateTime<Utc>,
 }
 
+/// Whether the attempt `(a, ab)` is the one `(b, bb)` names: the boot identity when both
+/// sides have it, the wall-clock start otherwise. A missing `a` never matches.
+pub fn same_attempt_start(
+    a: Option<DateTime<Utc>>,
+    ab: Option<&BootStart>,
+    b: DateTime<Utc>,
+    bb: Option<&BootStart>,
+) -> bool {
+    match (ab, bb) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == Some(b),
+    }
+}
+
+/// Whether `(a, ab)` started at or after `(b, bb)`: ticks within one boot, the wall-clock
+/// start across boots or when either side lacks the identity.
+pub fn started_at_or_after(
+    a: DateTime<Utc>,
+    ab: Option<&BootStart>,
+    b: DateTime<Utc>,
+    bb: Option<&BootStart>,
+) -> bool {
+    match (ab, bb) {
+        (Some(x), Some(y)) if x.boot_id == y.boot_id => x.ticks >= y.ticks,
+        _ => a >= b,
+    }
+}
+
 /// A `proc.kept` fold: the declaration, who wrote it (`by` is the envelope actor — the
 /// owning agent or its lead), and when it was written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -58,12 +87,29 @@ pub struct Kept {
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: `keep_of` matches on it so a reused pid is not covered.
     pub started: DateTime<Utc>,
+    /// The boot identity of that start, when the declaring host reported one; it wins over
+    /// `started` where both sides have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<BootStart>,
     /// Where the process ran when declared. Descendant cover walks parentage instead:
     /// a descendant of the kept process is covered whatever its cwd.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// When declared.
     pub since: DateTime<Utc>,
+}
+
+impl Kept {
+    /// Whether the process `(started, start)` is the one this keep named.
+    pub fn names(&self, started: Option<DateTime<Utc>>, start: Option<&BootStart>) -> bool {
+        started
+            .is_some_and(|s| same_attempt_start(Some(s), start, self.started, self.start.as_ref()))
+    }
+
+    /// Whether `(started, start)` began at or after the kept process.
+    pub fn began_before(&self, started: DateTime<Utc>, start: Option<&BootStart>) -> bool {
+        started_at_or_after(started, start, self.started, self.start.as_ref())
+    }
 }
 
 /// One process attempt's proof state. `Unproved` is stored too: its `last_started` and the
@@ -230,7 +276,7 @@ fn unproved(host: &str, pid: u32, started: Option<DateTime<Utc>>, at: DateTime<U
 }
 
 fn scan_proof(host: &str, pid: u32, at: DateTime<Utc>, o: Orphan) -> ProcProof {
-    let state = if o.why == crate::scan::LIVE_WHY {
+    let state = if crate::scan::report_only(&o.why) {
         ProofState::ReportOnly(o)
     } else {
         ProofState::Orphan(o)
@@ -429,6 +475,7 @@ mod tests {
     fn keep(started: DateTime<Utc>, at: DateTime<Utc>) -> ProofWrite {
         ProofWrite::Keep {
             record: Kept {
+                start: None,
                 host: "h".into(),
                 pid: 42,
                 agent: "agent:h/s/a".into(),

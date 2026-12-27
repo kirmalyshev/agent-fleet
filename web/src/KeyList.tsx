@@ -1,0 +1,54 @@
+// `?`: every key of the board, read from the table.
+import type {CSSProperties} from 'react';
+import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Grid} from '@astryxdesign/core/Grid';
+import {HStack, Layout, LayoutContent, VStack} from '@astryxdesign/core/Layout';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {Keys, Quiet} from './KeyHint.tsx';
+import {KEYS} from './keys.ts';
+
+/** Two columns of about one height: the tabs' long group alone, the short ones beside it. */
+const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a terminal', 'In Panes']];
+
+/** The title in the face of the text, not of the board's headings. */
+const FACE = {'--font-family-heading': 'var(--font-family-body)'} as CSSProperties;
+
+export function KeyList({isOpen, hasField, onOpenChange}: {isOpen: boolean; hasField: boolean; onOpenChange: (isOpen: boolean) => void}) {
+  return (
+    <Dialog isOpen={isOpen} aria-label="Keyboard shortcuts" onOpenChange={onOpenChange} width={720} maxHeight="85dvh" style={FACE}>
+      {/* Drawn only while open, so no key sits on the page unseen. */}
+      {isOpen && (
+        <Layout
+          padding={6}
+          header={<DialogHeader title="Keyboard shortcuts" onOpenChange={onOpenChange} />}
+          content={
+            <LayoutContent>
+              {/* One column on a narrow window. */}
+            <Grid columns={{minWidth: 280}} columnGap={10} align="start" style={{paddingBlockStart: 'var(--spacing-3)'}}>
+              {COLUMNS.map(column => (
+                <VStack key={column[0]} gap={6}>
+                  {column.map(group => (
+                    <VStack key={group} gap={0}>
+                      <Heading level={5} accessibilityLevel={3} color="secondary" style={{paddingBlockEnd: 'var(--spacing-1)'}}>
+                        {group}
+                      </Heading>
+                      {KEYS.filter(k => k.group === group && (hasField || !k.isOfField)).map(key => (
+                        <HStack key={key.label} gap={3} hAlign="between" vAlign="center" style={{minHeight: 32}}>
+                          <Text>{key.label}</Text>
+                          <Quiet>
+                            <Keys of={key} />
+                          </Quiet>
+                        </HStack>
+                      ))}
+                    </VStack>
+                  ))}
+                </VStack>
+              ))}
+            </Grid>
+          </LayoutContent>
+          }
+        />
+      )}
+    </Dialog>
+  );
+}

@@ -3,11 +3,16 @@
 //! The state lives on the spawn record of the agent being replaced, keyed by that spawn's
 //! request id, so a later incarnation of the same agent id starts at `None`. `next` is the one
 //! transition table: pure, no I/O, no clock. Writers ask it before requesting a replacement,
-//! and the fold asks it again so a refused or late event changes nothing.
+//! and the fold asks it again so a refused or late event changes nothing. The request a handoff
+//! writes and the tree it takes are in `handoff/request.rs`.
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+mod request;
+
+pub(crate) use request::*;
 
 /// Who initiated the handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -19,6 +24,29 @@ pub enum Why {
     Worn,
     /// `agent-fleet handoff` asked for it.
     Manual,
+    /// The implementer was released at READY (#566) and a review of its PR found work: the fix
+    /// agent continues in its tree. Read by every build before any writer writes it.
+    Release,
+}
+
+/// Whose name the replacement runs under (#1356).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NameMove {
+    /// Its own: the replaced agent's name stays that agent's.
+    #[default]
+    Own,
+    /// It is to take the replaced agent's name (`spawn.requested.takes_name`), and works under
+    /// its own until then.
+    Due,
+    /// It has the name (`agent.renamed`, rule `succeed`).
+    Taken,
+}
+
+impl NameMove {
+    fn is_own(&self) -> bool {
+        *self == Self::Own
+    }
 }
 
 /// Where replacing this spawn's agent stands.
@@ -36,8 +64,13 @@ pub enum Handoff {
         at: DateTime<Utc>,
     },
     /// The replacement spawn succeeded. `by` is its agent id; `old_closed` turns true when the
-    /// replaced incarnation's own pane is down.
-    Replaced { by: String, old_closed: bool },
+    /// replaced incarnation's own pane is down. `name`: whether `by` takes its name.
+    Replaced {
+        by: String,
+        old_closed: bool,
+        #[serde(default, skip_serializing_if = "NameMove::is_own")]
+        name: NameMove,
+    },
     /// The replacement spawn failed or expired.
     Failed {
         spawn: String,
@@ -64,10 +97,22 @@ pub enum Input {
         agent: String,
         ok: bool,
         error: Option<String>,
+        /// The request asked for the replaced agent's name.
+        takes_name: bool,
         at: DateTime<Utc>,
     },
     OldClosed,
+    /// The replacement `by` takes the replaced agent's name.
+    NameTaken {
+        by: String,
+    },
     Suggest {
+        at: DateTime<Utc>,
+    },
+    /// Nobody will answer the replacement request `spawn`: never started within the window a
+    /// host picks a request up in, or its record pruned (#503). The fold offers it at prune.
+    Lapsed {
+        spawn: String,
         at: DateTime<Utc>,
     },
 }
@@ -76,6 +121,14 @@ impl Handoff {
     /// The default is left off the wire, so an untouched record serializes as it did before.
     pub fn is_none(&self) -> bool {
         *self == Self::None
+    }
+}
+
+fn name_due(takes_name: bool) -> NameMove {
+    if takes_name {
+        NameMove::Due
+    } else {
+        NameMove::Own
     }
 }
 
@@ -112,11 +165,13 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
                 spawn,
                 agent,
                 ok: true,
+                takes_name,
                 ..
             },
         ) if spawn == open => Some(H::Replaced {
             by: agent.clone(),
             old_closed: false,
+            name: name_due(*takes_name),
         }),
         (
             H::Requested { spawn: open, .. },
@@ -136,11 +191,27 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
             H::Replaced {
                 by,
                 old_closed: false,
+                name,
             },
             I::OldClosed,
         ) => Some(H::Replaced {
             by: by.clone(),
             old_closed: true,
+            name: *name,
+        }),
+        // Whether the old session is still up does not matter. Another replacement's take, a
+        // late one of an earlier handoff included, is refused by its id.
+        (
+            H::Replaced {
+                by,
+                old_closed,
+                name: NameMove::Due,
+            },
+            I::NameTaken { by: taker },
+        ) if by == taker => Some(H::Replaced {
+            by: by.clone(),
+            old_closed: *old_closed,
+            name: NameMove::Taken,
         }),
         // The spawn machine lets one attempt's failure be corrected to up: the replacement
         // exists. Another attempt's result is refused.
@@ -150,11 +221,13 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
                 spawn,
                 agent,
                 ok: true,
+                takes_name,
                 ..
             },
         ) if spawn == failed => Some(H::Replaced {
             by: agent.clone(),
             old_closed: false,
+            name: name_due(*takes_name),
         }),
         // A direct suggestion (stuck actions off) starts from None; one after a failed
         // automatic handoff starts from Failed. A newer ask refreshes Suggested, so a later
@@ -162,6 +235,14 @@ pub fn next(state: &Handoff, input: &Input) -> Option<Handoff> {
         (H::None | H::Failed { .. }, I::Suggest { at }) => Some(H::Suggested { at: *at }),
         (H::Suggested { at: since }, I::Suggest { at }) if at > since => {
             Some(H::Suggested { at: *at })
+        }
+        // An unanswered replacement is not open forever: the agent is free for a retry (#503).
+        (H::Requested { spawn: open, .. }, I::Lapsed { spawn, at }) if spawn == open => {
+            Some(H::Failed {
+                spawn: spawn.clone(),
+                why: "nobody answered the replacement spawn".into(),
+                at: *at,
+            })
         }
         _ => None,
     }
@@ -189,7 +270,7 @@ pub fn requests(state: &Handoff, spawn: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Handoff, Input, Why, next};
+    use super::{Handoff, Input, NameMove, Why, next};
     use chrono::{Duration, Utc};
 
     fn at() -> chrono::DateTime<Utc> {
@@ -219,10 +300,12 @@ mod tests {
             Handoff::Replaced {
                 by: "agent:h/s/n".into(),
                 old_closed: false,
+                name: NameMove::Own,
             },
             Handoff::Replaced {
                 by: "agent:h/s/n".into(),
                 old_closed: true,
+                name: NameMove::Own,
             },
             Handoff::Failed {
                 spawn: "sp1".into(),
@@ -230,6 +313,10 @@ mod tests {
                 at: t,
             },
             Handoff::Suggested { at: t },
+            replaced(false, NameMove::Due),
+            replaced(true, NameMove::Due),
+            replaced(false, NameMove::Taken),
+            replaced(true, NameMove::Taken),
         ];
         let inputs = [
             request("sp1", Why::Quota),
@@ -239,6 +326,7 @@ mod tests {
                 agent: "agent:h/s/n".into(),
                 ok: true,
                 error: None,
+                takes_name: false,
                 at: t,
             },
             Input::Result {
@@ -246,10 +334,21 @@ mod tests {
                 agent: "agent:h/s/n".into(),
                 ok: false,
                 error: Some("x".into()),
+                takes_name: false,
                 at: t,
             },
             Input::OldClosed,
             Input::Suggest { at: t },
+            Input::Lapsed {
+                spawn: "sp1".into(),
+                at: t,
+            },
+            Input::NameTaken {
+                by: "agent:h/s/n".into(),
+            },
+            Input::NameTaken {
+                by: "agent:h/s/other".into(),
+            },
         ];
         let legal = [
             (0, 0),
@@ -263,6 +362,11 @@ mod tests {
             (2, 4),
             (0, 5),
             (4, 5),
+            (1, 6),
+            (6, 4),
+            (8, 4),
+            (6, 7),
+            (7, 7),
         ];
         for (si, s) in states.iter().enumerate() {
             for (ii, i) in inputs.iter().enumerate() {
@@ -277,6 +381,52 @@ mod tests {
         }
     }
 
+    fn replaced(old_closed: bool, name: NameMove) -> Handoff {
+        Handoff::Replaced {
+            by: "agent:h/s/n".into(),
+            old_closed,
+            name,
+        }
+    }
+
+    /// #1356: the request decides whether the name is due; the old session's end moves it not.
+    #[test]
+    fn the_name_is_due_only_when_the_request_asked_for_it_and_is_taken_once() {
+        let result = |takes_name| Input::Result {
+            spawn: "sp1".into(),
+            agent: "agent:h/s/n".into(),
+            ok: true,
+            error: None,
+            takes_name,
+            at: at(),
+        };
+        let open = next(&Handoff::None, &request("sp1", Why::Worn)).unwrap();
+        assert_eq!(
+            next(&open, &result(false)),
+            Some(replaced(false, NameMove::Own))
+        );
+        let due = next(&open, &result(true)).unwrap();
+        assert_eq!(due, replaced(false, NameMove::Due));
+        let closed = next(&due, &Input::OldClosed).unwrap();
+        assert_eq!(closed, replaced(true, NameMove::Due));
+        let take = Input::NameTaken {
+            by: "agent:h/s/n".into(),
+        };
+        let taken = next(&closed, &take).unwrap();
+        assert_eq!(taken, replaced(true, NameMove::Taken));
+        assert_eq!(next(&taken, &take), None, "once");
+    }
+
+    /// The wire rule: a record of before #1356 reads, and one with no name to move is written
+    /// as before.
+    #[test]
+    fn a_replaced_record_without_a_name_part_reads_and_writes_as_before() {
+        let old = r#"{"state":"replaced","by":"agent:h/s/n","old_closed":false}"#;
+        let read: Handoff = serde_json::from_str(old).unwrap();
+        assert_eq!(read, replaced(false, NameMove::Own));
+        assert_eq!(serde_json::to_string(&read).unwrap(), old);
+    }
+
     #[test]
     fn a_second_request_while_one_is_open_or_done_is_refused() {
         let first = next(&Handoff::None, &request("sp1", Why::Worn)).unwrap();
@@ -288,6 +438,7 @@ mod tests {
                 agent: "agent:h/s/new".into(),
                 ok: true,
                 error: None,
+                takes_name: false,
                 at: at(),
             },
         )
@@ -307,12 +458,34 @@ mod tests {
                         agent: "agent:h/s/new".into(),
                         ok,
                         error: None,
+                        takes_name: false,
                         at: at(),
                     },
                 )
                 .is_none()
             );
         }
+    }
+
+    /// #566: `release` is read by every build before any writer writes it; like quota and
+    /// worn it opens a handoff from nothing, and a lead's suggestion is not overruled by it.
+    #[test]
+    fn a_release_why_reads_and_obeys_the_same_table_as_the_automatic_ones() {
+        assert_eq!(
+            serde_json::from_str::<Why>("\"release\"").unwrap(),
+            Why::Release
+        );
+        assert_eq!(serde_json::to_string(&Why::Release).unwrap(), "\"release\"");
+        let open = next(&Handoff::None, &request("sp1", Why::Release)).unwrap();
+        assert!(matches!(
+            open,
+            Handoff::Requested {
+                why: Why::Release,
+                ..
+            }
+        ));
+        let suggested = next(&Handoff::None, &Input::Suggest { at: at() }).unwrap();
+        assert!(next(&suggested, &request("sp2", Why::Release)).is_none());
     }
 
     #[test]
@@ -325,6 +498,7 @@ mod tests {
                 agent: "agent:h/s/new".into(),
                 ok: false,
                 error: Some("expired".into()),
+                takes_name: false,
                 at: at(),
             },
         )

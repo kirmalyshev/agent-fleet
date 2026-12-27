@@ -1,0 +1,413 @@
+//! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, OsStr};
+use std::os::fd::BorrowedFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chrono::{DateTime, Utc};
+
+use super::tools::{
+    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
+    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+};
+use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+
+/// Not told here.
+pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
+pub(super) const FACTS: Facts = Facts {
+    expr: "/bin/expr",
+    opener: "open",
+    caches: "Library/Caches",
+    tmp: &["/tmp", "/private/tmp"],
+    tmpdir_is_apps: true,
+    apple_devices: true,
+    service_stops_all: false,
+    unpacked_debuginfo: true,
+    published_only: true,
+    maxrss_unit: 1,
+    oom_score: None,
+    lower_shell: Some(super::REPLACE_SHELL),
+    lower_replaces_shell: true,
+    // The priority of an unclamped shell is 31.
+    lower_check: "[ \"$(($(ps -o pri= -p $$)))\" -le 20 ] && echo low",
+};
+
+/// The QoS clamp every child inherits. `taskpolicy` becomes `program`, by the same pid. A
+/// program that is not there is started as it is, so that it fails as it always did.
+pub fn lower_command(program: &OsStr) -> Command {
+    let path = Path::new(program);
+    let found = if path.components().count() > 1 || path.is_absolute() {
+        path.is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|d| d.join(path).is_file()))
+    };
+    if !found {
+        return Command::new(program);
+    }
+    let mut c = Command::new("/usr/sbin/taskpolicy");
+    c.args(["-c", "utility"]).arg(program);
+    c
+}
+
+/// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
+/// `launchctl list` names the launchd jobs their pids belong to.
+pub fn processes() -> HashMap<u32, Proc> {
+    let mut all = output(
+        "ps",
+        &["-axo", "pid=,ppid=,pgid=,rss=,time=,lstart=,stat=,args="],
+    )
+    .map(|s| parse_ps(&s))
+    .unwrap_or_default();
+    for (pid, unit) in units() {
+        if let Some(p) = all.get_mut(&pid) {
+            p.service = Some(unit);
+        }
+    }
+    all
+}
+
+fn units() -> Services {
+    output("launchctl", &["list"])
+        .map(|s| launchd_units(&s))
+        .unwrap_or_default()
+}
+
+pub fn started(pid: u32) -> Option<DateTime<Utc>> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// Only for a process of the same user: `ps` may read any.
+pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
+    // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let want = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let got = libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            want,
+        );
+        if got != want {
+            return None;
+        }
+        DateTime::from_timestamp(
+            info.pbi_start_tvsec as i64,
+            (info.pbi_start_tvusec as u32).saturating_mul(1_000),
+        )
+    }
+}
+
+pub fn memory_pressed() -> bool {
+    pressure_is_high(sysctl_u64("kern.memorystatus_vm_pressure_level"))
+}
+
+// macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.
+pub fn full_swap_is_a_shortage() -> bool {
+    false
+}
+
+pub fn boot_start(_: u32) -> Option<BootStart> {
+    None
+}
+
+pub fn glance(_: u32) -> Option<Glance> {
+    None
+}
+
+pub fn argv(pid: u32) -> Vec<String> {
+    ps_argv(pid)
+}
+
+pub fn argvs(pids: &[u32]) -> Vec<(u32, Vec<String>)> {
+    ps_argvs(pids)
+}
+
+pub fn cwd(pid: u32) -> Option<String> {
+    lsof_cwd(pid)
+}
+
+/// When the terminal on the stdin of `pid` was last read from; `None` when it has none or that
+/// cannot be told.
+///
+/// The time is the start of the latest `read`, not the last input: macOS stamps it before any
+/// input arrives (xnu `devfsspec_read`, #1946). For a shell waiting at its prompt it is not
+/// before the last input, as the shell read again after it; for a program still in its first
+/// read it is. A shell that starts a read again without input looks typed into, which keeps
+/// what a caller would delete.
+pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
+    let tty = std::path::PathBuf::from(lsof_stdin(pid)?);
+    tty.to_str()?.starts_with("/dev/tty").then_some(tty)
+}
+
+/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
+/// `argc` argv strings, then the environment to the blob's end.
+pub fn environ(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+    let mut size = 0usize;
+    // SAFETY: sysctl with a null oldp only sizes the buffer; the second call fills it.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?).max(0) as usize;
+    let mut rest = &buf[4..];
+    let e = rest.iter().position(|&b| b == 0)? + 1;
+    rest = &rest[e..];
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    for _ in 0..argc {
+        let e = rest.iter().position(|&b| b == 0)? + 1;
+        rest = &rest[e..];
+    }
+    Some(rest.to_vec())
+}
+
+pub fn program_file(_: u32) -> Option<(String, bool)> {
+    None
+}
+
+pub fn program_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the call writes at most `buf.len()` bytes into `buf`.
+    let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    buf.truncate(usize::try_from(n).ok().filter(|n| *n > 0)?);
+    Some(std::ffi::OsString::from_vec(buf).into())
+}
+
+pub fn program_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::NotYet
+}
+
+pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
+    let file = home.join(format!("Library/LaunchAgents/agent-fleet.{role}.plist"));
+    let start = format!("launchctl load '{}'", file.display());
+    vec![(file, start)]
+}
+
+pub fn services(pids: &[u32]) -> Services {
+    let mut units = units();
+    units.retain(|pid, _| pids.contains(pid));
+    units
+}
+
+pub fn memory() -> Memory {
+    let used = output("vm_stat", &[]).and_then(|s| parse_vm_stat(&s));
+    let swap = output("sysctl", &["-n", "vm.swapusage"]).and_then(|s| parse_swapusage(&s));
+    let (swap_used, swap_total) = swap.unwrap_or((0, 0));
+    Memory {
+        used: used.unwrap_or(0),
+        total: sysctl_u64("hw.memsize").unwrap_or(0),
+        swap_used,
+        swap_total,
+    }
+}
+
+fn sysctl_u64(name: &str) -> Option<u64> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: sysctlbyname writes the value and length of the type passed here.
+    unsafe {
+        let mut value: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        (libc::sysctlbyname(
+            c.as_ptr(),
+            &mut value as *mut u64 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0)
+            .then_some(value)
+    }
+}
+
+/// `getmntinfo(MNT_NOWAIT)` asks no filesystem anything.
+pub fn mounts() -> HashSet<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf: *mut libc::statfs = std::ptr::null_mut();
+    // SAFETY: on success `buf` points at `n` statfs records in libc's own buffer, valid
+    // until the next getmntinfo call; they are copied out before this returns.
+    let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
+    if n <= 0 || buf.is_null() {
+        return HashSet::new();
+    }
+    let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
+    all.iter()
+        .map(|m| {
+            // SAFETY: f_mntonname is a NUL-terminated C string the kernel filled.
+            let c = unsafe { std::ffi::CStr::from_ptr(m.f_mntonname.as_ptr()) };
+            PathBuf::from(std::ffi::OsStr::from_bytes(c.to_bytes()))
+        })
+        .collect()
+}
+
+/// APFS clones share blocks, and `uv` and `bun` clone by default (#2102).
+pub fn frees_its_blocks(_: &Path) -> bool {
+    false
+}
+
+/// macOS keeps no temp dir in memory.
+pub fn in_memory(_: &Path) -> bool {
+    false
+}
+
+pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
+    Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::{GroupLimits, SliceMemory};
+
+    const NONE: &str = "macOS has no limits for groups of processes";
+
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    pub(crate) fn own_command_scope() -> Option<String> {
+        None
+    }
+
+    pub(crate) fn scope_ended_for_memory(_scope: &str, _since: i64) -> bool {
+        false
+    }
+
+    pub(crate) fn peak(_slice: &str) -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
+    }
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+/// macOS opens no folder without the right to read it, so the change is by name inside the open
+/// parent, which follows no link.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let s = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if s.st_uid != owner || !FileType::from_raw_mode(s.st_mode).is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = Mode::from_raw_mode(s.st_mode & 0o7777 | 0o700);
+    Ok(rustix::fs::chmodat(
+        parent,
+        name,
+        mode,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A level that cannot be read says nothing, so a name the system refused would go unseen.
+    #[test]
+    fn this_mac_says_its_memory_pressure_level() {
+        let level = super::sysctl_u64("kern.memorystatus_vm_pressure_level");
+        assert!(matches!(level, Some(1 | 2 | 4)), "{level:?}");
+    }
+
+    /// #2481: how a lowered program is started, which a runner that is itself lowered cannot
+    /// show by any priority.
+    #[test]
+    fn a_lowered_program_starts_under_taskpolicy_and_another_as_it_is() {
+        let start = |lower: bool| {
+            let mut c = crate::platform::class_command("sh".as_ref(), lower);
+            c.arg("-c");
+            let mut said = vec![c.get_program().to_owned()];
+            said.extend(c.get_args().map(ToOwned::to_owned));
+            said
+        };
+        let clamped = ["/usr/sbin/taskpolicy", "-c", "utility", "sh", "-c"];
+        assert_eq!(start(true), clamped);
+        assert_eq!(start(false), ["sh", "-c"]);
+    }
+}

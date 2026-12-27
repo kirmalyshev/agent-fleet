@@ -42,3 +42,39 @@ Try every state with every event and compare with a list of the legal moves writ
 so a move added by accident fails. Add every new state and event to the test's lists: the
 compiler does not ask for it. Add one test for a late event of an older attempt: the pair
 looks legal, and only the id refuses it.
+
+## In the code
+
+The reference example is not product code. These are:
+
+| Machine | Value | Table | Test of the legal moves |
+|---|---|---|---|
+| A PR's review loop (#454) | `ReviewState` in `src/pr_lifecycle.rs`: `NotRequired`, `Due`, `Requested`, `Running`, `Reviewed`, `Gone`, each with its own data | `pr_lifecycle::next`, the only writer; a move it does not list returns the state unchanged, and `Ended` refuses every event of the ended attempt | `the_review_table_lists_every_legal_move_and_no_other` tries every state with every review event |
+| One restart of an agent's program | `Phase` in `src/restart.rs`: `Waiting`, `Exiting`, `AtShell`, `Starting`, `Proving`, `Restarted`, `Refused`, `Failed` | `Phase::next`, called by `Host::restart_move` | `the_restart_table_lists_every_legal_move_and_no_other` |
+| Whose name a handoff's successor runs under (#1356) | `NameMove` in `src/handoff.rs`: `Own`, `Due`, `Taken`, on `Handoff::Replaced` | `handoff::next`, with the rest of the handoff | `the_table_lists_every_legal_move_and_refuses_the_rest`; a take of another successor is refused by its id |
+| A standing lead (#1265) | `LeadPhase` in `src/state/leads.rs`: `Missing`, `Starting`, `Up`, `HandingOver`, `Retiring`, `Stopped` | `LeadPhase::next`, called by `LeadSlot::step` | `the_lead_table_lists_every_legal_move_and_no_other` |
+| Who goes first on a host, a due update or a new merge gate (#1468) | `MergeOrder` in `src/run_mode.rs`: `Open`, `UpdateNext`, `GaveUp` | `MergeOrder::next`, called by `Run::order` | `every_order_event_pair_is_the_written_table` |
+| A detached job (#1412) | `JobPhase` in `src/state/jobs.rs`: `Running`, `Ended`, `Lost` | `JobPhase::next`, called by `State::fold_jobs` | `the_job_table_lists_every_legal_move_and_no_other` |
+| A batch merge (#2006) | `BatchPhase` in `src/batch.rs`: `Open`, `Checking`, `Red`, `Done`, `Stopped`, each with its own data | `Batch::apply`, called by `State::fold_batches` | `the_batch_table_lists_every_legal_move_and_no_other` |
+| A goal's phase (#2130) | `GoalPhase` in `src/state/goals.rs`: `Proposed`, `Open`, `Closing`, `Reached`, `Dropped` | `GoalPhase::next`, called by `State::fold_goals` | `the_phase_table_lists_every_legal_move_and_no_other` |
+| Who answers for a goal (#2130) | `Answers` in `src/state/goals.rs`: `Nobody`, `Unconfirmed`, `Confirmed` | `Answers::next`, called by `State::fold_goals` and `State::goals_hear` | `the_answers_table_lists_every_legal_move_and_no_other` |
+| A change asked for on a goal (#2130) | `Asked` in `src/state/goals.rs`: `None`, `Waiting`; two states, a table as its moves depend on who and on which proposal | `Asked::next`, called by `State::fold_goals` | `the_asked_table_lists_every_legal_move_and_no_other` |
+| Whether a written decision stands (#2130) | `Standing` in `src/state/decisions.rs`: `Stands`, `Corrected`, `Struck` | `Standing::next`, called by `Book::apply` | `the_standing_table_lists_every_legal_move_and_no_other` |
+| Whether an answer is a decision (#2130) | `Mark` in `src/state/decisions.rs`: `Decision`, `Comment`, `Settled` | `Mark::next`, called by `Book::apply` | `the_mark_table_lists_every_legal_move_and_no_other` |
+| One run of `setup` (#2165) | `Run` in `src/cli/onboard/run.rs`: an attempt and a `State`: `At` one of `Step`'s `Looking` to `Proven`, `NeedsPerson`, `Failed` | `run::next`, called by `Record::apply` on the record read again under its lock | `the_setup_table_lists_every_legal_move_and_no_other` |
+
+The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
+`OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,
+a spawn result, a post or a verdict names its sha (or spawn id), and the table compares it with
+the state's. The reducer only counts; asks and tells that follow from the count or the state
+(the ask after round 3, the host's CHANGES tell) are written by the host after the fold.
+
+The kept verdict (`VerdictState`, table `verdict_replaces`) has one more move. Each writer's
+CHANGES at a sha stays open (`same_sha_changes`): the newest is the kept verdict, the others are
+`OpenPr.other_changes`. A READY at that sha removes its own writer's and, from the root or a
+reviewer made or named for the PR (`State::lifts_veto` decides, the table only reads it), every
+one that is not a hold. A CHANGES by a lead of the task, or by the root, is a hold
+(`State::holds`, #1377): only its writer or the root removes it. The verdict turns READY once
+none is left. It is for a fix outside the code, such as the PR body, where the head never moves.
+A READY older than a CHANGES leaves it, and a new head clears them all. The events stay in the
+log.

@@ -23,17 +23,15 @@ fn root_from(env: Option<std::ffi::OsString>) -> Option<PathBuf> {
             std::env::temp_dir().join(format!("agent-fleet-cache-test-{}-{t}", std::process::id())),
         );
     }
-    directories::BaseDirs::new().map(|b| b.home_dir().join(".cache"))
+    crate::tmpdir::home().map(|h| h.join(".cache"))
 }
 
 /// Shared tool caches no agent name ever owns, whatever an agent is called (a prefix match).
+/// The agent programs' own are `Program::cache_dir`.
 const NEVER_AN_AGENTS: &[&str] = &[
     "agent-fleet",
     "cargo",
     "chromium",
-    "claude",
-    "codex",
-    "devin",
     "go-build",
     "google-chrome",
     "huggingface",
@@ -62,6 +60,8 @@ pub struct Entry {
     pub agent: String,
     pub path: PathBuf,
     pub bytes: u64,
+    /// False when some file or directory under `path` could not be read: `bytes` is a lower bound.
+    pub exact: bool,
 }
 
 /// The agent name part of `agent:<host>/<session>/<name>`; `None` for a malformed id or one
@@ -119,19 +119,41 @@ pub fn name_claims(dir_name: &str, name: &str) -> bool {
 /// host, up or down, spawned or asked for) whose name `name_claims` it. Two claimants, the same
 /// short name on two hosts too, make it nobody's.
 pub fn tree_owner(s: &State, dir_name: &str) -> Option<String> {
-    let ids: BTreeSet<&str> = s
-        .spawns
+    let mut claim = known_ids(s)
+        .into_iter()
+        .filter(|id| name_of(id).is_some_and(|n| name_claims(dir_name, n)));
+    let one = claim.next()?;
+    claim.next().is_none().then(|| one.to_string())
+}
+
+/// The one agent id the log knows whose name is `name` itself, on any host.
+pub(crate) fn id_named(s: &State, name: &str) -> Option<String> {
+    let mut same = known_ids(s)
+        .into_iter()
+        .filter(|id| name_of(id) == Some(name));
+    let one = same.next()?;
+    same.next().is_none().then(|| one.to_string())
+}
+
+fn known_ids(s: &State) -> BTreeSet<&str> {
+    s.spawns
         .values()
         .map(|sp| sp.request.agent.as_str())
         .chain(s.spawned.iter().map(String::as_str))
         .chain(s.agents.keys().map(String::as_str))
         .chain(s.agents.away_ids().map(String::as_str))
-        .collect();
-    let mut claim = ids
-        .into_iter()
-        .filter(|id| name_of(id).is_some_and(|n| name_claims(dir_name, n)));
-    let one = claim.next()?;
-    claim.next().is_none().then(|| one.to_string())
+        .collect()
+}
+
+/// Why `root` cannot be listed, when it exists but cannot be read: doctor says so instead of
+/// showing no `cache` finding, which would read as clean. A missing root is clean.
+pub fn unreadable(root: &Path) -> Option<String> {
+    match std::fs::read_dir(root) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Some(format!("could not read {}: {e}", root.display()))
+        }
+        _ => None,
+    }
 }
 
 fn direct_dirs(root: &Path) -> Vec<PathBuf> {
@@ -150,7 +172,12 @@ fn direct_dirs(root: &Path) -> Vec<PathBuf> {
 /// (`scan::Probe::unseen`), which a caller names in its note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Freed {
+    /// The disk blocks removing it frees.
     pub bytes: u64,
+    /// Of `bytes`, what `Sizes::measured` vouches for.
+    pub measured: u64,
+    /// False when `bytes` is a lower bound (part of the tree could not be sized).
+    pub exact: bool,
     pub unseen: Vec<u32>,
 }
 
@@ -175,6 +202,13 @@ pub async fn remove_unused(dir: &Path) -> Result<Option<Freed>, String> {
     remove_unused_with(dir, crate::scan::open_in).await
 }
 
+/// lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
+/// match its table, so "nobody has it open" would be unproven.
+pub(crate) fn plain_path(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()))
+}
+
 /// The probe runs twice: on the dir, then on it moved aside under a dot-name no agent matches.
 /// The move closes the window the first probe leaves open (whatever opens the old name after
 /// it gets a fresh dir), and the second probe sees any holder that got in before it: open fds
@@ -188,6 +222,8 @@ pub(crate) async fn remove_unused_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(Freed {
                 bytes: 0,
+                measured: 0,
+                exact: true,
                 unseen: Vec::new(),
             }));
         }
@@ -203,22 +239,34 @@ pub(crate) async fn remove_unused_with(
             dir.display()
         ));
     }
-    // lsof escapes non-ASCII and control bytes in the names it prints: such a path could never
-    // match its table, so "nobody has it open" would be unproven.
-    let plain = dir
-        .to_str()
-        .is_some_and(|p| p.chars().all(|c| c.is_ascii() && !c.is_ascii_control()));
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()).filter(|_| plain) else {
+    let Some(name) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|_| plain_path(dir))
+    else {
         return Err(format!("{} is not plain ASCII", dir.display()));
     };
-    let bytes = crate::tmpdir::size(dir);
+    let sizes = crate::tmpdir::sizes(dir);
+    let (bytes, measured, exact) = (sizes.disk, sizes.measured(), sizes.exact);
     let first = probe(dir).await?;
     if !first.holders.is_empty() {
         return Ok(None);
     }
     // ponytail: a crash between the move and the removal leaves the dot-dir; nothing names it.
     let aside = dir.with_file_name(format!(".{name}.agent-fleet-removing"));
-    std::fs::rename(dir, &aside).map_err(|e| format!("move {} aside: {e}", dir.display()))?;
+    match std::fs::rename(dir, &aside) {
+        Ok(()) => {}
+        // A concurrent retire or doctor removed it between the stat and the move: done.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(Freed {
+                bytes,
+                measured,
+                exact,
+                unseen: first.unseen,
+            }));
+        }
+        Err(e) => return Err(format!("move {} aside: {e}", dir.display())),
+    }
     let back = || {
         std::fs::rename(&aside, dir).map_err(|e| {
             format!(
@@ -234,8 +282,15 @@ pub(crate) async fn remove_unused_with(
             unseen.extend(second.unseen);
             unseen.sort_unstable();
             unseen.dedup();
-            std::fs::remove_dir_all(&aside)
-                .map(|()| Some(Freed { bytes, unseen }))
+            crate::tmpdir::remove(&aside)
+                .map(|()| {
+                    Some(Freed {
+                        bytes,
+                        measured,
+                        exact,
+                        unseen,
+                    })
+                })
                 .map_err(|e| format!("remove {}: {e}", aside.display()))
         }
         Ok(_) => back().map(|()| None),
@@ -309,8 +364,8 @@ pub fn in_use(s: &State, agent: &str) -> bool {
 
 pub fn respawning(s: &State, agent: &str) -> bool {
     s.spawns.values().any(|sp| {
-        // The short name too, as `spawn::find_spawn` matches it (#534).
-        (sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent)
+        // The short name too, as `state::find_spawn` matches it (#534).
+        (sp.request.agent == agent || crate::agent_id::short(&sp.request.agent) == agent)
             && sp.result().is_none()
     })
 }
@@ -346,7 +401,9 @@ pub fn owned_in(s: &State, host: &str, root: &Path) -> Vec<Owned> {
         .filter(|path| {
             path.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
-                !NEVER_AN_AGENTS.iter().any(|d| n.starts_with(d))
+                let programs = crate::program::all().iter().filter_map(|p| p.cache_dir);
+                let mut shared = NEVER_AN_AGENTS.iter().copied().chain(programs);
+                !shared.any(|d| n.starts_with(d))
             })
         })
         .filter_map(|path| {
@@ -365,11 +422,12 @@ pub fn entries_in(s: &State, host: &str, root: &Path) -> Vec<Entry> {
     owned_in(s, host, root)
         .into_iter()
         .map(|o| {
-            let bytes = crate::tmpdir::size(&o.path);
+            let (bytes, exact) = crate::tmpdir::size_known(&o.path);
             Entry {
                 agent: o.agent,
                 path: o.path,
                 bytes,
+                exact,
             }
         })
         .collect()
@@ -412,7 +470,9 @@ pub(crate) mod tests {
                 in_place: false,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 expect: None,
+                mcp: Vec::new(),
                 why: "test".into(),
             },
             "agent:h/s/coord".into(),
@@ -421,6 +481,7 @@ pub(crate) mod tests {
         )
         .with_answer_for_test(
             Some(SpawnResult {
+                branch: None,
                 agent: agent.into(),
                 ok,
                 pane: Some("1:1".into()),
@@ -546,9 +607,13 @@ pub(crate) mod tests {
         let cache = d.path().join("dv-1-shots");
         std::fs::create_dir_all(cache.join("deep")).unwrap();
         std::fs::write(cache.join("deep/x"), vec![0u8; 17]).unwrap();
+        // The blocks, not the 17 bytes of the file (#2102).
+        let held = crate::tmpdir::sizes(&cache);
         assert_eq!(
-            remove_unused(&cache).await.map(|f| f.map(|f| f.bytes)),
-            Ok(Some(17))
+            remove_unused(&cache)
+                .await
+                .map(|f| f.map(|f| (f.bytes, f.measured))),
+            Ok(Some((held.disk, held.measured())))
         );
         assert!(!cache.exists());
         assert_eq!(
@@ -565,15 +630,16 @@ pub(crate) mod tests {
         std::fs::create_dir(&cache).unwrap();
         let file = cache.join("x");
         std::fs::write(&file, "x").unwrap();
-        // The reader leaves by itself; the removal check runs while its input file is open.
+        // The reader holds the file for the whole probe (the macOS probes queue behind a lock, #1074); the test kills it.
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("sleep 2 < '{}'", file.display()))
+            .arg(format!("exec sleep 120 < '{}'", file.display()))
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(remove_unused(&cache).await, Ok(None), "{cache:?}");
         assert!(cache.exists(), "a busy cache is left alone");
+        child.kill().unwrap();
         child.wait().unwrap();
     }
 
@@ -643,6 +709,7 @@ pub(crate) mod tests {
         s.agents.insert(
             "agent:h/two/dv-1".into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -675,6 +742,7 @@ pub(crate) mod tests {
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                bg_job: false,
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
@@ -712,6 +780,7 @@ pub(crate) mod tests {
             "pre-commit",
             "google-chrome-headless",
             "agent-fleet",
+            "cursor-compile-cache",
         ] {
             std::fs::create_dir(d.path().join(dir)).unwrap();
         }
@@ -723,6 +792,7 @@ pub(crate) mod tests {
             "agent:h/s/pre-commit",
             "agent:h/s/google-chrome",
             "agent:h/s/agent-fleet",
+            "agent:h/s/cursor",
         ] {
             s.spawned.insert(id.into());
         }

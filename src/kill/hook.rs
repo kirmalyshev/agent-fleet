@@ -1,0 +1,1718 @@
+//! `hook bash`: the shell-line reading behind it, and its refusals of raw kills, agents started
+//! outside herdr, herdr writes into another agent's pane and — in an agent pane whose cwd is a
+//! repository's own checkout — commands that move that checkout's HEAD.
+
+use std::path::{Path, PathBuf};
+
+use super::agents;
+use crate::program::{self, OneShot, Program};
+
+/// The words of each simple command in a shell line, roughly: quotes group words, separators
+/// (`;` `&` `|` newline, parentheses, backticks) split commands.
+/// The `EOF` of `<<EOF`, `<<-EOF`, `<< EOF` or `cat<<EOF` — the word is already unquoted.
+/// `<<<` (here-string) has no body, and `<<` inside a quoted word is not a redirect.
+fn heredoc_marker(w: &str) -> Option<Option<String>> {
+    let i = w.find("<<")?;
+    let rest = &w[i + 2..];
+    if rest.starts_with('<') || rest.starts_with(' ') {
+        return None;
+    }
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    if rest.is_empty() {
+        Some(None) // `<< EOF`: the delimiter is the next word
+    } else if rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'|'))
+    {
+        Some(Some(rest.to_string()))
+    } else {
+        None
+    }
+}
+
+fn commands(line: &str) -> Vec<Vec<String>> {
+    let (mut cmds, mut cmd, mut word) = (Vec::new(), Vec::new(), String::new());
+    let mut quoted = false;
+    // Set after an unquoted redirect operator: the next word is its target, not an argument.
+    let mut skip = false;
+    // Heredoc delimiters queued by `<<` markers; while set, whole lines are body, not commands.
+    let mut heredoc: std::collections::VecDeque<String> = Default::default();
+    let mut chars = line.chars().peekable();
+    let end_word =
+        |cmd: &mut Vec<String>, word: &mut String, quoted: &mut bool, skip: &mut bool| {
+            if !word.is_empty() || *quoted {
+                let w = std::mem::take(word);
+                if !std::mem::take(skip) {
+                    cmd.push(w);
+                }
+            }
+            *quoted = false;
+        };
+    loop {
+        if let Some(d) = heredoc.front() {
+            // The whole line is heredoc body (or the delimiter that ends it).
+            let mut l = String::new();
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+                l.push(c);
+            }
+            if l.trim_start_matches('\t') == *d {
+                heredoc.pop_front();
+            }
+            continue;
+        }
+        let Some(c) = chars.next() else {
+            break;
+        };
+        match c {
+            '\'' => {
+                quoted = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                quoted = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        _ => word.push(c),
+                    }
+                }
+            }
+            '\\' => word.extend(chars.next()),
+            // An unquoted redirect (`2>&1`, `>f`, `< f`) is the shell's, no argument of the
+            // command. `<<` (heredoc, here-string) and `<(`/`>(` stay as they were.
+            '<' | '>'
+                if !(c == '<' && (chars.peek() == Some(&'<') || word.ends_with('<')))
+                    && chars.peek() != Some(&'(') =>
+            {
+                if word.bytes().all(|b| b.is_ascii_digit()) && !quoted {
+                    word.clear(); // the fd: `2>`
+                } else {
+                    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                }
+                if c == '>' && matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next(); // `>&1`, `>&-`: a descriptor, not a file
+                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                } else {
+                    skip = true;
+                }
+            }
+            ' ' | '\t' => end_word(&mut cmd, &mut word, &mut quoted, &mut skip),
+            ';' | '&' | '|' | '\n' | '(' | ')' | '`' | '{' | '}' => {
+                if c == '(' && word == "$" {
+                    word.clear();
+                }
+                end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+                skip = false;
+                if !cmd.is_empty() {
+                    let mut it = cmd
+                        .iter()
+                        .skip_while(|w| !matches!(heredoc_marker(w), Some(Some(_)) | Some(None)));
+                    while let Some(w) = it.next() {
+                        match heredoc_marker(w) {
+                            Some(Some(d)) => heredoc.push_back(d),
+                            Some(None) => {
+                                if let Some(n) = it.next() {
+                                    heredoc.push_back(n.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    cmds.push(std::mem::take(&mut cmd));
+                }
+            }
+            _ => word.push(c),
+        }
+    }
+    end_word(&mut cmd, &mut word, &mut quoted, &mut skip);
+    if !cmd.is_empty() {
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+const KILLERS: &[&str] = &["kill", "pkill", "killall"];
+/// Wrapper options that take the next word as their value, per wrapper (`sudo -n` is a flag,
+/// `nice -n 5` takes one).
+fn value_opts(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "timeout" => &["-k", "-s"],
+        "nice" => &["-n"],
+        "exec" => &["-a"],
+        "sudo" | "doas" => &["-u", "-g", "-h", "-p", "-C"],
+        "env" => &["-u", "-S", "-C"],
+        "stdbuf" => &["-i", "-o", "-e"],
+        "xargs" => &["-n", "-s", "-P", "-I", "-i", "-L", "-d"],
+        _ => &[],
+    }
+}
+
+/// `timeout`'s duration: `10`, `10.5s`, `2m`, `1h`, `1d`.
+fn is_duration(w: &str) -> bool {
+    let (num, unit) = w
+        .find(|c: char| c.is_ascii_alphabetic())
+        .map_or((w, ""), |i| w.split_at(i));
+    !num.is_empty() && num.parse::<f64>().is_ok() && matches!(unit, "" | "s" | "m" | "h" | "d")
+}
+/// Words that run the command after them.
+const WRAPPERS: &[&str] = &[
+    "sudo", "doas", "nohup", "command", "builtin", "exec", "env", "nice", "setsid", "time",
+    "timeout", "xargs", "stdbuf", "then", "do", "else", "if", "elif", "while", "until", "!",
+];
+pub(super) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+pub(super) fn base(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty()
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !k.starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Each simple command in `line` gets `hit` on its argv stripped of assignments and wrappers, and
+/// whether it runs on another machine (inside `ssh <host>`);
+/// `hit` also sees what `sh -c`, `eval`, `ssh <host>` and `find -exec` hide inside, recursed 4
+/// deep. Best effort, not a sandbox: it guards against a slip.
+fn scan_cmds<T>(
+    line: &str,
+    depth: u32,
+    remote: bool,
+    hit: &impl Fn(&[String], bool) -> Option<T>,
+) -> Option<T> {
+    scan_cmds_full(line, depth, remote, &|_, w, remote| hit(w, remote))
+}
+
+/// `scan_cmds`, with the environment assignments (`FOO=bar`, before the command or behind a
+/// wrapper like `env`) each command carried, for a guard whose answer they change.
+pub(super) fn scan_cmds_full<T>(
+    line: &str,
+    depth: u32,
+    remote: bool,
+    hit: &impl Fn(&[String], &[String], bool) -> Option<T>,
+) -> Option<T> {
+    if depth > 4 {
+        return None;
+    }
+    for words in commands(line) {
+        let mut w: &[String] = &words;
+        let mut assigns: Vec<String> = Vec::new();
+        loop {
+            // `base` would cut `GIT_DIR=/r/.git` at its last `/`, so test the raw word.
+            match w.first().map(|s| {
+                if is_assignment(s) {
+                    s.as_str()
+                } else {
+                    base(s)
+                }
+            }) {
+                Some(f) if is_assignment(f) => {
+                    assigns.push(w[0].clone());
+                    w = &w[1..];
+                }
+                // `command -v|-V` asks where a program lives; it runs nothing.
+                Some("command") if matches!(w.get(1).map(String::as_str), Some("-v" | "-V")) => {
+                    break;
+                }
+                Some(f) if WRAPPERS.contains(&f) => {
+                    let opts = value_opts(f);
+                    w = &w[1..];
+                    while let Some(a) = w.first() {
+                        if a.starts_with('-') {
+                            // Options that take a value lose it too: `sudo -u bob`, `exec -a x`,
+                            // `env -u FOO`, `timeout -k 2`.
+                            w = &w[if opts.contains(&a.as_str()) { 2 } else { 1 }.min(w.len())..];
+                        } else {
+                            if is_assignment(a) {
+                                assigns.push(a.clone());
+                            } else if !(a.parse::<f64>().is_ok() || is_duration(a)) {
+                                break;
+                            }
+                            w = &w[1..];
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        let Some(first) = w.first().map(|s| base(s)) else {
+            continue;
+        };
+        if let Some(found) = hit(assigns.as_slice(), w, remote) {
+            return Some(found);
+        }
+        let inner: Vec<String> = if SHELLS.contains(&first) {
+            w.iter()
+                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+                .and_then(|i| w.get(i + 1))
+                .into_iter()
+                .cloned()
+                .collect()
+        } else if first == "eval" {
+            vec![w[1..].join(" ")]
+        } else if first == "ssh" {
+            let mut i = 1;
+            while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
+                let takes = a.len() == 2 && "bcDEeFIiJLlmOopQRSWw".contains(&a[1..]);
+                i += if takes { 2 } else { 1 };
+            }
+            vec![w.get(i + 1..).unwrap_or_default().join(" ")]
+        } else {
+            w.iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a.as_str(), "-exec" | "-execdir" | "-ok"))
+                .map(|(i, _)| w[i + 1..].join(" "))
+                .collect()
+        };
+        let remote = remote || first == "ssh";
+        if let Some(found) = inner
+            .iter()
+            .find_map(|s| scan_cmds_full(s, depth + 1, remote, hit))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The first raw kill in a shell line: `kill`, `pkill` or `killall` run as a command, also behind
+/// `sudo`/`xargs`/`timeout`…, inside `sh -c`, `eval`, `find -exec` and `ssh <host> …`. `kill -0`
+/// and `kill -l` signal nothing and pass.
+pub(super) fn raw_kill(line: &str) -> Option<String> {
+    scan_cmds(line, 0, false, &|w: &[String], _| {
+        let first = base(&w[0]);
+        let harmless = first == "kill"
+            && w.get(1)
+                .is_some_and(|a| matches!(a.as_str(), "-0" | "-l" | "-L"));
+        (KILLERS.contains(&first) && !harmless).then(|| w.join(" "))
+    })
+}
+
+/// The read-only and admin forms of an agent program — anything else starts a session.
+fn agent_admin(w: &[String]) -> bool {
+    let args = &w[1..];
+    let own = Program::of_process(base(&w[0])).map_or(&[][..], |p| p.commands.admin);
+    if args.first().is_some_and(|a| own.contains(&a.as_str())) {
+        return true;
+    }
+    match args {
+        [] => false,
+        [f] => matches!(
+            f.as_str(),
+            "--version" | "-V" | "-v" | "version" | "--help" | "-h" | "help" | "doctor" | "models"
+        ),
+        [f, r, ..] => match f.as_str() {
+            "doctor" | "models" => true,
+            "auth" => r == "status",
+            "mcp" => r == "list" || r == "get",
+            "update" => r == "--check",
+            _ => false,
+        },
+    }
+}
+
+/// A one-shot run that answers and exits, such as `claude -p …` or `codex exec …`.
+fn agent_oneshot(w: &[String]) -> bool {
+    match Program::of_process(base(&w[0])).map(|p| &p.commands.one_shot) {
+        Some(OneShot::Option(of)) => w[1..].iter().any(|a| of.contains(&a.as_str())),
+        Some(OneShot::Word(of)) => first_arg(&w[1..]).is_some_and(|a| a == of),
+        Some(OneShot::No) | None => false,
+    }
+}
+
+/// `npx`/`bunx`/`pnpm|bun|yarn dlx` running an agent package still starts it outside herdr.
+fn agent_pkg(w: &[String]) -> bool {
+    let known = |pkg: Option<&String>| {
+        pkg.is_some_and(|p| {
+            let name = match p.rfind('@') {
+                Some(i) if i > 0 => &p[..i],
+                _ => p.as_str(),
+            };
+            program::all()
+                .iter()
+                .any(|p| p.commands.package == Some(name))
+        })
+    };
+    match base(&w[0]) {
+        "npx" | "bunx" | "pnpx" => known(first_arg(&w[1..])),
+        "pnpm" | "bun" | "yarn" => {
+            w.get(1).is_some_and(|s| s == "dlx") && known(first_arg(&w[2..]))
+        }
+        _ => false,
+    }
+}
+
+/// The first word that is not an option.
+fn first_arg(w: &[String]) -> Option<&String> {
+    w.iter().find(|a| !a.starts_with('-'))
+}
+
+/// A command that starts an agent program outside herdr — one of `agents()` run for a session, or
+/// an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
+/// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
+pub(super) fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
+    scan_cmds(line, 0, false, &|w: &[String], _| {
+        let program =
+            agents().contains(&base(&w[0])) && !agent_admin(w) && !(in_herdr && agent_oneshot(w));
+        (program || agent_pkg(w)).then(|| w.join(" "))
+    })
+}
+
+pub(super) const HOOK_REFUSAL: &str = "agent-fleet: raw kill, pkill and killall are blocked for fleet agents. \
+Use `agent-fleet kill <pid>...` (find pids with pgrep): it refuses agents, their panes and \
+everything above them, your own ancestors and other agents' processes, and kills your own \
+processes, the orphans `agent-fleet doctor` proved and the processes the watch reported hung, TERM then KILL. `kill -0` passes.";
+
+pub(super) const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in herdr. Spawn one with \
+`agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
+`herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
+(--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
+do one-shot `claude -p`, `codex exec`, `agy -p` and `cursor-agent -p` from an agent that is itself in herdr.";
+
+pub(crate) const GROK_UNKNOWN_CALL: &str = "agent-fleet: this tool call is not one the fleet's \
+guard can read, so it is refused. Tell your lead which command or tool it was.";
+
+/// Grok Build's shell tool, by the names its own hook documentation gives it (2.0.25).
+const GROK_SHELL: &[&str] = &["run_terminal_command", "run_terminal_cmd"];
+
+/// Grok Build's tools that write or delete a file (2.0.25).
+const GROK_WRITES: &[&str] = &["write", "search_replace", "Delete"];
+
+/// Its tools that change no file and start nothing. A tool on neither list is refused.
+const GROK_HARMLESS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep",
+    "glob",
+    "todo_write",
+    "search_tool",
+    "ask_user_question",
+    "exit_plan_mode",
+];
+
+pub(crate) const GROK_PROTECTED: &str = "agent-fleet: this could change what guards this agent: \
+a file tool may not write under a `.grok` folder, to Claude's `settings*.json` or over a whole \
+folder, and a shell line may not name `.grok` or those settings.";
+
+/// Grok's `PreToolUse` payload (`toolName`, `toolInput`) in the shape the guards read. `Err` is
+/// the refusal: a call this cannot read, a command or input Grok cut short included, and a file
+/// tool aimed at what guards the agent. `grok_home` is the host's `GROK_HOME`, when set.
+pub(crate) fn from_grok(stdin: &str, grok_home: Option<&Path>) -> Result<String, &'static str> {
+    let v: serde_json::Value = serde_json::from_str(stdin).map_err(|_| GROK_UNKNOWN_CALL)?;
+    let tool = v["toolName"].as_str().ok_or(GROK_UNKNOWN_CALL)?;
+    if v["toolInputTruncated"].as_bool() == Some(true) {
+        return Err(GROK_UNKNOWN_CALL);
+    }
+    if GROK_HARMLESS.contains(&tool) {
+        // A tool the guards do not look at.
+        return Ok(serde_json::json!({ "tool_name": tool }).to_string());
+    }
+    if GROK_WRITES.contains(&tool) {
+        let targets: Vec<&str> = v["toolInput"]
+            .as_object()
+            .ok_or(GROK_UNKNOWN_CALL)?
+            .iter()
+            .filter(|(k, _)| k.contains("path") || *k == "target_file")
+            .map(|(_, p)| p.as_str().ok_or(GROK_UNKNOWN_CALL))
+            .collect::<Result<_, _>>()?;
+        if targets.is_empty() {
+            return Err(GROK_UNKNOWN_CALL);
+        }
+        let cwd = v["cwd"].as_str().map(Path::new);
+        if targets.iter().any(|t| guards_grok(t, cwd, grok_home)) {
+            return Err(GROK_PROTECTED);
+        }
+        return Ok(serde_json::json!({ "tool_name": tool }).to_string());
+    }
+    if !GROK_SHELL.contains(&tool) {
+        return Err(GROK_UNKNOWN_CALL);
+    }
+    let command = v["toolInput"]["command"]
+        .as_str()
+        .ok_or(GROK_UNKNOWN_CALL)?;
+    // A text match: a glob or a built-up name gets past it, and the sandbox does not hold a
+    // rename of `.grok` or a new file in it.
+    let said = command.to_ascii_lowercase();
+    if said.contains(".grok") || (said.contains(".claude") && said.contains("settings")) {
+        return Err(GROK_PROTECTED);
+    }
+    Ok(serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "cwd": v["cwd"],
+    })
+    .to_string())
+}
+
+/// Whether writing `target` could change what guards a Grok agent. Both the path as written and
+/// where its symlinks lead count, and what cannot be resolved counts too.
+fn guards_grok(target: &str, cwd: Option<&Path>, grok_home: Option<&Path>) -> bool {
+    let written = Path::new(target);
+    let full = match cwd {
+        _ if written.is_absolute() => written.to_path_buf(),
+        Some(cwd) if cwd.is_absolute() => cwd.join(written),
+        _ => return true,
+    };
+    let Some(real) = resolved(&full) else {
+        return true;
+    };
+    let home = grok_home.and_then(resolved);
+    real.is_dir()
+        || home.is_some_and(|h| real.starts_with(h))
+        || [&full, &real].into_iter().any(|p| names_a_guard(p))
+}
+
+fn names_a_guard(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    parts.iter().any(|p| p == ".grok")
+        || parts.last().is_some_and(|p| p == ".claude")
+        || parts
+            .windows(2)
+            .any(|w| w[0] == ".claude" && w[1].starts_with("settings") && w[1].ends_with(".json"))
+}
+
+/// `path` with its symlinks followed, for a file that may not exist yet. `None` when that cannot
+/// be said: a link that leads nowhere, or `..` after a folder that is not there.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut there = path;
+    while there.symlink_metadata().is_err() {
+        there = there.parent()?;
+    }
+    let mut real = there.canonicalize().ok()?;
+    for part in path.strip_prefix(there).ok()?.components() {
+        match part {
+            std::path::Component::Normal(p) => real.push(p),
+            _ => return None,
+        }
+    }
+    Some(real)
+}
+
+/// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
+/// refused with exit 2 when it is a shell command running a raw kill or starting an agent
+/// program outside herdr. Anything it cannot read passes.
+pub fn hook(stdin: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    // Claude Code's shell tool is `Bash`, Devin CLI's is `exec`; both put the line in `command`.
+    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
+        return None;
+    }
+    let line = v["tool_input"]["command"].as_str()?;
+    if let Some(hit) = raw_kill(line) {
+        return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
+    }
+    let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
+    Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
+}
+
+/// A shell command that moves the branch or commit a checkout's HEAD is on: the directories
+/// a `cd`/`pushd` or `git -C` aims it at (each relative to the one before it; empty means the
+/// pane's own cwd), the bare word the refusal hinges on when one does, and the argv as written.
+#[derive(Debug, PartialEq)]
+pub(super) struct CheckoutMove {
+    pub dir: Vec<String>,
+    /// A `checkout`'s or `reset`'s first bare word: a ref to move to — or a pathspec, when it
+    /// names a path that exists under the target dir.
+    pub word: Option<String>,
+    pub cmd: String,
+}
+
+/// A path the hook can resolve as written: no `~` expansion, no `$VAR`.
+fn literal(d: &str) -> bool {
+    !d.starts_with('~') && !d.contains('$')
+}
+
+/// Every command in a shell line that moves a checkout's HEAD — `git checkout <ref>` (but not
+/// `git checkout [--] <path>` or `git checkout <ref> -- <path>`), `git checkout -b/-B`,
+/// `git switch`, `gh pr checkout`, `git reset <ref>` or `git rebase` (its recovery flags
+/// pass) — wherever `scan_cmds` finds it. One sent to another machine (`ssh <host> …`) moves
+/// no local checkout. A `cd`/`pushd` to a literal dir retargets what follows it; a move whose
+/// repository is redirected (`GIT_DIR` on the command) or whose target is not
+/// knowable (`cd`, `cd -`, a `~` or `$` form, `popd`) passes.
+pub(super) fn checkout_moves(line: &str) -> Vec<CheckoutMove> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let led = std::cell::RefCell::new(Vec::<String>::new());
+    let lost = std::cell::RefCell::new(false);
+    scan_cmds_full(
+        line,
+        0,
+        false,
+        &|assigns: &[String], w: &[String], remote| {
+            if remote {
+                return None;
+            }
+            match base(&w[0]) {
+                "cd" | "pushd" if w.len() == 2 && !w[1].starts_with('-') && literal(&w[1]) => {
+                    led.borrow_mut().push(w[1].clone());
+                }
+                "cd" | "pushd" | "popd" => *lost.borrow_mut() = true,
+                _ => {
+                    let redirected = assigns.iter().any(|a| a.starts_with("GIT_DIR="));
+                    if let Some(mut mv) = head_move(w)
+                        && !*lost.borrow()
+                        && !redirected
+                    {
+                        mv.dir = led.borrow().iter().cloned().chain(mv.dir).collect();
+                        found.borrow_mut().push(mv);
+                    }
+                }
+            }
+            None::<()>
+        },
+    );
+    found.into_inner()
+}
+
+/// The HEAD move one stripped argv runs, or `None` for a command that leaves HEAD alone —
+/// including one whose repository the argv redirects with `--git-dir`: where it aims is not
+/// cheaply knowable, so it passes. (A `GIT_DIR` assignment is checked in `checkout_moves`;
+/// `--work-tree` and `GIT_WORK_TREE` name only where files land, so they stay guarded.)
+/// git's own options sit before the subcommand; `-C` names where it runs.
+fn head_move(w: &[String]) -> Option<CheckoutMove> {
+    match base(&w[0]) {
+        "gh" => {
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-R" | "--repo" => i += 2,
+                    a if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            matches!(
+                (
+                    w.get(i).map(String::as_str),
+                    w.get(i + 1).map(String::as_str)
+                ),
+                (Some("pr"), Some("checkout"))
+            )
+            .then(|| CheckoutMove {
+                dir: Vec::new(),
+                word: None,
+                cmd: w.join(" "),
+            })
+        }
+        "git" => {
+            let mut dir = Vec::new();
+            let mut i = 1;
+            while let Some(a) = w.get(i) {
+                match a.as_str() {
+                    "-C" => {
+                        dir.push(w.get(i + 1)?.clone());
+                        i += 2;
+                    }
+                    "--git-dir" => return None,
+                    a if a.starts_with("--git-dir=") => return None,
+                    "-c" | "--work-tree" | "--namespace" | "--exec-path" => i += 2,
+                    _ if a.starts_with('-') => i += 1,
+                    _ => break,
+                }
+            }
+            let sub = w.get(i)?;
+            let (moves, word) = match sub.as_str() {
+                "switch" => (true, None),
+                // `--abort` and its kin recover or read a rebase; the rest move HEAD.
+                "rebase" => (
+                    !w[i + 1..].iter().any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--abort"
+                                | "--continue"
+                                | "--skip"
+                                | "--quit"
+                                | "--edit-todo"
+                                | "--show-current-patch"
+                        )
+                    }),
+                    None,
+                ),
+                // Words before `--` are flags or a ref: a switching flag always moves HEAD,
+                // and a bare word does too — unless a `--` follows and makes it the tree-ish
+                // of a pathspec restore. What follows `--` never moves it.
+                "checkout" => {
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+                    let mut mv = (false, None);
+                    let mut j = 0;
+                    while j < boundary {
+                        match rest[j].as_str() {
+                            "-b" | "-B" | "-d" | "--detach" | "--orphan" | "-" => {
+                                mv = (true, None);
+                                break;
+                            }
+                            a if a.starts_with("-b") || a.starts_with("-B") => {
+                                mv = (true, None);
+                                break;
+                            }
+                            "--conflict" | "--pathspec-from-file" => j += 1,
+                            a if !a.starts_with('-') => {
+                                mv = (boundary == rest.len(), Some(a.to_string()));
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    mv
+                }
+                // `git reset <commit>` moves the tip, with or without a mode; `HEAD`/`@`
+                // reset to where it already is, and a `--` makes the whole form pathspecs.
+                "reset" => {
+                    let rest = &w[i + 1..];
+                    let boundary = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+                    if boundary < rest.len() {
+                        (false, None)
+                    } else {
+                        match rest
+                            .iter()
+                            .find(|a| !a.starts_with('-'))
+                            .map(String::as_str)
+                        {
+                            None | Some("HEAD") | Some("@") => (false, None),
+                            Some(a) => (true, Some(a.to_string())),
+                        }
+                    }
+                }
+                _ => (false, None),
+            };
+            moves.then(|| CheckoutMove {
+                dir,
+                word,
+                cmd: w.join(" "),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `dir`'s enclosing checkout is a repository's own: the first `.git` walking up is a directory,
+/// where a linked worktree's is a file.
+fn main_checkout(dir: &std::path::Path) -> bool {
+    dir.ancestors()
+        .find_map(|d| std::fs::metadata(d.join(".git")).ok())
+        .is_some_and(|m| m.is_dir())
+}
+
+pub(super) const CHECKOUT_REFUSAL: &str = "agent-fleet: a pane in the repository's own checkout never \
+moves its HEAD — the deployed binary and every in-place agent share it. Work in a worktree \
+(`git worktree add`, or `agent-fleet spawn` one) or read the change with `gh pr diff` — \
+`git checkout -- <path>` and the reads pass.";
+
+/// Whether the pane the hook runs in is an agent's, decided as `herdr_hook` decides a
+/// target's holder: herdr answers `agent.get` for the caller's own pane (`HERDR_PANE_ID` on
+/// `HERDR_SOCKET_PATH`'s session) with a running agent — a pane it names none for, or will
+/// not answer for, is a shell and passes. The answer does not tell a fleet agent from one a
+/// person started by hand; both are guarded. With no socket the marks `spawn` gave an Orca
+/// pane decide (`AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`, both).
+async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
+    // The coordinator's chat is an agent's shell with no pane (#2227), and so is a chat that is
+    // nobody for its pane's mark (#2193).
+    if crate::seat::noted_chat().is_some() || crate::seat::marked() {
+        return true;
+    }
+    if let (Some(sock), Some(pane)) = (env("HERDR_SOCKET_PATH"), env("HERDR_PANE_ID")) {
+        return pane_is_agents(&std::path::PathBuf::from(sock), &pane).await;
+    }
+    env("AGENT_FLEET_AGENT").is_some() && env("AGENT_FLEET_INSTANCE").is_some()
+}
+
+/// Whether herdr at `sock` says a running agent holds `pane` — a second to answer, no hub.
+async fn pane_is_agents(sock: &std::path::Path, pane: &str) -> bool {
+    let mux = crate::mux::Mux::herdr(sock.to_path_buf());
+    let call = crate::mux::herdr_call(&mux, "agent.get", serde_json::json!({ "target": pane }));
+    let Ok(Ok(got)) = tokio::time::timeout(std::time::Duration::from_secs(1), call).await else {
+        return false;
+    };
+    crate::mux::running_agent(&got).is_some()
+}
+
+/// The first `Bash`/`exec` `command` in the payload that would move the HEAD of a
+/// repository's own checkout — the payload's `cwd`, else the hook's own, folded with the
+/// line's literal `cd`/`pushd` and `git -C` dirs. Pure: no pane check, no socket — a dir
+/// that does not exist or cannot be spelled out, a bare word naming `.`/`..` or an existing
+/// file (a pathspec, not a ref), a linked worktree's `.git` (a file), and anything the guard
+/// cannot read pass.
+fn main_checkout_move(stdin: &str) -> Option<CheckoutMove> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
+        return None;
+    }
+    let cwd: std::path::PathBuf = v["cwd"]
+        .as_str()
+        .map(Into::into)
+        .or_else(|| std::env::current_dir().ok())?;
+    checkout_moves(v["tool_input"]["command"].as_str()?)
+        .into_iter()
+        .find(|mv| {
+            let mut d = cwd.clone();
+            for c in &mv.dir {
+                if !literal(c) {
+                    return false;
+                }
+                d = d.join(c);
+            }
+            if !d.exists() {
+                return false;
+            }
+            if mv
+                .word
+                .as_deref()
+                .is_some_and(|w| matches!(w, "." | "..") || d.join(w).is_file())
+            {
+                return false;
+            }
+            main_checkout(&d)
+        })
+}
+
+/// The `hook bash` shared-checkout guard: a `command` that moves the HEAD of the repository's
+/// own checkout — refused (the message names the worktree and `gh pr diff` way) when the
+/// caller's pane holds an agent (`agent_pane_env`). The pure part runs first, so a line with
+/// no move asks herdr nothing.
+pub async fn checkout_guard(stdin: &str) -> Option<String> {
+    checkout_guard_env(stdin, &|k| std::env::var(k).ok()).await
+}
+
+async fn checkout_guard_env(stdin: &str, env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mv = main_checkout_move(stdin)?;
+    agent_pane_env(env)
+        .await
+        .then(|| format!("{CHECKOUT_REFUSAL}\nBlocked: {}", mv.cmd))
+}
+
+/// A herdr command that types into a pane: `pane send-text|send-keys|run` or
+/// `agent prompt|send-keys`, with its `--session` and target as written, and its argv joined.
+#[derive(Debug, PartialEq)]
+pub(crate) struct HerdrWrite {
+    pub session: Option<String>,
+    pub target: String,
+    pub cmd: String,
+}
+
+/// Every herdr write in a shell line, in order, wherever it hides (as `raw_kill` finds kills).
+/// A write to `--current` is the caller's own pane, and one sent to another machine
+/// (`--machine`, `--remote`, `ssh <host> herdr …`) is out of this hook's reach: both pass.
+pub(super) fn herdr_writes(line: &str) -> Vec<HerdrWrite> {
+    let found = std::cell::RefCell::new(Vec::new());
+    scan_cmds(line, 0, false, &|w: &[String], remote| {
+        if let Some(hit) = (!remote).then(|| herdr_argv(w)).flatten() {
+            found.borrow_mut().push(hit);
+        }
+        None::<()>
+    });
+    found.into_inner()
+}
+
+/// The keys `send-keys` may press in another agent's pane: they repair its input, typing nothing.
+const REPAIR_KEYS: &[&str] = &[
+    "enter",
+    "return",
+    "esc",
+    "escape",
+    "tab",
+    "backspace",
+    "up",
+    "down",
+    "left",
+    "right",
+];
+
+fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
+    if base(&w[0]) != "herdr" {
+        return None;
+    }
+    let mut session = None;
+    let mut i = 1;
+    while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
+        if let Some(v) = a.strip_prefix("--session=") {
+            session = Some(v.to_string());
+        } else if a == "--session" {
+            session = w.get(i + 1).cloned();
+            i += 1;
+        } else if a.starts_with("--machine") || a.starts_with("--remote") {
+            return None;
+        }
+        i += 1;
+    }
+    let verb = (w.get(i)?.as_str(), w.get(i + 1)?.as_str());
+    if !matches!(
+        verb,
+        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
+    ) {
+        return None;
+    }
+    // herdr takes these global options after the verb too: `pane send-text p1 x --session s1`.
+    let mut tail = Vec::new();
+    let mut it = w[i + 2..].iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--session=") {
+            session = Some(v.to_string());
+        } else if a == "--session" {
+            session = it.next().cloned();
+        } else if a.starts_with("--machine") || a.starts_with("--remote") {
+            return None;
+        } else {
+            tail.push(a);
+        }
+    }
+    let mut rest = tail.into_iter();
+    let target = loop {
+        let a = rest.next()?;
+        match a.as_str() {
+            "--current" => return None,
+            // The options of these verbs that take a value.
+            "--timeout" | "--until" => {
+                rest.next();
+            }
+            _ if !a.starts_with('-') => break a.clone(),
+            _ => {}
+        }
+    };
+    // Repairing a terminal's input (a queued message's Enter, a stray dialog's Esc) sends keys
+    // and no text: it passes.
+    let mut keys = rest.filter(|a| !a.starts_with('-')).peekable();
+    if verb.1 == "send-keys"
+        && keys.peek().is_some()
+        && keys.all(|k| REPAIR_KEYS.contains(&k.to_ascii_lowercase().as_str()))
+    {
+        return None;
+    }
+    Some(HerdrWrite {
+        session,
+        target,
+        cmd: w.join(" "),
+    })
+}
+
+/// The socket of herdr session `target`, from the caller's own: the default session's sits at
+/// `<root>/herdr.sock`, a named one's at `<root>/sessions/<name>/herdr.sock`.
+pub(crate) fn session_socket(
+    own: &std::path::Path,
+    own_session: &str,
+    target: &str,
+) -> Option<std::path::PathBuf> {
+    if target == own_session {
+        return Some(own.to_path_buf());
+    }
+    let dir = own.parent()?;
+    let root = if own_session == "default" {
+        dir
+    } else {
+        dir.parent()?.parent()?
+    };
+    Some(if target == "default" {
+        root.join("herdr.sock")
+    } else {
+        root.join("sessions").join(target).join("herdr.sock")
+    })
+}
+
+/// The agent and pane `w` would type into, from herdr's `agent.get` answer for its target, when
+/// that pane is not the caller's own (`me`: its session and pane). A pane no agent holds passes.
+pub(super) fn pane_holder(
+    me: Option<(&str, &str)>,
+    w: &HerdrWrite,
+    got: &serde_json::Value,
+) -> Option<(String, String)> {
+    let a = crate::mux::running_agent(got)?;
+    let pane = a["pane_id"].as_str()?;
+    let mine = me.is_some_and(|(session, own)| {
+        own == pane && w.session.as_deref().is_none_or(|s| s == session)
+    });
+    (!mine).then(|| {
+        (
+            a["name"].as_str().unwrap_or("<agent>").to_string(),
+            pane.to_string(),
+        )
+    })
+}
+
+pub fn pane_refusal(w: &HerdrWrite, agent: &str, pane: &str) -> String {
+    format!(
+        "agent-fleet: typing into another agent's pane is blocked. Tell it instead: \
+`agent-fleet tell {agent} TYPE ref \"…\"` (queued, rung on its doorbell and acked when read). \
+Your own pane (`--current`) passes, and so does `send-keys` of named keys only, to repair its \
+input (`herdr agent send-keys {agent} enter`: {}); a spawn's first prompt comes from the host.\n\
+Blocked: {} (agent {agent} holds pane {pane})",
+        REPAIR_KEYS.join(" "),
+        w.cmd
+    )
+}
+
+/// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
+/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). The caller's
+/// own session is `agent_id::session_here`'s. No socket, no answer, or no agent there: the write
+/// passes; every lookup together gets a second.
+pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
+    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
+        return None;
+    }
+    let writes = herdr_writes(v["tool_input"]["command"].as_str()?);
+    if writes.is_empty() {
+        return None;
+    }
+    let env = |k: &str| std::env::var(k).ok();
+    let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
+    let session = crate::agent_id::session_here(env)?;
+    let pane = env("HERDR_PANE_ID");
+    let me = pane.as_deref().map(|p| (session.as_str(), p));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        for w in writes {
+            let target = w.session.as_deref().unwrap_or(&session);
+            let Some(sock) = session_socket(&sock, &session, target) else {
+                continue;
+            };
+            let params = serde_json::json!({ "target": w.target });
+            let Ok(got) =
+                crate::mux::herdr_call(&crate::mux::Mux::herdr(sock), "agent.get", params).await
+            else {
+                continue;
+            };
+            if let Some((agent, pane)) = pane_holder(me, &w, &got) {
+                return Some((w, agent, pane));
+            }
+        }
+        None
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn raw_kills_are_found_where_they_hide() {
+        for line in [
+            "kill -9 $PP $P",
+            "kill 123",
+            "pkill -f metro",
+            "/usr/bin/killall node",
+            "cd /x && kill $(cat pid)",
+            "pgrep -f expo | xargs kill",
+            "pgrep -f expo | xargs -r kill -TERM",
+            "sudo -n kill 1",
+            "FOO=1 timeout 5 kill 3",
+            "sh -c 'kill 5'",
+            "bash -lc \"pkill node\"",
+            "eval kill 4",
+            "find /proc -name x -exec kill {} \\;",
+            "ssh box 'kill -9 123'",
+            "ssh -o BatchMode=yes box pkill -f server",
+            "if true; then kill 1; fi",
+            "echo $(kill 2)",
+            "(kill 3)",
+        ] {
+            assert!(raw_kill(line).is_some(), "missed: {line}");
+        }
+        for line in [
+            "kill -0 123",
+            "kill -l",
+            "agent-fleet kill 123",
+            "git commit -m 'kill the flaky test'",
+            "echo kill",
+            "rg -n 'pkill' scripts/",
+            "pgrep -fl metro",
+            "ssh box 'pgrep -f server'",
+            "cargo test kill",
+            "ls skill/",
+        ] {
+            assert_eq!(raw_kill(line), None, "false alarm: {line}");
+        }
+    }
+
+    #[test]
+    fn an_agent_started_outside_herdr_is_blocked() {
+        for line in [
+            "claude",
+            "claude -p 'fix it'",
+            "devin -p 'do x'",
+            "codex exec 'y'",
+            "/usr/local/bin/claude -p x",
+            "nohup devin -p x &",
+            "bash -c \"claude -p x\"",
+            "sudo claude",
+            "timeout 10 codex exec go",
+            "agy -p x",
+            "FOO=1 claude -p x",
+            "eval claude -p x",
+            "echo hi | xargs devin -p",
+            "claude --dangerously-skip-permissions",
+            "claude mcp serve",
+            "timeout 10s claude",
+            "sudo -u bob claude",
+            "env -u FOO claude",
+            "exec -a x devin -p y",
+            "npx @anthropic-ai/claude-code",
+            "npx -y @anthropic-ai/claude-code@2",
+            "bunx @openai/codex exec go",
+            "pnpm dlx @anthropic-ai/claude-code",
+            "yarn dlx @openai/codex",
+            "timeout -k 2 30s claude",
+        ] {
+            assert!(agent_start(line, false).is_some(), "{line}");
+        }
+        for line in [
+            "claude --version",
+            "claude -V",
+            "claude version",
+            "claude --help",
+            "claude -h",
+            "claude help",
+            "claude auth status",
+            "claude doctor",
+            "claude doctor extra",
+            "claude models",
+            "claude mcp list",
+            "claude mcp get srv",
+            "codex update --check",
+            "herdr agent start a --kind claude --pane p1",
+            "echo claude",
+            "cat claude.md",
+            "git commit -m 'the claude fix'",
+            "kill -0 1",
+            "claude -v",
+            "command -v claude",
+            "command -V codex",
+            "FOO=1 command -v devin",
+            "npx cowsay hi",
+            "pnpm dlx prettier x",
+            "cat > /tmp/f <<'EOF'\nclaude -p x\nEOF\necho done",
+            "echo a << b",
+        ] {
+            assert_eq!(agent_start(line, false), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_one_shot_passes_only_from_inside_herdr() {
+        for line in [
+            "claude -p 'review this'",
+            "claude --model opus --print x",
+            "codex exec 'audit'",
+            "timeout 300 codex exec x",
+            "agy --print audit",
+            "agy --prompt audit",
+            "agy -p audit",
+        ] {
+            assert_eq!(agent_start(line, true), None, "{line}");
+            assert!(agent_start(line, false).is_some(), "{line}");
+        }
+        for line in [
+            "devin -p x",
+            "claude",
+            "codex",
+            "agy",
+            "agy -m x",
+            "claude --resume",
+        ] {
+            assert!(agent_start(line, true).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_hook_blocks_bare_agent_programs_too() {
+        let call = |cmd: &str| {
+            hook(
+                &serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": cmd } })
+                    .to_string(),
+            )
+        };
+        let refused = call("devin -p 'go'").unwrap();
+        assert!(refused.contains("every agent runs in herdr"), "{refused}");
+        assert!(refused.contains("agent-fleet spawn"), "{refused}");
+        assert!(call("claude --version").is_none());
+        assert!(call("herdr agent start a --kind devin --pane p1").is_none());
+        // a raw kill still wins over an agent line in the same command
+        assert!(call("kill 9; claude -p x").unwrap().contains("raw kill"));
+    }
+
+    #[test]
+    fn the_hook_blocks_only_bash_raw_kills() {
+        let call = |tool: &str, cmd: &str| {
+            hook(
+                &serde_json::json!({"tool_name": tool, "tool_input": {"command": cmd}}).to_string(),
+            )
+        };
+        assert!(
+            call("Bash", "kill -9 1")
+                .unwrap()
+                .contains("agent-fleet kill")
+        );
+        assert_eq!(call("Bash", "agent-fleet kill 1"), None);
+        assert_eq!(call("Read", "kill -9 1"), None);
+        assert_eq!(hook("not json"), None);
+    }
+
+    #[test]
+    fn herdr_writes_into_a_pane_are_found_where_they_hide() {
+        let w = |line: &str| {
+            herdr_writes(line)
+                .into_iter()
+                .map(|w| (w.session, w.target))
+                .collect::<Vec<_>>()
+        };
+        let at = |s: Option<&str>, t: &str| vec![(s.map(str::to_string), t.to_string())];
+        // a write into another session's pane, as the coordinator typed it
+        assert_eq!(
+            w("herdr --session s1 pane send-text wY9:p1 hi"),
+            at(Some("s1"), "wY9:p1")
+        );
+        // `--session` and the remote options are accepted after the verb as well
+        assert_eq!(
+            w("herdr pane send-text --session s1 wY9:p1 hi"),
+            at(Some("s1"), "wY9:p1")
+        );
+        assert_eq!(
+            w("herdr agent prompt reviewer go --session=s1"),
+            at(Some("s1"), "reviewer")
+        );
+        assert_eq!(w("herdr pane send-text p1 x --machine box"), vec![]);
+        assert_eq!(w("herdr pane send-text p1 x --remote box"), vec![]);
+        assert_eq!(
+            w("herdr agent send-keys reviewer enter --session s1"),
+            vec![]
+        );
+        for (line, target) in [
+            ("herdr pane send-keys w1:p2 q", "w1:p2"),
+            ("herdr pane run w1:p2 'just test'", "w1:p2"),
+            (
+                "herdr agent prompt reviewer 'go' --wait --timeout 9",
+                "reviewer",
+            ),
+            (
+                "herdr agent prompt --wait --timeout 9 reviewer go",
+                "reviewer",
+            ),
+            ("herdr agent prompt --until idle reviewer go", "reviewer"),
+            ("herdr agent send-keys reviewer y", "reviewer"),
+            (
+                "herdr agent send-keys reviewer y 2>&1 | tail -1",
+                "reviewer",
+            ),
+            ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
+            ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
+            ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
+            ("sleep 1 && sh -c 'herdr pane send-text p1 x'", "p1"),
+            ("HERDR_X=1 herdr pane send-text p1 x", "p1"),
+        ] {
+            assert_eq!(w(line), at(None, target), "{line}");
+        }
+        assert_eq!(
+            w("herdr --session=other pane send-text p1 x"),
+            at(Some("other"), "p1")
+        );
+        // every write in the line, so a harmless first one hides nothing
+        assert_eq!(
+            w("herdr pane run w1:p3 'npm test' && herdr agent prompt reviewer go"),
+            [at(None, "w1:p3"), at(None, "reviewer")].concat()
+        );
+        for line in [
+            "herdr pane read p1",
+            "herdr agent get reviewer",
+            "herdr agent start a --kind claude --pane p1",
+            "herdr pane send-text --current hi",
+            // repairing a terminal's input: named keys only, no text
+            "herdr agent send-keys reviewer enter",
+            "herdr agent send-keys reviewer enter 2>&1 | tail -1",
+            "herdr --session eait agent send-keys reviewer enter > /dev/null 2>/dev/null",
+            "herdr pane send-keys w1:p2 Esc",
+            "herdr agent send-keys reviewer esc esc up enter",
+            "herdr --machine box pane send-text p1 x",
+            "herdr --remote box pane send-text p1 x",
+            "ssh box herdr agent prompt reviewer go",
+            "echo herdr pane send-text p1 x",
+            "herdr pane send-text",
+        ] {
+            assert_eq!(w(line), vec![], "false alarm: {line}");
+        }
+    }
+
+    #[test]
+    fn another_sessions_socket_sits_where_herdr_puts_it() {
+        let sock = |own: &str, me: &str, s: &str| {
+            session_socket(std::path::Path::new(own), me, s)
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let named = "/h/sessions/s1/herdr.sock";
+        assert_eq!(sock(named, "s1", "s1").as_deref(), Some(named));
+        assert_eq!(
+            sock(named, "s1", "s2").as_deref(),
+            Some("/h/sessions/s2/herdr.sock")
+        );
+        assert_eq!(
+            sock(named, "s1", "default").as_deref(),
+            Some("/h/herdr.sock")
+        );
+        let default = "/h/herdr.sock";
+        assert_eq!(
+            sock(default, "default", "default").as_deref(),
+            Some(default)
+        );
+        assert_eq!(
+            sock(default, "default", "s1").as_deref(),
+            Some("/h/sessions/s1/herdr.sock")
+        );
+    }
+
+    #[test]
+    fn a_pane_another_agent_holds_is_refused_your_own_passes() {
+        let w = |s: Option<&str>| HerdrWrite {
+            session: s.map(str::to_string),
+            target: "dv".into(),
+            cmd: "herdr pane send-text dv hi".into(),
+        };
+        let held =
+            |pane: &str| json!({ "agent": { "agent": "claude", "name": "dv", "pane_id": pane } });
+        let me = Some(("s1", "wA:p1"));
+        assert_eq!(
+            pane_holder(me, &w(None), &held("wB:p1")),
+            Some(("dv".to_string(), "wB:p1".to_string()))
+        );
+        assert_eq!(pane_holder(me, &w(None), &held("wA:p1")), None);
+        assert_eq!(pane_holder(me, &w(Some("s1")), &held("wA:p1")), None);
+        // the same pane id in another session is another pane
+        assert!(pane_holder(me, &w(Some("other")), &held("wA:p1")).is_some());
+        // a caller with no pane id of its own owns no pane
+        assert!(pane_holder(None, &w(None), &held("wA:p1")).is_some());
+        // a pane no agent holds (a dev server's shell) passes
+        assert_eq!(pane_holder(me, &w(None), &json!({})), None);
+        assert_eq!(pane_holder(me, &w(None), &json!({ "agent": null })), None);
+        // a named pane back at its shell: herdr 0.9.5 omits the inner `agent` key (#402)
+        let shell: serde_json::Value = serde_json::from_str(crate::host::tests::AT_SHELL).unwrap();
+        assert_eq!(pane_holder(me, &w(None), &shell), None);
+
+        let msg = pane_refusal(&w(None), "dv", "wB:p1");
+        assert!(msg.contains("agent-fleet tell dv TYPE"), "{msg}");
+        assert!(msg.contains("Blocked: herdr pane send-text dv hi"), "{msg}");
+    }
+
+    #[test]
+    fn a_head_move_in_an_agent_panes_main_checkout_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        // A repository's own checkout has a .git directory; a linked worktree's is a file.
+        let main = root.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /somewhere/worktrees/wt").unwrap();
+        let bare = root.path().join("elsewhere");
+        std::fs::create_dir(&bare).unwrap();
+        let call = |cmd: &str, cwd: &std::path::Path| {
+            main_checkout_move(
+                &json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": cwd })
+                    .to_string(),
+            )
+        };
+        // A real dir inside the main checkout: a `cd`/`-C` into it still runs the move there.
+        std::fs::create_dir(main.join("src")).unwrap();
+        for cmd in [
+            "git checkout main",
+            "git checkout -b x",
+            "git checkout -bx",
+            "git checkout -B x",
+            "git checkout -Bx",
+            "git checkout -d v1",
+            "git checkout --detach v1",
+            "git checkout --orphan n",
+            "git checkout -",
+            "git switch other",
+            "git switch -",
+            "git rebase main",
+            "git rebase -i HEAD~3",
+            "git reset --hard origin/main",
+            "git reset --soft HEAD~2",
+            "git reset --keep x",
+            "git reset origin/main",
+            "git reset HEAD~3",
+            "git checkout missing",
+            "gh pr checkout 7",
+            "gh -R o/r pr checkout 7",
+            "sudo git checkout main",
+            "sh -c 'git switch x'",
+            "cd src && git checkout x",
+            "git -C src checkout x",
+            "GIT_WORK_TREE=/r git checkout x",
+            "git --work-tree=/r checkout x",
+            "git --work-tree /r checkout x",
+            "git checkout --conflict merge x",
+        ] {
+            assert!(
+                call(cmd, &main).is_some(),
+                "{cmd} passes in a main checkout"
+            );
+        }
+        // A directory named like a ref is still a switch candidate: git prefers the branch.
+        std::fs::create_dir(main.join("docs")).unwrap();
+        assert!(call("git checkout docs", &main).is_some());
+        // A `git -C` into a linked worktree works on it, not on the shared checkout.
+        assert_eq!(
+            call(&format!("git -C {} checkout x", wt.display()), &main),
+            None
+        );
+        for cmd in ["git checkout main", "git switch x", "git rebase main"] {
+            assert_eq!(call(cmd, &wt), None, "a linked worktree: {cmd}");
+            assert_eq!(call(cmd, &bare), None, "no checkout: {cmd}");
+        }
+        for cmd in [
+            "git checkout -- file",
+            "git checkout -q -- file",
+            "git checkout main -- file",
+            "git checkout --conflict merge -- file",
+            "git checkout --pathspec-from-file f",
+            "git checkout",
+            "git checkout .",
+            "git status",
+            "git log",
+            "git reset",
+            "git reset HEAD",
+            "git reset @",
+            "git reset --soft",
+            "git reset --soft HEAD",
+            "git reset --hard",
+            "git reset --hard HEAD",
+            "git reset -- file",
+            "git reset HEAD~2 -- f",
+            "git rebase --abort",
+            "git rebase --continue",
+            "git rebase --skip",
+            "git rebase --quit",
+            "git rebase --edit-todo",
+            "git rebase --show-current-patch",
+            "git --git-dir=/r/.git checkout x",
+            "git -C ~/r checkout x",
+            "git -C $R checkout x",
+            "GIT_DIR=/r/.git git checkout x",
+            "env GIT_DIR=/r/.git git checkout x",
+            "cd $R && git checkout x",
+            "cd - && git checkout x",
+            "cd && git checkout x",
+            "cd ~/r && git checkout x",
+            "cd nosuchdir && git checkout x",
+            "popd && git checkout x",
+            "ssh host git checkout x",
+            "gh pr view 7",
+            "gh pr diff 7",
+        ] {
+            for cwd in [&main, &wt, &bare] {
+                assert_eq!(call(cmd, cwd), None, "{cmd}");
+            }
+        }
+        // Not a Bash tool call, or a payload with no cwd: the hook's own dir decides.
+        assert_eq!(
+            main_checkout_move(
+                &json!({ "tool_name": "Read", "tool_input": { "command": "git checkout x" }, "cwd": &main })
+                    .to_string()
+            ),
+            None
+        );
+        assert_eq!(
+            main_checkout_move(
+                &json!({ "tool_name": "Bash", "tool_input": { "command": "git status" } })
+                    .to_string()
+            ),
+            None
+        );
+        // A bare word that names an existing file is a pathspec, not a ref.
+        std::fs::write(main.join("f.rs"), "x").unwrap();
+        assert_eq!(call("git checkout f.rs", &main), None);
+        assert_eq!(call("git reset f.rs", &main), None);
+        // A `cd`/`pushd` to a literal dir retargets the git command: into a worktree it
+        // passes, into the repository's own checkout it is refused, and a dir that does
+        // not exist yet (`git worktree add` would create it) passes.
+        assert_eq!(call("cd ../wt && git switch -c feat", &main), None);
+        assert_eq!(
+            call(
+                "git worktree add ../newtree && cd ../newtree && git switch -c feat",
+                &main
+            ),
+            None
+        );
+        let m = main.to_str().unwrap();
+        for cmd in [
+            format!("cd {m} && git checkout x"),
+            format!("pushd {m} && git checkout x"),
+            format!("git -C {m} checkout x"),
+        ] {
+            assert!(call(&cmd, &wt).is_some(), "{cmd}");
+        }
+    }
+
+    /// A fake `agent.get` endpoint: answers held=true with a running agent, held=false with
+    /// a pane back at its shell.
+    fn fake_agent_get(
+        dir: &std::path::Path,
+        held: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> String {
+        let sock = dir.join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                let held = held.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    let (rd, mut wr) = s.into_split();
+                    let _ = tokio::io::BufReader::new(rd).lines().next_line().await;
+                    let inner = if held.load(std::sync::atomic::Ordering::SeqCst) {
+                        json!({ "agent": "claude", "name": "a", "pane_id": "w:1" })
+                    } else {
+                        json!({ "name": "p", "pane_id": "w:1" })
+                    };
+                    let reply = json!({ "id": "fleet", "result": { "agent": inner } });
+                    let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+                });
+            }
+        });
+        sock.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_persons_pane_or_shell_is_never_an_agent_pane() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::sync::Arc::new(AtomicBool::new(true));
+        let sock = fake_agent_get(dir.path(), held.clone());
+        // The pane's own env: herdr answers whether an agent holds the pane.
+        let pane = |k: &str| match k {
+            "HERDR_SOCKET_PATH" => Some(sock.clone()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            _ => None,
+        };
+        assert!(agent_pane_env(&pane).await, "a pane an agent holds");
+        held.store(false, Ordering::SeqCst);
+        assert!(
+            !agent_pane_env(&pane).await,
+            "a pane back at its shell is a person's"
+        );
+        // A socket that never answers: the pane is a person's.
+        assert!(
+            !agent_pane_env(&|k| match k {
+                "HERDR_SOCKET_PATH" =>
+                    Some(dir.path().join("gone.sock").to_string_lossy().into_owned()),
+                "HERDR_PANE_ID" => Some("w:1".into()),
+                _ => None,
+            })
+            .await
+        );
+        // With no socket the marks spawn gave an Orca pane decide — both, not either.
+        assert!(
+            agent_pane_env(&|k| match k {
+                "AGENT_FLEET_AGENT" | "AGENT_FLEET_INSTANCE" => Some("x".into()),
+                _ => None,
+            })
+            .await
+        );
+        for mark in [
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_INSTANCE",
+            "HERDR_PANE_ID",
+            "HERDR_ENV",
+        ] {
+            assert!(
+                !agent_pane_env(&|k| (k == mark).then(|| "x".to_string())).await,
+                "{mark} alone"
+            );
+        }
+        assert!(!agent_pane_env(&|_| None).await, "a plain shell");
+        // The whole guard: a move is refused in the pane an agent holds, and passes in one
+        // back at its shell.
+        held.store(true, Ordering::SeqCst);
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let call = |cmd: &str| {
+            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
+                .to_string()
+        };
+        assert!(
+            checkout_guard_env(&call("git checkout x"), &pane)
+                .await
+                .is_some()
+        );
+        held.store(false, Ordering::SeqCst);
+        assert_eq!(
+            checkout_guard_env(&call("git checkout x"), &pane).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_without_a_move_never_asks_the_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        // A socket that counts its hits and never replies.
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let sock = dir.path().join("h.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                h.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let pane = |k: &str| match k {
+            "HERDR_SOCKET_PATH" => Some(sock.to_string_lossy().into_owned()),
+            "HERDR_PANE_ID" => Some("w:1".into()),
+            _ => None,
+        };
+        let call = |cmd: &str| {
+            json!({ "tool_name": "Bash", "tool_input": { "command": cmd }, "cwd": &main })
+                .to_string()
+        };
+        // The pure part decides first: a line with no move asks herdr nothing.
+        for cmd in ["ls", "git status", "cd /x && ls", "git checkout -- f"] {
+            assert_eq!(checkout_guard_env(&call(cmd), &pane).await, None, "{cmd}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no move asks no socket");
+        // A move on a socket that accepts but never replies waits its second and passes.
+        assert_eq!(
+            checkout_guard_env(&call("git checkout x"), &pane).await,
+            None
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// The `PreToolUse` example of Grok Build 2.0.25's own hook documentation.
+    #[test]
+    fn groks_call_is_read_and_one_that_cannot_be_is_refused() {
+        let call = json!({
+            "hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse",
+            "sessionId": "abc-123", "cwd": "/w", "workspaceRoot": "/w",
+            "permissionMode": "default", "toolName": "run_terminal_command",
+            "toolInput": { "command": "kill 4242" }, "toolUseId": "t1",
+            "toolInputTruncated": false,
+        });
+        let read = |call: &str| from_grok(call, None);
+        let known = read(&call.to_string()).unwrap();
+        assert!(hook(&known).unwrap().contains("kill 4242"));
+        // The same call unread would have passed: that is why `--grok` exists.
+        assert_eq!(hook(&call.to_string()), None);
+        let mut older = call.clone();
+        older["toolName"] = json!("run_terminal_cmd");
+        older["toolInput"]["command"] = json!("git status");
+        assert_eq!(hook(&read(&older.to_string()).unwrap()), None);
+        for (from, to) in [("toolName", "tool_name"), ("toolInput", "tool_input")] {
+            let renamed = call
+                .to_string()
+                .replace(&format!("\"{from}\""), &format!("\"{to}\""));
+            assert!(read(&renamed).is_err(), "{from}");
+        }
+        let renamed = call.to_string().replace("\"command\"", "\"cmd\"");
+        assert!(read(&renamed).is_err());
+        for (field, value) in [
+            ("toolName", json!("use_tool")),
+            ("toolName", json!("Bash")),
+            ("toolInput", json!({})),
+            ("toolInputTruncated", json!(true)),
+        ] {
+            let mut bad = call.clone();
+            bad[field] = value;
+            assert!(read(&bad.to_string()).is_err(), "{bad}");
+        }
+        assert!(read("not json").is_err());
+        for line in [
+            "mv .grok .grok-moved",
+            "echo '{}' > .GROK/hooks/new.json",
+            "cd .claude && echo x > settings.json",
+        ] {
+            let mut aimed = call.clone();
+            aimed["toolInput"]["command"] = json!(line);
+            assert_eq!(read(&aimed.to_string()), Err(GROK_PROTECTED), "{line}");
+        }
+    }
+
+    /// The file tools' names and inputs as Grok Build 2.0.25 printed its own calls; no hook
+    /// payload of one was captured, so the envelope is the shell tool's.
+    #[test]
+    fn groks_file_tools_cannot_change_what_guards_the_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let (tree, home) = (d.path().join("repo"), d.path().join("home"));
+        for dir in [
+            tree.join(".grok/hooks"),
+            tree.join("src"),
+            home.join(".claude"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(tree.join(".grok"), tree.join("innocent")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("nowhere"), tree.join("dangling")).unwrap();
+        let grok_home = d.path().join("elsewhere");
+        std::fs::create_dir_all(&grok_home).unwrap();
+        let call = |tool: &str, input: serde_json::Value| {
+            let call = json!({"toolName": tool, "cwd": &tree, "toolInput": input,
+                              "toolInputTruncated": false});
+            from_grok(&call.to_string(), Some(&grok_home))
+        };
+        let at = |p: &Path| p.display().to_string();
+
+        let hook_file = at(&tree.join(".grok/hooks/agent-fleet.json"));
+        assert_eq!(
+            call("Delete", json!({ "path": hook_file })),
+            Err(GROK_PROTECTED)
+        );
+        let written = json!({ "file_path": hook_file, "content": "{\"hooks\":{}}" });
+        assert_eq!(call("write", written), Err(GROK_PROTECTED));
+        for target in [
+            at(&home.join(".claude/settings.json")),
+            at(&home.join(".claude")),
+            ".claude/settings.local.json".into(),
+            ".GROK/hooks/new.json".into(),
+            "innocent/hooks/agent-fleet.json".into(),
+            "src/../.grok/config.toml".into(),
+            "dangling".into(),
+            "no-such/../x".into(),
+            "src".into(),
+            ".".into(),
+            at(&grok_home.join("trusted_folders.toml")),
+        ] {
+            for tool in GROK_WRITES {
+                assert_eq!(
+                    call(tool, json!({ "file_path": target })),
+                    Err(GROK_PROTECTED),
+                    "{tool} {target}"
+                );
+            }
+        }
+        let second = json!({ "file_path": "src/a.rs", "new_path": ".grok/x" });
+        assert_eq!(call("search_replace", second), Err(GROK_PROTECTED));
+
+        for target in ["src/a.rs", "note.txt", ".claude/skills/a.md"] {
+            let passed = call("write", json!({ "file_path": target })).unwrap();
+            assert_eq!(hook(&passed), None, "{target}");
+        }
+        for tool in GROK_HARMLESS {
+            assert!(call(tool, json!({ "path": hook_file })).is_ok(), "{tool}");
+        }
+        for (tool, input) in [
+            ("write", json!({ "content": "x" })),
+            ("write", json!({ "file_path": 1 })),
+            ("write", json!("x")),
+            ("use_tool", json!({})),
+            ("image_gen", json!({})),
+        ] {
+            assert_eq!(call(tool, input), Err(GROK_UNKNOWN_CALL), "{tool}");
+        }
+    }
+}
