@@ -205,6 +205,7 @@ jobs:
       working-directory: mobile/app
       run: |
         tauri ios init --ci
+        platform/icons.sh ios
         tauri ios build --target aarch64-sim --debug --ci
         app=$(find gen/apple/build -name '*.app' -type d | head -1)
         [ -n "$app" ]
