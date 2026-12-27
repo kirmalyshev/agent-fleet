@@ -147,6 +147,7 @@ jobs:
         export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
         tauri android init --ci
         platform/android.sh
+        platform/gradle_fetch.sh
         tauri android build --target x86_64 --debug --apk --ci
         apk=$(find gen/android -name '*.apk' | head -1)
         echo "APK=$PWD/$apk" >>"$GITHUB_ENV"
@@ -207,6 +208,7 @@ jobs:
         export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
         tauri android init --ci
         platform/android.sh
+        platform/gradle_fetch.sh
         tauri android build --target aarch64 --target x86_64 --apk --ci
         built=$(find gen/android -name '*-release-unsigned.apk')
         tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
