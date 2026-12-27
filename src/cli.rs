@@ -308,9 +308,12 @@ pub(crate) enum Cmd {
         agreed: Vec<onboard::Agreed>,
         /// Make the hub, the host and, with tmux, its server services that start with the
         /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
-        /// that already runs is not moved yet.
+        /// that `setup` started in panes is moved, its agents at work.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
+        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
+        no_service: bool,
         /// Run the last test: one small task through the fleet, on the plan of the agent
         /// program. Needs `--agreed test-task`, now or in a run before.
         #[arg(long, conflicts_with_all = ["check", "remove"])]

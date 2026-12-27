@@ -120,6 +120,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            if let Some(why) = root_elsewhere(cli).await {
+                bail!("{why}");
+            }
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
@@ -301,6 +304,19 @@ pub(crate) fn herdr_socket() -> Result<std::path::PathBuf> {
         .as_str()
         .map(Into::into)
         .context("herdr status server names no socket")
+}
+
+/// Why no coordinator is started by hand here: one is up or starting on another computer
+/// (#2494). `None` also when the hub cannot be asked in time: it refuses the role then.
+async fn root_elsewhere(cli: &Cli) -> Option<String> {
+    let paths = crate::client::Paths::resolve(&cli.instance).ok()?;
+    let token_file = cli.token_file.clone().unwrap_or_else(|| paths.token());
+    let token = crate::client::read_token(&token_file).ok()?;
+    let url = cli.hub.clone().unwrap_or_else(|| paths.hub_url());
+    let client = crate::client::Client::new(&url, token, paths.spool());
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(5), client.state());
+    let state = asked.await.ok()?.ok()?;
+    state.second_root(&host_name(cli), chrono::Utc::now(), Some(&cli.instance))
 }
 
 /// What `doctor` finds of how this host's root coordinator was started (#1965). Nothing where

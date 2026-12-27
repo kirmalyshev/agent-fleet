@@ -943,5 +943,5 @@ async fn the_list_waits_for_a_named_host_before_it_says_it_is_gone() {
         commands.contains("panes on") && !commands.contains("mint-token"),
         "{commands}"
     );
-    assert!(gone["price"].is_string(), "{gone}");
+    assert_eq!(gone["price"], crate::remote_pane::WHO_READS, "{gone}");
 }

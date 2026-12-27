@@ -168,6 +168,10 @@ pub struct Orca {
     names: Mutex<HashMap<String, String>>,
     /// The shared poller's latest read, once a subscription started it.
     feed: OnceLock<watch::Sender<Shot>>,
+    /// Held through each `panes` read. A test that subscribed takes it as its last step: no
+    /// poll's `orca` runs then, so none writes into the test's folder as it is removed (#2306).
+    #[cfg(test)]
+    reading: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Orca {
@@ -184,6 +188,8 @@ impl Orca {
             shells: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             feed: OnceLock::new(),
+            #[cfg(test)]
+            reading: Default::default(),
         }
     }
 
@@ -262,6 +268,8 @@ impl Orca {
     /// Orca's terminals and their agents. A name this host gave wins over the title, which a
     /// program in the terminal may repaint; the title names a pane after a host restart.
     pub(crate) async fn panes(&self) -> Result<Panes> {
+        #[cfg(test)]
+        let _reading = self.reading.lock().await;
         let t = self.run(&["terminal", "list", "--limit", "1000"]).await?;
         let a = self.run(&["agent", "list"]).await?;
         if !t["terminals"].is_array() || !a["agents"].is_array() {
@@ -1135,6 +1143,7 @@ pub(crate) mod tests {
         // A failed poll ends every subscription, as herdr hanging up does.
         std::fs::remove_file(d.path().join("agent-list.json")).unwrap();
         assert_eq!(tokio::time::timeout(wait, all.next()).await.unwrap(), None);
+        let _quiet = o.reading.lock().await;
     }
 
     #[tokio::test]
@@ -1217,6 +1226,7 @@ pub(crate) mod tests {
                 .is_err(),
             "no second pane_closed"
         );
+        let _quiet = o.reading.lock().await;
     }
 
     #[tokio::test]
@@ -1258,6 +1268,7 @@ pub(crate) mod tests {
             closed,
             json!({ "event": "pane_closed", "data": { "pane_id": "term_busy" } })
         );
+        let _quiet = o.reading.lock().await;
     }
 
     #[tokio::test]

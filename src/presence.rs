@@ -490,6 +490,14 @@ impl Agents {
         )
     }
 
+    /// The log says how `id` ended, and it was not lost with its host or multiplexer.
+    pub(crate) fn ended_otherwise(&self, id: &str) -> bool {
+        matches!(
+            self.0.get(id),
+            Some(Presence::Away { went, .. }) if *went != Went::Lost
+        ) || matches!(self.0.get(id), Some(Presence::LeftUnseen { .. }))
+    }
+
     /// `remembers`, for a reader that takes the memory to mean the agent may return: a lost
     /// one past `AWAY_KEPT` will not, though its record is kept for the sweeps.
     pub(crate) fn may_be_remembered(&self, id: &str, now: DateTime<Utc>) -> bool {
