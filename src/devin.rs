@@ -25,7 +25,7 @@ const VACUUM_MIN: u64 = 256 * 1024 * 1024;
 
 /// The most the database may hold in use and still be compacted: the copy is what a Devin
 /// started meanwhile waits for, and its last part, the checkpoint, cannot be interrupted.
-const VACUUM_MAX_COPY: u64 = 1024 * 1024 * 1024;
+const VACUUM_MAX_COPY: u64 = 512 * 1024 * 1024;
 
 /// How long the compaction may write before it is interrupted: a Devin started meanwhile
 /// cannot write to the database until then.
@@ -303,6 +303,46 @@ fn devin_runs(cli: &Path, procs: &crate::scan::Procs) -> bool {
         || runs_from(procs, &cli.join("_versions"))
 }
 
+/// A table whose rows `VACUUM` may number anew (no `INTEGER PRIMARY KEY`, not `WITHOUT ROWID`)
+/// while something may refer to them by number: a full-text or other virtual table, or a
+/// statement of the schema that says `rowid`, `_rowid_` or `oid`, also inside another name. In
+/// doubt it is one.
+fn renumbered(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    let statements: Vec<String> = conn
+        .prepare("select sql from sqlite_schema where sql is not null")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let by_number = statements.iter().any(|sql| {
+        let sql = sql.to_ascii_lowercase();
+        let words: Vec<&str> = sql
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        // `WITHOUT ROWID` refers to no row.
+        sql.starts_with("create virtual table")
+            || words.iter().enumerate().any(|(i, word)| {
+                *word == "oid" || (*word == "rowid" && (i == 0 || words[i - 1] != "without"))
+            })
+    });
+    if !by_number {
+        return Ok(None);
+    }
+    // A primary key is the rowid itself when no index was made for it.
+    conn.query_row(
+        "select t.name from pragma_table_list as t
+         where t.schema = 'main' and t.type in ('table', 'shadow') and not t.wr
+           and substr(t.name, 1, 7) != 'sqlite_'
+           and not ((select count(*) from pragma_table_info(t.name) where pk) = 1
+             and (select upper(type) from pragma_table_info(t.name) where pk) = 'INTEGER'
+             and not exists (select 1 from pragma_index_list(t.name) where origin = 'pk'))
+         limit 1",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 /// The dir SQLite writes `VACUUM`'s temp copy in: its own search, in its order.
 fn sqlite_temp() -> Option<PathBuf> {
     ["SQLITE_TMPDIR", "TMPDIR"]
@@ -373,6 +413,14 @@ impl Vacuum {
             .collect::<Result<_, _>>()?;
         for t in tables {
             conn.prepare(&format!("select * from \"{}\"", t.replace('"', "\"\"")))?;
+        }
+        if let Some(table) = renumbered(&conn)? {
+            let why = format!(
+                "not compacted: `VACUUM` may number the rows of `{table}` anew, and something \
+                 may refer to them by number"
+            );
+            rep.keep(db.display().to_string(), free, Keep::plain(why));
+            return Ok(());
         }
         // The copy holds the pages in use: in a temp file, then in the log beside the database.
         let copy = (pragma("page_count")? as u64 * page).saturating_sub(free);
@@ -861,6 +909,53 @@ pub(crate) mod tests {
         let rep = compact(ANY, &db, || false);
         assert!(rep.kept[0].2.to_string().contains("nosuch"), "{rep:?}");
         assert_eq!(std::fs::read(&db).unwrap(), was);
+    }
+
+    #[test]
+    fn a_database_whose_rows_something_may_know_by_number_is_left() {
+        let compacted = |schema: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = bloated(dir.path(), 4_000_000);
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.execute_batch("pragma wal_checkpoint(truncate)")
+                .unwrap();
+            drop(conn);
+            let was = std::fs::read(&db).unwrap();
+            let rep = compact(ANY, &db, || false);
+            if rep.freed > 0 {
+                return true;
+            }
+            assert!(rep.kept[0].2.to_string().contains("by number"), "{rep:?}");
+            assert_eq!(std::fs::read(&db).unwrap(), was);
+            false
+        };
+        // `kept` has no `INTEGER PRIMARY KEY`.
+        for schema in [
+            "create table said (body text);
+             create virtual table words using fts5(body, content='said');",
+            "create view numbered as select rowid from kept;",
+            "create table refers (kept_rowid integer);",
+            "create view numbered as select _rowid_, oid from kept;",
+        ] {
+            assert!(!compacted(schema), "{schema}");
+        }
+        // Numbers nothing can change: every table says them, or has none.
+        let own = "drop table kept; drop table gone;
+             create table said (id integer primary key, body text);
+             create virtual table words using fts5(body, content='said', content_rowid='id');";
+        assert!(compacted(&format!(
+            "{own} create table big (x); insert into big values (zeroblob(4000000));
+             drop table big;"
+        )));
+        assert!(compacted(
+            "create table named (k text primary key) without rowid;"
+        ));
+        // `DESC` makes the key a column of its own, beside the rowid.
+        assert!(!compacted(
+            "create table odd (id integer primary key desc);
+             create view numbered as select rowid from odd;"
+        ));
     }
 
     /// By hand, for the longest wait the PR names: `VACUUM_GB=4 cargo test -- --ignored
