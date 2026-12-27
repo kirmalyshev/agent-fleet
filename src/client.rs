@@ -468,11 +468,25 @@ impl Drop for Replaying {
 /// `pid`, when it started, and the command it runs, as the replay lock's file holds them.
 fn holder_note(pid: u32) -> String {
     let started = crate::platform::started(pid).map_or(0, |t| t.timestamp());
-    let command = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let command = command_of(std::env::args().skip(1));
     format!(
         "{pid} {started} agent-fleet {}",
         command.unwrap_or_default()
     )
+}
+
+/// The command among this program's arguments. Every flag that stands before it takes a value,
+/// which may be an address or an agent's name: neither is the command.
+fn command_of(mut words: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(word) = words.next() {
+        if !word.starts_with("--") {
+            return Some(word);
+        }
+        if !word.contains('=') {
+            words.next();
+        }
+    }
+    None
 }
 
 /// The process the note names, when it is the one that wrote it: a pid can be taken again.
@@ -2944,6 +2958,19 @@ mod tests {
         let lock = spool.with_extension("flush");
         let file = OpenOptions::new().write(true).open(lock).unwrap();
         file.set_modified(then).unwrap();
+    }
+
+    #[test]
+    fn the_command_is_not_the_value_of_a_flag_before_it() {
+        for (line, command) in [
+            ("--as x tell", "tell"),
+            ("--hub=u host", "host"),
+            ("tell", "tell"),
+            ("--hub u --as x tell y", "tell"),
+        ] {
+            let words = line.split(' ').map(str::to_string);
+            assert_eq!(command_of(words).as_deref(), Some(command), "{line}");
+        }
     }
 
     /// #2618: a holder that stands still is named past the bound, to a writer and to
