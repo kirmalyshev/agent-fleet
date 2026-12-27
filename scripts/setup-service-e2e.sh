@@ -23,7 +23,17 @@ if [ $# -eq 1 ]; then
     ) &
     pids="$pids $!"
   done
-  trap 'kill $pids 2>/dev/null; exit 1' INT TERM
+  # A step that runs into its limit: say where each group that has not ended stands.
+  cut_off() {
+    for group in services move back; do
+      [ -e "$logs/$group.end" ] && continue
+      echo "setup-service-e2e $group: cut off; its last lines:" >&2
+      tail -n 40 "$logs/$group.log" >&2 || true
+    done
+    kill $pids 2>/dev/null || true
+    exit 1
+  }
+  trap cut_off INT TERM
   wait
   red=0
   for group in services move back; do
