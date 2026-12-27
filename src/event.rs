@@ -1065,11 +1065,8 @@ pub struct PrState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
     /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
-    #[serde(
-        default,
-        deserialize_with = "some_title",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(deserialize_with = "some_title")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<ForgeTitle>,
 }
 
