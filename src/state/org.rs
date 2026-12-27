@@ -504,6 +504,12 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Whether the root coordinator is listed in `pane`.
+    pub fn coordinator_in(&self, pane: &str) -> bool {
+        let held = self.coordinator().and_then(|id| self.agents.get(id));
+        held.is_some_and(|a| a.pane.as_deref() == Some(pane))
+    }
+
     /// Why no root coordinator is started on `host`: one is up, or asked for, on another host
     /// that was heard of less than `HOST_DOWN_AFTER` before `now`, or never (#2494). One on
     /// `host` itself is left to what sees its panes: there a rotation, a return after a restart
@@ -935,7 +941,7 @@ mod tests {
                 host: "h".into(),
                 kind: None,
                 state: AgentState::Idle,
-                pane: None,
+                pane: Some(name.into()),
             })
         };
         let root = |name: &str| {
@@ -985,6 +991,8 @@ mod tests {
         s.apply(&at(7, up("w3:p1")));
         s.apply(&at(8, root("w3:p1")));
         assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
+        assert!(s.coordinator_in("w3:p1"));
+        assert!(!s.coordinator_in("w1:p1"), "it left that pane");
         // `coordinator rotate`: a fresh session under the same name in the same pane holds the
         // role with no new declaration.
         s.apply(&at(9, down("w3:p1")));

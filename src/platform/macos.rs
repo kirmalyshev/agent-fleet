@@ -135,6 +135,11 @@ pub fn started(pid: u32) -> Option<DateTime<Utc>> {
     parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
 }
 
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // Kept as the clock read at the start, to the microsecond.
+    started_exact(pid)
+}
+
 /// Only for a process of the same user: `ps` may read any.
 pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.

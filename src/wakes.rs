@@ -168,7 +168,7 @@ fn outcome(s: &State, e: &Event, m: &MsgSent, kinds: &HashMap<&str, &str>) -> Op
     {
         return Some(Outcome::Rerouted);
     }
-    Some(if State::digest_bypass(from, kind) {
+    Some(if State::digest_bypass(from, kind, &m.reference) {
         Outcome::Direct
     } else {
         Outcome::Digested
