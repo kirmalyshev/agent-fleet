@@ -1445,6 +1445,10 @@ pub(crate) enum GoalCmd {
         /// The Start new text's event id, where the words are quoted from it.
         #[arg(long)]
         re: Option<String>,
+        /// The person said it holds from now on, not for one case: it stands open under "What
+        /// you told your leads". Without it the note is under "All notes". In doubt leave it out.
+        #[arg(long)]
+        from_now_on: bool,
     },
     /// Write down a goal: a lead, the coordinator or the person.
     ///
@@ -1702,6 +1706,10 @@ pub(crate) enum AskCmd {
         /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
+        /// The person said that answer holds from now on, not for this one card. In doubt leave
+        /// it out.
+        #[arg(long, requires = "answer")]
+        from_now_on: bool,
     },
 }
 

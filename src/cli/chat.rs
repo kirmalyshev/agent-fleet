@@ -361,7 +361,7 @@ fn how_to_answer(s: &State, work: &GivenWork, ask: &str, flag: &str) -> String {
         "agent-fleet{flag} --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer"
     );
     format!(
-        "ask the person, wait for their answer, and pass on their words, with the end mark exactly as printed here:\n{}\n\n",
+        "ask the person, wait for their answer, and pass on their words, with the end mark exactly as printed here. Add --from-now-on only where the person said it holds from now on, not for one case; in doubt leave it out.\n{}\n\n",
         with_words(&line, "the person's")
     )
 }

@@ -439,7 +439,7 @@ pub(super) fn board(
         waiting,
         fresh,
         noted_all: noted.len(),
-        noted,
+        noted: noted.into_iter().filter(|n| !n.is_of_one_case()).collect(),
     }
 }
 

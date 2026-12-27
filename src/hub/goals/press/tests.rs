@@ -895,3 +895,36 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     let again = press(&mut h, "p1", now(), not_a_goal());
     assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
 }
+
+#[test]
+fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    for (words, standing) in [
+        ("from now on", Some(true)),
+        ("this once", Some(false)),
+        ("old", None),
+    ] {
+        lead_says(
+            &mut h,
+            Known::DecisionNoted(crate::event::DecisionNoted {
+                words: words.into(),
+                question: None,
+                goal: Some("goal:a".into()),
+                said: "chat".into(),
+                corrects: None,
+                changes: None,
+                standing,
+            }),
+        );
+    }
+    let board = serde_json::to_value(h.goals_board(Utc::now())).unwrap();
+    let open: Vec<&str> = (board["noted"].as_array().unwrap().iter())
+        .map(|n| n["words"].as_str().unwrap())
+        .collect();
+    assert_eq!(board["notedAll"], 3);
+    assert_eq!(open.len(), 2, "{open:?}");
+    assert!(open.contains(&"from now on") && open.contains(&"old"));
+}

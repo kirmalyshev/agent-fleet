@@ -1925,7 +1925,10 @@ Under each question a small line says why you are the one asked (`agent-fleet as
 --why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
+`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
+and those written before the mark, stand open under **What you told your leads** on the Goals
+page; the rest are under **All notes**. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
 deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
