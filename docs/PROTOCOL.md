@@ -110,7 +110,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`), reason? (#2576: read, nothing writes it yet) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
 | | `task.record` | state (`open` `completed` `not_planned`), at — what the forge says of the issue or pull request that is the task's record, which the task's own `task.state` does not say: an agent may close its task with the issue open (#2573). `at` is when the forge says it came to that state, else when the writer asked. The fold keeps one value on the task, none read as `open`; any state follows any by date: a later word stands, a repeat included, an older one changes nothing. A task whose link changes (a url given to it, or a new id where the id is its link) drops the value, and a task nobody wrote of is not made. No writer yet: readers first. | task | host |
 | | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Written by `spawn` (with `--kind`, when given) and by `assess --correct` (the kind alone) | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
@@ -342,6 +342,9 @@ write that omits the attempt once the assignment is a logged event. `submitted` 
 finished task, and terminal after terminal are refused. A terminal state by the last owner, its
 lead chain or the root coordinator closes an orphaned task — and one by the host serving its
 repository, on the same two outcomes; any other progress on one is refused.
+`submitted` on an orphaned task, naming the assignment in `re`, from a host, the last owner's lead
+chain or the root coordinator, takes it back to `queued` (#2576). Nothing writes it yet: hubs and
+hosts read it first.
 A terminal state closes a still queued task (there is no owner to protect).
 
 Each host asks GitHub once a minute about the records of the open tasks its repositories
@@ -925,6 +928,32 @@ its role is vacant). One whose `session` is not the recipient's current `agent.u
 down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. A digest closing
 a digest does not take it. `read`, `dead-lettered` and `dropped`
 are final and kept 24 h.
+
+### Tells across hubs
+
+An address on another hub is `peer:<peer>/<name>` (#2570). This section is what readers accept;
+**nothing writes it yet**. The hub refuses a posted `msg.sent` to such an address (400). No token
+can post a `peer:` actor: a posted actor's id starts with its kind, and these are written under
+kind `hub`, which posts none of these types; the receiving hub appends them itself.
+
+- A `msg.sent` to `peer:<peer>/<name>` from an agent or a person is no mail here: no host rings,
+  digests, reroutes or dead-letters it.
+- A `msg.sent` whose actor is `{kind: hub, id: peer:<peer>/<name>}` is another hub's tell to an
+  agent here: mail like any other.
+- Both are kept in the state's `peer_tells`, by the id of the `msg.sent`, with one phase:
+
+| Phase | On | Becomes |
+|---|---|---|
+| `sent` | the far hub's `msg.delivered` or `msg.read` | `delivered`, `read`, or `failed` (`attempts` 0) |
+| `delivered` | the far hub's `msg.read`, or `msg.delivered` with `attempts` 0 | `read`, `failed` |
+| `sent`, `delivered`, `read`, `failed` | an `ACK` or `ANSWER` the other way, same ref, same agent here and same peer | `answered` |
+
+The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
+`{kind: hub, id: peer:<peer>}`; from any other actor they change nothing. For a tell that came
+from there, the phase follows the mail's own state. A `STILL-WAITING` by a hub with `re` = the send
+marks `reminded`. Finished records (answered, failed, or read when no answer is asked: every kind
+but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
+`agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them.
 
 ## Doorbells
 
@@ -1580,6 +1609,9 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   directory. The next write from any `agent-fleet` process on that machine, and the host agent's sync
   loop, replay it in order before anything new. One process replays at a time; the spool is
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
+  A line counts as spooled once it is synced, which its writer does after it lets go of the spool
+  lock (#2611). Sent lines may stay at the head until the replay has caught up, which empties the
+  file in place; it is rewritten only when lines stay unsent, after a refusal, or past 500 sent.
   A writer that finds replay busy appends while holding the spool lock, so a later direct write
   cannot overtake it. The replayer keeps draining lines appended during replay until the spool
   is empty, the hub gives a transient failure, or the caller's per-pass limit is reached. A writer
@@ -3394,15 +3426,36 @@ before the tree goes. For an in-place agent a retire stops only the marked proce
 never an unmarked one in the shared checkout.
 
 A host's self-update compiles as a job of this queue (scope `agent-fleet self-update build`) on a
-machine with `[heavy]`: under the rule every ticket is, by age. A machine's fleet.toml that cannot
-be read is the one case it builds outside the queue, and the host's log says so: a broken file
-must not hold the update that may mend it. The host's timer asks for no update while the 5-minute load
+machine with `[heavy]`. A machine's fleet.toml that cannot be read is the one case it builds outside
+the queue, and the host's log says so: a broken file must not hold the update that may mend it.
+
+A running build is no seat for one other job (#1370): beside a build alone, one job starts whatever
+the load ceiling, after the usual gap; the next meets the usual rule with the build counted. Under
+the memory floor the build counts, so nothing starts beside it.
+
+Where jobs run one at a time (`max_load_per_core = 0`, the default), or where `[heavy] update_last
+= true` says so, the update goes behind every job. Its build starts only when no job runs or waits
+and memory is over the floor; it files no ticket meanwhile, so it stands in front of nobody, and
+its age counts for nothing. A running build is ended when memory is short and another job runs or
+waits. It holds no merge gate. `doctor` says it only once tries with no quiet moment have gone on
+for 12 hours; nothing pushes the update ahead. A binary from before `update_last` refuses the whole
+file, so no fleet.toml takes the key until every host runs one that knows it; an older binary's
+waiter counts a running build as any job, and its own waiting build keeps a ticket, which newer
+waiters pass by.
+
+Elsewhere the build waits by age as every ticket does, and one whose update has been due for 30
+minutes starts beside one running job, ahead of the other waiters (#2374): over the memory floor,
+the load under 1.0 a core, after the gap, with no merge gate waiting, beside a running gate only
+under the usual ceiling, and never beside a second build. The build runs at the low priority of
+heavy jobs with 4 cargo jobs.
+
+The host's timer asks for no update while the 5-minute load
 is over 2.0 a core; with the queue, once an update has been due for 30 minutes (the count does not
 start again when `origin/main` moves) it asks all the same, as the build waits for room in the
 queue. A merge under way goes first either way. It queues only when there is
 something to build, without the clone's lock, and builds what is newest once seated. While it
 waits it holds no new merge gate. After 20 minutes with no seat it keeps its place as a stopped
-waiter does and answers `update.result` `failed` with an error that begins `no seat in the heavy
+waiter does (where the build files a ticket) and answers `update.result` `failed` with an error that begins `no seat in the heavy
 queue`: no failed try, so it is asked again, and a `doctor` `update` finding only once such tries
 have gone on for an hour.
 
@@ -4329,7 +4382,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
    the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
+   that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
+   is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
+   the last commit that touched the file. `disabled_inactivity` keeps the notice and says once that the check has
+   stopped, with the command that enables it. No answer, an error, a rate limit or a refusal keeps the notice. What
+   holds a merge does not change: the merge judges the runs, so a renamed or deleted workflow holds as before.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:

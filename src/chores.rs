@@ -1066,7 +1066,10 @@ async fn close_ended(
             let mut e = Envelope::new(
                 host.actor(),
                 t.project.clone(),
-                Known::TaskState(TaskStateChanged { state }),
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
             )
             .task(id.clone());
             if let Some(re) = t.attempt() {

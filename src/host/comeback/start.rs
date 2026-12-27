@@ -119,6 +119,7 @@ impl Host {
         let dir = self.cfg.config_dir.as_deref();
         let set = dir.and_then(|d| crate::fleet_config::heavy_config(d).ok().flatten());
         set.unwrap_or(crate::heavy::Rule {
+            update_last: false,
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
         })
