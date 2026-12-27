@@ -1448,6 +1448,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let waits = host::comeback_waits(&ctx.paths.dir);
+            f.extend(doctor::comeback_findings(waits));
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            // This instance's own multiplexer: herdr installed beside another is not in use.
+            if let Some(dir) = dir
+                && matches!(
+                    crate::fleet_config::mux_kind(&dir),
+                    Ok(crate::fleet_config::MuxKind::Herdr)
+                )
+                && let Some(config) = scan::herdr_config()
+            {
+                let on = crate::fleet_config::comeback_start(&dir);
+                f.extend(doctor::herdr_resume_finding(on, &config));
+            }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
