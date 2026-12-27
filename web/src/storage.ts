@@ -9,6 +9,18 @@ export const TEAMS = 'agent-fleet-teams';
 /** The period of the Stats tab, for both its cards. */
 export const STATS_PERIOD = 'agent-fleet-stats-period';
 
+/** Before the path of an answer of the hub that is kept for the next load (#2572). */
+export const ANSWER = 'agent-fleet-answer ';
+
+/** Removes every kept answer: whoever signs in next must not see it. */
+export function forgetAnswers() {
+  try {
+    for (const key of Object.keys(localStorage)) if (key.startsWith(ANSWER)) localStorage.removeItem(key);
+  } catch {
+    // As below.
+  }
+}
+
 /** localStorage, or nothing where the browser refuses it: a choice then lasts until a reload. */
 export function load(key: string): string | null {
   try {

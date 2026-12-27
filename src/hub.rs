@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -99,6 +99,8 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    /// Events read into `freed` and `did`: a test counts what a second opening reads.
+    tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
@@ -386,6 +388,7 @@ impl Hub {
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
+            tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
             pane_tokens: None,
@@ -2506,6 +2509,7 @@ pub async fn serve(
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
     book::start(&shared, db);
+    tokio::spawn(read_tallies(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
     if let Some(config) = phones
         && hub_file.is_some()
@@ -3565,10 +3569,14 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
 /// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
 async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
     let state = hub.lock().unwrap().state.clone();
-    if !accepts_gzip(&headers) {
-        return Json(state).into_response();
+    zipped_json(&headers, &state)
+}
+
+fn zipped_json<T: Serialize>(headers: &HeaderMap, value: &T) -> Response {
+    if !accepts_gzip(headers) {
+        return Json(value).into_response();
     }
-    let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
+    let body = serde_json::to_vec(value).map_err(|e| Reject::Internal(e.to_string()));
     match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
         Ok(body) => {
             let kind = [
@@ -3646,12 +3654,32 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     Ok(json!(fold.finish(&state)))
 }
 
+/// Reads what `/disk` and `/did` answer from before the first page asks (#2572): after a start
+/// that first reading takes seconds on a long log, each later one only what is new.
+async fn read_tallies(hub: Shared) {
+    for (what, read) in [
+        ("/disk", read_freed(hub.clone()).await.err()),
+        ("/did", read_did(hub).await.err()),
+    ] {
+        if let Some(e) = read {
+            eprintln!("agent-fleet hub: {what} cannot be read: {e:#}");
+        }
+    }
+}
+
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
-async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
+async fn get_disk(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    match read_freed(hub).await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn read_freed(hub: Shared) -> anyhow::Result<crate::freed::Report> {
     let kept = hub.lock().unwrap().freed.clone();
     let mut kept = kept.lock_owned().await;
-    let r = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (tally, read) = &mut *kept;
         let db = hub.lock().unwrap().db.clone();
         let types = crate::freed::TYPES;
@@ -3660,18 +3688,14 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
             Some(db) => new_of(&Store::open_readonly(&db)?)?,
             None => new_of(&hub.lock().unwrap().store)?,
         };
+        hub.lock().unwrap().tally_reads += new.len() as u64;
         for (seq, e) in new {
             tally.add(&e);
             *read = seq;
         }
         Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
     })
-    .await;
-    match r {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
+    .await?
 }
 
 /// How many events `/did` decodes before it folds them and reads on: every tell of the log is
@@ -3680,10 +3704,17 @@ const DID_PAGE: usize = 20_000;
 
 /// What the fleet did (#2008). Like `/disk`: the first answer reads the event types it counts,
 /// by the type index and off the runtime, each later one only what was appended since.
-async fn get_did(AxState(hub): AxState<Shared>) -> Response {
+async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    match read_did(hub).await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
     let kept = hub.lock().unwrap().did.clone();
     let mut kept = kept.lock_owned().await;
-    let r = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (tally, read) = &mut *kept;
         let db = hub.lock().unwrap().db.clone();
         let own = db.as_deref().map(Store::open_readonly).transpose()?;
@@ -3695,6 +3726,7 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
                 None => page(&hub.lock().unwrap().store)?,
             };
             let last = new.len() < DID_PAGE;
+            hub.lock().unwrap().tally_reads += new.len() as u64;
             for (seq, e) in new {
                 tally.add(&e);
                 *read = seq;
@@ -3705,12 +3737,7 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
         }
         Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
     })
-    .await;
-    match r {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
+    .await?
 }
 
 /// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
@@ -3726,14 +3753,18 @@ struct OfDays {
 }
 
 /// `GET /tokens?days=<n>`: the Stats card, `null` when nothing is counted in those days.
-async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
+async fn get_tokens(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfDays>,
+) -> Response {
     let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
     let today = chrono::Utc::now().date_naive();
     let card = {
         let hub = hub.lock().unwrap();
         crate::tokens::report::card(&hub.state, today, days, &hub.prices)
     };
-    Json(card).into_response()
+    zipped_json(&headers, &card)
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
@@ -6296,6 +6327,39 @@ mod tests {
         assert_eq!(did().await, 1);
         merged(2);
         assert_eq!(did().await, 2);
+    }
+
+    /// #2572: what the hub read at its start, no page reads again; and it goes out gzipped.
+    #[tokio::test]
+    async fn an_opening_after_the_start_reading_reads_no_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let merged = serde_json::from_value(json!({
+            "id": "01J00000000000000000000001", "v": 1, "ts": "2026-03-02T10:00:00Z",
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+            "type": "pr.state", "data": {"repo": "o/r", "pr": 1, "state": "merged"}
+        }))
+        .unwrap();
+        shared.lock().unwrap().store.append(&merged).unwrap();
+        read_tallies(shared.clone()).await;
+        let read = shared.lock().unwrap().tally_reads;
+        assert_eq!(read, 1, "/did counts `pr.state`, /disk does not");
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for path in ["/did", "/disk", "/tokens"] {
+            let got = reqwest::Client::new()
+                .get(format!("{base}{path}"))
+                .bearer_auth("tok")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(got.headers()[header::CONTENT_ENCODING], "gzip", "{path}");
+        }
+        assert_eq!(shared.lock().unwrap().tally_reads, read);
     }
 
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
