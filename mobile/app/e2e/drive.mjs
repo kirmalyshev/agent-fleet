@@ -309,6 +309,8 @@ await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
   }
   await onBoard('it did not come back', 90000);
 });
+// The hub must be gone before the way back, so that it is found away before the board's page is
+// there: the app's own page is still up then, and must not be taken for a board that holds words.
 await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async () => {
   const words = 'Kept while the hub is away';
   await (await driver.$('textarea')).setValue(words);
