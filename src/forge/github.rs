@@ -139,6 +139,24 @@ pub(super) async fn runs_started_by(
     serde_json::from_str(&text(bin, &args).await?).context("gh run list: bad JSON")
 }
 
+pub(super) async fn push_runs(bin: &str, repo: &str, commit: &str) -> Result<Vec<Value>> {
+    let path = format!("repos/{repo}/actions/runs?head_sha={commit}&event=push&per_page=100");
+    let said: Value = serde_json::from_str(&text(bin, &["api", &path]).await?)?;
+    let runs = said["workflow_runs"].as_array();
+    Ok(runs.context("no list of runs")?.clone())
+}
+
+pub(super) async fn run_jobs(bin: &str, repo: &str, run: u64) -> Result<Value> {
+    let path = format!("repos/{repo}/actions/runs/{run}/jobs?per_page=100");
+    serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
+}
+
+pub(super) async fn cancel_run(bin: &str, repo: &str, run: u64) -> Result<()> {
+    let path = format!("repos/{repo}/actions/runs/{run}/cancel");
+    text(bin, &["api", "-X", "POST", &path]).await?;
+    Ok(())
+}
+
 pub(super) async fn workflow(bin: &str, repo: &str, id: u64) -> Result<(String, String)> {
     let at = format!("repos/{repo}/actions/workflows/{id}");
     let out = answer::answer(bin, &["api", &at], &[], LIMIT).await?;
@@ -146,6 +164,19 @@ pub(super) async fn workflow(bin: &str, repo: &str, id: u64) -> Result<(String, 
     let state = v["state"].as_str().context("the workflow has no state")?;
     let path = v["path"].as_str().unwrap_or_default();
     Ok((state.to_string(), path.to_string()))
+}
+
+pub(super) async fn run_of(bin: &str, repo: &str, id: u64) -> Result<Value> {
+    let id = id.to_string();
+    let fields = "workflowName,conclusion,event,headBranch";
+    let args = ["run", "view", &id, "-R", repo, "--json", fields];
+    serde_json::from_str(&text(bin, &args).await?).context("gh run view: bad JSON")
+}
+
+pub(super) async fn default_branch(bin: &str, repo: &str) -> Result<String> {
+    let path = format!("repos/{repo}");
+    let branch = text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
+    Ok(branch.trim().to_string())
 }
 
 pub(super) async fn answers_for(bin: &str, repo: &str) -> Result<()> {

@@ -107,6 +107,16 @@ pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)>
     github::workflow(gh, repo, id).await
 }
 
+/// The workflow's name, the conclusion, the event and the branch of run `id`.
+pub async fn run_of(gh: &str, repo: &str, id: u64) -> Result<serde_json::Value> {
+    github::run_of(gh, repo, id).await
+}
+
+/// The name of `repo`'s default branch.
+pub async fn default_branch(gh: &str, repo: &str) -> Result<String> {
+    github::default_branch(gh, repo).await
+}
+
 /// Whether the forge answers for `repo` at all.
 pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
     github::answers_for(gh, repo).await
@@ -137,6 +147,21 @@ pub async fn runs_started_by(
     limit: usize,
 ) -> Result<Vec<serde_json::Value>> {
     github::runs_started_by(gh, repo, branch, event, fields, limit).await
+}
+
+/// The CI runs a push of `commit` started.
+pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_json::Value>> {
+    github::push_runs(gh, repo, commit).await
+}
+
+/// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.
+pub async fn run_jobs(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
+    github::run_jobs(gh, repo, run).await
+}
+
+/// Cancels CI run `run`.
+pub async fn cancel_run(gh: &str, repo: &str, run: u64) -> Result<()> {
+    github::cancel_run(gh, repo, run).await
 }
 
 /// How the commit `head` stands to `base`: `ahead`, `behind`, `identical` or `diverged`.

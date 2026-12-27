@@ -49,7 +49,9 @@ log="$logs/$n.log"
 # takes about half as long (#1790).
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
 
-step() { echo "merge gate: $*"; }
+# A clock time in front (UTC): a lot's log says when each step and side ran. Nothing reads a line by
+# its start.
+step() { echo "$(date -u +%T) merge gate: $*"; }
 now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 # cargo <args>, its output kept in the log; a failure says what failed.
@@ -121,7 +123,7 @@ stop_sides() {
     pids=$fronts
     for p in $fronts; do kill "$p" 2>/dev/null || :; done
     for s in $sides; do
-        [ -f "$logs/$n.$s.rc" ] || echo "merge gate: stopped: the $s step"
+        [ -f "$logs/$n.$s.rc" ] || step "stopped: the $s step"
         eval "p=\$pid_$s"
         pids="$pids $p"
         kill "$p" 2>/dev/null || :
@@ -149,15 +151,15 @@ trap 'exit 143' TERM
 # Where the test step's time went, from the logs $@: the compile, and each test binary of 10 s or
 # more.
 slow() {
-    awk '/Finished `test` profile/ { sub(/.* in /, ""); if ($0 + 0 > 1 || /m /) print "merge gate: compiling the tests took " $0; next }
+    awk -v at="$(date -u +%T) " '/Finished `test` profile/ { sub(/.* in /, ""); if ($0 + 0 > 1 || /m /) print at "merge gate: compiling the tests took " $0; next }
         $1 == "Running" { bin = $2 == "unittests" ? $3 : $2 }
-        /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$@"
+        /^test result:/ && $NF + 0 >= 10 { print at "merge gate: " bin " ran " $NF }' "$@"
 }
 flaky_issue=${AGENT_FLEET_GATE_FLAKY_ISSUE:-2536}
 # What the second run has to say, printed last: `agent-fleet merge` shows the end of the output.
 second=
 say_second() {
-    second="$second$1
+    second="$second$(date -u +%T) $1
 "
 }
 # The failed tests of the red run whose whole output is $1, as `<target>\t<test>` lines. Fails
@@ -648,13 +650,20 @@ build_base() {
     front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
         fail "cannot build the base tip for the replay"
 }
-# Once, after the compile of the tests: the fold starts beside the tests, on a copy of the merge
-# result's program that no later build touches.
+# The memory the fold beside the compile of the tests asks for, in MB: the compile takes some 13 GB
+# and the fold 9 (#2696, measured here), and 8 GB stay for the rest of the machine.
+fold_min_mb=${AGENT_FLEET_GATE_FOLD_MIN_MB:-30720}
+# The memory available now, in MB; nothing where it cannot be read.
+free_mb() { awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || :; }
+# Once: the fold starts, on a copy of the merge result's program that no later build touches.
 start_fold() {
     [ -n "$based" ] || return 0
     based=
+    from=$(now)
     front cargo build -q || fail "cannot build the merge result for the replay"
+    step "replay: building the merged program took $(($(now) - from))s"
     cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    step "replay: the fold starts"
     side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
         --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
 }
@@ -699,6 +708,15 @@ else
         build_base
         step "replay: building the base tip took $(($(now) - from))s"
         based=1
+        # Beside the compile where the memory holds both, so that the fold is not the last to end;
+        # else after it, beside the tests.
+        free=$(free_mb)
+        if [ "${free:-0}" -ge "$fold_min_mb" ]; then
+            step "replay: ${free:-0} MB available: the fold runs beside the compile"
+            start_fold
+        else
+            step "replay: ${free:-0} MB available, under $fold_min_mb: the fold starts after the compile"
+        fi
     fi
     if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
         step "whole suite: AGENT_FLEET_GATE_FULL is set"

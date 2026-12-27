@@ -11,6 +11,7 @@ on:
       - 'src/hub/phones/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/mobile.yml'
+      - 'scripts/apt-install.sh'
   pull_request:
     branches: [ "main" ]
     paths: *paths
@@ -86,10 +87,9 @@ jobs:
     - uses: actions/checkout@v4
       timeout-minutes: 3
     - name: WebKitGTK and what Tauri links
-      timeout-minutes: 5
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      # Three tries of 150 s to download, then the install.
+      timeout-minutes: 10
+      run: scripts/apt-install.sh libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --locked --manifest-path mobile/Cargo.toml -p agent-fleet-phone-app --all-targets -- -D warnings

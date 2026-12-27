@@ -711,7 +711,9 @@ pub fn observe(
         review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
         mergeable,
         ci: None,
-        title: None,
+        // Cleaned here, as the fold has it: else a hidden character in it would be a change at
+        // every tick.
+        title: crate::event::ForgeTitle::said(&pr.title),
     }
 }
 
@@ -2538,6 +2540,42 @@ esac
             r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":{draft},"url":"u","mergeable":"{mergeable}","statusCheckRollup":[]}}"#
         ))
         .unwrap()
+    }
+
+    /// #2573: the title is written again only when it changed, as cleaned.
+    #[test]
+    fn a_title_with_hidden_characters_is_written_once_over_two_ticks() {
+        let titled = |title: &str| -> crate::prs::OpenPr {
+            serde_json::from_value(serde_json::json!({
+                "number": 2, "title": title, "headRefName": "b", "headRefOid": "a1",
+                "isDraft": false, "url": "u", "mergeable": "MERGEABLE",
+            }))
+            .unwrap()
+        };
+        let mut s = crate::state::State::default();
+        // One tick over the listing: what it writes, folded as the hub reads it back.
+        let mut tick = |title: &str| {
+            let (changed, _) = pr_state_changes(&s, "o/r", &[titled(title)]);
+            for o in &changed {
+                let read = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+                s.pr_states.insert(
+                    crate::state::State::verdict_key(&o.repo, o.pr),
+                    crate::state::PrObserved {
+                        state: read,
+                        by: "host:h".into(),
+                        at: Utc::now(),
+                    },
+                );
+            }
+            changed.into_iter().map(|o| o.title).collect::<Vec<_>>()
+        };
+        let raw = "add\n\u{202e}search";
+        let said = crate::event::ForgeTitle::said;
+        assert_eq!(tick(raw), [said("add search")]);
+        assert!(tick(raw).is_empty(), "the same title");
+        assert_eq!(tick("add sorting"), [said("add sorting")]);
+        assert_eq!(tick(" \u{202e}\n"), [None], "nothing is left of it");
+        assert!(tick(" \u{202e}\n").is_empty());
     }
 
     #[test]

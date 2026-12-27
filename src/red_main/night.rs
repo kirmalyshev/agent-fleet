@@ -18,6 +18,8 @@ pub struct Night {
     pub workflow_id: u64,
     /// The newest failed run, or the newest without an answer.
     pub run: u64,
+    /// The oldest run since the last green one.
+    pub first_run: u64,
     pub sha: String,
     /// The last green run, scheduled or started by hand; `None` when none is listed.
     pub green: Option<u64>,
@@ -77,6 +79,7 @@ pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> 
             workflow: workflow.to_string(),
             workflow_id: r["workflowDatabaseId"].as_u64().unwrap_or_default(),
             run: id_of(r),
+            first_run: since.last().map_or_else(|| id_of(r), |r| id_of(r)),
             sha: r["headSha"].as_str().unwrap_or_default().to_string(),
             green: green.map(|at| id_of(runs[at])),
             failed: red.is_some(),
@@ -211,6 +214,7 @@ mod tests {
             workflow: "night".into(),
             workflow_id: 0,
             run,
+            first_run: run,
             sha: "abcdef0123".into(),
             green: Some(green),
             failed: true,

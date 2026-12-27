@@ -3,11 +3,11 @@ import {matches, shortId} from './findings.ts';
 import {taskState} from './board.ts';
 import {agentRows} from './tables.ts';
 import {foldsUnder, summary, type Team} from './team.ts';
-import {branchName, indexes, isOpenTask, taskOwner, type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree} from './fleet.ts';
+import {branchName, indexes, isOpenTask, taskOwner, type Blocker, type Flag, type Fleet, type FleetTask, type Indexes, type Procs, type Usage, type Worktree, heavyWait} from './fleet.ts';
 
 export type TaskRow = {id: string; name: string; state: string; title: string; url?: string | null; since?: string; blockers: Blocker[]};
 export type AgentRow = {
-  id: string; name: string; state: string; host: string; since?: string; usage?: Usage | null;
+  id: string; name: string; state: string; waits?: string; host: string; since?: string; usage?: Usage | null;
   stuck?: {cause?: string; detail?: string}; flags: Flag[]; tasks: TaskRow[];
 };
 export type WorktreeRow = {
@@ -35,7 +35,7 @@ export function treeRows(fleet: Fleet, filter: string): Tree {
   const agentRow = (id: string): AgentRow => {
     const agent = state.agents[id];
     return {
-      id, name: shortId(id), state: agent?.state ?? 'unknown', host: agent?.host ?? '', since: agent?.since, usage: agent?.usage,
+      id, name: shortId(id), state: agent?.state ?? 'unknown', waits: heavyWait(fleet, id, agent?.state), host: agent?.host ?? '', since: agent?.since, usage: agent?.usage,
       stuck: state.episodes?.[id], flags: ix.flags(id), tasks: (ix.tasksOf.get(id) ?? []).map(entry => taskRow(ix, entry)),
     };
   };

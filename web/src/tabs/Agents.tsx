@@ -64,7 +64,7 @@ const COLUMNS: TableColumn<Row>[] = [
     width: pixel(128),
     renderCell: a => (
       <HStack gap={1} wrap="wrap" vAlign="center">
-        <AgentState state={a.state} />
+        <AgentState state={a.state} word={a.waits} />
         {a.stuck && <Tag label={a.stuck.cause} detail={a.stuck.detail} color="yellow" />}
       </HStack>
     ),

@@ -840,6 +840,7 @@ async fn keys(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, ks: &[&st
 }
 
 async fn prompt(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, text: &str) -> Step {
+    crate::typed::note(&host.cfg.data_dir, text);
     let params = json!({ "text": text });
     typed_step(host, pane, kind, expect, "agent.prompt", params).await
 }

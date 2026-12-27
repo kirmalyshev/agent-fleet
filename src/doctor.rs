@@ -2047,10 +2047,7 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
         .filter(move |(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
     tasks
         .flat_map(move |(tid, t)| {
-            let blockers = s
-                .blockers
-                .iter()
-                .filter(move |(_, b)| b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b));
+            let blockers = s.holding(tid);
             let deps = t
                 .blocked_by
                 .iter()
@@ -4706,7 +4703,7 @@ mod tests {
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
         // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
-        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let no_seat = format!("{} in 20 min: less busy", crate::update::NO_SEAT);
         let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
         s.updates.clear();
         s.updates.insert("new".into(), try_at(5));
@@ -4715,7 +4712,7 @@ mod tests {
         s.updates.insert("old".into(), try_at(65));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
-        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("less busy"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // A check that was not made reads the same way, in `gh`'s own words.
         let unchecked = format!(

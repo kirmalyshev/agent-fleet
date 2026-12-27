@@ -1505,8 +1505,7 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
-                // Written once every reader has it (#2598).
-                heavy: None,
+                heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -3652,6 +3651,19 @@ const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// minute, and a slow pass under load is tolerated; a hung loop still ends the host.
 const QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
 
+/// The machine's heavy queue, for the report (#2598); `None` without `[heavy]`, or when its
+/// files cannot be read.
+async fn heavy_queue(root: Option<PathBuf>) -> Option<crate::event::HeavyQueue> {
+    let root = root?;
+    let read = tokio::task::spawn_blocking(move || {
+        let config = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+        let rule = crate::fleet_config::heavy_config(&config).ok()??;
+        let now = Utc::now().timestamp();
+        crate::heavy::queue(&root, &rule, crate::heavy::measure, now)
+    });
+    read.await.ok()?
+}
+
 /// Pending while the host reports: `first` with no `host.health` since start, or `quiet` since
 /// the last one written (`at`), and it returns what the health loop waits on, so `run` exits
 /// non-zero and the supervisor restarts it. A host that hung silently after a self-update
@@ -5074,6 +5086,14 @@ pub(crate) mod tests {
             domain: None,
         });
         tests::put(&host, actor(&root), role);
+        // An asker with a role: its question is the person's, and the coordinator is shown it.
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: "agent:h/s/dev".into(),
+            level: Some(crate::event::Level::ImplementationLead),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor("agent:h/s/dev"), role);
         let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
         let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
         tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
