@@ -1110,7 +1110,12 @@ impl Tmux {
             "pane.read" => Ok(json!({ "read": { "text": self.screen(&s("pane_id")).await? } })),
             "agent.read" => {
                 let (r, _) = self.pane(&s("target")).await?;
-                Ok(json!({ "read": { "text": self.screen(&r.id).await? } }))
+                // With `-e` the styles stay: they alone tell a suggestion from typed text.
+                let text = match p["format"] == "ansi" {
+                    true => self.run(&["capture-pane", "-p", "-e", "-t", &r.id]).await?,
+                    false => self.screen(&r.id).await?,
+                };
+                Ok(json!({ "read": { "text": text } }))
             }
             "agent.start" => {
                 let kind = s("kind");
