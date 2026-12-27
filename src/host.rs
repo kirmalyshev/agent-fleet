@@ -677,6 +677,11 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
+    /// The lock every typing into a pane takes (`typing`), for code outside this module.
+    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.typing.lock().await
+    }
+
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));

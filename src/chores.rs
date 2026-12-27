@@ -20,9 +20,10 @@ use crate::event::{
 };
 use crate::fleet_config::{NudgeCfg, QueueCfg, SweepCfg, WatchCfg};
 use crate::host::Host;
-use crate::mux::herdr_call;
+use crate::mux::{NotTaken, herdr_call};
 use crate::state::State;
 pub(crate) use crate::state::{Record, record_of};
+use crate::stuck::InBox;
 
 const WATCH_LINE: usize = 300;
 
@@ -482,11 +483,17 @@ pub enum Act {
     Continue,
     /// Two escapes, then the continue: the spinner has not moved for `HUNG`.
     Unhang,
+    /// The words an earlier Escape cleared, held back then: only the resend.
+    Resend(String),
+    /// The resend is given up: the lead is told that words may be lost.
+    Lost,
 }
 
 /// Plain Enters tried against an unsent prompt before its text is re-sent once.
 pub const ENTER_TRIES: u32 = 2;
 const ENTER_EVERY: Duration = Duration::seconds(55);
+/// Passes that try a resend an Escape left owed, before the lead hears of it.
+const RESEND_TRIES: u32 = 5;
 const CONTINUE_EVERY: Duration = Duration::minutes(5);
 const BLOCKED_EVERY: Duration = Duration::minutes(10);
 const HUNG: Duration = Duration::minutes(15);
@@ -503,6 +510,12 @@ enum Nudge {
         last: Option<DateTime<Utc>>,
         blocked: Option<DateTime<Utc>>,
     },
+    /// An Escape went out and the text it cleared has not: kept here alone, never logged.
+    Resend {
+        text: String,
+        tries: u32,
+        last: DateTime<Utc>,
+    },
     /// Parked until `due`, then one continue and another park.
     RateLimited {
         due: DateTime<Utc>,
@@ -515,6 +528,21 @@ enum Nudge {
 /// Where `sight` moves `from` at `now`, and what to type. The caller keeps `from` when the
 /// typing fails.
 fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
+    // Words owed come first, whatever the screen shows now: it no longer holds them.
+    if let Nudge::Resend { text, tries, last } = from {
+        if now - *last < ENTER_EVERY {
+            return (from.clone(), None);
+        }
+        if *tries >= RESEND_TRIES {
+            return (Nudge::Clear, Some(Act::Lost));
+        }
+        let to = Nudge::Resend {
+            text: text.clone(),
+            tries: tries + 1,
+            last: now,
+        };
+        return (to, Some(Act::Resend(text.clone())));
+    }
     match sight {
         None => (Nudge::Clear, None),
         Some(Sight::Unsent { text, busy }) => match from {
@@ -580,6 +608,54 @@ fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge,
             Nudge::Stopped { last } if now - *last < CONTINUE_EVERY => (from.clone(), None),
             _ => (Nudge::Stopped { last: now }, Some(Act::Continue)),
         },
+    }
+}
+
+/// Where `from` moves once the words `text`, cleared by an Escape, were tried: held back they
+/// are owed, sent they are done with, and unknown they are given up. True: tell the lead.
+fn after_resend(from: Nudge, text: &str, step: Step, now: DateTime<Utc>) -> (Nudge, bool) {
+    let owed = matches!(from, Nudge::Resend { .. });
+    match step {
+        Step::Unknown => (Nudge::Clear, true),
+        Step::Sent if owed => (Nudge::Clear, false),
+        Step::Held if !owed => {
+            let to = Nudge::Resend {
+                text: text.to_string(),
+                tries: 0,
+                last: now,
+            };
+            (to, false)
+        }
+        Step::Sent | Step::Held => (from, false),
+    }
+}
+
+/// Said without the words: they may be a person's own, and a tell is logged.
+const LOST: &str = "a message that stood in its box could not be sent again after an Escape; \
+                    it may still stand there or be lost: look at the box first; who wrote it is \
+                    not known";
+
+/// One `BLOCKED` tell about `id` to its lead.
+async fn tell_lead(host: &Host, s: &State, id: &str, text: String) {
+    if let Some(to) = crate::doctor::escalate(s, id) {
+        host.publish(host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: "BLOCKED".into(),
+            reference: short(id).to_string(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+}
+
+/// What may stand in the box for the line that follows an Escape: nothing, and for a program
+/// with no reader whatever stood there before it.
+fn after_escape<'a>(kind: &str, text: &'a str) -> Expect<'a> {
+    match crate::program::screen::box_reader(kind) {
+        true => Expect::Empty,
+        false => Expect::Unsent(text),
     }
 }
 
@@ -663,24 +739,96 @@ pub struct Seen {
     watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
-async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
-    herdr_call(
-        &host.cfg.mux,
-        "agent.send_keys",
-        json!({ "target": pane, "keys": ks }),
-    )
-    .await
-    .is_ok()
+/// What may stand in an input box for one of a nudge's steps to type.
+enum Expect<'a> {
+    /// The unsent text the nudge saw; empty when it could not read it.
+    Unsent(&'a str),
+    /// Nothing.
+    Empty,
+    /// An Escape for a hung program: only what is seen there stops it, a hung one may show no
+    /// box at all.
+    Hung,
 }
 
-async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
-    herdr_call(
-        &host.cfg.mux,
-        "agent.prompt",
-        json!({ "target": pane, "text": text }),
-    )
-    .await
-    .is_ok()
+impl Expect<'_> {
+    /// `seen`: what `in_box` says forbids typing; `None` when the box could not be read.
+    /// `reader`: whether this program's box can be read for this question at all.
+    fn met(&self, reader: bool, seen: Option<Option<InBox>>) -> bool {
+        if !reader {
+            // No look to go by: the step goes as before, over anything but the list of
+            // sessions. A new line still waits for a read that worked.
+            return !matches!(seen, Some(Some(InBox::SessionList)))
+                && (!matches!(self, Expect::Empty) || seen.is_some());
+        }
+        match (self, seen) {
+            (Expect::Hung, None) => true,
+            (_, None) => false,
+            (Expect::Hung | Expect::Empty, Some(None)) => true,
+            (Expect::Unsent(saw), Some(None)) => saw.is_empty(),
+            (Expect::Unsent(saw), Some(Some(InBox::Text(held)))) => {
+                let saw: String = saw.split_whitespace().collect();
+                // Devin's reader says `queued` for messages whose words it cannot show.
+                held == saw || saw.is_empty() && held == "queued"
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The longest one read, or one typing, holds the typing lock: there is one for the host, and a
+/// dead pane must not hold up every ring.
+const UNDER_LOCK: Wait = Wait::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// How one step of a nudge ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing reached the pane.
+    Held,
+    Sent,
+    /// Given up on, or failed after it was asked: it may still be typed.
+    Unknown,
+}
+
+/// One step of a nudge: under the typing lock, one last look at the box and then `method`.
+async fn typed_step(
+    host: &Host,
+    pane: &str,
+    kind: &str,
+    expect: Expect<'_>,
+    method: &str,
+    mut params: serde_json::Value,
+) -> Step {
+    let _typing = host.typing_lock().await;
+    if host.restart_holds(pane) {
+        return Step::Held;
+    }
+    let look = crate::stuck::in_box(&host.cfg.mux, pane, kind);
+    let seen = tokio::time::timeout(UNDER_LOCK, look).await;
+    let reader = match expect {
+        Expect::Hung => crate::program::screen::box_tells_text(kind),
+        _ => crate::program::screen::box_reader(kind),
+    };
+    if !expect.met(reader, seen.ok().and_then(Result::ok)) {
+        return Step::Held;
+    }
+    params["target"] = json!(pane);
+    let call = herdr_call(&host.cfg.mux, method, params);
+    match tokio::time::timeout(UNDER_LOCK, call).await {
+        Ok(Ok(_)) => Step::Sent,
+        // Certainly not acted on: never sent, or refused.
+        Ok(Err(e)) if e.is::<NotTaken>() => Step::Held,
+        _ => Step::Unknown,
+    }
+}
+
+async fn keys(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, ks: &[&str]) -> Step {
+    let params = json!({ "keys": ks });
+    typed_step(host, pane, kind, expect, "agent.send_keys", params).await
+}
+
+async fn prompt(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, text: &str) -> Step {
+    let params = json!({ "text": text });
+    typed_step(host, pane, kind, expect, "agent.prompt", params).await
 }
 
 /// Whether `id` waits for something the fleet can see: an open blocker or dependency, a
@@ -737,7 +885,7 @@ pub(crate) async fn nudge(
             .entry((id.clone(), a.session.clone()))
             .or_default();
         n.working = a.state == AgentState::Working;
-        let before = n.nudge.clone();
+        let (before, spin) = (n.nudge.clone(), n.spin);
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
@@ -747,47 +895,85 @@ pub(crate) async fn nudge(
         }
         let name = short(id);
         let p = pane.as_str();
+        let kind = a.kind.as_deref().unwrap_or_default();
+        // Whether anything went, or may have gone, into the pane: from then on it is a try.
+        let mut pressed = false;
+        let mut went = |step: Step| {
+            pressed |= step != Step::Held;
+            step == Step::Sent
+        };
+        // The words an Escape cleared, and how their resend ended.
+        let mut cleared = None;
         let ok = match &act {
-            Act::Enter => keys(host, p, &["enter"]).await,
+            Act::Enter => {
+                let saw = match &n.nudge {
+                    Nudge::Unsent { text, .. } => text.as_str(),
+                    _ => "",
+                };
+                went(keys(host, p, kind, Expect::Unsent(saw), &["enter"]).await)
+            }
             Act::EscResend(t) => {
-                keys(host, p, &["escape"]).await && {
+                let escape = keys(host, p, kind, Expect::Unsent(t), &["escape"]).await;
+                let escaped = went(escape);
+                let mut resend = Step::Held;
+                if escaped {
                     tokio::time::sleep(Wait::from_secs(1)).await;
-                    prompt(host, p, t).await
+                    resend = prompt(host, p, kind, after_escape(kind, t), t).await;
                 }
+                if escape != Step::Held {
+                    cleared = Some((t, resend));
+                }
+                escaped && went(resend)
             }
-            Act::Continue => {
-                let kind = a.kind.as_deref().unwrap_or_default();
-                matches!(crate::stuck::in_box(&host.cfg.mux, p, kind).await, Ok(None))
-                    && prompt(host, p, CONTINUE).await
+            Act::Resend(t) => {
+                let resend = prompt(host, p, kind, after_escape(kind, t), t).await;
+                cleared = Some((t, resend));
+                went(resend)
             }
+            Act::Continue => went(prompt(host, p, kind, Expect::Empty, CONTINUE).await),
             Act::Unhang => {
-                let k = keys(host, p, &["escape"]).await;
-                tokio::time::sleep(Wait::from_millis(400)).await;
-                let k = keys(host, p, &["escape"]).await && k;
-                tokio::time::sleep(Wait::from_secs(3)).await;
-                k && prompt(host, p, UNHUNG).await
+                went(keys(host, p, kind, Expect::Hung, &["escape"]).await) && {
+                    tokio::time::sleep(Wait::from_millis(400)).await;
+                    went(keys(host, p, kind, Expect::Hung, &["escape"]).await) && {
+                        tokio::time::sleep(Wait::from_secs(3)).await;
+                        went(prompt(host, p, kind, Expect::Empty, UNHUNG).await)
+                    }
+                }
             }
             Act::Blocked(why) => {
-                if let Some(to) = crate::doctor::escalate(s, id) {
-                    host.publish(host.presence(Known::MsgSent(MsgSent {
-                        to: to.to_string(),
-                        kind: "BLOCKED".into(),
-                        reference: name.to_string(),
-                        text: format!("{name}: {why}; nothing sent. Clear it by hand."),
-                        closes: Vec::new(),
-                        group: None,
-                    })))
-                    .await;
-                }
+                let text = format!("{name}: {why}; nothing sent. Clear it by hand.");
+                tell_lead(host, s, id, text).await;
+                true
+            }
+            Act::Lost => {
+                tell_lead(host, s, id, format!("{name}: {LOST}")).await;
                 true
             }
         };
-        // Nothing was typed: the next pass tries the same step again.
-        if !ok {
+        // Nothing was typed: the step was not tried, and the next pass takes it again. After a
+        // key it counts, or a box that keeps its text through Escape would never reach a lead.
+        // A resend held back counts too: its tries are bounded.
+        if !ok && !pressed && !matches!(act, Act::Resend(_)) {
             n.nudge = before;
+            if act == Act::Unhang {
+                n.spin = spin;
+            }
         }
+        if let Some((text, resend)) = cleared {
+            let (to, lost) = after_resend(std::mem::take(&mut n.nudge), text, resend, now);
+            n.nudge = to;
+            if lost {
+                tell_lead(host, s, id, format!("{name}: {LOST}")).await;
+            }
+        }
+        // A resend's words may be a person's own: not for the log.
+        let step = match &act {
+            Act::EscResend(_) => "EscResend".to_string(),
+            Act::Resend(_) => "Resend".to_string(),
+            other => format!("{other:?}"),
+        };
         eprintln!(
-            "agent-fleet host: nudge {name}: {act:?}{}",
+            "agent-fleet host: nudge {name}: {step}{}",
             if ok { "" } else { " FAILED" }
         );
     }
@@ -1322,6 +1508,75 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2714: a reader of several lines gives the nudge's text and the box's text alike, and
+    /// a program with no reader, or one that reads placeholders, is not held by what it says.
+    #[test]
+    fn a_nudge_compares_both_readers_and_knows_a_program_without_one() {
+        use crate::program::screen;
+        let rule = "─".repeat(14);
+        let shown = format!(
+            "{rule}\n❭ fix the bug\n  and then the test\n{rule}\nSWE · Context: 1 / 2 tokens\n"
+        );
+        let saw = screen::queued_text(&shown).unwrap();
+        let held = screen::box_text("devin", &format!("\u{1b}[0m{shown}")).unwrap();
+        assert!(Expect::Unsent(&saw).met(true, Some(Some(InBox::Text(held)))));
+
+        assert!(!screen::box_reader("cursor") && screen::box_reader("agy"));
+        assert!(!screen::box_tells_text("agy") && screen::box_tells_text("claude"));
+        assert!(Expect::Unsent("fix it").met(false, Some(None)));
+        assert!(Expect::Hung.met(false, Some(Some(InBox::Text("placeholder".into())))));
+        assert!(!Expect::Hung.met(false, Some(Some(InBox::SessionList))));
+        assert!(!Expect::Empty.met(false, None));
+    }
+
+    /// #2714: words an Escape cleared are owed until sent, for `RESEND_TRIES` passes.
+    #[test]
+    fn a_held_resend_is_owed_and_bounded() {
+        let t = |m| Utc::now() + Duration::minutes(m);
+        let (mut at, lost) = after_resend(Nudge::Clear, "fix it", Step::Held, t(0));
+        assert!(!lost);
+        for m in 1..=i64::from(RESEND_TRIES) {
+            let (to, act) = next_nudge(&at, None, t(m));
+            assert_eq!(act, Some(Act::Resend("fix it".into())));
+            at = after_resend(to, "fix it", Step::Held, t(m)).0;
+        }
+        let (to, act) = next_nudge(&at, None, t(10));
+        assert_eq!((to, act), (Nudge::Clear, Some(Act::Lost)));
+        let sent = after_resend(at.clone(), "fix it", Step::Sent, t(10));
+        assert_eq!(sent, (Nudge::Clear, false));
+        assert_eq!(
+            after_resend(at, "fix it", Step::Unknown, t(10)),
+            (Nudge::Clear, true)
+        );
+    }
+
+    #[test]
+    fn a_nudge_types_only_over_what_it_expects_in_the_box() {
+        let held = |t: &str| Some(Some(InBox::Text(t.into())));
+        let list = || Some(Some(InBox::SessionList));
+        let saw = Expect::Unsent("fix the bug");
+        assert!(saw.met(true, held("fixthebug")));
+        for other in [
+            held("fixthebugnow"),
+            held("queued"),
+            Some(None),
+            list(),
+            None,
+        ] {
+            assert!(!saw.met(true, other));
+        }
+        let unread = Expect::Unsent("");
+        assert!(unread.met(true, Some(None)) && unread.met(true, held("queued")));
+        assert!(!unread.met(true, held("half")) && !unread.met(true, None));
+        assert!(Expect::Empty.met(true, Some(None)));
+        for other in [held("x"), list(), None] {
+            assert!(!Expect::Empty.met(true, other));
+        }
+        // A hung program may show no box: only what is seen there stops its Escape.
+        assert!(Expect::Hung.met(true, None) && Expect::Hung.met(true, Some(None)));
+        assert!(!Expect::Hung.met(true, held("x")) && !Expect::Hung.met(true, list()));
+    }
 
     #[test]
     fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {

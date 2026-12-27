@@ -2994,6 +2994,203 @@ mod tests {
         assert!(fake.keys.lock().unwrap().is_empty());
     }
 
+    /// #2714: the nudge types under the same lock as a ring, over a box that holds what it
+    /// expects; a step held back is no try, and uses no cooldown.
+    #[tokio::test]
+    async fn a_nudge_waits_for_the_typing_lock_and_leaves_other_text_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() = "> queued text\nUNSENT".into();
+        let state = host.view().unwrap().state.clone();
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: vec!["UNSENT".into()],
+        };
+        let mut seen = crate::chores::Seen::default();
+        let t0 = Utc::now();
+        let at = |s| t0 + chrono::Duration::seconds(s);
+        crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(0)).await;
+
+        let ring = host.typing_lock().await;
+        {
+            let pass = crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(60));
+            tokio::pin!(pass);
+            let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut pass);
+            assert!(waited.await.is_err(), "it typed while a ring held the lock");
+            assert!(fake.keys.lock().unwrap().is_empty());
+            drop(ring);
+            pass.await;
+        }
+        let enter = ("w:5".to_string(), json!(["enter"]));
+        assert_eq!(*fake.keys.lock().unwrap(), [enter.clone()]);
+
+        // Someone's half-written line, styled as a box holds it.
+        let rule = "─".repeat(20);
+        *fake.screen.lock().unwrap() = format!("\u{1b}[0m{rule}\n❯ half a thought\n{rule}\nUNSENT");
+        crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(120)).await;
+        assert_eq!(fake.keys.lock().unwrap().len(), 1);
+
+        // Gone a second later: the Enter goes, the held step having used no cooldown.
+        *fake.screen.lock().unwrap() = "> queued text\nUNSENT".into();
+        crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(121)).await;
+        assert_eq!(*fake.keys.lock().unwrap(), [enter.clone(), enter]);
+    }
+
+    /// #2714: a hung program may show no box, so an unreadable one does not stop its Escape;
+    /// text seen in the box does, and the hang is then still due.
+    #[tokio::test]
+    async fn a_hung_program_is_interrupted_unless_text_is_seen_in_its_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        let rule = "─".repeat(20);
+        *fake.screen.lock().unwrap() =
+            format!("\u{1b}[0m⠋ Thinking (esc to interrupt)\n{rule}\n❯ half\n{rule}");
+        let state = host.view().unwrap().state.clone();
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: Vec::new(),
+        };
+        let mut seen = crate::chores::Seen::default();
+        let t0 = Utc::now();
+        let at = |m| t0 + chrono::Duration::minutes(m);
+        for m in [0, 16] {
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(m)).await;
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
+
+        // The styled read fails from here on, the plain one still shows the same screen.
+        *fake.unstyled.lock().unwrap() = true;
+        crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(17)).await;
+        let escape = ("w:5".to_string(), json!(["escape"]));
+        assert_eq!(*fake.keys.lock().unwrap(), [escape.clone(), escape]);
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "no line over an unread box"
+        );
+    }
+
+    /// #2714: a typing given up on may still land, so it is not typed again.
+    #[tokio::test]
+    async fn a_nudge_whose_typing_times_out_is_not_typed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() = "Something went wrong\n".into();
+        *fake.prompt_delay.lock().unwrap() = 3_000;
+        let mut state = host.view().unwrap().state.clone();
+        state.agents.get_mut("agent:h/s/c").unwrap().state = crate::event::AgentState::Idle;
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: Vec::new(),
+        };
+        let mut seen = crate::chores::Seen::default();
+        let t0 = Utc::now();
+        for s in [0, 60] {
+            let now = t0 + chrono::Duration::seconds(s);
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, now).await;
+        }
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+    }
+
+    /// #2714: a program with no box reader gets its Enter as before, and one whose reader
+    /// takes a placeholder for text still gets its Escape when hung.
+    #[tokio::test]
+    async fn what_a_box_reader_cannot_say_does_not_hold_a_nudge() {
+        let rule = "─".repeat(20);
+        let unsent = format!("{rule}\n❭ fix it\n{rule}\nSWE · Context: 1%\n");
+        let hung = format!("\u{1b}[0m⠋ (esc to cancel)\n{rule}\n> Ask anything\n{rule}");
+        for (kind, screen, later, key) in
+            [("cursor", unsent, 1, "enter"), ("agy", hung, 16, "escape")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let session = "00000000-0000-4000-8000-000000000404";
+            let (host, fake) = herdr_renamed_then_restarted(dir.path(), session).await;
+            *fake.echo.lock().unwrap() = false;
+            *fake.screen.lock().unwrap() = screen;
+            let mut state = host.view().unwrap().state.clone();
+            state.agents.get_mut("agent:h/s/c").unwrap().kind = Some(kind.into());
+            let cfg = crate::fleet_config::NudgeCfg {
+                kinds: vec![kind.into()],
+                unsent_hints: Vec::new(),
+            };
+            let mut seen = crate::chores::Seen::default();
+            let t0 = Utc::now();
+            for m in [0, later] {
+                let now = t0 + chrono::Duration::minutes(m);
+                crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, now).await;
+            }
+            let keys = fake.keys.lock().unwrap();
+            assert_eq!(keys.first(), Some(&("w:5".into(), json!([key]))), "{kind}");
+        }
+    }
+
+    /// #2714: a resend held back after its Escape goes once the box is free, and at the bound
+    /// the lead hears of it, without the words.
+    #[tokio::test]
+    async fn a_resend_held_back_after_an_escape_is_sent_later_or_said_lost() {
+        let rule = "─".repeat(20);
+        let held = format!("{rule}\n❭ fix the bug\n{rule}\nSWE · Context: 1%\u{1b}[0m\n");
+        let free =
+            format!("{rule}\n❭ Guide Devin while it works\n{rule}\nSWE · Context: 1%\u{1b}[0m\n");
+        for freed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = "00000000-0000-4000-8000-000000000404";
+            let (host, fake) = herdr_renamed_then_restarted(dir.path(), session).await;
+            *fake.echo.lock().unwrap() = false;
+            *fake.screen.lock().unwrap() = held.clone();
+            let mut state = host.view().unwrap().state.clone();
+            state.agents.get_mut("agent:h/s/c").unwrap().kind = Some("devin".into());
+            let cfg = crate::fleet_config::NudgeCfg {
+                kinds: vec!["devin".into()],
+                unsent_hints: Vec::new(),
+            };
+            let mut seen = crate::chores::Seen::default();
+            let t0 = Utc::now();
+            let at = |pass| t0 + chrono::Duration::minutes(pass);
+            // Seen, Enter, Enter, then the Escape, its resend held over the same text.
+            for pass in 0..4 {
+                crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(pass)).await;
+            }
+            assert!(fake.prompts.lock().unwrap().is_empty());
+            assert_eq!(fake.keys.lock().unwrap().len(), 3);
+            if freed {
+                *fake.screen.lock().unwrap() = free.clone();
+            }
+            for pass in 4..10 {
+                crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(pass)).await;
+            }
+            let lost: Vec<String> = host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::MsgSent(m))
+                        if m.text.contains("could not be sent again") =>
+                    {
+                        Some(m.text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if freed {
+                assert_eq!(*fake.prompts.lock().unwrap(), ["fix the bug"]);
+                assert!(lost.is_empty(), "{lost:?}");
+            } else {
+                assert!(fake.prompts.lock().unwrap().is_empty());
+                assert_eq!(lost.len(), 1, "{lost:?}");
+                assert!(!lost[0].contains("fix the bug"), "{lost:?}");
+            }
+        }
+    }
+
     /// #760: a pane that closed and opened a new agent in the same pane id is a new agent.
     #[tokio::test]
     async fn a_new_session_in_the_pane_under_another_name_is_a_new_agent() {
