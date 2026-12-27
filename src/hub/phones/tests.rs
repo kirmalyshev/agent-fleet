@@ -432,6 +432,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/board/goals/history", None),
     ("/board/goals/none", None),
     ("/board/goals/reached", None),
+    ("/board/goals/decisions", None),
     ("/board/panes", None),
     ("/board/pane", None),
     ("/stats", None),
