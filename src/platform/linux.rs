@@ -34,6 +34,11 @@ pub(super) const FACTS: Facts = Facts {
     lower_check: "[ \"$(nice)\" -ge 10 ] && echo low",
 };
 
+/// macOS only: Linux asks `nice`.
+pub fn base_priority(_: u32) -> Option<i32> {
+    None
+}
+
 /// Nice 10 and the last best-effort disk priority (not idle, which a busy disk starves), both
 /// inherited. A process already further down stays there.
 pub fn lower_command(program: &OsStr) -> Command {

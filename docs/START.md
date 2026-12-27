@@ -206,7 +206,9 @@ can change it, so settle them first:
   with tmux, tmux itself. The coordinator does not come back by itself: after a restart
   `agent-fleet setup` is still needed. And say that with it all of their services start with the computer too, not only the
   fleet's. Wait for the yes: no answer is not a yes. After it, add `--service --agreed services`.
-  With herdr the agents do not come back whole yet.
+  With herdr, only the hub and the host come back by themselves: herdr, and so every agent, does not
+  until `agent-fleet setup` starts it, and an agent that herdr then brings back runs without the
+  fleet's settings.
 - **Not on GitHub:** the fleet then has no pull requests and no checks: the agents push branches, and
   the work is merged with git. If the person agrees, add `--no-forge`; `OWNER/NAME` is then a
   two-part name for the project, and `gh` is not needed.
@@ -339,8 +341,11 @@ Here, run the commands of [step 1](#step-1-look-at-what-is-there) and `hostname`
 machine:
 
 ```sh
-ssh -o BatchMode=yes USER@HOST '~/.cargo/bin/agent-fleet --version; ~/.cargo/bin/agent-fleet ps; ~/.local/bin/herdr session list || herdr session list'
+ssh -o BatchMode=yes USER@HOST 'PATH=$PATH:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:$HOME/.cargo/bin:$HOME/.local/bin; agent-fleet --version; agent-fleet ps; herdr session list'
 ```
+
+A command over `ssh` does not get the `PATH` of the person's shell, so it names where Homebrew,
+`cargo` and the installers put the programs.
 
 - `ssh` asks for a password or fails: ask the person to set up a key login. Can this machine not
   reach the first one at all (it sits behind a home router)? Then the first machine must reach
@@ -407,7 +412,7 @@ short restart of the hub, and wait for their yes. Then, from here:
 
 ```sh
 mkdir -p ~/.local/share/agent-fleet
-ssh USER@HOST "~/.cargo/bin/agent-fleet mint-token host:NAME --out agent-fleet-NAME.token"
+ssh USER@HOST 'PATH=$PATH:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:$HOME/.cargo/bin:$HOME/.local/bin; agent-fleet mint-token host:NAME --out agent-fleet-NAME.token'
 (umask 077; scp USER@HOST:agent-fleet-NAME.token ~/.local/share/agent-fleet/token)
 ssh USER@HOST "rm agent-fleet-NAME.token"
 ls -l ~/.local/share/agent-fleet/token
@@ -501,7 +506,10 @@ HERDR_SESSION=SESSION agent-fleet spawn OWNER/NAME --title "Check NAME" --name c
 ```
 
 The command waits for the host's answer, up to 10 minutes. `agent-fleet ps` must then show
-`check-second` on `NAME`, and its pane the answer (`herdr pane list`, then `herdr pane read <pane>`). Then remove it:
+`check-second` on `NAME`, and its pane the answer (`herdr pane list`, then `herdr pane read <pane>`).
+An answer that starts `queued` says that this machine is too busy for one more agent now, and why.
+The host starts it by itself, for up to 2 h: wait until `agent-fleet ps` shows it. To drop it instead:
+`agent-fleet unqueue <id> --as agent:NAME/SESSION/me`. Then remove it:
 
 ```sh
 agent-fleet retire check-second --as agent:NAME/SESSION/me

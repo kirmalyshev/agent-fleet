@@ -54,7 +54,9 @@ fn version_names_the_commit_the_binary_was_built_from() {
     let says = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let words: Vec<&str> = says.split_whitespace().collect();
     assert_eq!(words[0], "agent-fleet", "{says}");
-    assert_eq!(words[1], env!("CARGO_PKG_VERSION"), "{says}");
+    // What `build.rs` named: at a tagged commit the tag, not `Cargo.toml`. A tag added later
+    // does not run it again, so both still say the same.
+    assert_eq!(words[1], env!("AGENT_FLEET_VERSION_NAME"), "{says}");
     match git_head() {
         // Built in a checkout: the last word is the commit the hub's follow check reads.
         Some(_) => {
@@ -1834,6 +1836,18 @@ fn run_heavy_without_a_section_runs_at_once() {
     // No queue dir, no ticket: nothing was waited on.
     assert!(!home.path().join("data/heavy").exists());
     assert!(!home.path().join("data/heavy.waiting").exists());
+}
+
+/// #2481: what the pane's shell asks on macOS. A process that is not there is never `low`.
+#[test]
+fn lower_check_says_when_it_cannot_read() {
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["lower-check", "4294967295"])
+        .env("HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"cannot read\n");
 }
 
 /// `run --heavy -- sh` of a scratch home whose fleet.toml says `lower`.
