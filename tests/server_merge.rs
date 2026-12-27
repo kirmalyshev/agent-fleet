@@ -60,7 +60,12 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             let (status, body) = if at.contains("git-receive-pack") {
                 ("401 Unauthorized", String::new())
             } else if at.starts_with("/api/v4/") {
-                ("200 OK", gitlab(&t, at))
+                let tried = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.contains("git-receive-pack"));
+                ("200 OK", gitlab(&t, at, tried))
             } else if at == "/~api/users/me" {
                 ("200 OK", r#"{"id":1,"name":"robot"}"#.into())
             } else if at.starts_with("/~api/pulls?") {
@@ -109,7 +114,9 @@ fn post(addr: &str, token: &str, event: &str) {
 }
 
 /// What the stand-in answers as a GitLab does.
-fn gitlab(t: &Path, at: &str) -> String {
+/// With a file `lands`, a push that was tried reads as arrived, its answer lost, and the branch
+/// as one that got another commit meanwhile.
+fn gitlab(t: &Path, at: &str, tried: bool) -> String {
     let tip = |branch: &str| {
         sh(
             t,
@@ -142,7 +149,12 @@ fn gitlab(t: &Path, at: &str) -> String {
             tip("feat")
         )
     } else if let Some(branch) = at.strip_prefix("/api/v4/projects/2/repository/branches/") {
-        format!(r#"{{"commit":{{"id":"{}"}}}}"#, tip(branch))
+        let at = match (tried && has("lands"), branch) {
+            (true, "base") => sh(t, "git -C origin.git rev-parse refs/merge-requests/2/merge"),
+            (true, _) => "9".repeat(40),
+            (false, _) => tip(branch),
+        };
+        format!(r#"{{"commit":{{"id":"{at}"}}}}"#)
     } else if at.contains("/statuses?") {
         let status = if has("red") { "failed" } else { "success" };
         format!(r#"[{{"name":"check: [a]","status":"{status}"}}]"#)
@@ -484,4 +496,17 @@ fn a_merge_request_that_is_merged_is_said_to_be_so() {
     let (ok, said) = fleet.merge();
     assert!(ok && said.contains("was already MERGED (head "), "{said}");
     assert!(!fleet.pushed(), "{said}");
+}
+
+/// Nothing more is pushed for it: the merge stands, and the commit that missed it is named.
+#[test]
+fn a_commit_that_came_after_the_last_look_is_said_not_to_have_landed() {
+    let fleet = Fleet::on("gitlab");
+    std::fs::write(fleet.at().join("lands"), "").unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(ok && said.contains("MERGED at "), "{said}");
+    assert!(
+        said.contains("feat has newer commits (it is at 99999999) which did not land"),
+        "{said}"
+    );
 }
