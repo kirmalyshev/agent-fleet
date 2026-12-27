@@ -1975,6 +1975,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "HostError": {
           "additionalProperties": false,
           "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
@@ -2086,6 +2109,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release its `[update] hold` keeps it at (#2003). Nothing writes it yet."
             },
             "homebrew": {
               "description": "`true`: the host's binary was installed with Homebrew, which alone updates it (#1834).\nAbsent from every other host.",
@@ -9577,6 +9611,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "Hog": {
           "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
@@ -9711,6 +9768,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release it holds, as its last `host.health` said (#2003)."
             },
             "homebrew": {
               "description": "Its last `host.health` said its binary was installed with Homebrew (#1834).",

@@ -1370,6 +1370,9 @@ pub struct HostHealth {
     /// issue there and a pull request `#pr<n>`. Absent says nothing of any (#2141).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbers_apart: Option<Vec<String>>,
+    /// The release its `[update] hold` keeps it at (#2003). Nothing writes it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<HostStats>,
     /// The commit the host's binary was built from; absent when built outside a git checkout.
@@ -1420,6 +1423,16 @@ pub struct HostProgram {
     pub kind: String,
     /// `built-in`, `shipped` or `local`.
     pub source: String,
+}
+
+/// A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeldRelease {
+    pub release: String,
+    /// What the release's tag named when the hold was made: a tag moved since is refused.
+    pub commit: String,
+    pub since: DateTime<Utc>,
 }
 
 /// One machine's load and memory at a `host.health` report. Load is the system load average;
