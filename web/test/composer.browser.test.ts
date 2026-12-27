@@ -49,6 +49,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
         if (pane.answer !== 'silent') pane.send({type: 'refused', n: message.n, reason: pane.answer === 'blocked' ? 'the agent waits at a prompt' : 'the agent left the pane', ...(pane.answer === 'blocked' && {blocked: true})});
         return;
       }
+      if (message.type === 'file' && pane.answer === 'silent') return;
       if (message.n) pane.send({type: 'typed', n: message.n});
     });
     if (options.isReadOnly) pane.send({type: 'reads'});
@@ -516,6 +517,30 @@ test1440('a message left in a field the setting took away is offered once, to pa
     assert.deepEqual(pane.said.map(({n, ...rest}) => rest), [{type: 'paste', text: 'half a\rthought'}]);
     await open(page);
     assert.equal(await page.locator('[data-kept]').count(), 0);
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('a kept message with a file is not pasted again while one part is on its way (#2714)', async page => {
+  await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'a.txt', marker: 'm'}}));
+  await open(page);
+  await page.locator('[data-pane-view] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+  await page.locator('[data-attached="done"]').waitFor();
+  await field(page).fill('with a file');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    pane.answer = 'silent';
+    const kept = page.locator('[data-kept]');
+    await kept.getByRole('button', {name: 'Paste'}).click();
+    await arrived(pane.said, 2);
+    // The text is confirmed, the file is not.
+    await kept.getByText('“with a file”').waitFor({state: 'detached'});
+    assert.ok(await kept.getByRole('button', {name: 'Paste'}).isDisabled());
+    assert.ok(await kept.getByRole('button', {name: 'Discard'}).isDisabled());
+    pane.send({type: 'typed', n: pane.said.find(m => m.type === 'file')!.n});
+    await kept.waitFor({state: 'detached'});
   } finally {
     hasSetting = true;
   }

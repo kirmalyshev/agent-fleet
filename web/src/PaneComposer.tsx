@@ -133,7 +133,9 @@ export function KeptMessage({agent, isLive, hasNoFiles, send}: Pick<Props, 'agen
   const field = paneField(agent);
   const {draft = '', files = []} = useKept().cards[field] ?? {};
   const [refused, setRefused] = useState<string | null>(null);
-  const [isSending, setSending] = useState(false);
+  // Parts on their way: nothing is pressed again before the last is answered.
+  const [onTheWay, setOnTheWay] = useState(0);
+  const isSending = onTheWay > 0;
   const text = draft.trim();
   const done = hasNoFiles ? [] : files.filter(file => file.phase === 'done' && file.file);
   if (!text && !done.length) return null;
@@ -150,12 +152,12 @@ export function KeptMessage({agent, isLive, hasNoFiles, send}: Pick<Props, 'agen
     ];
     for (const [input, gone] of parts) {
       const isOnItsWay = send(input, outcome => {
-        setSending(false);
+        setOnTheWay(n => n - 1);
         if (outcome.how === 'typed') return gone();
         setRefused(outcome.how === 'refused' ? outcome.why : UNCONFIRMED);
       });
       if (!isOnItsWay) return;
-      setSending(true);
+      setOnTheWay(n => n + 1);
     }
   };
   const said = [text && `“${text}”`, done.length && `${done.length} ${done.length > 1 ? 'files' : 'file'}`].filter(Boolean).join(' and ');
