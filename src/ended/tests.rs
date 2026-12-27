@@ -356,22 +356,9 @@ async fn end_leaves_a_session_whose_shell_just_started() {
     let own = "c11cbe11-0000-4000-8000-000000000001";
     let (f, _worker) = moved(own, "none", "idle");
     // Re-parented like a shell whose session was moved: found by what it carries.
-    let pid_file = f.0.path().join("shell.pid");
-    let started = Command::new("sh")
-        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $! >\"$0\""])
-        .arg(&pid_file)
-        .env("CLAUDE_CODE_SESSION_ID", own)
-        .status()
-        .unwrap();
-    assert!(started.success());
-    let pid: u32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let shell = Adopted(pid);
+    let pid = adopted(&f, &[("CLAUDE_CODE_SESSION_ID", own.as_ref())]);
     // macOS may hide the environment of a system program: then there is nothing to see here.
-    if platform::environ(shell.0).is_none() {
+    if platform::environ(pid).is_none() {
         return;
     }
     let mut held = f.held(1);
@@ -381,14 +368,23 @@ async fn end_leaves_a_session_whose_shell_just_started() {
     assert_eq!(asked(&f), "");
 }
 
-/// A process that is nobody's child here any more.
-struct Adopted(u32);
-
-impl Drop for Adopted {
-    fn drop(&mut self) {
-        // SAFETY: the pid this test's shell printed, still its `sleep`.
-        unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
-    }
+/// A process with `env` that is nobody's child here any more. It ends by itself: when the
+/// test's folder goes, and after about 15 s in any case.
+fn adopted(f: &Folder, env: &[(&str, &std::ffi::OsStr)]) -> u32 {
+    let pid_file = f.0.path().join("shell.pid");
+    let started = Command::new("sh")
+        .args([
+            "-c",
+            "sh -c 'n=0; while [ -e \"$0\" ] && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done' \"$0\" \
+             >/dev/null 2>&1 & echo $! >\"$0\"",
+        ])
+        .arg(&pid_file)
+        .envs(env.iter().copied())
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    pid.trim().parse().unwrap()
 }
 
 /// `rotate`'s finishing process carries the session it ends.
@@ -429,23 +425,16 @@ async fn end_names_the_quiet_shells() {
     for (isolation, said) in [("none", "ended with it"), ("worktree", "may run on")] {
         let own = format!("c11cbe11-0000-4000-8000-{isolation:0>12}");
         let (f, _worker) = moved(&own, isolation, "idle");
-        let pid_file = f.0.path().join("shell.pid");
         let notes = f.0.path().join("s/notes");
         std::fs::create_dir_all(f.0.path().join("s/tasks")).unwrap();
         let output = std::fs::File::create(f.0.path().join("s/tasks/a.output")).unwrap();
         let long_ago = SystemTime::now() - SHELL_QUIET * 2;
         output.set_modified(long_ago).unwrap();
-        let started = Command::new("sh")
-            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $! >\"$0\""])
-            .arg(&pid_file)
-            .env("CLAUDE_CODE_SESSION_ID", &own)
-            .env("CLAUDE_CODE_CHILD_NOTES_DIR", &notes)
-            .status()
-            .unwrap();
-        assert!(started.success());
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let pid: u32 = pid.trim().parse().unwrap();
-        let _shell = Adopted(pid);
+        let env: [(&str, &std::ffi::OsStr); 2] = [
+            ("CLAUDE_CODE_SESSION_ID", own.as_ref()),
+            ("CLAUDE_CODE_CHILD_NOTES_DIR", notes.as_ref()),
+        ];
+        let pid = adopted(&f, &env);
         if platform::environ(pid).is_none() {
             return;
         }
