@@ -666,3 +666,24 @@ fn a_program_the_coordinator_started_is_named_as_that() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+/// An older build reads the list as sessions alone, and takes every one as the strict kind.
+#[test]
+fn a_note_only_seen_at_work_is_still_read_by_an_older_build() {
+    #[derive(serde::Deserialize)]
+    struct Old {
+        sessions: Vec<Held>,
+    }
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    unproved::seen(data, Some(&f.held(1000)), until).unwrap();
+
+    let text = std::fs::read_to_string(unproved::path(data)).unwrap();
+
+    assert!(text.contains(r#""seen":true"#), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Old>(&text).unwrap().sessions.len(),
+        1
+    );
+}

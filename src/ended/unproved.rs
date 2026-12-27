@@ -23,7 +23,18 @@ pub(crate) const FORGET: &str = "agent-fleet coordinator forget";
 
 #[derive(Default, Serialize, Deserialize)]
 struct List {
-    sessions: Vec<Held>,
+    sessions: Vec<Entry>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Entry {
+    #[serde(flatten)]
+    held: Held,
+    /// Noted by the host's look, not left by a rotation or a move: records that cannot be read,
+    /// as a later program may write them, refuse no start on its account. Absent: the strict
+    /// kind, and [`add`] sets it so for good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seen: bool,
 }
 
 pub(crate) fn path(data_dir: &Path) -> PathBuf {
@@ -61,7 +72,7 @@ fn same(a: &Held, b: &Held) -> bool {
 }
 
 /// Written only where `what` changed it.
-fn change(data_dir: &Path, what: impl FnOnce(&mut Vec<Held>)) -> Result<()> {
+fn change(data_dir: &Path, what: impl FnOnce(&mut Vec<Entry>)) -> Result<()> {
     let _held = crate::lock::lock_blocking(&data_dir.join(LOCK))?;
     let mut list = read(data_dir)?;
     let before = list.sessions.clone();
@@ -84,17 +95,26 @@ pub(crate) fn seen(data_dir: &Path, now: Option<&Held>, until: Instant) -> Resul
     let mut late = false;
     change(data_dir, |list| {
         let before = list.clone();
-        list.retain(|h| {
+        list.retain(|e| {
+            let h = &e.held;
             let answer = ask(h, false);
             let replaced = now.is_some_and(|n| {
                 (n.pid, n.started) == (h.pid, h.started) && n.session != h.session
             });
-            answer != Answer::Ended && !(replaced && in_its_pane(&answer))
+            // A seen one that cannot be told and whose process left refuses nothing: it goes,
+            // or one would pile up with every start.
+            let stale = e.seen
+                && matches!(answer, Answer::Unknown(_))
+                && crate::platform::started_exact(h.pid) != Some(h.started);
+            answer != Answer::Ended && !(replaced && in_its_pane(&answer)) && !stale
         });
         if let Some(now) = now
-            && !list.iter().any(|h| same(h, now))
+            && !list.iter().any(|e| same(&e.held, now))
         {
-            list.push(now.clone());
+            list.push(Entry {
+                held: now.clone(),
+                seen: true,
+            });
         }
         late = Instant::now() > until;
         if late {
@@ -111,15 +131,19 @@ pub(crate) fn seen(data_dir: &Path, now: Option<&Held>, until: Instant) -> Resul
 /// is not written over.
 pub(crate) fn add(data_dir: &Path, held: &Held) -> Result<()> {
     change(data_dir, |list| {
-        if !list.iter().any(|h| same(h, held)) {
-            list.push(held.clone());
+        match list.iter_mut().find(|e| same(&e.held, held)) {
+            Some(e) => e.seen = false,
+            None => list.push(Entry {
+                held: held.clone(),
+                seen: false,
+            }),
         }
     })
 }
 
 /// For the writer of an entry, after its own proof that `held` ended.
 pub(crate) fn remove(data_dir: &Path, held: &Held) -> Result<()> {
-    change(data_dir, |list| list.retain(|h| !same(h, held)))
+    change(data_dir, |list| list.retain(|e| !same(&e.held, held)))
 }
 
 /// Whether `held` is in its own pane and nowhere else: the coordinator as it sits, of which the
@@ -156,26 +180,15 @@ fn one_lineage(a: &Held, b: &Held) -> bool {
 }
 
 fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String> {
-    if !path(data_dir).exists() {
-        return None;
+    let found = look(data_dir, passes);
+    if !found.unread.is_empty() {
+        eprintln!(
+            "agent-fleet: whether an earlier coordinator runs is not known: {}; it was only seen \
+             at work, so a start goes on",
+            found.unread.join("; ")
+        );
     }
-    let mut blocked = Vec::new();
-    let looked = change(data_dir, |list| {
-        list.retain(|h| {
-            let answer = ask(h, false);
-            match &answer {
-                Answer::Ended => return false,
-                a if in_its_pane(a) || passes(h) => {}
-                a => blocked.push(says(h, a)),
-            }
-            true
-        })
-    });
-    if let Err(e) = looked {
-        blocked.push(format!(
-            "the record of an earlier coordinator cannot be read or written: {e:#}"
-        ));
-    }
+    let blocked = found.blocked;
     (!blocked.is_empty()).then(|| {
         format!(
             "no second coordinator is started: {}; {LOOK_FIRST}. A record that stays wrong is \
@@ -183,6 +196,44 @@ fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String
             blocked.join("; ")
         )
     })
+}
+
+/// What of the list cannot be told and refuses no start: a note the host's look took.
+pub(crate) fn unread(data_dir: &Path) -> Option<String> {
+    let unread = look(data_dir, |_| false).unread;
+    (!unread.is_empty()).then(|| unread.join("; "))
+}
+
+#[derive(Default)]
+struct Found {
+    blocked: Vec<String>,
+    unread: Vec<String>,
+}
+
+/// Asks about every entry and takes off what ended.
+fn look(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Found {
+    let mut found = Found::default();
+    if !path(data_dir).exists() {
+        return found;
+    }
+    let looked = change(data_dir, |list| {
+        list.retain(|e| {
+            let answer = ask(&e.held, false);
+            match &answer {
+                Answer::Ended => return false,
+                a if in_its_pane(a) || passes(&e.held) => {}
+                Answer::Unknown(why) if e.seen => found.unread.push(why.clone()),
+                a => found.blocked.push(says(&e.held, a)),
+            }
+            true
+        })
+    });
+    if let Err(e) = looked {
+        found.blocked.push(format!(
+            "the record of an earlier coordinator cannot be read or written: {e:#}"
+        ));
+    }
+    found
 }
 
 /// What holds one entry's conversation, and the command that ends it.
