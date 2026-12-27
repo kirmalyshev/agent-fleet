@@ -3413,7 +3413,8 @@ then `--decide delete` is refused, and a standing lead still needs `--replace-le
 standard input is a terminal and whose parents can be read up to the first one with no agent
 program among them; whatever cannot be read counts as an agent, so a person in a pane whose
 multiplexer server an agent started is refused. It is a rule of good faith, not a lock: the check
-is the command's, and an older command or a write by hand passes it. `--pane-only`, `--give-up`,
+is the command's, and an older command or a write by hand passes it, as does a command an agent
+deliberately starts outside its own parents, such as through `systemd-run`. `--pane-only`, `--give-up`,
 the host's own retires and `setup` retiring the agent of its own test need no card.
 `[retire] by_agents = true` in the machine's `fleet.toml` turns the rule off.
 
