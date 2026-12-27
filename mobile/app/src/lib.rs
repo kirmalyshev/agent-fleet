@@ -30,6 +30,10 @@ const WINDOW: &str = "main";
 const UNSENT: &str = include_str!("../../../web/unsent.js");
 #[cfg(any(target_os = "android", target_os = "ios"))]
 const IN_MEMORY: &str = include_str!("../../../web/unsent-memory.js");
+/// Whether the page is a board at all. One still on its way leaves the app's own page up, whose
+/// filled fields the two scripts above would take for a board's words.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const ON_BOARD: &str = "location.hostname === '127.0.0.1'";
 /// How long a page is given to answer.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 const SAYS: Duration = Duration::from_secs(1);
@@ -268,16 +272,20 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
     #[cfg(any(target_os = "android", target_os = "ios"))]
     if let Some(window) = app.get_webview_window(WINDOW) {
         let until = tokio::time::Instant::now() + SAYS;
+        let there = asks(&window, ON_BOARD);
         let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
-        let all = answered(all, until).await;
-        if answered(memory, until).await == Some(true) {
-            return;
+        // A hub may be found away before its board's page is there: nothing to ask then.
+        if answered(there, until).await != Some(false) {
+            let all = answered(all, until).await;
+            if answered(memory, until).await == Some(true) {
+                return;
+            }
+            let state = app.state::<App>();
+            if !lock(&state.way).still_up(turn) {
+                return;
+            }
+            *lock(&state.unsent) = all;
         }
-        let state = app.state::<App>();
-        if !lock(&state.way).still_up(turn) {
-            return;
-        }
-        *lock(&state.unsent) = all;
     }
     go_home_if(app, &format!("wait={id}"), Some((turn, Some(at))));
 }
@@ -758,7 +766,15 @@ fn strip_pressed() {
         if let Some(window) = app.get_webview_window(WINDOW) {
             // Both asked at once: a page that hangs holds the press for `SAYS`, not twice that.
             let until = tokio::time::Instant::now() + SAYS;
+            let there = asks(&window, ON_BOARD);
             let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
+            // Nothing was typed into a board that is not there yet, and what it keeps is as the
+            // last look found it.
+            if answered(there, until).await == Some(false) {
+                told("strip: the board is not there yet, to the list");
+                go_home(&app, "hubs");
+                return;
+            }
             *lock(&app.state::<App>().unsent) = answered(all, until).await;
             match answered(memory, until).await {
                 Some(false) => {
