@@ -124,6 +124,8 @@ pub(crate) async fn journal(ctx: &Ctx) -> Result<()> {
         }
         return Ok(());
     };
+    // Neither is checked against what there is: said back, so that a typo is seen.
+    let on = on(task.as_deref(), goal.as_deref());
     let me = ctx.me().await?;
     let project = match &task {
         Some(t) => ctx.project_of(t),
@@ -140,14 +142,23 @@ pub(crate) async fn journal(ctx: &Ctx) -> Result<()> {
     match ctx.client()?.write(&e).await {
         Err(err) if older(&err, "journal.noted") => bail!("{OLDER}: nothing written"),
         Err(err) => return Err(err),
-        Ok(Sent::Accepted { .. }) => println!("written {}", e.id),
+        Ok(Sent::Accepted { .. }) => println!("written {}{on}", e.id),
         Ok(Sent::Spooled(why)) => println!(
-            "queued {} ({why}): not written yet, it goes with the next write; a hub older than \
+            "queued {}{on} ({why}): not written yet, it goes with the next write; a hub older than \
              the command then puts it in the rejected file",
             e.id
         ),
     }
     Ok(())
+}
+
+/// What a written line is about, as the command says it.
+fn on(task: Option<&str>, goal: Option<&str>) -> String {
+    let said: Vec<&str> = [task, goal].into_iter().flatten().collect();
+    match said.is_empty() {
+        true => String::new(),
+        false => format!(" on {}", said.join(" ")),
+    }
 }
 
 /// One line as `journal` prints it.
@@ -192,6 +203,13 @@ mod tests {
         for past in ["2026-02-28T03:00Z", "2026-03-01T00:00Z"] {
             assert!(due_at(past, now).unwrap_err().to_string().contains("past"));
         }
+    }
+
+    #[test]
+    fn a_written_line_says_what_it_is_about() {
+        assert_eq!(on(None, None), "");
+        let both = on(Some("task:p/1"), Some("goal:x"));
+        assert_eq!(both, " on task:p/1 goal:x");
     }
 
     #[test]

@@ -1520,7 +1520,6 @@ impl Client {
         Ok(res.json().await?)
     }
 
-    /// `GET /said` (#2509): the records, each `{event, text}`.
     /// `GET /journal` (#2656): the newest lines first, and whether older ones were left out.
     pub async fn journal(
         &self,
@@ -1539,6 +1538,7 @@ impl Client {
         Ok((read.lines, read.more))
     }
 
+    /// `GET /said` (#2509): the records, each `{event, text}`.
     pub async fn said(&self, which: &[(&str, &str)]) -> Result<Vec<Value>> {
         let limit = Duration::from_secs(30);
         let res = self.get_with("/said", limit, |_, r| r.query(which)).await?;
