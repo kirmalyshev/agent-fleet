@@ -46,6 +46,7 @@ mod retire;
 mod seat_move;
 mod starts;
 mod succession;
+pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 
 pub(crate) use delivery::*;
@@ -282,6 +283,8 @@ pub(crate) struct Host {
     pub(crate) open_heads: Mutex<OpenHeads>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
+    /// The handoffs a pass has finished, or tried to, since this process began: each once.
+    pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -681,6 +684,11 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
+    /// The lock every typing into a pane takes (`typing`), for code outside this module.
+    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.typing.lock().await
+    }
+
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
@@ -739,6 +747,7 @@ impl Host {
                 crate::worktree::open_heads
             })),
             pr_looked: Default::default(),
+            handoffs_tried: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
@@ -1312,6 +1321,7 @@ impl Host {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -1474,6 +1484,7 @@ impl Host {
                 }),
                 repos,
                 numbers_apart,
+                held: None,
                 claude_untrusted,
                 stats: Some(self.stats()),
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -4311,6 +4322,8 @@ pub(crate) mod tests {
     pub(super) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
+        /// The `(target, text)` of each `agent.prompt`.
+        pub(super) prompted: Mutex<Vec<(String, String)>>,
         /// The `target` of each `agent.read`.
         pub(super) reads: Mutex<Vec<String>>,
         /// How long `agent.read` and `pane.process_info` take to answer, in ms.
@@ -4471,6 +4484,11 @@ pub(crate) mod tests {
                             if *fake.echo.lock().unwrap() {
                                 fake.screen.lock().unwrap().push_str(&format!("\n> {text}"));
                             }
+                            let to = req["params"]["target"].as_str().unwrap_or_default();
+                            fake.prompted
+                                .lock()
+                                .unwrap()
+                                .push((to.into(), text.clone()));
                             fake.prompts.lock().unwrap().push(text);
                             if *fake.hangup.lock().unwrap() {
                                 return;
@@ -6158,6 +6176,7 @@ pub(crate) mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     stats: None,
                     commit: None,

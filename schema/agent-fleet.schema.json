@@ -1715,6 +1715,25 @@
           ],
           "type": "object"
         },
+        "GoalOrdered": {
+          "additionalProperties": false,
+          "description": "`goal.ordered`: put `goal` before `before`, or last of the placed goals.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
         "GoalOutcome": {
           "enum": [
             "reached",
@@ -1956,6 +1975,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "HostError": {
           "additionalProperties": false,
           "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
@@ -2067,6 +2109,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release its `[update] hold` keeps it at (#2003). Nothing writes it yet."
             },
             "homebrew": {
               "description": "`true`: the host's binary was installed with Homebrew, which alone updates it (#1834).\nAbsent from every other host.",
@@ -2508,7 +2561,7 @@
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
           "properties": {
             "commit": {
-              "description": "The merge commit on the base branch, when `gh` reported it.",
+              "description": "The merge commit on the base branch, or the head where none is named; absent for a PR\nclosed without a merge.",
               "type": [
                 "string",
                 "null"
@@ -4571,6 +4624,19 @@
             "version",
             "outcome"
           ],
+          "type": "object"
+        },
+        "TaskOrdered": {
+          "additionalProperties": false,
+          "description": "`task.ordered`: the same for the envelope's task, among the tasks of its goal.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "TaskRecord": {
@@ -7163,6 +7229,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/GoalOrdered"
+            },
+            "type": {
+              "const": "goal.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskOrdered"
+            },
+            "type": {
+              "const": "task.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TaskGoalSet"
             },
             "type": {
@@ -9074,6 +9172,13 @@
               "format": "date-time",
               "type": "string"
             },
+            "order": {
+              "description": "The placed ones of its open tasks, the first first (#2576).",
+              "items": {
+                "$ref": "#/$defs/Place"
+              },
+              "type": "array"
+            },
             "phase": {
               "$ref": "#/$defs/GoalPhase"
             },
@@ -9506,6 +9611,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "Hog": {
           "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
@@ -9640,6 +9768,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release it holds, as its last `host.health` said (#2003)."
             },
             "homebrew": {
               "description": "Its last `host.health` said its binary was installed with Homebrew (#1834).",
@@ -11929,6 +12068,22 @@
               "type": "object"
             }
           ]
+        },
+        "Place": {
+          "description": "One placed goal or task.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "person": {
+              "description": "The person put it there: only the person moves it, or anything past it.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
         },
         "PowerStats": {
           "additionalProperties": false,
@@ -15616,6 +15771,11 @@
             "ok": {
               "type": "boolean"
             },
+            "repo": {
+              "default": "",
+              "description": "The repository whose `[chores.watch]` names it: the report's `project`.",
+              "type": "string"
+            },
             "ts": {
               "format": "date-time",
               "type": "string"
@@ -16077,6 +16237,13 @@
           },
           "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
+        },
+        "goal_order": {
+          "description": "The placed goals, the first first: one order for the whole hub (#2576).",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "type": "array"
         },
         "goals": {
           "additionalProperties": {
@@ -16604,7 +16771,7 @@
             "$ref": "#/$defs/Watch"
           },
           "default": {},
-          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.",
           "type": "object"
         },
         "withdrawn": {

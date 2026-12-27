@@ -245,6 +245,24 @@ fn by_agents(ctx: &Ctx) -> bool {
     )
 }
 
+/// Deleting unsaved work is a person's own command (#2674): no agent's, with no card and under
+/// no setting. Refused on the flag, not on a look at the tree: a look is stale by the time of
+/// the delete, and a clean tree goes without it.
+fn delete_is_a_persons(
+    decide: Option<retire::Decide>,
+    person: impl FnOnce() -> Result<(), String>,
+) -> Result<()> {
+    if !matches!(decide, Some(retire::Decide::Delete)) {
+        return Ok(());
+    }
+    person().map_err(|why| {
+        anyhow::anyhow!(
+            "nothing was retired: deleting unsaved work is a person's own command; use \
+             --decide=stash, which loses nothing, or --decide=keep ({why}). {PERSON}"
+        )
+    })
+}
+
 /// What a refusal tells whoever ran the command.
 const PERSON: &str = "A person runs it in a terminal of their own, outside every agent.";
 
@@ -257,24 +275,12 @@ async fn hub_state(ctx: &Ctx) -> Result<State> {
 }
 
 /// Refuses an agent's `retire <agent>` without the person's yes.
-async fn gate(
-    ctx: &Ctx,
-    agent: &str,
-    by: &str,
-    card: Option<&str>,
-    decide: Option<retire::Decide>,
-) -> Result<()> {
+async fn gate(ctx: &Ctx, agent: &str, by: &str, card: Option<&str>) -> Result<()> {
     let Err(why) = person() else {
         return Ok(());
     };
     if by_agents(ctx) {
         return Ok(());
-    }
-    if matches!(decide, Some(retire::Decide::Delete)) {
-        bail!(
-            "nothing was retired: a yes to retiring an agent is no yes to deleting its unsaved \
-             work; use --decide=keep or --decide=stash ({why}). {PERSON}"
-        );
     }
     let state = hub_state(ctx).await?;
     if state.retires_setup_probe(by, agent) {
@@ -339,6 +345,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     if let Some(id) = result {
         return retire_result(ctx, id).await;
     }
+    delete_is_a_persons(*decide, person)?;
     if let Some(wt) = worktree {
         if let Some(on) = on.as_ref().filter(|h| **h != ctx.host_name()) {
             return give_up_there(ctx, on, wt).await;
@@ -411,7 +418,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     // As given: `ask_id` names open questions, and this one has its answer.
     let card = card.clone();
     if !*pane_only {
-        gate(ctx, &req.agent, &me.id, card.as_deref(), *decide).await?;
+        gate(ctx, &req.agent, &me.id, card.as_deref()).await?;
     }
     let target_agent = req.agent.clone();
     let target_host = req.host.clone();
@@ -610,6 +617,19 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #2674: an agent's `--decide=delete` is refused, a person's goes on to the retire.
+    #[test]
+    fn deleting_unsaved_work_is_a_persons_own() {
+        use crate::retire::Decide;
+        let agent = || Err("an agent ran it".to_string());
+        let why = super::delete_is_a_persons(Some(Decide::Delete), agent).unwrap_err();
+        assert!(why.to_string().contains("a person's own command"), "{why}");
+        super::delete_is_a_persons(Some(Decide::Delete), || Ok(())).unwrap();
+        for kept in [None, Some(Decide::Keep), Some(Decide::Stash)] {
+            super::delete_is_a_persons(kept, agent).unwrap();
+        }
+    }
+
     use super::*;
     use crate::event::{Actor, Envelope, GiveupRequested, GiveupResult};
 

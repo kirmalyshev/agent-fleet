@@ -282,7 +282,8 @@ pub struct Ask<'a> {
     pub hub: Option<&'a crate::state::State>,
     /// A fresh hub read for after the gate: `hub`'s snapshot is minutes old by then, and a
     /// verdict written meanwhile (a CHANGES, a READY at another sha) must still refuse. `None`
-    /// reuses `hub`; a read that fails refuses.
+    /// reuses `hub` for those, but never merges: the brake takes only a fresh read
+    /// (`last_state`). A read that fails refuses.
     pub hub_now: Option<&'a HubNow>,
     /// The machine fleet.toml's `[merge]`: used only when `repo`'s base branch has no fleet.toml.
     pub machine: &'a Config,
@@ -315,7 +316,7 @@ fn forge_of(gh: &str) -> Via<'_> {
 }
 
 /// A merged PR.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Merged {
     pub head: String,
     /// The merge commit; `None` when `gh pr merge` answered but the PR was not seen `MERGED`
@@ -1724,12 +1725,14 @@ async fn main_gate(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    // The jobs of ended runs, shared by the looks of a merge and by the merges of a batch.
+    cache: &crate::red_main::Cache,
     // What was said of a red that lets it past: asked twice in a run, said once.
     told: &mut std::collections::BTreeSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
-    let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
+    let ci = crate::red_main::read(a.gh, a.repo, base, cache)
         .await
         .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
     for note in &ci.unread {
@@ -2014,12 +2017,30 @@ pub async fn post_verdict(
 }
 
 /// `run`'s refusal when the PR's lifecycle already ended — `CLOSED`, or `MERGED` at another
-/// head — so there is nothing to merge. The caller writes `merge.done` for it, spending the
-/// PR's kept verdict and implementer binding.
+/// head — so there is nothing to merge. The caller writes `merge.done` for it (`done`),
+/// spending the PR's kept verdict and implementer binding.
 #[derive(Debug)]
 pub struct NotOpen {
     pub pr: u64,
     pub state: String,
+    /// What was merged, of a `MERGED` one.
+    pub merged: Option<Merged>,
+}
+
+impl NotOpen {
+    /// The `merge.done` of this end: of a merged PR at its own head, else of a close.
+    pub(crate) fn done(&self, repo: &str, asked: &str) -> crate::event::MergeDone {
+        match &self.merged {
+            Some(m) => done(repo, self.pr, m.clone(), None),
+            None => crate::event::MergeDone {
+                repo: repo.into(),
+                pr: self.pr,
+                sha: asked.into(),
+                commit: None,
+                skip_review: None,
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for NotOpen {
@@ -2051,6 +2072,22 @@ fn brake(a: &Ask<'_>, state: Option<&crate::state::State>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The state right before a merge goes out (#2714). `hub` is as old as the gate took, so it
+/// never stands in: a merge with a hub and no way to read it again is refused.
+async fn last_state(a: &Ask<'_>) -> Result<Option<crate::state::State>> {
+    let fresh = match &a.hub_now {
+        Some(f) => f().await,
+        None if a.hub.is_none() => return Ok(None),
+        None => None,
+    };
+    fresh.map(Some).ok_or_else(|| {
+        anyhow!(
+            "#{}: no fresh state right before the merge, so a STOP would not show: run it again",
+            a.pr
+        )
+    })
 }
 
 /// Every rule of one PR that needs no gate: the head asked for, no brake, the verdict, the
@@ -2127,9 +2164,15 @@ pub(crate) async fn run_detaching(
         });
     }
     if pr.state != "OPEN" {
+        let merged = (pr.state == "MERGED").then_some(Merged {
+            head: pr.head,
+            commit: pr.commit,
+            already: true,
+        });
         return Err(NotOpen {
             pr: n,
             state: pr.state,
+            merged,
         }
         .into());
     }
@@ -2142,7 +2185,8 @@ pub(crate) async fn run_detaching(
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
-        if mergeable != "UNKNOWN" {
+        // A batch works conflicts out here, so GitHub's answer is not waited for.
+        if mergeable != "UNKNOWN" || covered.is_some() {
             break;
         }
         tokio::time::sleep(a.tick * 6).await;
@@ -2155,10 +2199,11 @@ pub(crate) async fn run_detaching(
     };
     let pushed = conflicts || mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
+    let ci = covered.map(|c| c.ci.clone()).unwrap_or_default();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2215,11 +2260,17 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
     }
+    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
+    // stops the merge.
+    last_state(a)
+        .await
+        .and_then(|state| brake(a, state.as_ref()))
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     // Only the approved head: a push since then fails it.
     let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
     // One that failed or gave no answer may still have merged it: only the forge showing that
@@ -2354,13 +2405,14 @@ pub(crate) fn queued_note(repo: &str, pr: u64, sha: &str) -> String {
     )
 }
 
-/// The `merge.done` of a merged PR.
+/// The `merge.done` of a merged PR. It always names a commit: readers take one without for a
+/// close (#2714). Where the server names no merge commit, the head.
 pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate::event::MergeDone {
     crate::event::MergeDone {
         repo: repo.into(),
         pr,
+        commit: m.commit.or_else(|| Some(m.head.clone())),
         sha: m.head,
-        commit: m.commit,
         skip_review: skip_review.map(str::to_string),
     }
 }
@@ -2715,6 +2767,18 @@ esac
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
+            let kept = hub.cloned();
+            let again = move || {
+                let s = kept.clone();
+                Box::pin(async move { s })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+                    >
+            };
+            let hub_now = match hub_now {
+                None if hub.is_some() => Some(&again as &HubNow),
+                given => given,
+            };
             let a = Ask {
                 gh: &gh,
                 repo: "o/r",
@@ -3083,6 +3147,39 @@ esac
         state.apply(&read.into_event());
         let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// #2714: a STOP that comes after the merge's own look, while the gate runs, is seen right
+    /// before the merge; and with no state to ask then, nothing is merged.
+    #[tokio::test]
+    async fn a_stop_that_comes_while_the_gate_runs_merges_nothing() {
+        type Read = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+        >;
+        let f = Fake::new();
+        let clean = verdict_state(&f.head());
+        let mut stopped = clean.clone();
+        apply_agent(&mut stopped, "agent:h/s/lead", tell("lead", "STOP", "wait"));
+        for (later, says) in [(Some(stopped), "unread STOP"), (None, "no fresh state")] {
+            let f = Fake::new();
+            // The look after the gate still answers; the one before the merge is what differs.
+            let (first, asked) = (clean.clone(), std::sync::atomic::AtomicUsize::new(0));
+            let hub_now = move || {
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let s = if before {
+                    Some(first.clone())
+                } else {
+                    later.clone()
+                };
+                Box::pin(async move { s }) as Read
+            };
+            let (r, _) = f
+                .run_inner(&H[..9], None, None, Some(&clean), Some(&hub_now))
+                .await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{e}");
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
     }
 
     /// Stops the process a test's gate left, however the test ends.
@@ -5687,6 +5784,31 @@ prefix = \"s-\"
             terminal_done("o/r", 7, merged(None, false), None).is_none(),
             "a merge merely issued to a queue is not terminal: its verdict is not spent"
         );
+    }
+
+    #[test]
+    fn a_merged_pr_is_never_written_as_a_close() {
+        let gone = |merged| NotOpen {
+            pr: 7,
+            state: "MERGED".into(),
+            merged,
+        };
+        let merged = |commit| {
+            Some(Merged {
+                head: "h2".into(),
+                commit,
+                already: true,
+            })
+        };
+        let other_head = gone(merged(Some("m1".into()))).done("o/r", H);
+        assert_eq!(
+            (other_head.sha.as_str(), other_head.commit.as_deref()),
+            ("h2", Some("m1"))
+        );
+        let unnamed = gone(merged(None)).done("o/r", H);
+        assert_eq!(unnamed.commit.as_deref(), Some("h2"));
+        let closed = gone(None).done("o/r", H);
+        assert_eq!((closed.sha.as_str(), closed.commit), (H, None));
     }
 
     /// No host watches a merge the CLI only queued (#509): the note says how its lifecycle ends.

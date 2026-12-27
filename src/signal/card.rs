@@ -45,7 +45,7 @@ pub async fn hook(
     }
     let transcript = v["transcript_path"].as_str()?;
     tokio::time::timeout(BUDGET, async {
-        let (agent, program) = super::who_with(host, var).await?;
+        let (agent, program) = super::who_with(host, var, Some(&paths.dir)).await?;
         if program != "claude" {
             return None;
         }

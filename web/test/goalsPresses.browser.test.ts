@@ -182,6 +182,17 @@ test('“Not a goal” that fails says so, and the next try is the same press', 
     assert.equal(sent[0].press, sent[1].press);
   }, /500/));
 
+test('“Not a goal” whose reply was lost: once the hub shows that it holds it, Undo is there (#2714)', () =>
+  at(proposed, COMPUTER, async (tab, _sent, answer) => {
+    answer(500, {error: 'the reply was lost'});
+    await tab.getByRole('button', {name: 'Not a goal'}).click();
+    await tab.getByText('Not saved: the reply was lost').waitFor();
+    board = holding(true);
+    await tab.clock.runFor(4000);
+    await tab.getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(await tab.getByText('Not saved', {exact: false}).count(), 0);
+  }, /500/));
+
 test('a phone’s menu rows are a finger high, and a failed window keeps Save in the screen', () =>
   at(goal, {...PHONE, viewport: {width: 390, height: 560}}, async (tab, _sent, answer) => {
     await tab.getByRole('button', {name: 'Change', exact: true}).click();
