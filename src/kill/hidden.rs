@@ -88,7 +88,7 @@ fn seen(mut read: impl FnMut() -> Option<String>) -> Option<HashSet<Held>> {
 /// the one caller, has none open when it judges.
 fn holder(at: &std::os::fd::OwnedFd) -> std::io::Result<Option<i64>> {
     // Through the descriptor: the file that was looked at, whatever the path names now.
-    let file = std::fs::File::open(format!("/proc/self/fd/{}", fd_number(at)))?;
+    let file = std::fs::File::open(opened(at))?;
     // SAFETY: a zeroed `flock` is a valid one: from the start, over the whole file.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = libc::F_WRLCK as _;
@@ -225,7 +225,7 @@ fn holds_own_replica(
                 return false;
             };
             // Where the opened file is, not where the search saw it.
-            let at = std::fs::read_link(format!("/proc/self/fd/{}", fd_number(&fd)));
+            let at = std::fs::read_link(opened(&fd));
             let held = ask(&fd).ok().flatten() == Some(pid);
             let unnamed = table.iter().any(|l| l.file == file && l.pid <= 0);
             #[cfg(test)]
@@ -251,8 +251,9 @@ fn holds_own_replica(
     })
 }
 
-fn fd_number(fd: &std::os::fd::OwnedFd) -> i32 {
-    std::os::fd::AsRawFd::as_raw_fd(fd)
+/// The name of `fd` in this process: opening it opens the same file, reading it says where.
+fn opened(fd: &std::os::fd::OwnedFd) -> PathBuf {
+    format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(fd)).into()
 }
 
 /// The regular file at `path`: opened, what the kernel calls it, and its hard links, all of the
