@@ -636,6 +636,40 @@ mod unproved_tests {
         crate::ended::unproved::forget(data).unwrap();
         assert_eq!(may_start_coordinator(data), MayStart::Yes);
     }
+
+    /// A note the host's look took refuses nothing where its records cannot be read, as after an
+    /// update of the program; one a rotation or a move left does, and a look never undoes that.
+    #[test]
+    fn a_note_only_seen_at_work_refuses_nothing_where_it_cannot_be_told() {
+        use crate::ended::unproved;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        // This process, so the note's one is still there.
+        let pid = std::process::id();
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid,
+            started: crate::platform::started_exact(pid).unwrap(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+        unproved::seen(data, Some(&held), later()).unwrap();
+        assert!(refuse_start_by_command(data, None).is_ok());
+        assert_eq!(may_start_coordinator(data), MayStart::Yes);
+        assert!(unproved::unread(data).is_some());
+
+        unproved::add(data, &held).unwrap();
+        unproved::seen(data, Some(&held), later()).unwrap();
+
+        assert!(refuse_start_by_command(data, None).is_err());
+        assert!(matches!(may_start_coordinator(data), MayStart::Unproved(_)));
+        assert_eq!(unproved::unread(data), None);
+    }
 }
 
 #[cfg(test)]

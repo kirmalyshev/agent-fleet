@@ -592,3 +592,98 @@ fn a_rotation_passes_only_a_note_of_its_own_session_and_what_that_was_moved_to()
     moved.kill().unwrap();
     moved.wait().unwrap();
 }
+
+/// A look notes what the pane holds. After a left arrow the same process holds a new
+/// conversation: the note of the one that runs on stays.
+#[test]
+fn a_look_replaces_a_note_only_where_its_session_runs_nowhere_else() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let mut held = f.held(std::process::id());
+    held.started = crate::platform::started_exact(held.pid).unwrap();
+    let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let noted = || {
+        let text = std::fs::read_to_string(unproved::path(data)).unwrap();
+        [S, PERSON].map(|s| text.contains(s))
+    };
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert!(unproved::seen(data, Some(&held), past).is_err());
+    assert!(!unproved::path(data).exists(), "a late look wrote");
+    unproved::seen(data, Some(&held), later()).unwrap();
+    assert_eq!(noted(), [true, false]);
+    // `/clear`: the old conversation runs nowhere.
+    let mut new = held.clone();
+    new.session = PERSON.into();
+    unproved::seen(data, Some(&new), later()).unwrap();
+    assert_eq!(noted(), [false, true]);
+    // `←`: the old one goes on in the background, a new one begins in the pane.
+    unproved::forget(data).unwrap();
+    unproved::seen(data, Some(&held), later()).unwrap();
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::seen(data, Some(&new), later()).unwrap();
+    assert_eq!(noted(), [true, true]);
+    assert!(
+        unproved::refusal(data)
+            .unwrap()
+            .contains("claude stop b7dcd047")
+    );
+    // A look that finds no session changes nothing that still runs.
+    unproved::seen(data, None, later()).unwrap();
+    assert!(unproved::refusal(data).is_some());
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+}
+
+/// A program the coordinator runs carries its marks and writes as it: the refusal says that, not
+/// that the coordinator's conversation runs on.
+#[test]
+fn a_program_the_coordinator_started_is_named_as_that() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let name = "agent:t/probe/coordinator";
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .env("AGENT_FLEET_AGENT", name)
+        .spawn()
+        .unwrap();
+    f.session(child.id(), PERSON, "interactive", "idle");
+    let mut held = f.held(1000);
+    held.marks.insert("AGENT_FLEET_AGENT".into(), name.into());
+    unproved::add(data, &held).unwrap();
+
+    let why = unproved::refusal(data).unwrap();
+
+    assert!(
+        why.contains("a program the earlier coordinator started still runs"),
+        "{why}"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// An older build reads the list as sessions alone, and takes every one as the strict kind.
+#[test]
+fn a_note_only_seen_at_work_is_still_read_by_an_older_build() {
+    #[derive(serde::Deserialize)]
+    struct Old {
+        sessions: Vec<Held>,
+    }
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    unproved::seen(data, Some(&f.held(1000)), until).unwrap();
+
+    let text = std::fs::read_to_string(unproved::path(data)).unwrap();
+
+    assert!(text.contains(r#""seen":true"#), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Old>(&text).unwrap().sessions.len(),
+        1
+    );
+}

@@ -1681,6 +1681,9 @@ comeback after a restart or by a spawn of the root. The refusal names what runs 
 that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
 a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
 `agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.
+The host also notes the session while the coordinator sits, so one you send to the background
+yourself (`←`, `/background`) is noted too, at the latest 15 s after its conversation began. Where the records of such a note cannot
+be read, as after an update of Claude Code, it stops no start, and `doctor` says so.
 
 `[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
