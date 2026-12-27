@@ -22,7 +22,6 @@ pub struct JournalSought<'a> {
     pub goal: Option<&'a str>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl JournalSought<'_> {
     fn holds(&self, e: &Event) -> bool {
         let goal = match &e.body {
@@ -819,7 +818,6 @@ impl Store {
 
     /// The journal's lines (#2656) that `sought` asks for, the newest first, at most `limit`.
     // Its command comes with the writers, a release after this reader.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn journal(&self, sought: &JournalSought, limit: usize) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT json FROM events WHERE type = 'journal.noted' ORDER BY seq DESC",

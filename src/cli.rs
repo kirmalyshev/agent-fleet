@@ -9,6 +9,7 @@ pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
+pub(crate) mod journal;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
@@ -640,6 +641,27 @@ pub(crate) enum Cmd {
     Said {
         #[command(subcommand)]
         cmd: SaidCmd,
+    },
+    /// The fleet's journal: write one line, or with no line read the last ones. An agent writes
+    /// under its own name; a person at a shell cannot write yet. It rings nobody
+    Journal {
+        /// The line, 1 to 1000 characters, with no password or token in it.
+        line: Option<String>,
+        /// The task it is about; reading, only those of this task.
+        #[arg(long)]
+        task: Option<String>,
+        /// The goal it is about; reading, only those of this goal.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Only this day, in UTC: 2026-01-31.
+        #[arg(long, conflicts_with = "line")]
+        day: Option<chrono::NaiveDate>,
+        /// Only this agent's lines.
+        #[arg(long, conflicts_with = "line")]
+        by: Option<String>,
+        /// How many lines, the newest first [default and most: 200].
+        #[arg(short, conflicts_with = "line", value_parser = clap::value_parser!(u16).range(1..=200))]
+        n: Option<u16>,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -1553,6 +1575,20 @@ pub(crate) enum TaskCmd {
         /// taken off it.
         #[arg(long, conflicts_with = "goal")]
         no_goal: bool,
+        /// When it is due, ahead and with its zone: 2026-03-02T03:00Z. From then its owner is
+        /// rung once a day while it stays open.
+        #[arg(long, value_name = "TIME")]
+        due: Option<String>,
+    },
+    /// Say when an open task is due, or with --clear that it no longer is. Its owner, who made
+    /// it, a lead above either or the coordinator; a person at a shell cannot yet.
+    Due {
+        task: String,
+        /// Ahead and with its zone: 2026-03-02T03:00Z.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        when: Option<String>,
+        #[arg(long)]
+        clear: bool,
     },
     /// Take an open task off the goal it hangs on; it is not cancelled. Its owner, who made it,
     /// a lead above either, the coordinator or the person.

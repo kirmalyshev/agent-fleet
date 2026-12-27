@@ -1521,6 +1521,24 @@ impl Client {
     }
 
     /// `GET /said` (#2509): the records, each `{event, text}`.
+    /// `GET /journal` (#2656): the newest lines first, and whether older ones were left out.
+    pub async fn journal(
+        &self,
+        which: &[(&str, &str)],
+    ) -> Result<(Vec<crate::event::Event>, bool)> {
+        #[derive(Deserialize)]
+        struct Read {
+            lines: Vec<crate::event::Event>,
+            more: bool,
+        }
+        let limit = Duration::from_secs(30);
+        let res = self
+            .get_with("/journal", limit, |_, r| r.query(which))
+            .await?;
+        let read: Read = res.json().await?;
+        Ok((read.lines, read.more))
+    }
+
     pub async fn said(&self, which: &[(&str, &str)]) -> Result<Vec<Value>> {
         let limit = Duration::from_secs(30);
         let res = self.get_with("/said", limit, |_, r| r.query(which)).await?;

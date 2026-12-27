@@ -1785,6 +1785,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
         Cmd::Said { .. } => return cli::said::said(&ctx).await,
+        Cmd::Journal { .. } => return cli::journal::journal(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,

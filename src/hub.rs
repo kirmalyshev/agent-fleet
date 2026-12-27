@@ -42,6 +42,7 @@ mod commit;
 mod files;
 mod fonts;
 mod goals;
+mod journal;
 mod link;
 mod panes;
 mod phones;
@@ -2857,6 +2858,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/decisions", get(get_decisions))
+        .route("/journal", get(journal::get_journal))
         .route("/said", get(said::get_said))
         .route("/said/forget", post(said::post_forget))
         .route("/stats", get(get_stats))
