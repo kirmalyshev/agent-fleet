@@ -48,6 +48,7 @@ mod starts;
 mod succession;
 pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
+mod typing;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -287,6 +288,10 @@ pub(crate) struct Host {
     pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
+    /// The panes whose agent is being briefed (`typing`).
+    briefed: Mutex<std::collections::BTreeSet<String>>,
+    /// The lock file of `typing` failed, and that was said.
+    typing_file_said: std::sync::atomic::AtomicBool,
     /// Fires after an `agent.state` is recorded.
     seen: Notify,
     started: Instant,
@@ -689,11 +694,6 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
-    /// The lock every typing into a pane takes (`typing`), for code outside this module.
-    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.typing.lock().await
-    }
-
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
@@ -745,6 +745,8 @@ impl Host {
             proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
+            briefed: Default::default(),
+            typing_file_said: Default::default(),
             quiet: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
                 |_: &str| Ok(Vec::new())
