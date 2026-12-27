@@ -26,6 +26,10 @@ pub(crate) struct Notes {
     /// The old coordinator was asked to `/exit`: from here its end counts, however late.
     #[serde(default)]
     pub asked: bool,
+    /// What tells the old coordinator's session apart, taken before its `/exit` (#2409):
+    /// `None` where its program keeps no records, and the pane is the whole proof.
+    #[serde(default)]
+    pub old: Option<crate::ended::Held>,
     /// A pane on the way back whose start is not yet seen to have left one coordinator or none.
     #[serde(default)]
     pub home_pane: Option<String>,

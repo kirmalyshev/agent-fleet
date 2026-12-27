@@ -159,6 +159,27 @@ impl super::Host {
                 self.end_old(seat, &pane).await
             }
             Step::OldEnded => {
+                // An empty pane proves nothing of a session the program can move away (#2409).
+                if let Some(held) = notes.as_ref().and_then(|n| n.old.as_ref()) {
+                    if crate::ended::ask(held, true) != crate::ended::Answer::Ended {
+                        match crate::rotate::end_left(held).await {
+                            Ok(left) => left.iter().for_each(|l| say(data, l)),
+                            Err(e) => {
+                                return self
+                                    .no_successor(seat, &format!(
+                                        "the old coordinator left its pane, and its conversation \
+                                         may still run: {e:#}. Look with: claude agents, end what \
+                                         is left of it, then start it with: agent-fleet \
+                                         coordinator claude"
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    if let Some(unseen) = crate::ended::unseen(held) {
+                        say(data, unseen);
+                    }
+                }
                 let place = place(&seat.at).context("the seat names no chat server")?;
                 if let Some(Notes {
                     pane: Some(pane),
@@ -316,22 +337,86 @@ impl super::Host {
             if !resting || self.hold_exit(pane, program).await.is_some() {
                 return Ok(());
             }
+            // What tells its session apart, while the pane still holds it (#2409).
+            let looked = match crate::ended::capture(sock, pane).await {
+                Ok(held) => match held.as_ref().map(crate::ended::elsewhere) {
+                    Some(moved) => moved.map(|moved| (held, moved)),
+                    None => Ok((held, false)),
+                },
+                Err(e) => Err(e),
+            };
+            let (held, moved) = match looked {
+                Ok(looked) => looked,
+                Err(e) => {
+                    let why = format!("whether it would end for good is not known: {e:#}");
+                    return self.abort_move(seat, &why).await;
+                }
+            };
+            seat_move::update(data, &seat.attempt, |n| n.old = held.clone())?;
+            // Already in the background, and the pane only views it: `/exit` would end nothing.
+            if let Some(held) = held.as_ref().filter(|_| moved) {
+                return match crate::rotate::end_moved(sock, pane, held).await {
+                    Ok(left) => {
+                        left.iter().for_each(|l| say(data, l));
+                        seat_move::update(data, &seat.attempt, |n| n.asked = true)
+                    }
+                    Err(e) if e.is::<crate::rotate::AtShell>() => {
+                        self.no_successor(seat, &format!("{e:#}")).await
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "it runs in the background and was not ended, so it is still the \
+                             coordinator: {e:#}"
+                        );
+                        self.abort_move(seat, &why).await
+                    }
+                };
+            }
             say(data, "the coordinator is at rest: asking it to /exit");
             seat_move::update(data, &seat.attempt, |n| n.asked = true)?;
             if let Err(e) = crate::rotate::ask_exit(sock, pane).await {
                 say(data, &format!("{e:#}: it may have arrived all the same"));
             }
         }
-        if let Err(e) = crate::rotate::await_exit(sock, pane).await {
-            say(
+        let held = seat_move::noted(data).and_then(|n| n.old);
+        match crate::rotate::await_exit(sock, pane, held.as_ref()).await {
+            Ok(left) => left.iter().for_each(|l| say(data, l)),
+            Err(e) if e.is::<crate::rotate::AtShell>() => {
+                return self.no_successor(seat, &format!("{e:#}")).await;
+            }
+            Err(e) => say(
                 data,
                 &format!(
                     "the coordinator has not left yet ({e:#}): watching it; `agent-fleet \
                      coordinator move --to herdr` gives the move up"
                 ),
-            );
+            ),
         }
         Ok(())
+    }
+
+    /// Gives the move up where no coordinator may be left to hear it: the standing leads do.
+    async fn no_successor(&self, seat: &Seat, why: &str) -> Result<()> {
+        self.move_to(seat, At::Home)?;
+        say(
+            &self.cfg.data_dir,
+            &format!("given up, no chat is started: {why}"),
+        );
+        match self.view() {
+            Ok(view) => {
+                for to in crate::rotate::failure_recipients(&view.state, true) {
+                    let text = format!("coordinator move: no chat is started: {why}");
+                    if !self.tell_ref(to, "BLOCKED", "coordinator-move", text).await {
+                        say(&self.cfg.data_dir, "the leads were not told");
+                    }
+                }
+            }
+            Err(e) => say(
+                &self.cfg.data_dir,
+                &format!("the leads were not told: {e:#}"),
+            ),
+        }
+        self.finish(seat).await
     }
 
     /// Why nothing may be typed into `pane` now: `/exit` behind a draft would send the draft.
@@ -983,7 +1068,22 @@ mod tests {
             .lock()
             .unwrap()
             .insert("w:1".into(), COORDINATOR.into());
+        // Pid 1 is no pane's shell: nothing under it is taken for the pane's session.
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 1);
         (host, fake, notes)
+    }
+
+    /// #2409: whether the old one would end for good is not known: it is not told to.
+    #[tokio::test]
+    async fn no_exit_is_typed_into_a_pane_whose_session_cannot_be_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        seat_move::note(dir.path(), &notes).unwrap();
+        *fake.info_fails.lock().unwrap() = true;
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
     }
 
     #[tokio::test]
@@ -1147,6 +1247,72 @@ mod tests {
             panic!("the move goes on");
         };
         assert_eq!(now.at, At::OldEnded(place()));
+    }
+
+    /// #2409: the pane at its shell, the session alive in the background: no chat starts.
+    #[tokio::test]
+    async fn no_chat_starts_while_the_old_session_runs_behind_an_empty_pane() {
+        for runs_on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, mut notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::Agreed(place()));
+            let folder = dir.path().join("claude");
+            let write = |at: &str, value: Value| {
+                let file = folder.join(at);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, value.to_string()).unwrap();
+            };
+            let (old, moved) = (
+                "09b7b907-ad5f-48ee-b608-fda335ae8dca",
+                "b7dcd047-df20-4cf6-ac95-e3e0b2fccd70",
+            );
+            if runs_on {
+                // In a turn, under a process that runs: this test's own.
+                let (pid, now) = (std::process::id(), chrono::Utc::now().timestamp_millis());
+                write(
+                    &format!("sessions/{pid}.json"),
+                    json!({ "pid": pid, "sessionId": moved, "startedAt": now, "kind": "bg",
+                        "status": "busy", "jobId": "b7dcd047" }),
+                );
+                write(
+                    "jobs/b7dcd047/state.json",
+                    json!({ "sessionId": moved, "movedFromSessionId": old }),
+                );
+            }
+            notes.asked = true;
+            notes.old = Some(crate::ended::Held {
+                kind: "claude".into(),
+                // No such process: the pane's own has left.
+                pid: u32::MAX - 1,
+                started: chrono::Utc::now(),
+                session: old.into(),
+                folder: folder.clone(),
+                folder_set: None,
+                program: folder.join("claude"),
+                sees_shells: true,
+                marks: Default::default(),
+            });
+            seat_move::note(dir.path(), &notes).unwrap();
+            *fake.left.lock().unwrap() = true;
+            host.seat_step(&seat).await.unwrap();
+            tokio::time::sleep(EMPTY_HOLDS * 2).await;
+            host.seat_step(&seat).await.unwrap();
+            let now = seat::read(dir.path());
+            match runs_on {
+                true => {
+                    assert_eq!(now, Read::Missing, "given up");
+                    let log =
+                        std::fs::read_to_string(dir.path().join("coordinator-move.log")).unwrap();
+                    assert!(log.contains("may still run"), "{log}");
+                }
+                false => {
+                    let Read::Seat(now) = now else {
+                        panic!("the move goes on: {now:?}");
+                    };
+                    assert_eq!(now.at, At::OldEnded(place()));
+                }
+            }
+        }
     }
 
     #[tokio::test]

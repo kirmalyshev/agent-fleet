@@ -1252,14 +1252,41 @@ pub(crate) async fn ask_exit(sock: &Mux, pane: &str) -> Result<()> {
     Ok(())
 }
 
-/// Waits for the session in `pane`, asked to `/exit`, to leave, and answers its exit dialog.
-pub(crate) async fn await_exit(sock: &Mux, pane: &str) -> Result<()> {
-    let w = Waits {
-        exit: Duration::from_secs(5 * 60),
+/// The waits of [`await_exit`] and [`end_moved`]: a turn or an exit is waited for once.
+fn once() -> Waits {
+    let (exit, retry) = match cfg!(test) {
+        true => (Duration::from_millis(300), Duration::from_millis(50)),
+        false => (Duration::from_secs(5 * 60), WAITS.retry),
+    };
+    Waits {
+        exit,
+        retry,
         gone: Duration::ZERO,
         ..WAITS
-    };
-    leave(sock, pane, &w, None, None).await
+    }
+}
+
+/// Waits for the session in `pane`, asked to `/exit`, to leave, and answers its exit dialog.
+/// What had to be left of it comes back; [`AtShell`]: it ended, and the pane still shows its
+/// list of sessions.
+pub(crate) async fn await_exit(sock: &Mux, pane: &str, held: Option<&Held>) -> Result<Vec<String>> {
+    leave(sock, pane, held, &once(), None, None).await
+}
+
+/// Ends the session of `held` that the program moved to the background, its pane only viewing
+/// it, and closes the program's list there; [`AtShell`] as of [`await_exit`].
+pub(crate) async fn end_moved(sock: &Mux, pane: &str, held: &Held) -> Result<Vec<String>> {
+    let w = once();
+    let left = ended::finish_off(held, false, w.exit, w.retry).await?;
+    close_list(sock, pane, &w).await?;
+    Ok(left)
+}
+
+/// Ends what is left of `held` once its pane is at the shell, and proves that nothing holds the
+/// conversation.
+pub(crate) async fn end_left(held: &Held) -> Result<Vec<String>> {
+    let w = once();
+    ended::finish_off(held, true, w.exit, w.retry).await
 }
 
 async fn swap(
