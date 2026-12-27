@@ -1,6 +1,6 @@
 //! Text views. Each is a pure function of the state and the current time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
