@@ -139,6 +139,21 @@ pub async fn runs_started_by(
     github::runs_started_by(gh, repo, branch, event, fields, limit).await
 }
 
+/// The CI runs a push of `commit` started.
+pub async fn push_runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<serde_json::Value>> {
+    github::push_runs(gh, repo, commit).await
+}
+
+/// The jobs of CI run `run`: `jobs`, at most 100 of them, and `total_count`.
+pub async fn run_jobs(gh: &str, repo: &str, run: u64) -> Result<serde_json::Value> {
+    github::run_jobs(gh, repo, run).await
+}
+
+/// Cancels CI run `run`.
+pub async fn cancel_run(gh: &str, repo: &str, run: u64) -> Result<()> {
+    github::cancel_run(gh, repo, run).await
+}
+
 /// How the commit `head` stands to `base`: `ahead`, `behind`, `identical` or `diverged`.
 pub async fn compare_status(gh: &str, repo: &str, base: &str, head: &str) -> Result<String> {
     github::compare_status(gh, repo, base, head).await

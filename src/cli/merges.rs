@@ -418,6 +418,25 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
 
 const HUB_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// `merge::Ask::hub_now` of a merge or batch run here: the hub's own state, waited for while it
+/// restarts, as it does when an update is installed beside the gate (#2374).
+fn hub_now(
+    client: Option<client::Client>,
+) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>> + Send + Sync
+{
+    move || {
+        let client = client.clone();
+        Box::pin(async move {
+            let client = client?;
+            let say = |l: String| eprintln!("{l}");
+            let read = || client.state();
+            merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
+                .await
+                .ok()
+        })
+    }
+}
+
 /// The hub as a batch's runner reads and writes it.
 struct BatchHub<'a>(&'a Ctx);
 
@@ -455,21 +474,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     let checkout = crate::retire::checkout_for(repo, served.remove(repo), None)?;
     let co = || Ok(checkout.clone());
     let caller = ctx.me().await?.id;
-    let hub_now = {
-        let client = ctx.client().ok();
-        move || {
-            let client = client.clone();
-            Box::pin(async move {
-                let client = client?;
-                let say = |l: String| eprintln!("{l}");
-                let read = || client.state();
-                merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
-                    .await
-                    .ok()
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
-        }
-    };
+    let hub_now = hub_now(ctx.client().ok());
     let setup = merge::stack::Setup {
         gh: &gh,
         repo,
@@ -622,19 +627,7 @@ async fn merge_one(
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
     let hub = brake_state(ctx).await?;
     let caller = ctx.me().await?.id;
-    let hub_now = {
-        let client = ctx.client().ok();
-        move || {
-            let client = client.clone();
-            Box::pin(async move {
-                match client {
-                    Some(c) => c.state().await.ok(),
-                    None => None,
-                }
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
-        }
-    };
+    let hub_now = hub_now(ctx.client().ok());
     let ask = merge::Ask {
         gh: &gh,
         repo: &repo,
@@ -714,6 +707,33 @@ fn tick() -> std::time::Duration {
 
 #[cfg(test)]
 mod tests {
+    /// #2374: an install restarts the hub while a gate runs, and the look right before the merge
+    /// must not fail over that.
+    #[tokio::test]
+    async fn the_state_before_a_merge_is_waited_for_while_the_hub_restarts() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new(
+            &format!("http://{at}"),
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let back = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+            let state = || async { axum::Json(crate::state::State::default()) };
+            let app = axum::Router::new().route("/state", axum::routing::get(state));
+            axum::serve(listener, app).await.unwrap();
+        };
+        let now = super::hub_now(Some(client));
+        tokio::select! {
+            () = back => panic!("the hub ended"),
+            got = now() => assert!(got.is_some()),
+        }
+    }
+
     use super::*;
 
     /// #509: a post kept pending because the reviewer's spawn result has not landed is not a

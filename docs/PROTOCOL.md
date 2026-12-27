@@ -4548,7 +4548,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    own gate) gives `[merge]`: `gate`, a script path in the repository, and `host`, the fleet host
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
    the base's tip, and is set only once every host runs a binary that knows it; `label_checks`, a
-   list of `{label, check, if_run}` (below). Only GitHub's 404 means no file; then the
+   list of `{label, check, if_run}` (below); `ends_older_runs`, the workflows whose older runs a
+   batch cancels ([Batches](#batches); set it on a host only once that host runs a version that
+   knows it, as an older one refuses the table). Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
    wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
@@ -4819,6 +4821,13 @@ dir).
   voids the proof. Each merge asks for the base's runs anew, the jobs of a run that ended only
   once a batch (a re-run is read anew), and waits for no `UNKNOWN` of GitHub's `mergeable`:
   conflicts are worked out from the trees.
+- **The base's runs of a lot:** off unless `[merge] ends_older_runs` names workflows, as GitHub
+  shows their names (`ends_older_runs = ["Rust"]`): elsewhere a push run may be a deploy under
+  way. After each merge the batch cancels the unfinished push runs of those workflows of the
+  merge before it (#2696), never of its first or its newest merge: the gate passed the tip. A run
+  stays when a job of it failed (its red stays readable), or when the newer commit did not start
+  its workflow (a `paths` filter). What GitHub does not list or refuses is said, and the batch goes
+  on. A cancelled commit gets no tag from CI. It needs a token that may write Actions.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once. If the last red stack held more than that PR, the gate first runs on it
   alone on the base as it is: the gate also compares with the base and asks things of single PRs
@@ -4854,9 +4863,12 @@ commit beside it is what counts), and `doctor` reports `build` when live hosts d
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
-unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
-connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
-when the build ends is waited out as below.
+unanswered and at most 75 min old, or a merge of this host's runs on it (#1285): the request
+waits for the next tick. A gate of another process (a batch or a merge run in a pane) holds no
+start and no download (#2374): the host's exit ends no process of that one, and its reads of the
+hub wait while the hub restarts. Only a build waits for it, where it would take its seat, for at
+most 3 h; past that nothing was built, which is no failed try. The restart after a build waits for
+it too.
 
 A due update goes before the next merge gate (#1468), decided on the host, since several leads
 send merges to it. One value in the host's run state says who goes first: `open`, `update next`
@@ -4867,7 +4879,7 @@ checkout. A gate that has just got the gate lock and finds that one held gives t
 back and waits, whether the host or `agent-fleet merge` in a process of its own runs it; then
 its merge starts over. Running gates are not cut, and a merge with no gate does not wait. A
 `merge.requested` not yet at its gate no longer holds the update; only a running merge or gate
-does, and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
+does (a gate of another process only a build, above), and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
 death. An update that ends with no restart (`current`, `skipped`, `failed`), a host no longer
 behind, or one not asking because of its load, makes it `open`. One that has not got through
 30 min after it went first is `gave up`: gates start again, the host logs it, and it can go
@@ -5034,7 +5046,7 @@ The update is hardened:
   user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
-  merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
+  merge of its own runs, or after a build a merge gate of another process (#1285), it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
   3 h it tells the root coordinator and goes on. Then it moves
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
