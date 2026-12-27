@@ -2533,6 +2533,10 @@ the host re-reads it each minute.
   list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
   and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
+- A due sweep removes, from the `objects/pack` of each connected repository, the plain files
+  named `tmp_pack_*`, `tmp_idx_*` or `tmp_rev_*` that were last written 24 hours ago or more and
+  that no process has open (#2650); a probe that cannot be read keeps the file, said in the
+  report. It runs no `git gc` and no `git prune`, which would also take unreachable commits.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as

@@ -21,6 +21,7 @@ pub(crate) use keep::{Class, Keep};
 
 mod copies;
 pub(crate) mod deletions;
+pub(crate) mod fetch_left;
 mod keep;
 pub(crate) mod leftover;
 pub(crate) mod proof;

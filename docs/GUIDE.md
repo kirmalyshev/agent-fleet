@@ -629,6 +629,10 @@ Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is 
 memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
 not as freed disk.
 
+A due sweep also removes what a cut-off fetch left in a connected repository: the `tmp_pack_*`,
+`tmp_idx_*` and `tmp_rev_*` files in `objects/pack` that no process has open and nothing wrote
+into for 24 hours. It runs no `git gc` or `git prune`.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.
