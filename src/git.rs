@@ -154,8 +154,8 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
 /// How long `catch_up` gives a fetch.
 const CATCH_UP_FETCH: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `git fetch` in `dir`, asking nothing and bounded: a remote that stalls must not hold the
-/// host's cleanup pass.
+/// `git fetch` in `dir`, asking nothing and bounded, its process group killed past the limit: a
+/// remote that stalls must not hold the host's cleanup pass.
 async fn fetch_bounded(dir: &Path) {
     let mut cmd = command_async(
         dir,
@@ -169,10 +169,9 @@ async fn fetch_bounded(dir: &Path) {
     );
     scrub_git_env(&mut cmd);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stdin(std::process::Stdio::null());
     // A fetch that fails leaves what was fetched before to say it.
-    let _ = tokio::time::timeout(CATCH_UP_FETCH, cmd.output()).await;
+    let _ = crate::kill::limited(cmd, CATCH_UP_FETCH).await;
 }
 
 /// What `catch_up` did with a checkout.
@@ -195,9 +194,14 @@ pub(crate) enum CaughtUp {
 /// the repository's scripts run from the files they were merged with: on the default branch,
 /// nothing uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect
 /// stopped, and no process in it (`busy` says why not). A checked-out submodule moves with it,
-/// when its new commit is there or can be fetched. Only for a repository with a `.agent-fleet` on
-/// `origin/HEAD`. One that fails a condition is left as it is.
-pub(crate) async fn catch_up(dir: &Path, busy: impl Fn() -> Option<String>) -> CaughtUp {
+/// when its new commit is there or can be fetched. No file that git ignores is overwritten. Only
+/// for a repository with a `.agent-fleet` on `origin/HEAD`. One that fails a condition is left as
+/// it is. `busy` is asked last, right before the merge: the fetches before it take their time.
+pub(crate) async fn catch_up<F, Fut>(dir: &Path, busy: F) -> CaughtUp
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
     // No hook or monitor of the checkout runs: the config is not the fleet's.
     let ask = |args: &'static [&'static str]| async move {
         let off = [
@@ -291,12 +295,28 @@ pub(crate) async fn catch_up(dir: &Path, busy: impl Fn() -> Option<String>) -> C
                 ));
             }
         }
-        submodules.push(path.to_string());
+        // The update is a checkout, which overwrites an ignored file without a word.
+        match ignored_in_the_way(&at, sha).await {
+            Ok(None) => submodules.push(path.to_string()),
+            Ok(Some(file)) => {
+                return held(format!(
+                    "the pull would overwrite {path}/{file}, which git ignores"
+                ));
+            }
+            Err(why) => return held(format!("the submodule {path} cannot be read: {why}")),
+        }
     }
-    if let Some(why) = busy() {
+    if let Some(why) = busy().await {
         return held(why);
     }
-    if let Err(why) = ask(&["merge", "--quiet", "--ff-only", "origin/HEAD"]).await {
+    let merge = &[
+        "merge",
+        "--quiet",
+        "--ff-only",
+        "--no-overwrite-ignore",
+        "origin/HEAD",
+    ];
+    if let Err(why) = ask(merge).await {
         return held(format!("git merge --ff-only refused: {why}"));
     }
     if !submodules.is_empty() {
@@ -311,6 +331,38 @@ pub(crate) async fn catch_up(dir: &Path, busy: impl Fn() -> Option<String>) -> C
         }
     }
     CaughtUp::Moved { from, to: head }
+}
+
+/// An ignored file of the checkout `dir` that a checkout of `sha` would write over: one at a
+/// path `sha` adds, or above or below it.
+async fn ignored_in_the_way(dir: &Path, sha: &str) -> Result<Option<String>, String> {
+    let off = ["-c", "core.fsmonitor=false"];
+    let ignored = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+    ];
+    let added = [
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=A",
+        "HEAD",
+        sha,
+    ];
+    let ignored = answer(dir, &[&off[..], &ignored].concat()).await?;
+    let added = answer(dir, &[&off[..], &added].concat()).await?;
+    let names = |list: &str| -> Vec<std::path::PathBuf> {
+        list.split_terminator('\0').map(Into::into).collect()
+    };
+    let added = names(&added);
+    Ok(names(&ignored)
+        .into_iter()
+        .find(|i| added.iter().any(|a| i.starts_with(a) || a.starts_with(i)))
+        .map(|i| i.display().to_string()))
 }
 
 /// `git -C dir args`' stdout as it is; Err names the command and carries its stderr.
@@ -476,6 +528,10 @@ mod tests {
 mod catch_up_tests {
     use super::*;
 
+    fn free() -> std::future::Ready<Option<String>> {
+        std::future::ready(None)
+    }
+
     fn git(dir: &Path, args: &[&str]) -> String {
         let all = [&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat();
         let out = command(dir, &all).output().unwrap();
@@ -506,7 +562,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_clean_checkout_that_is_only_behind_is_fast_forwarded() {
         let (_d, co, old, new) = behind();
-        let got = catch_up(&co, || None).await;
+        let got = catch_up(&co, free).await;
         assert_eq!(
             got,
             CaughtUp::Moved {
@@ -515,7 +571,7 @@ mod catch_up_tests {
             }
         );
         assert_eq!(git(&co, &["rev-parse", "HEAD"]), new);
-        assert_eq!(catch_up(&co, || None).await, CaughtUp::Not);
+        assert_eq!(catch_up(&co, free).await, CaughtUp::Not);
     }
 
     /// A checked-out submodule moves with the pull, so the checkout stays clean for the next.
@@ -539,12 +595,48 @@ mod catch_up_tests {
         git(&origin.join("sub"), &["pull", "-q"]);
         let new = commit(&origin, ".agent-fleet/b");
         let co = d.path().join("co");
-        match catch_up(&co, || None).await {
+        match catch_up(&co, free).await {
             CaughtUp::Moved { to, .. } => assert_eq!(to, new),
             other => panic!("{other:?}"),
         }
         assert_eq!(git(&co.join("sub"), &["rev-parse", "HEAD"]), next);
         assert_eq!(git(&co, &["status", "--porcelain"]), "");
+
+        // The next pull would write over a file the submodule's checkout ignores.
+        let sub = co.join("sub");
+        let exclude = git(&sub, &["rev-parse", "--git-path", "info/exclude"]);
+        std::fs::write(sub.join(exclude), "local.conf\n").unwrap();
+        std::fs::write(sub.join("local.conf"), "mine").unwrap();
+        commit(&lib, "local.conf");
+        git(&origin.join("sub"), &["pull", "-q"]);
+        commit(&origin, ".agent-fleet/c");
+        match catch_up(&co, free).await {
+            CaughtUp::Held { why, .. } => assert!(why.contains("sub/local.conf"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), new);
+        assert_eq!(
+            std::fs::read_to_string(sub.join("local.conf")).unwrap(),
+            "mine"
+        );
+    }
+
+    /// A file git ignores is the person's: a pull that brings one of its name is held.
+    #[tokio::test]
+    async fn an_ignored_file_is_not_overwritten() {
+        let (d, co, old, _new) = behind();
+        std::fs::write(co.join(".git/info/exclude"), "local.conf\n").unwrap();
+        std::fs::write(co.join("local.conf"), "mine").unwrap();
+        commit(&d.path().join("origin"), "local.conf");
+        match catch_up(&co, free).await {
+            CaughtUp::Held { why, .. } => assert!(why.contains("local.conf"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), old);
+        assert_eq!(
+            std::fs::read_to_string(co.join("local.conf")).unwrap(),
+            "mine"
+        );
     }
 
     /// Each condition alone holds the pull, and says itself.
@@ -598,7 +690,7 @@ mod catch_up_tests {
             spoil(&co);
             let before = git(&co, &["rev-parse", "HEAD"]);
             let busy = (said == "process 7").then(|| "process 7 works in it".to_string());
-            match catch_up(&co, || busy.clone()).await {
+            match catch_up(&co, || std::future::ready(busy.clone())).await {
                 CaughtUp::Held { head, why } => {
                     assert_eq!(head, new);
                     assert!(why.contains(said), "{said}: {why}");

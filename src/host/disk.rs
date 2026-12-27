@@ -1574,8 +1574,14 @@ impl Host {
     /// behind is told to the repository's lead once a head.
     async fn catch_up(&self, repo: &str, dir: &Path) {
         let root = scan::real(&dir.to_string_lossy());
-        let procs = scan::table_wait().await;
-        let busy = || busy_in(procs.as_ref(), &root);
+        // Both asked right before the merge, after the fetches. A gate runs its scripts out of
+        // the checkout from programs that may stand elsewhere, which the table does not show.
+        let busy = || async {
+            if crate::merge::gate_running(dir).await {
+                return Some("a merge gate runs from it".to_string());
+            }
+            busy_in(scan::table_wait().await.as_ref(), &root)
+        };
         let (head, why) = match crate::git::catch_up(dir, busy).await {
             crate::git::CaughtUp::Not => return,
             crate::git::CaughtUp::Moved { from, to } => {
@@ -1889,6 +1895,49 @@ mod tests {
         inside.wait().unwrap();
         let unread = busy_in(None, "/w").unwrap();
         assert!(unread.contains("cannot be read"), "{unread}");
+    }
+
+    /// #2011: the processes are read after the fetch, so one that started during it holds the
+    /// pull, and so does a merge gate that runs from the checkout.
+    #[tokio::test]
+    async fn what_starts_during_the_fetch_or_gates_from_the_checkout_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (_origin, co) = behind_checkout(&root);
+        let held = || std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
+        let moved = || co.join(".agent-fleet/clean.sh").exists();
+
+        let gate = crate::lock::try_lock(&co.join(".git").join(crate::merge::GATE_LOCK))
+            .unwrap()
+            .unwrap();
+        host.catch_up("o/r", &co).await;
+        assert!(!moved() && held().is_ok(), "a running gate holds it");
+        drop(gate);
+
+        // The far end of the fetch starts a process in the checkout.
+        let (upload, pid) = (root.join("upload-pack"), root.join("pid"));
+        crate::write_script(
+            &upload,
+            &format!(
+                "#!/bin/sh\ncd '{}' && {{ sleep 60 >/dev/null 2>&1 </dev/null & echo $! >'{}'; }}\n\
+                 cd /\nexec git upload-pack \"$@\"\n",
+                co.display(),
+                pid.display()
+            ),
+        );
+        let set = [
+            "config",
+            "remote.origin.uploadpack",
+            upload.to_str().unwrap(),
+        ];
+        let ok = crate::git::command(&co, &set).status().unwrap().success();
+        assert!(ok);
+        host.catch_up("o/r", &co).await;
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        let pulled = moved();
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        assert!(!pulled, "a process started during the fetch holds it");
     }
 
     #[test]
