@@ -610,7 +610,14 @@ impl<'a> Move<'a> {
                 _ => !host_runs(&data)?,
             };
             if !free {
-                bail!("a {} still runs that setup did not start", role.name());
+                match role {
+                    Role::Hub => bail!(
+                        "{} is taken by a program setup did not start, a hub or another one: \
+                         end it, then run `agent-fleet setup` again",
+                        self.listen
+                    ),
+                    _ => bail!("a host still runs that setup did not start"),
+                }
             }
             let unit = match role {
                 Role::Hub => &self.hub,
