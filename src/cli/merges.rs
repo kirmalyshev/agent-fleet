@@ -128,6 +128,20 @@ fn review_post_outcome(
     ))
 }
 
+/// The batch's rebuild of a PR left behind. A hub that does not answer is said and no more: what
+/// has merged stays a merge that went through.
+async fn rebuild(
+    ctx: &Ctx,
+    setup: &merge::stack::Setup<'_>,
+    next: &[merge::stack::Candidate],
+    say: &(dyn Fn(String) + Sync),
+) {
+    match ctx.state().await {
+        Ok(state) => merge::stack::rebuild_next(setup, &state, next, say).await,
+        Err(e) => say(format!("nothing rebuilt: no state of the fleet: {e:#}")),
+    }
+}
+
 /// The state a merge checks its caller's unread tells against. With none it is refused: a brake
 /// told to the caller would go unseen.
 pub(crate) async fn brake_state(ctx: &Ctx) -> Result<State> {
@@ -482,7 +496,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         return Ok(());
     }
     if after.is_none() && !next.is_empty() {
-        merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
+        rebuild(ctx, &setup, &next, &say).await;
     }
     match members.as_slice() {
         [] => Ok(()),
@@ -490,7 +504,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         [one] => {
             merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
             if after == Some(one.pr) && !next.is_empty() {
-                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
+                rebuild(ctx, &setup, &next, &say).await;
             }
             Ok(())
         }
@@ -506,7 +520,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             if let Some(first) = after
                 && ran.merged.contains(&first)
             {
-                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, &next, &say).await;
+                rebuild(ctx, &setup, &next, &say).await;
             }
             if !ran.broke.is_empty() {
                 std::process::exit(1);

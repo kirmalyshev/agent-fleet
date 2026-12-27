@@ -610,7 +610,6 @@ fn order(
     }
     ready.truncate(max);
     // Only behind a batch that takes one: `--max` may have cut it.
-    // Only behind a batch that takes one: `--max` may have cut it.
     let after = ready.iter().find(|c| changes_built(c, built)).map(|c| c.pr);
     if after.is_none() {
         next.clear();
