@@ -1908,7 +1908,7 @@ pub(crate) async fn proven_pane(
 ) -> std::result::Result<String, &'static str> {
     let up = up.ok_or("no agent of that name is up")?;
     let born = ulid::Ulid::from_string(&up.life).map(|id| DateTime::<Utc>::from(id.datetime()));
-    if born.is_none_or(|at| at < since) {
+    if !born.is_ok_and(|at| at >= since) {
         return Err("the agent that is up did not come up after the request");
     }
     let got = herdr_call(mux, "agent.get", json!({ "target": r.name }))
