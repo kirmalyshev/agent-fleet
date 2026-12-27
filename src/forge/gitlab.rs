@@ -43,6 +43,8 @@ pub struct Found {
     pub user: String,
     /// `None` while the repository has no commit.
     pub default_branch: Option<String>,
+    /// Whether the token's account may push to the default branch.
+    pub can_push: Option<bool>,
     /// What this project is set to that a merge by the fleet will not do.
     pub cannot: Vec<&'static str>,
 }
@@ -196,7 +198,18 @@ impl Server {
         if project["merge_trains_enabled"] == true {
             cannot.push("it merges through merge trains");
         }
+        let can_push = match project["default_branch"].as_str() {
+            Some(branch) => {
+                let branch = pulls::escaped(branch);
+                let path = format!("projects/{}/repository/branches/{branch}", self.id());
+                self.find(&path, &[])
+                    .await?
+                    .and_then(|b| b["can_push"].as_bool())
+            }
+            None => None,
+        };
         Ok(Found {
+            can_push,
             user,
             default_branch: project["default_branch"].as_str().map(str::to_string),
             cannot,

@@ -1,14 +1,24 @@
 //! A red night (#2254): the scheduled runs of a gated repository's default branch. The leads are
 //! told; nothing here holds a merge, for `agent-fleet merge` reads push runs only.
 
-use super::{Cache, checks, failed, id_of, listed, name_of, no_job_failed, short, told};
+use super::{Cache, checks, failed, id_of, listed, lost, name_of, no_job_failed, short, told};
 use crate::event::MsgSent;
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Runs in a row without a green or a red answer that are said once.
 const DARK: usize = 3;
+
+/// What a night has to say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum What {
+    Failed,
+    /// The last runs answered nothing.
+    Dark,
+    /// GitHub lost or never gave the machine of the newest one, and nothing of it passed.
+    Untested,
+}
 
 /// A scheduled workflow with something to say since its last green run.
 #[derive(Debug, PartialEq)]
@@ -18,11 +28,12 @@ pub struct Night {
     pub workflow_id: u64,
     /// The newest failed run, or the newest without an answer.
     pub run: u64,
+    /// The oldest run since the last green one.
+    pub first_run: u64,
     pub sha: String,
     /// The last green run, scheduled or started by hand; `None` when none is listed.
     pub green: Option<u64>,
-    /// False: no job failed, the last runs answered nothing.
-    pub failed: bool,
+    pub what: What,
 }
 
 pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Vec<Night>> {
@@ -57,29 +68,60 @@ pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> 
         let green = runs.iter().position(|r| r["conclusion"] == "success");
         let since = &runs[..green.unwrap_or(runs.len())];
         let mut red = None;
-        for r in since {
-            let jobs = cache.jobs(bin, repo, r).await;
-            let ran_and_failed = jobs.as_ref().and_then(listed).is_some_and(|jobs| {
-                jobs.iter()
-                    .any(|j| failed(j) && !crate::merge::never_ran(j))
-            });
+        let mut untested = None;
+        // Jobs a newer run passed: an older failure of one of them is answered.
+        let mut passed = BTreeSet::new();
+        for (at, &r) in since.iter().enumerate() {
+            let mut jobs = BTreeMap::new();
+            if let Some(found) = cache.jobs(bin, repo, r).await {
+                jobs.insert(id_of(r), found);
+            }
+            // #2713: a lost machine says nothing about the commit. A night holds nothing, so
+            // nothing is run again.
+            lost::mark(bin, repo, cache, std::slice::from_ref(r), &mut jobs).await;
+            let jobs = jobs.remove(&id_of(r));
+            let all = jobs
+                .as_ref()
+                .and_then(listed)
+                .map_or(&[][..], Vec::as_slice);
+            let named = |j: &Value| j["name"].as_str().unwrap_or_default().to_string();
+            let bad: Vec<String> = all
+                .iter()
+                .filter(|j| failed(j) && !crate::merge::never_ran(j) && !lost::is(j))
+                .map(named)
+                .collect();
+            let ok = |j: &&Value| j["conclusion"] == "success";
+            if at == 0 && all.iter().any(lost::is) && !all.iter().any(|j| ok(&j)) {
+                untested = Some(r);
+            }
             // A failed run whose jobs cannot say otherwise failed.
-            if ran_and_failed || failed(r) && !jobs.as_ref().is_some_and(no_job_failed) {
-                red = Some(*r);
+            let is_red = if bad.is_empty() {
+                failed(r) && !jobs.as_ref().is_some_and(no_job_failed)
+            } else {
+                bad.iter().any(|name| !passed.contains(name))
+            };
+            if is_red {
+                red = Some(r);
                 break;
             }
+            passed.extend(all.iter().filter(ok).map(named));
         }
-        let dark = since.first().filter(|_| since.len() >= DARK);
-        let Some(r) = red.or(dark.copied()) else {
+        let dark = since.first().filter(|_| since.len() >= DARK).copied();
+        let Some((r, what)) = red
+            .map(|r| (r, What::Failed))
+            .or(dark.map(|r| (r, What::Dark)))
+            .or(untested.map(|r| (r, What::Untested)))
+        else {
             continue;
         };
         out.push(Night {
             workflow: workflow.to_string(),
             workflow_id: r["workflowDatabaseId"].as_u64().unwrap_or_default(),
             run: id_of(r),
+            first_run: since.last().map_or_else(|| id_of(r), |r| id_of(r)),
             sha: r["headSha"].as_str().unwrap_or_default().to_string(),
             green: green.map(|at| id_of(runs[at])),
-            failed: red.is_some(),
+            what,
         });
     }
     Ok(out)
@@ -102,10 +144,13 @@ pub fn rings(
             Some(run) => format!("green last: run {run};"),
             None => "no green run listed;".into(),
         };
-        let what = if n.failed {
-            format!("scheduled {} failed on", n.workflow)
-        } else {
-            format!("scheduled {}: no green and no red answer on", n.workflow)
+        let what = match n.what {
+            What::Failed => format!("scheduled {} failed on", n.workflow),
+            What::Dark => format!("scheduled {}: no green and no red answer on", n.workflow),
+            What::Untested => format!(
+                "scheduled {}: not tested, a machine was lost, on",
+                n.workflow
+            ),
         };
         let text = format!(
             "{what} {branch} at {}, run {}; {since} no merge is held: a green run, scheduled or by hand on {branch}, ends this",
@@ -163,8 +208,8 @@ mod tests {
         let red = ("failure", true);
         let got = nights(&[(5, "failure"), (3, "success")], &[], red).await;
         assert_eq!(
-            (got[0].run, got[0].green, got[0].failed),
-            (5, Some(3), true)
+            (got[0].run, got[0].green, got[0].what),
+            (5, Some(3), What::Failed)
         );
         assert!(
             nights(&[(5, "success"), (3, "failure")], &[], red)
@@ -188,7 +233,55 @@ mod tests {
         assert!(nights(&two, &[], dropped).await.is_empty());
         let three = [(6, "cancelled"), (5, "cancelled"), (4, "failure")];
         let got = nights(&three, &[], dropped).await;
-        assert_eq!((got[0].run, got[0].failed), (6, false));
+        assert_eq!((got[0].run, got[0].what), (6, What::Dark));
+    }
+
+    #[tokio::test]
+    async fn a_lost_night_is_not_tested_and_a_later_pass_of_the_job_answers_it() {
+        const LOST: &str =
+            "The job was not acquired by Runner of type hosted even after multiple attempts";
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let run = |id: u64, conclusion: &str| {
+            json!({"workflowName": "night", "conclusion": conclusion, "databaseId": id,
+                   "headSha": "abcdef0123", "attempt": 1})
+        };
+        // The night of each run: its one job's conclusion, and whether it was lost.
+        let read = async |runs: &[(u64, &str, &str)]| {
+            let list = Value::from_iter(runs.iter().map(|(id, c, _)| run(*id, c)));
+            let mut cases = String::new();
+            for (id, _, job) in runs {
+                let conclusion = if *job == "lost" { "failure" } else { job };
+                let jobs = json!({"total_count": 1, "jobs": [{"id": id, "name": "test",
+                    "conclusion": conclusion, "steps": [{"name": "x"}], "runner_id": 1}]});
+                let said = if *job == "lost" {
+                    json!([{"annotation_level": "failure", "message": LOST}])
+                } else {
+                    json!([])
+                };
+                cases += &format!(
+                    "*check-runs/{id}/annotations*) echo '{said}' ;;\n*runs/{id}/jobs*) echo '{jobs}' ;;\n"
+                );
+            }
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n*'--event schedule'*) echo '{list}' ;;\n\
+                     *'--event workflow_dispatch'*) echo '[]' ;;\n{cases}*) exit 1 ;;\nesac\n"
+                ),
+            );
+            let gh = gh.to_str().unwrap();
+            super::read(gh, "o/r", "main", &Cache::default())
+                .await
+                .unwrap()
+        };
+        let got = read(&[(5, "failure", "lost")]).await;
+        assert_eq!((got[0].run, got[0].what), (5, What::Untested));
+        // A lost night does not end an older red one; a later pass of the same job does.
+        let got = read(&[(5, "failure", "lost"), (4, "failure", "failure")]).await;
+        assert_eq!((got[0].run, got[0].what), (4, What::Failed));
+        let later = [(6, "cancelled", "success"), (4, "failure", "failure")];
+        assert!(read(&later).await.is_empty());
     }
 
     #[test]
@@ -211,9 +304,10 @@ mod tests {
             workflow: "night".into(),
             workflow_id: 0,
             run,
+            first_run: run,
             sha: "abcdef0123".into(),
             green: Some(green),
-            failed: true,
+            what: What::Failed,
         };
         let first = rings(&s, "o/r", "main", &[night(5, 3)], &[]);
         assert_eq!(first.len(), 1);

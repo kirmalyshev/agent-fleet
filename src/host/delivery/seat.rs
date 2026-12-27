@@ -47,6 +47,9 @@ fn line(due: &[Due], program: &str, hooked: bool) -> String {
     )
 }
 
+/// How long a send to a chat may hold the typing lock.
+const SEND: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Host {
     pub(super) async fn ring_chat(
         &self,
@@ -119,6 +122,14 @@ impl Host {
         let Some(_busy) = self.ring_guard(format!("doorbell {}", first.id)) else {
             return;
         };
+        // Looked at again under the lock, right before the send (#2714).
+        let Some(mut typing) = self.typing_lock().await else {
+            return;
+        };
+        if self.being_briefed(pane) || !matches!(self.cfg.mux.question(pane).await, Question::Clear)
+        {
+            return;
+        }
         let before = crate::mux::times_shown(&messages, &text);
         for d in &left {
             if let Some(ring) = rings.get_mut(&d.id) {
@@ -130,7 +141,14 @@ impl Host {
         bump(&self.n.rings);
         let rung = chrono::Utc::now();
         let params = json!({ "target": pane, "text": text });
-        if let Err(err) = herdr_call(&self.cfg.mux, "agent.prompt", params).await {
+        let send = tokio::time::timeout(SEND, herdr_call(&self.cfg.mux, "agent.prompt", params));
+        let sent = match typing.over(send).await {
+            Ok(sent) => sent,
+            // It may still land: the line is looked for before it is sent again.
+            Err(e) => Err(e.into()),
+        };
+        drop(typing);
+        if let Err(err) = sent {
             // `NotTaken` says nothing went out, so nothing is to be looked for.
             if err.downcast_ref::<NotTaken>().is_some() {
                 for d in &left {
@@ -434,6 +452,41 @@ mod tests {
             host.cfg.mux.coordinator_away(),
             Some(crate::mux::Away::NewChat)
         );
+        // Refused: at rest, nothing open, no claim.
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
+        // `go on`: it asks again.
+        let (listed, _) = idle();
+        *says.lock().unwrap() = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewChat)
+        );
+        // Its turn failed before anything ran: no hook, only the host's note of the launch.
+        std::fs::remove_file(dir.path().join("coordinator-hook.json")).unwrap();
+        crate::seat::launched(dir.path(), "a", "mcp:chat").unwrap();
+        let (listed, mut read) = idle();
+        read["thread"]["status"] = "failed".into();
+        *says.lock().unwrap() = (listed, read);
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
+        // It claimed: at rest until the host seats it, and nothing was refused.
+        std::fs::write(
+            dir.path().join("coordinator-claim.json"),
+            r#"{"attempt":"a","thread":"mcp:chat"}"#,
+        )
+        .unwrap();
         *says.lock().unwrap() = idle();
         host.inventory().await.unwrap();
         assert_eq!(host.cfg.mux.coordinator_away(), None);

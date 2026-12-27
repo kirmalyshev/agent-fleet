@@ -1,6 +1,7 @@
 //! The coordinator's idle tick as a cheap probe: snapshot the state, wake only on change.
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,7 +76,11 @@ impl Snapshot {
     /// The fleet facts only the scheduler can usefully watch. Host pressure and quota exhaustion
     /// are stable decision states; their noisy measurements are deliberately absent, and fleet
     /// mail or process findings are already the host's ringing path rather than a tick input.
-    pub fn fleet_with_limits(s: &crate::state::State, limits: &crate::state::Limits) -> Self {
+    pub fn fleet_with_limits(
+        s: &crate::state::State,
+        limits: &crate::state::Limits,
+        now: DateTime<Utc>,
+    ) -> Self {
         let mut entries = BTreeMap::new();
         for (host, h) in &s.hosts {
             // Only the disk floor is the root's to act on (#803): load, memory and swap flap
@@ -92,7 +97,7 @@ impl Snapshot {
         for (program, q) in &s.quotas {
             entries.insert(
                 format!("quota.{program}"),
-                format!("exhausted={}", q.exhausted),
+                format!("exhausted={}", q.exhausted_at(now)),
             );
         }
         Self { entries }
@@ -706,7 +711,9 @@ pub fn observe(
         review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
         mergeable,
         ci: None,
-        title: None,
+        // Cleaned here, as the fold has it: else a hidden character in it would be a change at
+        // every tick.
+        title: crate::event::ForgeTitle::said(&pr.title),
     }
 }
 
@@ -1803,6 +1810,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -1818,7 +1826,7 @@ mod tests {
     }
 
     fn snap(s: &crate::state::State) -> Snapshot {
-        Snapshot::fleet_with_limits(s, &crate::state::Limits::default())
+        Snapshot::fleet_with_limits(s, &crate::state::Limits::default(), at())
     }
 
     #[test]
@@ -1846,15 +1854,15 @@ mod tests {
         let mut s = base_state();
         let limits = crate::state::Limits::default();
         s.hosts.get_mut("h").unwrap().disk_free = limits.min_disk_free + 2_000_000_000;
-        let before = Snapshot::fleet_with_limits(&s, &limits);
+        let before = Snapshot::fleet_with_limits(&s, &limits, at());
         s.hosts.get_mut("h").unwrap().disk_free -= 1_000_000_000;
         assert!(
-            Snapshot::fleet_with_limits(&s, &limits)
+            Snapshot::fleet_with_limits(&s, &limits, at())
                 .diff(&before)
                 .is_empty()
         );
         s.hosts.get_mut("h").unwrap().disk_free = limits.min_disk_free - 1;
-        let diff = Snapshot::fleet_with_limits(&s, &limits).diff(&before);
+        let diff = Snapshot::fleet_with_limits(&s, &limits, at()).diff(&before);
         assert!(
             render_changes(&diff).contains("pressure=disk"),
             "{}",
@@ -1867,7 +1875,7 @@ mod tests {
     fn a_load_flap_does_not_wake_only_the_disk_floor_does() {
         let mut s = base_state();
         let limits = crate::state::Limits::default();
-        let before = Snapshot::fleet_with_limits(&s, &limits);
+        let before = Snapshot::fleet_with_limits(&s, &limits, at());
         s.hosts.get_mut("h").unwrap().machine = Some(
             serde_json::from_value(serde_json::json!({
                 "cores": 1, "load1": 1000.0, "load5": 1000.0, "load15": 1000.0, "memory_total": 0, "memory_used": 0,
@@ -1880,10 +1888,34 @@ mod tests {
             "the load is over its limit"
         );
         assert!(
-            Snapshot::fleet_with_limits(&s, &limits)
+            Snapshot::fleet_with_limits(&s, &limits, at())
                 .diff(&before)
                 .is_empty()
         );
+    }
+
+    /// #2472: the host's watch tells of its battery at 20% and at 10%: no tick rings for the
+    /// same stretch.
+    #[test]
+    fn a_host_on_a_low_battery_does_not_wake_the_tick() {
+        let mut s = base_state();
+        let limits = crate::state::Limits::default();
+        let with = |s: &mut crate::state::State, percent: u8| {
+            s.hosts.get_mut("h").unwrap().machine = Some(crate::event::MachineStats {
+                power: Some(crate::event::PowerStats {
+                    on_battery: true,
+                    percent,
+                }),
+                ..Default::default()
+            });
+        };
+        with(&mut s, 90);
+        let before = Snapshot::fleet_with_limits(&s, &limits, at());
+        for percent in [20, 9] {
+            with(&mut s, percent);
+            let now = Snapshot::fleet_with_limits(&s, &limits, at());
+            assert!(now.diff(&before).is_empty(), "{percent}%");
+        }
     }
 
     /// #803: a check going pending -> ok wakes nobody; going red does.
@@ -2446,6 +2478,38 @@ esac
         );
     }
 
+    /// #2714: the entry says what the reading says at `now`, so a passed reset is one change,
+    /// and the reading that follows it is none.
+    #[test]
+    fn a_passed_reset_changes_the_quota_entry_once() {
+        let mut s = base_state();
+        let reset = at() + chrono::Duration::minutes(10);
+        let quota = |read_at, used_pct: f64, resets_at, exhausted| Quota {
+            windows: vec![QuotaWindow {
+                name: "5h".into(),
+                used_pct,
+                resets_at: Some(resets_at),
+            }],
+            plan: None,
+            exhausted,
+            read_at,
+            ts: read_at,
+            exhausted_since: None,
+        };
+        s.quotas
+            .insert("h:claude".into(), quota(at(), 100.0, reset, true));
+        let limits = crate::state::Limits::default();
+        let after = reset + chrono::Duration::minutes(1);
+        let out = Snapshot::fleet_with_limits(&s, &limits, at());
+        let passed = Snapshot::fleet_with_limits(&s, &limits, after);
+        assert!(render_changes(&passed.diff(&out)).contains("exhausted=false"));
+        let next = reset + chrono::Duration::hours(5);
+        s.quotas
+            .insert("h:claude".into(), quota(after, 1.0, next, false));
+        let read = Snapshot::fleet_with_limits(&s, &limits, after);
+        assert!(read.diff(&passed).is_empty());
+    }
+
     #[test]
     fn an_unsent_change_is_not_written_as_the_new_baseline() {
         assert_eq!(TickPlan::plan(0, false, false), TickPlan::Quiet);
@@ -2500,6 +2564,42 @@ esac
             r#"{{"number":2,"title":"t","headRefName":"b","headRefOid":"{head}","isDraft":{draft},"url":"u","mergeable":"{mergeable}","statusCheckRollup":[]}}"#
         ))
         .unwrap()
+    }
+
+    /// #2573: the title is written again only when it changed, as cleaned.
+    #[test]
+    fn a_title_with_hidden_characters_is_written_once_over_two_ticks() {
+        let titled = |title: &str| -> crate::prs::OpenPr {
+            serde_json::from_value(serde_json::json!({
+                "number": 2, "title": title, "headRefName": "b", "headRefOid": "a1",
+                "isDraft": false, "url": "u", "mergeable": "MERGEABLE",
+            }))
+            .unwrap()
+        };
+        let mut s = crate::state::State::default();
+        // One tick over the listing: what it writes, folded as the hub reads it back.
+        let mut tick = |title: &str| {
+            let (changed, _) = pr_state_changes(&s, "o/r", &[titled(title)]);
+            for o in &changed {
+                let read = serde_json::from_value(serde_json::to_value(o).unwrap()).unwrap();
+                s.pr_states.insert(
+                    crate::state::State::verdict_key(&o.repo, o.pr),
+                    crate::state::PrObserved {
+                        state: read,
+                        by: "host:h".into(),
+                        at: Utc::now(),
+                    },
+                );
+            }
+            changed.into_iter().map(|o| o.title).collect::<Vec<_>>()
+        };
+        let raw = "add\n\u{202e}search";
+        let said = crate::event::ForgeTitle::said;
+        assert_eq!(tick(raw), [said("add search")]);
+        assert!(tick(raw).is_empty(), "the same title");
+        assert_eq!(tick("add sorting"), [said("add sorting")]);
+        assert_eq!(tick(" \u{202e}\n"), [None], "nothing is left of it");
+        assert!(tick(" \u{202e}\n").is_empty());
     }
 
     #[test]

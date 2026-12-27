@@ -49,6 +49,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
         if (pane.answer !== 'silent') pane.send({type: 'refused', n: message.n, reason: pane.answer === 'blocked' ? 'the agent waits at a prompt' : 'the agent left the pane', ...(pane.answer === 'blocked' && {blocked: true})});
         return;
       }
+      if (message.type === 'file' && pane.answer === 'silent') return;
       if (message.n) pane.send({type: 'typed', n: message.n});
     });
     if (options.isReadOnly) pane.send({type: 'reads'});
@@ -519,6 +520,45 @@ test1440('a message left in a field the setting took away is offered once, to pa
   } finally {
     hasSetting = true;
   }
+});
+
+test1440('a kept message with a file is not pasted again while one part is on its way (#2714)', async page => {
+  await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'a.txt', marker: 'm'}}));
+  await open(page);
+  await page.locator('[data-composer] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+  await page.locator('[data-attached="done"]').waitFor();
+  await field(page).fill('with a file');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    pane.answer = 'silent';
+    const kept = page.locator('[data-kept]');
+    await kept.getByRole('button', {name: 'Paste'}).click();
+    await arrived(pane.said, 2);
+    // The text is confirmed, the file is not.
+    await kept.getByText('“with a file”').waitFor({state: 'detached'});
+    assert.ok(await kept.getByRole('button', {name: 'Paste'}).isDisabled());
+    assert.ok(await kept.getByRole('button', {name: 'Discard'}).isDisabled());
+    pane.send({type: 'typed', n: pane.said.find(m => m.type === 'file')!.n});
+    await kept.waitFor({state: 'detached'});
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('a message another tab has on its way does not hold this field (#2714)', async page => {
+  await open(page);
+  await field(page).fill('mine');
+  await page.evaluate(() => {
+    const key = 'agent-fleet-inbox-cards';
+    const was = localStorage.getItem(key)!;
+    const cards = JSON.parse(was) as Record<string, object>;
+    for (const id of Object.keys(cards)) cards[id] = {draft: 'from the other tab', send: {at: 'sending'}};
+    localStorage.setItem(key, JSON.stringify(cards));
+    window.dispatchEvent(new StorageEvent('storage', {key, oldValue: was, newValue: JSON.stringify(cards)}));
+  });
+  assert.equal(await field(page).inputValue(), 'from the other tab');
+  assert.ok(await send(page).isEnabled());
 });
 
 test1440('a kept message can be thrown away, and nothing of it goes to the pane', async page => {

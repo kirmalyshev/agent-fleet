@@ -16,7 +16,7 @@ use crate::host::Host;
 use crate::hub::{FNV_START, fnv1a};
 use crate::idle_state::Ring;
 use crate::program::screen::{through_box, typed};
-use crate::quiet::Pane;
+use crate::quiet::{Pane, QUIET_BEFORE_RETIRE};
 pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
 use crate::state::{find_spawn, worktree_of};
@@ -63,13 +63,8 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
     s.tasks
         .iter()
         .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
-        .flat_map(|(tid, _)| {
-            s.blockers
-                .values()
-                .filter(move |b| b.task.as_deref() == Some(tid))
-        })
         // An answered question holds nothing, whatever its wake time (#1225).
-        .filter(|b| !s.blocker_answered(id, b))
+        .flat_map(|(tid, _)| s.holding(tid).map(|(_, b)| b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }
@@ -94,6 +89,17 @@ fn assigned_in_stretch(s: &State, id: &str, a: &crate::state::Agent) -> bool {
 /// answered, or an open task assigned after the stretch began.
 pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool {
     told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
+}
+
+/// Whether `id` is a reviewer at rest with its review recorded and nothing new waiting for it:
+/// the fact the `review.recorded` cleanup acts on, which frees its profile's seat too (#2437).
+pub(crate) fn rests_reviewed(s: &State, id: &str) -> bool {
+    s.agents.get(id).is_some_and(|a| {
+        matches!(a.state, AgentState::Idle | AgentState::Done)
+            && !a.bg_job
+            && crate::review::recorded_at(s, id).is_some()
+            && !waiting_work(s, id, a)
+    })
 }
 
 /// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
@@ -121,6 +127,86 @@ pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
     a.bg_job && now - a.since < HELD_CAP
 }
 
+/// The tree of `id`: the one scanned, else the directory it was first seen in.
+fn tree_of(s: &State, id: &str, a: &crate::state::Agent) -> Option<String> {
+    worktree_of(s, a)
+        .map(|(_, w)| w.state.path.clone())
+        .or_else(|| s.first_cwd.get(id).cloned())
+}
+
+/// Whether `[idle] exempt` names the agent or its tree.
+fn exempt(c: &Config, id: &str, tree: Option<&str>) -> bool {
+    let base = tree.and_then(|p| p.trim_end_matches('/').rsplit('/').next());
+    c.exempt
+        .iter()
+        .any(|e| e == short(id) || Some(e.as_str()) == base)
+}
+
+/// The proofs of the `task.ended` cleanup that the fleet state shows and `id` lacks (#2674);
+/// none: a lead's `retire` of it needs no card. The host proves the rest before the pane
+/// closes: its settings, the screen, the tree and the open PRs.
+pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<String> {
+    let Some(a) = s.agents.get(id) else {
+        return vec!["it is not up".into()];
+    };
+    let mut out = Vec::new();
+    match a.state {
+        AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
+            out.push("it has not rested for 5 minutes".into());
+        }
+        // `ended_keeps` says that it works.
+        AgentState::Idle | AgentState::Done | AgentState::Working => {}
+        _ => out.push("a prompt waits in it, or its screen is not read".into()),
+    }
+    if !crate::state::find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
+        out.push("the fleet did not start it".into());
+    }
+    if s.superseded(id).is_none() && !s.tasks.values().any(|t| t.owner_or_finisher() == Some(id)) {
+        out.push("it has no task that ended".into());
+    }
+    out.extend(ended_keeps(s, id, a, now).iter().map(ToString::to_string));
+    out
+}
+
+/// Why this host's settings keep its cleanup from `id`.
+pub(crate) fn cleanup_off(host: &Host, state: &State, id: &str) -> Option<&'static str> {
+    let a = state.agents.get(id)?;
+    let c = idle_configs(host, state)(id);
+    if exempt(&c, id, tree_of(state, id, a).as_deref()) {
+        return Some("`[idle] exempt` names it");
+    }
+    if !c.auto_retire {
+        return Some("the cleanup is off for its repository (auto_retire)");
+    }
+    host.cfg
+        .mux
+        .state_from_a_file(a.kind.as_deref())
+        .then_some("its program's state is only read from a file")
+}
+
+/// How long after its last ask the cleanup asks again for a reviewer whose PR has ended.
+const LANDED_AGAIN: Duration = Duration::hours(1);
+
+/// Whether the PR the reviewer spawn `sp` was made for is merged or closed.
+fn pr_ended(s: &State, sp: &crate::state::Spawn) -> bool {
+    crate::state::made_parts(&sp.request.why).is_some_and(|(_, slug, pr, _)| {
+        matches!(
+            s.prs.get(&State::verdict_key(&slug, pr)),
+            Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+        )
+    })
+}
+
+/// Whether `id` owned a task, and every task it owns has ended.
+fn tasks_ended(s: &State, id: &str) -> bool {
+    let mut mine = s
+        .tasks
+        .values()
+        .filter(|t| t.owner_or_finisher() == Some(id))
+        .peekable();
+    mine.peek().is_some() && mine.all(|t| t.state().is_terminal())
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
@@ -133,6 +219,10 @@ pub(crate) fn ended_keeps(
     use crate::recommend::Keep;
     let mut keeps = crate::recommend::keeps(s, id, a, now);
     keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    // A replaced agent's PR is its successor's, which works on in the same tree (#2698).
+    if s.superseded(id).is_some() {
+        keeps.retain(|k| !matches!(k, Keep::OpenPr(_)));
+    }
     // A background job or a kept process may never end: once every task of the agent has
     // ended and it has idled `HELD_CAP`, neither counts.
     let spent = matches!(a.state, AgentState::Idle | AgentState::Done)
@@ -163,16 +253,8 @@ pub fn due(
         }
         let sp = crate::state::find_spawn(s, id);
         let c = cfg(id);
-        let wt = worktree_of(s, a)
-            .map(|(_, w)| w.state.path.clone())
-            .or_else(|| s.first_cwd.get(id).cloned());
-        let base = wt
-            .as_deref()
-            .and_then(|p| p.trim_end_matches('/').rsplit('/').next());
-        if c.exempt
-            .iter()
-            .any(|e| e == short(id) || Some(e.as_str()) == base)
-        {
+        let wt = tree_of(s, id, a);
+        if exempt(&c, id, wt.as_deref()) {
             continue;
         }
         // A pane with a prompt waiting (Blocked) or a screen the host could not read
@@ -194,13 +276,24 @@ pub fn due(
         // it stopped as the brief says, and the re-due is already another attempt's. Same ask.
         let recorded = crate::review::recorded_at(s, id);
         let finished = recorded.is_some() || crate::review::mismatch_ended(s, id);
-        if finished && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
+        // #2437: a reviewer in its author's tree whose PR was merged or closed has nothing left
+        // to do once its review or its tasks ended. It holds the author's tree, so a refused
+        // ask is made again every `LANDED_AGAIN` while nothing below holds it.
+        let landed = sp.is_some_and(|sp| crate::state::borrowed(s, sp) && pr_ended(s, sp));
+        let done = finished || (landed && tasks_ended(s, id));
+        if done && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
             // Once in this idle stretch: work since an earlier ask moves the stretch, and the
             // reviewer may be asked again after that work ends.
             let since = recorded.unwrap_or_else(|| a.stretch()).max(a.stretch());
-            let asked = asks.iter().any(|r| r.since >= since);
+            // The rule's own asks count, and a person's decision (`--decide`): a `retire` by
+            // hand that was refused does not stop the cleanup (#913).
+            let asked = asks.iter().any(|r| {
+                r.since >= since
+                    && (r.request.decide.is_some()
+                        || r.request.rule.is_some() && (!landed || now - r.since < LANDED_AGAIN))
+            });
             // Its own review task closes after the post, the reviewer implements no PR, and
             // the retire itself checks its tree.
             let waiting = waiting_work(s, id, a)
@@ -257,7 +350,10 @@ pub fn due(
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
+        // A handoff moves its tasks away, so a replaced agent may have none left (#2698).
+        let replaced = s.superseded(id).is_some();
+        let finished =
+            (replaced || !mine.is_empty()) && mine.iter().all(|t| t.state().is_terminal());
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
         // only a candidate: the host asks once the pane sat quiet (`Quiet`, #1390). The host's
@@ -279,7 +375,10 @@ pub fn due(
             // #913: only this rule's own asks count — a manual `retire` refused in the same
             // stretch is not the rule having asked.
             let asked = asks.iter().any(|r| {
-                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE) && r.since >= since
+                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+                    && r.since >= since
+                    // A lead's ask that the host refused does not stop the rule's own (#2674).
+                    && r.by.starts_with("host:")
             });
             let open = asks.iter().any(|r| r.open());
             // Asked once per idle stretch; while an ask for it still runs, ring nobody either.
@@ -408,15 +507,11 @@ pub fn due(
                     "IDLE",
                     if is_lead {
                         format!("{name} {}: {what}", ago(now, a.since))
-                    } else if c.auto_retire && sp.is_some_and(|sp| !sp.adopted) {
-                        format!(
-                            "{name} {}: {what} — nothing to do; the cleanup takes it once its task is closed",
-                            ago(now, a.since)
-                        )
                     } else {
                         format!(
-                            "{name} {}: {what} — to close it by hand, the person's yes: agent-fleet ask retire {name} '<why>'",
-                            ago(now, a.since)
+                            "{name} {}: {what} — {}",
+                            ago(now, a.since),
+                            s.how_it_closes(id, Some(c.auto_retire))
                         )
                     },
                 )
@@ -595,11 +690,9 @@ async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>,
     host.publish(ask.re(stretch)).await;
 }
 
-/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
-/// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
-/// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
-pub(crate) async fn idle(host: &Host, state: &State) {
-    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+/// Each agent's `[idle]` settings on this host: its spawn repository's, the machine's
+/// `[idle.repos]` over them.
+fn idle_configs<'a>(host: &Host, state: &'a State) -> impl Fn(&str) -> Config + use<'a> {
     let cfgs: BTreeMap<String, crate::fleet_config::IdleConfig> = host
         .cfg
         .checkouts_now()
@@ -620,7 +713,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         .config_dir
         .as_deref()
         .map_or_else(|| Ok(Default::default()), crate::fleet_config::idle_repos);
-    let cfg = |id: &str| {
+    move |id: &str| {
         let spawned = find_spawn(state, id).and_then(|sp| {
             let repo = &sp.request.repo;
             let mut c = cfgs.get(repo)?.clone();
@@ -638,7 +731,15 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                 ..Default::default()
             })
         }
-    };
+    }
+}
+
+/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
+/// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
+/// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
+pub(crate) async fn idle(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let cfg = idle_configs(host, state);
     // One rule retire at a time (#1390), so a wrong rule cannot sweep the host: none while an
     // earlier one is still open, and at most one new one a pass.
     let mut retiring = state.retires.values().any(|r| {
@@ -1029,6 +1130,41 @@ mod tests {
         );
     }
 
+    /// #2698: a replaced agent's successor works on in its tree; that PR keeps nobody else.
+    #[test]
+    fn a_replaced_agent_is_retired_whatever_its_successors_pr() {
+        const A: &str = "agent:h/s/a";
+        let mut s = state();
+        spawned(&mut s, A);
+        on_screen(&mut s, A);
+        merged(&mut s);
+        let open = crate::pr_lifecycle::OpenPr {
+            implementer: Some(A.into()),
+            ..Default::default()
+        };
+        let open = crate::pr_lifecycle::PrLifecycle::Open(Box::new(open));
+        s.prs.insert("o/r#7".into(), open);
+        assert!(
+            retire_acts(acts(&s, 20, opted_in())).is_empty(),
+            "its own PR"
+        );
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/a-2".into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        // The handoff took its tasks along.
+        let task = s.tasks.remove("task:p/t").unwrap();
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        // One it still owns keeps it.
+        drop(task);
+        let working = crate::event::TaskState::Working;
+        let owned = crate::state::task_for_test("p", "u", working, Some(A.into()), t0());
+        s.tasks.insert("task:p/u".into(), owned);
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
+    }
+
     /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
     #[test]
     fn an_adopted_agent_whose_task_ended_is_not_retired() {
@@ -1087,6 +1223,144 @@ mod tests {
             .collect();
         assert_eq!(asks.len(), 1, "exactly one retire across scans");
         assert_eq!(asks[0].rule.as_deref(), Some("review.recorded"));
+    }
+
+    /// #2437: a reviewer in its author's tree whose PR was merged is asked for by the cleanup,
+    /// past a refused `retire` by hand, and again an hour after its own ask was refused.
+    #[test]
+    fn a_borrowed_reviewer_of_a_merged_pr_is_asked_again_until_something_holds_it() {
+        let (mut s, reviewer) = reviewed_reviewer();
+        for sp in s.spawns.values_mut() {
+            sp.request.worktree = Some("/w/author".into());
+        }
+        let now = Utc::now();
+        let retires = |s: &State, now| {
+            due(s, "h", now, &|_| Config::default(), &|_| false)
+                .into_iter()
+                .any(|(id, act)| id == reviewer && act == Act::RetireReviewed)
+        };
+        let ask = |s: &mut State, rule: Option<&str>, decide: Option<&str>| {
+            let asked = ev(
+                "host:h",
+                Known::RetireRequested(crate::event::RetireRequested {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    decide: decide.map(Into::into),
+                    rule: rule.map(Into::into),
+                    replace_lead: None,
+                }),
+            );
+            let id = asked.id.clone();
+            fold(s, asked);
+            let refused = crate::event::RetireResult::new(
+                reviewer.clone(),
+                crate::event::RetireOutcome::Refused,
+                "its prompt line holds an unsent draft".into(),
+            );
+            fold(s, ev("host:h", Known::RetireResult(refused)).re(&id));
+        };
+        let hour = Duration::minutes(61);
+        let rule = Some(crate::state::RECORDED_RETIRE_RULE);
+
+        ask(&mut s, None, None);
+        assert!(retires(&s, now), "a refused retire by hand stops nothing");
+        ask(&mut s, rule, None);
+        assert!(!retires(&s, now), "refused: not at once again");
+        let shown = |s: &State| {
+            let out = crate::ui::ps(s, now, &Default::default());
+            out.contains("NOT CLEANED UP") && out.contains("unsent draft")
+        };
+        assert!(shown(&s), "ps says why");
+        let mut busy = s.clone();
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(!shown(&busy), "it works again");
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Idle;
+        busy.agents.get_mut(&reviewer).unwrap().worked = Some(now + Duration::minutes(61));
+        assert!(!shown(&busy), "it worked since that refusal");
+        let open = s.clone();
+        let merged = Known::MergeDone(crate::event::MergeDone {
+            repo: "o/r".into(),
+            pr: 7,
+            sha: REVIEW_SHA.into(),
+            commit: Some(REVIEW_SHA.into()),
+            skip_review: None,
+        });
+        fold(&mut s, ev("agent:h/s/lead", merged));
+        assert!(!retires(&s, now), "merged, and asked just now");
+        assert!(retires(&s, now + hour), "an hour later");
+        assert!(!retires(&open, now + hour), "an open PR: once a stretch");
+
+        let mut by_hand = s.clone();
+        let open_ask = Known::RetireRequested(crate::event::RetireRequested {
+            agent: reviewer.clone(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        fold(&mut by_hand, ev("agent:h/s/lead", open_ask));
+        assert!(!retires(&by_hand, now + hour), "one by hand is still open");
+        let mut kept = s.clone();
+        ask(&mut kept, None, Some("keep"));
+        assert!(!retires(&kept, now + hour), "a person said keep");
+        let mut unread = s.clone();
+        let tell = Known::MsgSent(crate::event::MsgSent {
+            to: reviewer.clone(),
+            kind: "INFO".into(),
+            reference: "r".into(),
+            text: "one more".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        fold(&mut unread, ev("agent:h/s/lead", tell));
+        assert!(!retires(&unread, now + hour), "an unread tell");
+        let mut tasked = s.clone();
+        let task = crate::state::task_for_test(
+            "p",
+            "next",
+            crate::event::TaskState::Working,
+            Some(reviewer.clone()),
+            Utc::now(),
+        );
+        tasked.tasks.insert("task:p/next".into(), task);
+        assert!(!retires(&tasked, now + hour), "a new task");
+        let mut working = s.clone();
+        working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(!retires(&working, now + hour), "it works");
+        // Its own tree: not this way.
+        let mut own = s;
+        own.spawns
+            .values_mut()
+            .for_each(|sp| sp.request.worktree = None);
+        assert!(!retires(&own, now + hour), "not borrowed");
+    }
+
+    /// #2437: a finished reviewer does not count against its profile's cap.
+    #[test]
+    fn a_reviewer_at_rest_with_its_review_recorded_holds_no_seat() {
+        let (s, reviewer) = reviewed_reviewer();
+        let load = |s: &State| crate::spawn::profile_load(s, "sonnet", "o/r");
+        assert_eq!(load(&s), 0);
+        let mut working = s.clone();
+        working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert_eq!(load(&working), 1, "it works");
+        let mut tasked = s.clone();
+        let task = crate::state::task_for_test(
+            "p",
+            "next",
+            crate::event::TaskState::Working,
+            Some(reviewer.clone()),
+            Utc::now(),
+        );
+        tasked.tasks.insert("task:p/next".into(), task);
+        assert_eq!(load(&tasked), 1, "a new task");
+        let mut not_yet = s;
+        let mut up = State::default();
+        ready(&mut up, REVIEW_SHA);
+        let fresh = running_reviewer(&mut up, REVIEW_SHA);
+        assert_eq!(fresh, reviewer);
+        not_yet.prs = up.prs;
+        assert_eq!(load(&not_yet), 1, "no review recorded");
     }
 
     /// #713: the reviewer that stopped on its borrowed tree's HEAD mismatch never posts, but
@@ -2026,9 +2300,10 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(
-            text.contains("the cleanup takes it") && text.starts_with("a "),
+            text.contains("it has no task: give it one") && text.starts_with("a "),
             "{text}"
         );
+        assert!(!text.contains("agent-fleet retire"), "{text}");
         // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 60, Config::default()).is_empty());
@@ -2399,14 +2674,14 @@ mod tests {
             },
         );
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
-        s.told
+        s.lead_told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
         // #1225: nor does its wake time delay the ring.
         let wake = Some(t0() + Duration::minutes(120));
         s.blockers.get_mut("b1").unwrap().wake_at = wake;
         assert!(!acts(&s, 30, Config::default()).is_empty());
-        s.told.remove("agent:h/s/a");
+        s.lead_told.remove("agent:h/s/a");
         assert!(
             acts(&s, 30, Config::default()).is_empty(),
             "unanswered waits"
@@ -3652,6 +3927,88 @@ mod tests {
         pane_read(&format!(
             "⏺ Done.\n\n{rule}\n❯ {typed}\n{rule}\n  {below}\n"
         ))
+    }
+
+    /// #2674: what a lead's `retire` with no card is refused for is the cleanup's own list.
+    #[test]
+    fn a_retire_with_no_card_lacks_nothing_or_names_the_proof() {
+        const A: &str = "agent:h/s/a";
+        let mut done = state();
+        spawned(&mut done, A);
+        on_screen(&mut done, A);
+        merged(&mut done);
+        let at = t0() + Duration::minutes(10);
+        assert_eq!(cleanup_missing(&done, A, at), Vec::<String>::new());
+        type Change = fn(&mut State);
+        let cases: [(&str, Change); 6] = [
+            ("working", |s| {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Working
+            }),
+            ("a prompt waits", |s| {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Blocked
+            }),
+            ("did not start it", |s| {
+                s.spawns.get_mut("sp").unwrap().adopted = true
+            }),
+            ("no task that ended", |s| s.tasks.clear()),
+            ("open task", |s| {
+                let working = crate::event::TaskState::Working;
+                let a = Some("agent:h/s/a".into());
+                let task = crate::state::task_for_test("p", "u", working, a, t0());
+                s.tasks.insert("task:p/u".into(), task);
+            }),
+            ("is open", |s| {
+                let open = crate::pr_lifecycle::OpenPr {
+                    implementer: Some("agent:h/s/a".into()),
+                    ..Default::default()
+                };
+                let open = crate::pr_lifecycle::PrLifecycle::Open(Box::new(open));
+                s.prs.insert("o/r#7".into(), open);
+            }),
+        ];
+        for (want, change) in cases {
+            let mut s = done.clone();
+            change(&mut s);
+            let missing = cleanup_missing(&s, A, at).join("; ");
+            assert!(missing.contains(want), "{want}: {missing}");
+        }
+        let soon = cleanup_missing(&done, A, t0() + Duration::minutes(2)).join("; ");
+        assert!(soon.contains("5 minutes"), "{soon}");
+    }
+
+    /// #2674: the host's proofs for a rule ask an agent wrote: its setting and the screen.
+    #[tokio::test]
+    async fn an_agents_rule_ask_passes_the_hosts_proofs_or_is_refused() {
+        for (typed, by, want) in [
+            ("", "agent:h/s/lead", None),
+            ("rm -rf no", "agent:h/s/lead", Some("unsent draft")),
+            ("rm -rf no", "host:h", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let screen = vec![box_screen(typed, "")];
+            let (host, _stub) = run(dir.path(), &[("agent.read", screen)]).await;
+            let s = finished(&host, &["a"]);
+            let id = s.agents.keys().next().unwrap().clone();
+            let ask = crate::retire_state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id,
+                    host: host.cfg.host.clone(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                },
+                by.into(),
+                "p".into(),
+                Utc::now(),
+                None,
+            );
+            let got = crate::retire::unproven_here(&host, &s, &ask).await;
+            match want {
+                None => assert_eq!(got, None, "{by}"),
+                Some(want) => assert!(got.unwrap().contains(want), "{by}"),
+            }
+        }
     }
 
     /// #905's case: an operator types in a finished agent's pane. No ask however long the

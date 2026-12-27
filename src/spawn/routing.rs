@@ -342,12 +342,14 @@ fn host_down(state: &State, host: &str, now: chrono::DateTime<Utc>) -> Option<St
 }
 
 /// The seats of `profile` in `repo` that are held (`State::seat_holders`): what its `cap`
-/// counts.
+/// counts. A reviewer at rest whose review is recorded holds none (#2437): the cleanup is
+/// about to close it.
 pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
     state
         .seat_holders(Utc::now())
         .iter()
         .filter(|s| s.request.profile == profile && s.request.repo == repo)
+        .filter(|s| !crate::idle::rests_reviewed(state, &s.request.agent))
         .count()
 }
 
@@ -839,6 +841,7 @@ profile = "devin"
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,

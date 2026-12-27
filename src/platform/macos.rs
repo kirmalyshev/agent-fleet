@@ -210,6 +210,18 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     tty.to_str()?.starts_with("/dev/tty").then_some(tty)
 }
 
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
+pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
+    None
+}
+
+pub(crate) fn mount_namespace(_: u32) -> Option<String> {
+    None
+}
+
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
 /// `argc` argv strings, then the environment to the blob's end.
 pub fn environ(pid: u32) -> Option<Vec<u8>> {

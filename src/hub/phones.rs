@@ -23,6 +23,7 @@ mod store;
 use super::{Scope, Shared};
 use crate::fleet_config::{MAX_HUB_NAME, PhonesConfig, in_hub_name};
 pub(super) use routes::{Door, operator_routes};
+pub(super) use store::invisible;
 pub(super) use store::{CODE_LIFE, CodeHash, Moment, hash, hex, new_code};
 use store::{Phones, PublicKey};
 

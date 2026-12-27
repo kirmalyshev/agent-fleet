@@ -1,16 +1,33 @@
 //! `agent-fleet said` (#2509): what was typed in panes and answered, to read and to forget. An
-//! agent sees and forgets only its own pane's; a lead does not read its team's.
+//! agent sees and forgets only its own pane's; a lead does not read its team's. A person at a
+//! terminal of their own has all agents'.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cli::SaidCmd;
-use crate::event::ActorKind;
+use crate::cli::remote_board::person_reads;
 use crate::*;
 
 /// Said once where the text is shown.
 const SHORT_PASSWORDS: &str = "Passwords and tokens are masked by their form; a short password typed \
      bare, in words, is not recognised. To delete a text: agent-fleet said forget <id>.";
+
+/// The agent the caller is, `None` for a person: at a terminal of their own ([`person_reads`])
+/// and naming no `--as`. `agent` is asked only otherwise.
+async fn caller(
+    person: bool,
+    named_as: bool,
+    agent: impl Future<Output = Result<String>>,
+) -> Result<Option<String>> {
+    if person && !named_as {
+        return Ok(None);
+    }
+    agent.await.map(Some).context(
+        "no agent's pane: a person runs it in a terminal of their own, outside every agent, \
+         with no pipe",
+    )
+}
 
 /// The agent the caller is held to: itself when it is one, else the one it named.
 fn pane_of(me: Option<String>, named: Option<&str>) -> Result<Option<String>> {
@@ -27,8 +44,8 @@ pub(crate) async fn said(ctx: &Ctx) -> Result<()> {
     let Cmd::Said { cmd } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let me = ctx.me().await?;
-    let me = (me.kind == ActorKind::Agent).then_some(me.id);
+    let agent = async { Ok(ctx.me().await?.id) };
+    let me = caller(person_reads(), ctx.cli.me.is_some(), agent).await?;
     match cmd {
         SaidCmd::Ls { agent, day } => {
             let agent = pane_of(me, agent.as_deref())?;
@@ -83,5 +100,18 @@ mod tests {
         assert_eq!(pane_of(me(), None).unwrap(), me());
         assert!(pane_of(me(), Some("agent:h/s/b")).is_err());
         assert_eq!(pane_of(None, None).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_person_at_their_terminal_is_held_to_no_agent() {
+        let a = || async { Ok("agent:h/s/a".to_string()) };
+        let none = || async { anyhow::bail!("no pane") };
+        assert_eq!(caller(true, false, none()).await.unwrap(), None);
+        // An agent, and a person who says who they are.
+        let held = Some("agent:h/s/a".to_string());
+        assert_eq!(caller(false, false, a()).await.unwrap(), held);
+        assert_eq!(caller(true, true, a()).await.unwrap(), held);
+        // A pipe or a script outside every pane is neither.
+        assert!(caller(false, false, none()).await.is_err());
     }
 }

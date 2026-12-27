@@ -9,12 +9,14 @@ pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
+pub(crate) mod handover;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod panes;
 pub(crate) mod peek;
+pub(crate) mod peers;
 pub(crate) mod phones;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
@@ -97,6 +99,27 @@ impl Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PeerCmd {
+    /// Dial another hub: its operator runs `mint-token peer:<your name>` there and gives you the
+    /// file. Needs this machine's hub to run; it dials by itself.
+    Add {
+        /// What this hub calls that one: `tell peer:<name>/<agent>`.
+        name: String,
+        /// The other hub's address, `http://…` or `https://…`.
+        url: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Tell the sender once when a question got no answer this long.
+        #[arg(long, default_value_t = crate::peers::REMIND_HOURS)]
+        remind_hours: u32,
+    },
+    /// Neither dial the hub nor take its dials any more.
+    Rm { name: String },
+    /// The hubs this one dials and the ones that may dial in, and whether each link is up.
+    Ls,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum PanesCmd {
     /// Let them be read. It takes the file `mint-token panes:<this machine>` wrote on the hub's
     /// machine; the running host picks it up by itself.
@@ -135,11 +158,18 @@ pub(crate) enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// The links to other hubs, for tells between them. An operator's command: an agent is
+    /// refused.
+    Peer {
+        #[command(subcommand)]
+        cmd: PeerCmd,
+    },
     /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
     /// agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing
-    /// and only lets that host show its panes. Run it where the hub runs.
+    /// and only lets that host show its panes; or `peer:<name>`, which only lets another hub
+    /// dial this one to tell (`peer add` there). Run it where the hub runs.
     MintToken {
-        /// `host:<name>`, `agent:<name>` or `panes:<name>`.
+        /// `host:<name>`, `agent:<name>`, `panes:<name>` or `peer:<name>`.
         scope: String,
         /// A new file (mode 0600) to write the token to; copy it to that host.
         #[arg(long)]
@@ -258,6 +288,10 @@ pub(crate) enum Cmd {
         /// Print the plan. The only thing this command does yet.
         #[arg(long, required = true)]
         plan: bool,
+        /// Release this commit of `main` (40 hex characters): every check of it, the Mac's too,
+        /// must have passed, else the command fails and says what is missing.
+        #[arg(long)]
+        commit: Option<String>,
         /// Write the release notes to this file.
         #[arg(long)]
         notes: Option<std::path::PathBuf>,
@@ -482,6 +516,16 @@ pub(crate) enum Cmd {
         #[arg(long = "for")]
         for_agent: Option<String>,
     },
+    /// Hand a folder of your own scratch to the fleet: this computer's host removes it, build
+    /// output you are done with. It goes only when the folder is inside the scratch of the agent
+    /// whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session
+    /// that runs there), is a cargo target or Xcode derived data by what is in it, holds no git
+    /// repository and no file of a secret's name, and no process has it open or works in it.
+    /// Otherwise it stays, and the answer says why.
+    HandOver {
+        /// The folder.
+        folder: PathBuf,
+    },
     /// Run a command detached, in its own process group, recorded as this agent's job: the
     /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
     /// group id; its start time pins the record against pid reuse) attribute it and its whole
@@ -625,6 +669,19 @@ pub(crate) enum Cmd {
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
     },
+    /// Drop the notice of a red workflow by hand: for the run it named and every older one. For
+    /// the coordinator and the repository's leads. A newer failure is told again.
+    DismissRed {
+        /// `<owner/repo>`
+        repo: String,
+        /// The workflow's name, as the notice gives it.
+        workflow: String,
+        /// The failed run the notice named.
+        run: u64,
+        /// Why; whoever heard of the red is told it.
+        #[arg(long)]
+        reason: String,
+    },
     /// Search what was decided: answered cards, what was written down from a chat, notes. Every
     /// word has to match; only what still holds is shown. Look here before you ask.
     Decisions {
@@ -635,7 +692,8 @@ pub(crate) enum Cmd {
         json: bool,
     },
     /// What was typed in agents' panes and answered, kept with passwords and tokens masked:
-    /// list it or forget it. An agent sees and forgets only its own pane's.
+    /// list it or forget it. An agent sees and forgets only its own pane's; a person at a
+    /// terminal of their own, all.
     Said {
         #[command(subcommand)]
         cmd: SaidCmd,
@@ -743,7 +801,8 @@ pub(crate) enum Cmd {
         id: String,
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
-    /// (default: its profile's fallback), then close the replaced agent's pane and workspace.
+    /// (default: its profile's fallback; a domain lead whose profile has none keeps its own),
+    /// then close the replaced agent's pane and workspace.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -770,8 +829,8 @@ pub(crate) enum Cmd {
         fresh: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
-    /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
+    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
@@ -785,7 +844,8 @@ pub(crate) enum Cmd {
     /// the handoff could not close; the worktree is the replacement's. For an agent on another
     /// host the retire is queued and the command returns at once: read the answer with
     /// `--result <event id>` (an agent that asked is also sent it). An agent needs the
-    /// person's yes: `ask retire <agent>`, then `--card <id>`.
+    /// person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an
+    /// agent that the cleanup would take as it is.
     Retire {
         /// The agent: a name or full id.
         #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
@@ -822,8 +882,10 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
         pane_only: bool,
         /// The person's yes, which an agent needs: the card `ask retire` raised about this
-        /// agent, answered yes by a press. It serves one retire.
-        #[arg(long, value_name = "CARD", conflicts_with_all = ["worktree", "result", "pane_only"])]
+        /// agent, answered yes by a press. It serves one retire. With --worktree --give-up
+        /// --host: the card that asked to delete that one scratch folder of a gone agent; the
+        /// root coordinator alone, and the host checks the card and the folder.
+        #[arg(long, value_name = "CARD", conflicts_with_all = ["result", "pane_only"])]
         card: Option<String>,
     },
     /// Restart an agent's program (to apply an update) and resume the same session in the same
@@ -964,7 +1026,8 @@ pub(crate) enum Cmd {
     /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
-        /// whoever holds the role when the message is delivered.
+        /// whoever holds the role when the message is delivered. `peer:<hub>/<name>`: one of
+        /// another hub (`peer add`), with words only.
         agent: String,
         /// An agent's tell kind (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, `STOP`, `HOLD`, ...);
         /// any case. Another, or one only the fleet sends, is refused with the list.
@@ -982,6 +1045,10 @@ pub(crate) enum Cmd {
         /// before the text.
         #[arg(long)]
         goal: Option<String>,
+        /// To another hub: the id of the tell this `ANSWER` or `ACK` answers. Without it every
+        /// open one with the same REF is answered. Put it before the text.
+        #[arg(long, value_name = "ID")]
+        answers: Option<String>,
     },
     /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
     /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
@@ -1108,6 +1175,14 @@ pub(crate) enum Cmd {
         /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
         #[arg(long, conflicts_with_all = ["json", "apply"])]
         comeback: bool,
+        /// Say that the passages this machine's `brief.md` or `coordinator.md` lacks now are
+        /// left out on purpose: they are not named again, one the shipped text adds or words anew
+        /// is. Lists what it marks. A person, or the coordinator.
+        #[arg(long, value_name = "FILE", value_parser = ["brief.md", "coordinator.md"], requires = "why", conflicts_with_all = ["json", "apply", "comeback"])]
+        left_out: Option<String>,
+        /// Why they are left out, kept beside them with who said so and when.
+        #[arg(long, requires = "left_out")]
+        why: Option<String>,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -1325,8 +1400,18 @@ pub(crate) enum RepoCmd {
         dir: Option<PathBuf>,
         /// The `origin` is on no forge: connect it with none, only git (no pull requests,
         /// issues or checks). Written to `[forge]` of fleet.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "forge")]
         no_forge: bool,
+        /// The server of its own the repository is on [asked on a terminal when `origin` is not
+        /// on GitHub].
+        #[arg(long, value_parser = ["gitlab", "onedev", "none"])]
+        forge: Option<String>,
+        /// The project's address there, `https://<server>/<project path>`.
+        #[arg(long, requires = "forge")]
+        url: Option<String>,
+        /// A job a merge wants a green build of; repeatable. With none, nothing is merged there.
+        #[arg(long = "required-job", requires = "forge")]
+        required_jobs: Vec<String>,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
@@ -1503,6 +1588,12 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Put a goal before another one in the order work is offered by; with no other, last of the
+    /// placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        goal: String,
+        before: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1539,6 +1630,12 @@ pub(crate) enum TaskCmd {
     /// a lead above either, the coordinator or the person.
     OffGoal {
         task: String,
+    },
+    /// Put a task before another one of its goal in the order work is offered by; with no other,
+    /// last of the placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        task: String,
+        before: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {

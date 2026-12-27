@@ -239,6 +239,30 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     (ended_rule && review_new_work).then(|| format!("{agent} has new work since its task ended"))
 }
 
+/// The cleanup's proofs that only the host can make, for a rule ask an agent wrote: a lead's
+/// `retire` with no card (#2674). The host's own asks passed them before they were written.
+pub(crate) async fn unproven_here(
+    host: &crate::host::Host,
+    state: &crate::state::State,
+    r: &crate::retire_state::Retire,
+) -> Option<String> {
+    if r.request.rule.is_none() || !r.by.starts_with("agent:") {
+        return None;
+    }
+    let agent = &r.request.agent;
+    if let Some(why) = crate::idle::cleanup_off(host, state, agent) {
+        return Some(why.into());
+    }
+    let up = state.agents.get(agent)?;
+    let Some(pane) = up.pane.as_deref() else {
+        return Some(format!("{agent}: its pane is not known"));
+    };
+    super::pane_quiet(&host.cfg.mux, up, pane)
+        .await
+        .err()
+        .map(|why| format!("{agent}: {why}"))
+}
+
 /// Why the run of `id` must not close anything any more.
 fn void(state: &crate::state::State, id: &str) -> Option<String> {
     match state.retire(id).filter(|r| r.open()) {
@@ -591,7 +615,11 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             };
             Some(done(RetireOutcome::Expired, text))
         } else {
-            stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
+            let why = match stale(state, req) {
+                Some(why) => Some(why),
+                None => unproven_here(host, state, req).await,
+            };
+            why.map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
         let (done, project) = match crate::state::find_spawn(state, &req.request.agent) {
             _ if refusal.is_some() => (refusal.expect("checked"), req.project.clone()),
@@ -1490,8 +1518,12 @@ mod tests {
             .into_event();
             up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
             store.append(&up).unwrap();
-            let rid = wrote(
-                &store,
+            let mut ask = Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
                 crate::event::Known::RetireRequested(crate::event::RetireRequested {
                     agent: "agent:h/s/t-1".into(),
                     host: "h".into(),
@@ -1499,8 +1531,11 @@ mod tests {
                     rule: Some(rule.into()),
                     replace_lead: None,
                 }),
-                1,
-            );
+            )
+            .into_event();
+            ask.ts = chrono::Utc::now() - chrono::Duration::minutes(1);
+            store.append(&ask).unwrap();
+            let rid = ask.id;
             serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
             let view = host.view().unwrap();
             assert_eq!(
@@ -2246,6 +2281,7 @@ mod tests {
                     claude_untrusted: None,
                     commit: None,
                     behind_since: None,
+                    held: None,
                     renames: false,
                     succeeds: false,
                     scanned_at: None,

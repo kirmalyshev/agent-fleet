@@ -26,6 +26,11 @@ pub async fn post_comment(via: Via<'_>, repo: &str, pr: u64, body: &str) -> Resu
     }
 }
 
+/// Whether a comment of `<repo>#<pr>` starts with `start`. GitHub only, as batches are.
+pub async fn has_comment(via: Via<'_>, repo: &str, pr: u64, start: &str) -> Result<bool> {
+    github::any_comment(via, repo, pr, |b| b.starts_with(start)).await
+}
+
 /// The CI job `job`, as the JSON `never_ran` reads.
 pub async fn job(via: Via<'_>, repo: &str, job: &str) -> Result<String> {
     github::job(via, repo, job).await

@@ -1,8 +1,11 @@
 //! `brief.md` and `coordinator.md` are a machine's own once `init` wrote them, so an upgrade
 //! leaves the old text in place (#1469). This tells when a copy is behind; it writes neither.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::hub::{FNV_START, fnv1a};
 
@@ -81,7 +84,7 @@ fn blocks(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn behind(text: &Text, copy: &str) -> Option<Behind> {
+fn behind(text: &Text, copy: &str, left: &BTreeSet<String>) -> Option<Behind> {
     if copy == text.now {
         return None;
     }
@@ -92,25 +95,105 @@ fn behind(text: &Text, copy: &str) -> Option<Behind> {
     if is_shipped {
         return Some(Behind::Old);
     }
+    let lacks = lacking(text.now, copy)
+        .iter()
+        .filter(|block| !left.contains(&hash(block.as_bytes())))
+        .count();
+    (lacks > 0).then_some(Behind::Lacks(lacks))
+}
+
+/// The blocks of `now` that `copy` does not have.
+fn lacking(now: &str, copy: &str) -> Vec<String> {
     // Spaced, so that a block is found only between words.
     let spaced = |s: &str| format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "));
     let has = spaced(copy);
-    let lacks = blocks(text.now)
+    let mut out = blocks(now);
+    out.retain(|block| !has.contains(&spaced(block)));
+    out
+}
+
+/// A shipped passage a copy lacks on purpose (#2581), by its hash: one that is new, or that the
+/// shipped text words anew, has another and is named again.
+#[derive(Debug, Serialize, Deserialize)]
+struct LeftOut {
+    passage: String,
+    why: String,
+    by: String,
+    at: String,
+}
+
+/// The passages left out, by file name.
+type LeftOuts = BTreeMap<String, Vec<LeftOut>>;
+
+fn left_out_path(dir: &Path) -> PathBuf {
+    dir.join("shipped-left-out.json")
+}
+
+fn left_outs(dir: &Path) -> Result<LeftOuts> {
+    let path = left_out_path(dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LeftOuts::new()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Records that the passages `dir`'s copy of `name` lacks now are left out on purpose, and
+/// returns those it recorded: none when each was already.
+pub fn leave_out(dir: &Path, name: &str, why: &str, by: &str, at: &str) -> Result<Vec<String>> {
+    let text = TEXTS
         .iter()
-        .filter(|block| !has.contains(&spaced(block)))
-        .count();
-    (lacks > 0).then_some(Behind::Lacks(lacks))
+        .find(|t| t.name == name)
+        .with_context(|| format!("{name} is no text the fleet ships"))?;
+    if why.trim().is_empty() {
+        bail!("--why is empty");
+    }
+    let path = dir.join(name);
+    let copy =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    if behind(text, &copy, &BTreeSet::new()) == Some(Behind::Old) {
+        bail!(
+            "{} is an older shipped text, unedited: nothing was left out of it on purpose",
+            path.display()
+        );
+    }
+    // A file that does not read is not written over.
+    let mut all = left_outs(dir)?;
+    let marked = all.entry(name.to_string()).or_default();
+    let mut new = lacking(text.now, &copy);
+    new.retain(|block| {
+        let passage = hash(block.as_bytes());
+        !marked.iter().any(|m| m.passage == passage)
+    });
+    marked.extend(new.iter().map(|block| LeftOut {
+        passage: hash(block.as_bytes()),
+        why: why.to_string(),
+        by: by.to_string(),
+        at: at.to_string(),
+    }));
+    if !new.is_empty() {
+        std::fs::write(left_out_path(dir), serde_json::to_vec_pretty(&all)?)
+            .with_context(|| format!("write {}", left_out_path(dir).display()))?;
+    }
+    Ok(new)
 }
 
 /// The copies in the config dir that are behind or do not read. A missing one is not: the
 /// shipped text is used for it.
 pub fn stale(dir: &Path) -> Vec<Stale> {
+    // A list that does not read leaves nothing out: the passages are named again.
+    let left = left_outs(dir).unwrap_or_default();
     TEXTS
         .iter()
         .filter_map(|text| {
             let path = dir.join(text.name);
             let behind = match std::fs::read_to_string(&path) {
-                Ok(copy) => behind(text, &copy)?,
+                Ok(copy) => {
+                    let of = left.get(text.name).into_iter().flatten();
+                    behind(text, &copy, &of.map(|m| m.passage.clone()).collect())?
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
                 Err(e) => Behind::Unread(e.to_string()),
             };
@@ -140,7 +223,7 @@ impl Stale {
                 self.after,
             ),
             Behind::Lacks(n) => format!(
-                "{n} blocks of the shipped text are not in yours. Compare: new=$(mktemp -d) && AGENT_FLEET_CONFIG_DIR=\"$new\" agent-fleet init >/dev/null && diff -u {path} \"$new/{name}\" ; merge by hand and keep your own edits"
+                "{n} blocks of the shipped text are not in yours. Compare: new=$(mktemp -d) && AGENT_FLEET_CONFIG_DIR=\"$new\" agent-fleet init >/dev/null && diff -u {path} \"$new/{name}\" ; merge by hand and keep your own edits. Left out on purpose: agent-fleet --instance {instance} doctor --left-out {name} --why \"…\""
             ),
             Behind::Unread(why) => format!("cannot be read: {why}"),
         }
@@ -218,6 +301,40 @@ mod tests {
         }
     }
 
+    /// #2581: what was left out is not named again; a passage the shipped text adds or words
+    /// anew is.
+    #[test]
+    fn a_passage_left_out_is_said_once() {
+        let d = tempfile::tempdir().unwrap();
+        let name = "coordinator.md";
+        let now = crate::setup::COORDINATOR;
+        let gone = blocks(now).into_iter().max_by_key(|b| b.len()).unwrap();
+        let copy = blocks(now)
+            .into_iter()
+            .filter(|b| *b != gone)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        std::fs::write(d.path().join(name), &copy).unwrap();
+        assert_eq!(stale(d.path()).len(), 1);
+        let marked = leave_out(d.path(), name, "on purpose", "a person", "now").unwrap();
+        assert_eq!(marked, std::slice::from_ref(&gone));
+        assert!(stale(d.path()).is_empty());
+        assert!(
+            leave_out(d.path(), name, "again", "a person", "now")
+                .unwrap()
+                .is_empty()
+        );
+        // Another passage goes missing: that one is named.
+        let less = copy.split_once("\n\n").unwrap().1;
+        std::fs::write(d.path().join(name), less).unwrap();
+        assert_eq!(stale(d.path()).len(), 1);
+        // A list that does not read silences nothing and is not written over.
+        std::fs::write(d.path().join(name), &copy).unwrap();
+        std::fs::write(left_out_path(d.path()), "{").unwrap();
+        assert_eq!(stale(d.path()).len(), 1);
+        assert!(leave_out(d.path(), name, "why", "a person", "now").is_err());
+    }
+
     const OLD: &str = "# Rules\n\n- Say what you did.\n";
     const NOW: &str = "# Rules\n\n- Say what you did.\n- Name the agents you\n  started.\n";
 
@@ -239,15 +356,15 @@ mod tests {
     #[test]
     fn a_copy_is_current_old_or_lacks_blocks_of_the_shipped_text() {
         let text = text(&[OLD, NOW]);
-        assert_eq!(behind(&text, NOW), None);
-        assert_eq!(behind(&text, OLD), Some(Behind::Old));
+        assert_eq!(behind(&text, NOW, &BTreeSet::new()), None);
+        assert_eq!(behind(&text, OLD, &BTreeSet::new()), Some(Behind::Old));
         assert_eq!(
-            behind(&text, "# Rules\n\n- My own rule.\n"),
+            behind(&text, "# Rules\n\n- My own rule.\n", &BTreeSet::new()),
             Some(Behind::Lacks(2))
         );
         // Rewrapped, and with lines of its own: nothing shipped is missing.
         let mine = "# Rules\n\n- Say what you did.\n- Name the agents\n  you started.\nAnd mine.\n";
-        assert_eq!(behind(&text, mine), None);
+        assert_eq!(behind(&text, mine, &BTreeSet::new()), None);
     }
 
     #[test]

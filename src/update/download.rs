@@ -15,6 +15,8 @@ pub(crate) struct Download {
     pub slug: String,
     /// The program's file name on a release.
     pub asset: &'static str,
+    /// A held release before this commit is built, not downloaded.
+    pub reads_clone: String,
 }
 
 /// One commit's program: the release that holds it, and the run that attests it.

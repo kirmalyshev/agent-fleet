@@ -46,8 +46,13 @@ export function fill(before: Slot[], roster: Seat[]): Slot[] {
   return [...kept, ...added].sort((a, b) => Number(b.key === 'coordinator') - Number(a.key === 'coordinator'));
 }
 
-/** The slot shown: the one asked for while it is there, else the first. */
-export const shownOf = (slots: Slot[], asked: string | null) => slots.find(s => s.key === asked) ?? slots[0];
+/** The slot shown: the first where none is asked for; else the one with that key, or with that bare
+ *  name where one alone has it. Two or none: nobody, so that nothing typed reaches another agent. */
+export function shownOf(slots: Slot[], asked: string | null): Slot | undefined {
+  if (asked === null) return slots[0];
+  const named = slots.filter(s => shortName(s.seat.agent) === asked);
+  return slots.find(s => s.key === asked) ?? (named.length === 1 ? named[0] : undefined);
+}
 
 export const shortName = (agent: string) => agent.slice(agent.lastIndexOf('/') + 1);
 

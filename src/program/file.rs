@@ -79,6 +79,7 @@ const CAREFUL: Program = Program {
     cache_dir: None,
     ends_turn_with: None,
     turn_prompt: None,
+    typed: None,
     newline: None,
     screen: ProgramScreen {
         blocking: None,
@@ -86,6 +87,7 @@ const CAREFUL: Program = Program {
         input_box: prompt_glyph_shows,
         typed: None,
         box_closed: false,
+        box_hints: false,
         lines: &USUAL,
     },
     start: Start {
@@ -422,6 +424,7 @@ mod tests {
             cache_dir,
             ends_turn_with,
             turn_prompt,
+            typed,
             newline,
             screen,
             start,
@@ -435,7 +438,7 @@ mod tests {
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
-        assert!(turn_prompt.is_none());
+        assert!(turn_prompt.is_none() && typed.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
@@ -447,9 +450,10 @@ mod tests {
             input_box,
             typed,
             box_closed,
+            box_hints,
             lines,
         } = screen;
-        assert!(blocking.is_none() && typed.is_none() && !box_closed);
+        assert!(blocking.is_none() && typed.is_none() && !box_closed && !box_hints);
         assert!(matches!(state, StateReader::Unread));
         for shown in ["› ", "❯ go", "$ ", ""] {
             assert_eq!(input_box(shown), prompt_glyph_shows(shown), "{shown:?}");

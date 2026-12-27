@@ -13,12 +13,24 @@ use super::{FNV_START, Page, fnv1a};
 /// Each file the build gives (web/vite.config.ts, `CHUNKS`). They import one another by relative
 /// name, so none needs rewriting.
 const FILES: [(&str, &str); 4] = [
-    ("main.js", include_str!("../board-app/main.js")),
-    ("tabs.js", include_str!("../board-app/tabs.js")),
-    ("term.js", include_str!("../board-app/term.js")),
+    (
+        "main.js",
+        include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-app/main.js")),
+    ),
+    (
+        "tabs.js",
+        include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-app/tabs.js")),
+    ),
+    (
+        "term.js",
+        include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-app/term.js")),
+    ),
     (
         "rolldown-runtime.js",
-        include_str!("../board-app/rolldown-runtime.js"),
+        include_str!(concat!(
+            env!("AGENT_FLEET_PAGE_DIR"),
+            "/board-app/rolldown-runtime.js"
+        )),
     ),
 ];
 

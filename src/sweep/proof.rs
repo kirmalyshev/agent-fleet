@@ -282,7 +282,7 @@ impl Prover {
         if scratch_in_progress(dir) {
             return Err("a rebase, merge, cherry-pick, revert or bisect in progress".into());
         }
-        judge_submodules(dir)
+        judge_submodules(dir, Some(checkout))
             .await
             .map_err(|k: Keep| k.to_string())?;
         clean(dir).await?;
@@ -592,7 +592,10 @@ fn compare(ours: &Path, theirs: &Path, left: &mut Budget) -> Cmp {
 
 /// The ignored files of `dir`, outside build output, against `checkout`: how its secret files
 /// compare, and the failing proof.
-async fn compare_ignored(dir: &Path, checkout: &Path) -> (Vec<(String, Cmp)>, Option<String>) {
+pub(super) async fn compare_ignored(
+    dir: &Path,
+    checkout: &Path,
+) -> (Vec<(String, Cmp)>, Option<String>) {
     let args = [
         "ls-files",
         "-z",
@@ -1255,6 +1258,50 @@ mod tests {
             line,
             "env files: .env differs; ignored files: .env differs, out/notes only in the copy"
         );
+    }
+
+    /// #2567: a submodule's ignored files count as its checkout's do.
+    #[tokio::test]
+    async fn a_submodules_ignored_file_is_compared_with_the_checkouts_submodule() {
+        let f = Fixture::new();
+        let lib = f.origin.parent().unwrap().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git(&lib, &["init", "-q", "-b", "main"]);
+        put(&lib.join(".gitignore"), "local\n");
+        git(&lib, &["add", ".gitignore"]);
+        git(&lib, &["commit", "-qm", "lib"]);
+        let allow = ["-c", "protocol.file.allow=always"];
+        let add = [
+            &allow[..],
+            &["submodule", "add", "-q", lib.to_str().unwrap(), "s"],
+        ]
+        .concat();
+        git(&f.origin, &add);
+        git(&f.origin, &["commit", "-qm", "with a submodule"]);
+        git(&f.checkout, &["pull", "-q", "origin", "main"]);
+        let update = [&allow[..], &["submodule", "update", "-q", "--init"]].concat();
+        git(&f.checkout, &update);
+        let copy = f.clone_of("copy");
+        git(&copy, &update);
+        assert_eq!(f.judge(&copy).await.fails, None);
+
+        put(&copy.join("s/local"), "K=1");
+        // The checkout has none: only in the copy.
+        let why = f.judge(&copy).await.fails.unwrap();
+        assert!(why.contains("submodule s: has ignored files"), "{why}");
+        assert!(why.contains("local only in the copy"), "{why}");
+        put(&f.checkout.join("s/local"), "K=2");
+        let why = f.judge(&copy).await.fails.unwrap();
+        assert!(
+            why.contains("local differs") && !why.contains("K="),
+            "{why}"
+        );
+        put(&f.checkout.join("s/local"), "K=1");
+        assert_eq!(f.judge(&copy).await.fails, None);
+        // A submodule the checkout has not checked out proves nothing.
+        git(&f.checkout, &["submodule", "deinit", "-q", "-f", "s"]);
+        let why = f.judge(&copy).await.fails.unwrap();
+        assert!(why.contains("submodule s: has ignored files"), "{why}");
     }
 
     #[tokio::test]

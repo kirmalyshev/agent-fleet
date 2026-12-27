@@ -68,6 +68,21 @@ impl Halt {
         })
     }
 
+    /// A failure after which this very command is to be run again.
+    pub(super) fn failed_then(
+        what: impl Into<String>,
+        next: impl Into<String>,
+        again: &str,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: false,
+            what: what.into(),
+            next: next.into(),
+            then: Then::Run(again.to_string()),
+            whole: None,
+        })
+    }
+
     /// A stop before anything of the call is written down: only the same call keeps its choices.
     pub(super) fn before_anything(
         what: impl Into<String>,

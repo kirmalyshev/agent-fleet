@@ -31,6 +31,7 @@ fn health(n: usize) -> Envelope<Known> {
             disk: None,
             repos: Vec::new(),
             numbers_apart: None,
+            held: None,
             claude_untrusted: None,
             stats: None,
             commit: None,

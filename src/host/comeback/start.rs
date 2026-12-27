@@ -303,7 +303,7 @@ impl Host {
         let (runs, spot) = self.comeback_runs(agent, &e.pane, &rows).await;
         let way = match self.would_come_back(state, agent, runs, spot) {
             Verdict::Back(Way::Runs) => {
-                self.comeback_entry(agent, attempt, Some(Return::Back), |_| {});
+                self.comeback_entry(agent, attempt, Some(Return::Unlisted), |_| {});
                 return false;
             }
             Verdict::Back(way) => way,
@@ -371,7 +371,7 @@ impl Host {
         let outcome = tokio::time::timeout(limit.unwrap_or_default(), start).await;
         let again = Some(Utc::now() + AGAIN_AFTER);
         let (to, not_before) = match outcome {
-            Ok(Outcome::Up) => (Return::Back, None),
+            Ok(Outcome::Up) => (Return::Unlisted, None),
             Ok(Outcome::Later) => (Return::Wanted, None),
             Ok(Outcome::Failed(why)) => {
                 // Found between two tries: its line was typed, so it is not typed again.
@@ -393,7 +393,7 @@ impl Host {
         };
         if let Return::GivenUp(why) | Return::Held(why) = &to {
             eprintln!("agent-fleet host: the return of {agent}: {why}");
-        } else if to == Return::Back {
+        } else if to == Return::Unlisted {
             eprintln!("agent-fleet host: {agent} is back");
         }
         let nothing_typed = !typed;
@@ -460,7 +460,7 @@ impl Host {
             return;
         };
         for (agent, e) in &list.agents {
-            if e.state != Return::Back || e.gave {
+            if !matches!(e.state, Return::Unlisted | Return::Back) || e.gave {
                 continue;
             }
             let Ok(state) = self.view().map(|v| v.state.clone()) else {
@@ -619,7 +619,8 @@ impl Host {
     ) {
         let on = self.comeback_switch();
         let list = load::<List>(&self.cfg.data_dir, LIST);
-        let open = |e: &Entry| !matches!(e.state, Return::Back | Return::Left(_));
+        let open =
+            |e: &Entry| !matches!(e.state, Return::Unlisted | Return::Back | Return::Left(_));
         // The card this host's list may have now: none without the switch or an open entry.
         let current = list
             .as_ref()
@@ -665,6 +666,7 @@ impl Host {
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "that return after a crash is over".into(),
+                standing: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }

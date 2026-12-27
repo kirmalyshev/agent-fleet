@@ -216,6 +216,19 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// #2791: a lead past its limit that no host asks to hand itself over, and why.
+pub fn rotate_refused_findings(refused: Vec<(String, String)>) -> Vec<Finding> {
+    refused
+        .into_iter()
+        .map(|(lead, why)| {
+            let detail = format!(
+                "due to hand itself over and not asked, as the handover would be refused: {why}"
+            );
+            finding("rotate-refused", lead, detail)
+        })
+        .collect()
+}
+
 /// How long a move of the coordinator may stand in one state before it is said.
 const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
@@ -1258,6 +1271,49 @@ pub fn bun_findings(
         .collect()
 }
 
+/// A hold is loud from the first day (#2003): the machine takes nothing newer until it is let go.
+/// `runs` is the commit the host reports: a hold it has not reached is not said as reached.
+fn held_finding(
+    host: &str,
+    hold: &crate::event::HeldRelease,
+    runs: Option<&str>,
+    now: DateTime<Utc>,
+) -> Finding {
+    let release = &hold.release;
+    let commit = crate::update::short(Some(&hold.commit));
+    let since = ago(now, hold.since);
+    let detail = if runs == Some(hold.commit.as_str()) {
+        format!("held at release {release} ({commit}) since {since} ago: it takes no other")
+    } else {
+        let runs = crate::update::short(runs);
+        format!(
+            "is to be held at release {release} ({commit}) since {since} ago, but runs {runs}: not taken yet; the reason is in the host's log"
+        )
+    };
+    finding(
+        "update",
+        format!("host:{host}"),
+        format!("{detail}; take `hold` out of [update] in its fleet.toml to let go"),
+    )
+}
+
+/// This machine's own hold, read from its fleet.toml: its host does not report it yet. An
+/// unreadable table is told by the host's failed update.
+pub fn hold_findings(
+    s: &State,
+    host: &str,
+    dir: &std::path::Path,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    let known = s.hosts.get(host);
+    if known.is_some_and(|h| h.held.is_some()) {
+        return None;
+    }
+    let hold = crate::fleet_config::update_config(dir).ok()?.hold?;
+    let runs = known.and_then(|h| h.commit.as_deref());
+    Some(held_finding(host, &hold, runs, now))
+}
+
 /// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
 /// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
 /// machine, and still report within the half hour a change already waits before it wakes.
@@ -1505,28 +1561,96 @@ pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
-/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
-/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
-/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
-/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
-pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+/// Whether `id` is one the fleet asks to rotate: the coordinator or a domain-lead.
+fn rotates(s: &State, id: &str) -> bool {
+    s.coordinator() == Some(id)
+        || s.roles
+            .get(id)
+            .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+}
+
+/// #458: an up coordinator or lead whose known context size reached its `limit` in tokens.
+pub fn context_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
     s.context
         .iter()
-        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .filter(|(id, c)| s.agents.contains_key(id) && rotates(s, id) && c.tokens >= limit(id))
         .map(|(id, c)| {
             finding(
                 "context",
                 id.clone(),
                 format!(
-                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    "{} tokens of context (session {}), past rotate_at_tokens {}: hand it over (`agent-fleet handoff`) or let it rotate",
                     c.tokens,
-                    c.session.as_deref().unwrap_or("unknown")
+                    c.session.as_deref().unwrap_or("unknown"),
+                    limit(id)
                 ),
             )
         })
         .collect()
 }
 
+/// #2506: an up coordinator or lead whose `limit` lies above the highest size it held when a
+/// session of it was compacted: the limit is never met. Nothing is said while no compaction was
+/// seen.
+pub fn unmet_limit_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
+    s.compacted_peak
+        .iter()
+        .filter(|(id, peak)| s.agents.contains_key(id) && rotates(s, id) && limit(id) > **peak)
+        .map(|(id, peak)| {
+            finding(
+                "context-limit",
+                id.clone(),
+                format!(
+                    "rotate_at_tokens {} lies above the highest size it reached before a compaction ({peak}), so it is never met: set `[coordinator] rotate_at_tokens` below that",
+                    limit(id)
+                ),
+            )
+        })
+        .collect()
+}
+
+// A record read while the program writes it is half there: only what both looks could not read.
+fn twice(mut look: impl FnMut() -> Vec<String>, wait: std::time::Duration) -> Vec<String> {
+    let first = look();
+    if first.is_empty() {
+        return first;
+    }
+    std::thread::sleep(wait);
+    // What comes before the reason names the file.
+    let file = |why: &String| why.split(": ").next().map(str::to_string);
+    let mut second = look();
+    second.retain(|w| first.iter().any(|f| file(f) == file(w)));
+    second
+}
+
+/// `session-records`: records of a program's sessions that cannot be read, so no handoff or
+/// rotation can prove an old session ended. `var` is this process's environment: an agent
+/// started with another config folder is not looked at.
+pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Finding> {
+    let detaching = crate::program::all()
+        .iter()
+        .filter_map(|p| p.detaching.as_ref());
+    detaching
+        .filter_map(|d| {
+            let folder = (d.folder)(var)?;
+            let moment = std::time::Duration::from_millis(500);
+            let why = twice(|| (d.unreadable)(&folder), moment);
+            let first = why.first()?;
+            Some(finding(
+                "session-records",
+                folder.display().to_string(),
+                format!(
+                    "{} of its session records cannot be read, first: {first}. Until they can, a handoff or rotation may not prove that the old session ended",
+                    why.len()
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
+/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
+/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -1977,10 +2101,7 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
         .filter(move |(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
     tasks
         .flat_map(move |(tid, t)| {
-            let blockers = s
-                .blockers
-                .iter()
-                .filter(move |(_, b)| b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b));
+            let blockers = s.holding(tid);
             let deps = t
                 .blocked_by
                 .iter()
@@ -2476,6 +2597,19 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if !host_live(h.ts, now) {
             continue;
         }
+        if let Some(hold) = &h.held {
+            out.push(held_finding(name, hold, h.commit.as_deref(), now));
+        }
+        if let Some(p) = h.machine.as_ref().and_then(|m| m.power)
+            && p.percent <= crate::battery::LOW
+            && let Some(words) = p.words()
+        {
+            out.push(finding(
+                "battery",
+                name,
+                format!("{words}: plug it in, at 0% every agent on it stops at once"),
+            ));
+        }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
         {
@@ -2604,8 +2738,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     "{} for {}: {}",
                     state.as_str().unwrap_or("?"),
                     ago(now, a.since),
-                    crate::recommend::recommend(s, id, now)
-                        .map_or_else(|| "give it work or retire it".into(), |r| r.text())
+                    crate::recommend::recommend(s, id, now).map_or_else(
+                        || format!("give it work, or: {}", s.how_it_closes(id, None)),
+                        |r| r.text()
+                    )
                 ),
             ));
         }
@@ -2973,8 +3109,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             format!(
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
-                    .as_deref()
-                    .map_or("?".into(), crate::cmdline::short_cmd),
+                    .as_ref()
+                    .map_or("?".into(), |c| crate::cmdline::short_cmd(c.as_str())),
                 h.pid,
                 h.agent
                     .as_deref()
@@ -3125,7 +3261,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         out.push(finding(
             "watch",
             format!("host:{}", w.host),
-            format!("{} {} ago: {}", w.name, ago(now, w.ts), w.line),
+            format!("{} ({}) {} ago: {}", w.name, w.repo, ago(now, w.ts), w.line),
         ));
     }
     // A pane agent no `spawn` made (started by hand): nothing retires or caps it. Listed once
@@ -3158,7 +3294,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         ));
     }
     for (key, q) in &s.quotas {
-        if q.exhausted {
+        if q.exhausted_at(now) {
             out.push(finding(
                 "quota",
                 key,
@@ -3403,6 +3539,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: Some(old),
@@ -3444,6 +3581,65 @@ mod tests {
         assert_eq!(with(&|h| h.ts = now - HOST_LIVE - Duration::seconds(1)), 0);
         assert_eq!(with(&|h| h.mux_down = Some("down".into())), 0);
         assert_eq!(with(&|h| h.away = Some("away".into())), 0);
+    }
+
+    /// #2003: a hold not reached is not said as reached, from the report and from the file.
+    #[test]
+    fn a_hold_says_whether_the_host_runs_what_it_holds() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let commit = "a".repeat(40);
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "[update]\nhold = {{ release = \"0.1.5\", commit = \"{commit}\", since = \"2026-12-04T11:00:00Z\" }}\n"
+        );
+        std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+        let hold = crate::fleet_config::update_config(dir.path()).unwrap().hold;
+        for (runs, words) in [
+            (Some(commit.clone()), "held at release 0.1.5 (aaaaaaa)"),
+            (
+                Some("b".repeat(40)),
+                "but runs bbbbbbb: not taken yet; the reason is in the host's log",
+            ),
+            (None, "but runs unknown: not taken yet"),
+        ] {
+            let mut host = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                away: None,
+                no_check: None,
+                claude_untrusted: None,
+                commit: runs,
+                behind_since: None,
+                held: None,
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                heavy: None,
+                homebrew: false,
+                ts: now,
+                started: None,
+                programs: Vec::new(),
+            };
+            let mut s = State::default();
+            s.hosts.insert("h".into(), host.clone());
+            let file = hold_findings(&s, "h", dir.path(), now).unwrap().detail;
+            assert!(file.contains(words), "{file}");
+            host.held = hold.clone();
+            s.hosts.insert("h".into(), host);
+            assert_eq!(hold_findings(&s, "h", dir.path(), now), None);
+            let reported = findings(&s, now);
+            let reported = reported.iter().find(|f| f.subject == "host:h").unwrap();
+            assert_eq!(reported.detail, file);
+        }
     }
 
     #[test]
@@ -4539,6 +4735,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4570,7 +4767,7 @@ mod tests {
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
         // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
-        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let no_seat = format!("{} in 20 min: less busy", crate::update::NO_SEAT);
         let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
         s.updates.clear();
         s.updates.insert("new".into(), try_at(5));
@@ -4579,7 +4776,7 @@ mod tests {
         s.updates.insert("old".into(), try_at(65));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
-        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("less busy"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // A check that was not made reads the same way, in `gh`'s own words.
         let unchecked = format!(
@@ -4653,6 +4850,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4737,6 +4935,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4805,6 +5004,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4890,6 +5090,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4956,6 +5157,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -5601,6 +5803,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5684,6 +5887,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5773,6 +5977,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5828,6 +6033,42 @@ mod tests {
             f[1].detail,
             format!("update waits for a merge since {since}: runs 1111111, behind origin/main")
         );
+    }
+
+    #[test]
+    fn only_the_coordinator_and_leads_are_past_a_limit() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (name, level, tokens) in [
+            ("root", Level::RootCoordinator, 160_000),
+            ("lead", Level::DomainLead, 300_000),
+            ("impl", Level::Implementer, 300_000),
+        ] {
+            let id = format!("agent:h/s/{name}");
+            s.agents
+                .insert(id.clone(), agent(AgentState::Working, now, "/w", 0, 1));
+            let role = crate::state::Role {
+                level,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: now,
+            };
+            s.roles.insert(id.clone(), role);
+            let size = crate::state::ContextSize {
+                tokens,
+                session: None,
+                at: now,
+            };
+            s.context.insert(id, size);
+        }
+        let limit = |id: &str| match id.ends_with("root") {
+            true => 150_000,
+            false => 250_000,
+        };
+        let found = context_findings(&s, &limit);
+        let named: Vec<&str> = found.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(named, ["agent:h/s/lead", "agent:h/s/root"]);
     }
 
     #[test]
@@ -5946,7 +6187,7 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("hung", "h:30")], "{f:#?}");
         assert!(
-            f[0].detail.contains("bash scripts/e2e.sh (pid 30")
+            f[0].detail.contains("bash e2e.sh (pid 30")
                 && f[0].detail.contains("o-1")
                 && f[0].detail.contains("0% CPU")
                 && f[0].detail.ends_with("agent-fleet kill 30 31"),
@@ -6965,6 +7206,11 @@ mod tests {
         // Nearly full with no reset known: no finding.
         s.quotas
             .insert("h3:claude".into(), quota(false, vec![("day", 99.0, None)]));
+        // #2714: flagged out, and its reset has passed since the reading: no finding.
+        let passed = Some(now - Duration::minutes(1));
+        let mut reset = quota(true, vec![("5h", 100.0, passed)]);
+        reset.read_at = now - Duration::minutes(10);
+        s.quotas.insert("h4:claude".into(), reset);
         // Room to run: no finding.
         s.quotas.insert(
             "h:devin".into(),
@@ -7152,6 +7398,44 @@ mod tests {
         // A local edit is the operator's own.
         put(&co, "a = 3\n");
         assert!(stale_fleet_toml_findings(&repos).is_empty());
+    }
+
+    #[test]
+    fn session_records_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap().to_string();
+        let found =
+            || session_record_findings(&|k| (k == "CLAUDE_CONFIG_DIR").then(|| folder.clone()));
+        assert!(found().is_empty(), "no records at all is not unreadable");
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.path().join("jobs/a")).unwrap();
+        std::fs::write(dir.path().join("sessions/1.json"), "{}").unwrap();
+        // Only the whole reader sees a record without its fields.
+        assert!(
+            found()[0].detail.starts_with("1 of its"),
+            "{:?}",
+            found()[0].detail
+        );
+        std::fs::write(dir.path().join("sessions/2.json"), "{").unwrap();
+        std::fs::write(dir.path().join("jobs/a/state.json"), "{").unwrap();
+        let two = found();
+        assert_eq!((two.len(), two[0].kind), (1, "session-records"));
+        assert!(two[0].detail.starts_with("2 of its"), "{}", two[0].detail);
+    }
+
+    #[test]
+    fn a_record_one_look_alone_cannot_read_is_no_finding() {
+        let looks = |mut all: Vec<Vec<&str>>| {
+            let look = || all.remove(0).into_iter().map(String::from).collect();
+            twice(look, std::time::Duration::ZERO)
+        };
+        assert!(looks(vec![vec!["read a: half"], vec![]]).is_empty());
+        assert!(looks(vec![vec!["read a: half"], vec!["read b: half"]]).is_empty());
+        let both = looks(vec![
+            vec!["read a: at 1", "read b: x"],
+            vec!["read a: at 9"],
+        ]);
+        assert_eq!(both, ["read a: at 9"]);
     }
 
     #[test]
@@ -7346,6 +7630,7 @@ mod tests {
                 "h:refresh".into(),
                 crate::state::Watch {
                     host: "h".into(),
+                    repo: "o/r".into(),
                     name: "refresh".into(),
                     ok,
                     line: "refused: dirty tree".into(),
@@ -7475,6 +7760,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,

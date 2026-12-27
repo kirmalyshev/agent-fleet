@@ -3,6 +3,7 @@
 //! `coordinator tick` (wake the coordinator only on change).
 
 use crate::*;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
@@ -79,13 +80,22 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     repo,
                     dir: co,
                     no_forge,
+                    forge,
+                    url,
+                    required_jobs,
                 },
         } => {
             let co = match co {
                 Some(d) => d.clone(),
                 None => std::env::current_dir()?,
             };
-            let (top, changed) = setup::add(&dir, repo, &co, *no_forge)?;
+            let asked = on_server(&dir, repo, &co, *no_forge, forge, url, required_jobs)?;
+            let no_forge = *no_forge || asked == OnForge::None;
+            let server = match &asked {
+                OnForge::Server(s) => Some(s),
+                _ => None,
+            };
+            let (top, changed) = setup::add_on(&dir, repo, &co, no_forge, server)?;
             let what = if changed {
                 "connected"
             } else {
@@ -110,6 +120,17 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
             print!("scripts:\n{}", crate::repo_scripts::report(&scripts));
+            // The server is asked at once, as `doctor` asks it.
+            if let Some(entry) = setup::server_entry(&dir, repo)? {
+                let found = crate::forge::entry_findings(repo, entry).await;
+                for (broken, _, what) in &found {
+                    let mark = if *broken { "! " } else { "" };
+                    println!("{mark}{what}");
+                }
+                if found.iter().any(|(broken, ..)| *broken) {
+                    bail!("{repo} is connected, and something is still to do: see the ! line");
+                }
+            }
         }
         Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
@@ -765,7 +786,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::state::Limits::default(),
         Err(e) => return Err(e).context("read fleet.toml"),
     };
-    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits, chrono::Utc::now());
     // #456: what each open PR looks like, for the log; only a changed one is written.
     let mut observed = (Vec::new(), Vec::new());
     // #848: the agents whose PR's checks ended while they wait.
@@ -862,12 +883,28 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
                     let gone = red_main::gone::rings;
                     rings.extend(gone(&state, slug, &branch, &ci.gone, &spooled));
+                    // It writes to GitHub, so not on a dry run or a replica.
+                    if !*dry_run && replica.is_none() {
+                        let act = red_main::lost::act;
+                        rings.extend(act(&gh, &state, slug, &branch, &ci.lost, &spooled).await);
+                    }
+                    let now = chrono::Utc::now();
+                    let on = format!("{slug}@{branch}");
+                    let moved = red_main::mend::rings;
+                    rings.extend(moved(&state, slug, &on, &ci.red, now, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
                     ));
                 }
-                Ok(None) => {}
+                // All green: what was told as mended is proved now.
+                Ok(None) => {
+                    let now = chrono::Utc::now();
+                    for on in red_main::mend::told_on(&state, slug, &spooled) {
+                        let moved = red_main::mend::rings;
+                        rings.extend(moved(&state, slug, &on, &[], now, &spooled));
+                    }
+                }
                 Err(e) => {
                     eprintln!("agent-fleet: tick: CI of {slug}'s default branch unknown: {e:#}");
                 }
@@ -2276,4 +2313,75 @@ mod tests {
         }
         assert!(s.unread().is_empty() && s.mail["ask"].ended().is_some());
     }
+}
+
+/// What `repo add` was told, or asked, of where the repository is.
+#[derive(PartialEq)]
+enum OnForge {
+    /// Nothing said: `origin` or the settings say it.
+    Unsaid,
+    None,
+    Server(setup::OnServer),
+}
+
+/// From the flags; on a terminal, what they did not say is asked, and only for an `origin` that
+/// is not on GitHub and has no entry. Nothing asks for the token.
+fn on_server(
+    dir: &std::path::Path,
+    repo: &str,
+    checkout: &std::path::Path,
+    no_forge: bool,
+    forge: &Option<String>,
+    url: &Option<String>,
+    required_jobs: &[String],
+) -> Result<OnForge> {
+    let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let kind = match forge {
+        Some(kind) => kind.clone(),
+        None if !no_forge && person && setup::unknown_forge(dir, repo, checkout) => {
+            println!("This origin is not on GitHub.");
+            ask("Which server holds it (gitlab, onedev, none)", "")?
+        }
+        None => return Ok(OnForge::Unsaid),
+    };
+    match kind.as_str() {
+        "none" => return Ok(OnForge::None),
+        "gitlab" | "onedev" => {}
+        other => bail!("{other:?} is not gitlab, onedev or none"),
+    }
+    let offered =
+        crate::forge::origin(checkout).and_then(|o| crate::forge::connect::offered_url(&o));
+    let url = match url {
+        Some(url) => url.clone(),
+        None if person => ask("The project's address", offered.as_deref().unwrap_or(""))?,
+        None => bail!(
+            "--forge {kind} needs the project's address: `agent-fleet repo add {repo} {} --forge {kind} --url {}`",
+            checkout.display(),
+            offered.as_deref().unwrap_or("https://<server>/<project>")
+        ),
+    };
+    let mut required_jobs = required_jobs.to_vec();
+    if required_jobs.is_empty() && person && forge.is_none() {
+        let said = ask(
+            "The jobs a merge needs green, separated by commas (none: nothing is merged)",
+            "",
+        )?;
+        let jobs = said.split(',').map(str::trim).filter(|j| !j.is_empty());
+        required_jobs = jobs.map(str::to_string).collect();
+    }
+    Ok(OnForge::Server(setup::OnServer {
+        kind,
+        url,
+        required_jobs,
+    }))
+}
+
+fn ask(question: &str, default: &str) -> Result<String> {
+    use std::io::Write as _;
+    print!("{question} [{default}]: ");
+    std::io::stdout().flush()?;
+    let mut said = String::new();
+    std::io::stdin().read_line(&mut said)?;
+    let said = said.trim();
+    Ok(if said.is_empty() { default } else { said }.to_string())
 }

@@ -173,6 +173,8 @@ impl State {
     fn load_before(&mut self, e: &Event, k: &Known) {
         let (ts, actor) = (e.ts, e.actor.id.as_str());
         match k {
+            // A tell from another hub is a word: it opens and settles no wait here (#2570).
+            Known::MsgSent(_) if crate::agent_id::peer_of(actor).is_some() => {}
             Known::MsgSent(d) => {
                 let Some(to) = self.recipient(&d.to).map(str::to_string) else {
                     return;

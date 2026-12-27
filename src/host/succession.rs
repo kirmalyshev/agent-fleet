@@ -9,11 +9,12 @@ use anyhow::Context;
 
 use super::*;
 use crate::handoff::{Handoff, NameMove};
+use crate::program::Program;
 use crate::state::{NameDue, SUCCEED, is_prev_of};
 
 /// How long after the ok answer the spawn's own finish may still be moving the work: only then
 /// does the tick take the succession over.
-const FINISH_HOLDS: chrono::Duration = chrono::Duration::minutes(2);
+pub(crate) const FINISH_HOLDS: chrono::Duration = chrono::Duration::minutes(2);
 /// A succession the hub refused is asked again after this long.
 const AGAIN: Duration = Duration::from_secs(300);
 /// How many half seconds a finish waits for its replica to show the name taken.
@@ -88,7 +89,16 @@ impl Host {
         if let Some(why) = state.refuses_succession(&e.clone().into_event()) {
             bail!(why);
         }
-        let old = state.agents.get(&due.name).and_then(|a| a.pane.clone());
+        let held = state.agents.get(&due.name);
+        let old = held.and_then(|a| a.pane.clone());
+        // The name is taken only from a session that cannot go on outside its pane (#2506):
+        // there it would still write as the name.
+        if let Some(pane) = held.and_then(|a| self.movable_pane(a)) {
+            self.end_noted(&due.name, pane, Duration::ZERO)
+                .await
+                .map_err(crate::ended::NotProved::why)
+                .with_context(|| format!("{} may run on outside its pane", due.name))?;
+        }
         if let Some(old) = &old {
             self.name_pane(old, short(&prev)).await?;
         }
@@ -102,6 +112,25 @@ impl Host {
             }
         }
         sent
+    }
+
+    /// [`crate::ended::end_moved`] with what was noted of `agent` before its replacement started.
+    pub(crate) async fn end_noted(
+        &self,
+        agent: &str,
+        pane: &str,
+        turn: Duration,
+    ) -> Result<Vec<String>, crate::ended::NotProved> {
+        let noted = self.noted.lock().unwrap().get(agent).cloned();
+        crate::ended::end_moved(&self.cfg.mux, pane, noted.as_ref(), turn).await
+    }
+
+    /// The pane of `a` here, when its program can move a session away from it and the
+    /// multiplexer can tell which processes are the pane's.
+    pub(crate) fn movable_pane<'a>(&self, a: &'a crate::state::Agent) -> Option<&'a str> {
+        Program::of(a.kind.as_deref()?)?.detaching.as_ref()?;
+        let here = a.host == self.cfg.host && self.cfg.mux.names_every_shell();
+        a.pane.as_deref().filter(|_| here)
     }
 
     /// `name` leads on in its own pane: no successor is up. An interrupted succession may have
@@ -209,6 +238,8 @@ mod tests {
     ) -> (Arc<Host>, Arc<FakeHerdr>, State) {
         use axum::response::IntoResponse;
         let (_offline, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        // herdr names a shell for every live pane; pid 1 holds no session.
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 1);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();

@@ -1277,6 +1277,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn {
                         answer: None,
                         reason,
+                        standing: None,
                     }))
                     .re(ask),
                 )
@@ -2223,14 +2224,13 @@ mod tests {
             got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
             [ROOT]
         );
+        // With no role it has no lead: the question is the coordinator's to answer (#2714).
         let mut log = fixture();
         log.retain(|e| e.id != "role-worker");
         log.push(ask(WORKER, 5, Some(TASK)));
-        let got = asks(&fold(&log), &log, "h", at(6), &SlowConfig::default());
-        assert_eq!(
-            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
-            [ROOT]
-        );
+        let s = fold(&log);
+        let asked = s.asks.values().filter_map(|a| a.open()).next().unwrap();
+        assert_eq!(s.answerer(asked).as_deref(), Some(ROOT));
     }
 
     #[test]
@@ -3719,6 +3719,7 @@ mod tests {
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "cleared".into(),
+                standing: None,
             }),
         );
         w.re = Some("esc1".into());

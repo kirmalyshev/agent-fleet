@@ -3,6 +3,8 @@
 //! marks the tree, a lead removes what nothing needs, and the operator's answer on the card goes
 //! to the root coordinator.
 
+mod card;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -419,6 +421,9 @@ async fn answer_giveup(
             format!("{path}: asked too long ago; nothing removed"),
         );
     }
+    if g.card.is_some() {
+        return (false, format!("{path}: a card is not carried out here"));
+    }
     // A host that restarted between the removal and its answer.
     if !Path::new(path).exists() {
         return (true, format!("{path} is gone"));
@@ -468,6 +473,21 @@ fn after_hold(path: &str, why: String) -> (bool, String) {
     }
 }
 
+/// Where this host looks for the folder a card names.
+fn places_of(host: &Host) -> card::Places {
+    let checkouts = host
+        .cfg
+        .checkouts_now()
+        .map(|c| c.values().cloned().collect())
+        .map_err(|e| format!("connected repos: {e:#}"));
+    card::Places {
+        base: crate::tmpdir::base(),
+        pads: crate::transcripts::scratch_root(),
+        configs: crate::transcripts::config_dirs_here(checkouts, host.cfg.config_dir.as_deref()),
+        probe: crate::sweep::real_probe,
+    }
+}
+
 /// The host's side of `giveup.requested`. One host agent of the machine works at a time.
 pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
     let Ok(view) = host.view() else { return };
@@ -492,17 +512,32 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
             continue;
         }
         let (ok, text) = match held {
+            // A card's refusal stands: a folder that is not there proves nothing of it.
+            Some(why) if g.card.is_some() => (false, why),
             Some(why) => after_hold(&g.request.path, why),
             None => {
-                let got = answer_giveup(
-                    &view.state,
-                    &g,
-                    &host.cfg.data_dir,
-                    host.cfg.config_dir.clone(),
-                    Some(&host.cfg.mux),
-                    Utc::now(),
-                )
-                .await;
+                let got = match g.card.as_deref() {
+                    Some(card) if Utc::now() - g.since <= GIVEUP_WAIT => {
+                        let places = places_of(host);
+                        let now = || {
+                            let view = host.view();
+                            view.map(|v| v.state.clone())
+                                .map_err(|e| format!("the fleet state cannot be read: {e:#}"))
+                        };
+                        card::give_up(&now, &host.cfg.host, &places, &g, card).await
+                    }
+                    _ => {
+                        answer_giveup(
+                            &view.state,
+                            &g,
+                            &host.cfg.data_dir,
+                            host.cfg.config_dir.clone(),
+                            Some(&host.cfg.mux),
+                            Utc::now(),
+                        )
+                        .await
+                    }
+                };
                 if !got.0 {
                     taken.insert(id, Some((Utc::now(), got.1)));
                     continue;
@@ -914,6 +949,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 .presence(Known::AskWithdrawn(AskWithdrawn {
                     reason: "the list of ownerless worktrees changed".into(),
                     answer: None,
+                    standing: None,
                 }))
                 .re(ask),
         };
@@ -1355,6 +1391,7 @@ mod tests {
             by_kind: ActorKind::Agent,
             since,
             result: None,
+            card: None,
         };
         for (g, why) in [
             (ask("agent:other/s/dv-1", now), "only the one asked"),
@@ -1453,6 +1490,7 @@ mod tests {
                 by_kind: ActorKind::Agent,
                 since: now,
                 result: None,
+                card: None,
             };
             s.giveups.insert(id.into(), g);
         }

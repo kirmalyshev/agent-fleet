@@ -33,6 +33,7 @@ pub(super) const PROGRAM: Program = Program {
     // Its own reader when its `Stop` means a turn that ran to its end and its transcript tells
     // a typed prompt from a queued one.
     turn_prompt: None,
+    typed: None,
     // `Some` once its own documents or a live run show which bytes make a new line in its box.
     newline: None,
     screen: ProgramScreen {
@@ -45,6 +46,7 @@ pub(super) const PROGRAM: Program = Program {
         typed: None,
         // `true` when a rule closes the box and a status line ticks under it.
         box_closed: false,
+        box_hints: false,
         // Its own words for a rate limit, no quota, a full context, an error.
         lines: &USUAL,
     },
@@ -121,6 +123,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         cache_dir,
         ends_turn_with,
         turn_prompt,
+        typed,
         newline,
         screen,
         start,
@@ -135,7 +138,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input && !takes_in);
     assert!(compaction == Compaction::of(none));
-    assert!(turn_prompt.is_none() && newline.is_none());
+    assert!(turn_prompt.is_none() && typed.is_none() && newline.is_none());
     assert!(matches!(token_log, TokenLog::No));
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
     assert!(detaching.is_none());
@@ -147,9 +150,10 @@ fn the_template_answers_as_an_unknown_program_does() {
         input_box,
         typed,
         box_closed,
+        box_hints,
         lines,
     } = screen;
-    assert!(blocking.is_none() && typed.is_none() && !box_closed);
+    assert!(blocking.is_none() && typed.is_none() && !box_closed && !box_hints);
     assert!(matches!(state, StateReader::Unread));
     for shown in ["› ", "❯ go", "$ ", ""] {
         assert_eq!(input_box(shown), input_box_shows(none, shown), "{shown:?}");

@@ -9,7 +9,7 @@ use anyhow::Result;
 
 use super::run;
 use super::stop::Halt;
-use crate::cli::coordinator_move::NoCoordinator;
+use crate::cli::coordinator_move::{NoCoordinator, Refused};
 use crate::cli::ctx::Ctx;
 use crate::fleet_config::MuxKind;
 use crate::seat::{At, Read, Seat};
@@ -264,6 +264,7 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
             let why = e.downcast::<NoCoordinator>()?.0;
             Err(Halt::told(NONE_NOW, none_runs(&why)))
         }
+        Err(e) if e.is::<Refused>() => Err(refused()),
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
             Ok(true)
@@ -274,6 +275,13 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+/// The end of a `setup` whose new chat refused its first request: no second coordinator is
+/// started, and the run says the same each time.
+pub(super) fn refused() -> anyhow::Error {
+    let words = crate::state::AWAY_NEW_REFUSED;
+    Halt::told(words, format!("  ! {words}"))
 }
 
 /// Whether the coordinator sits in its chat.

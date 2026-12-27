@@ -1247,7 +1247,7 @@ pub(super) mod tests {
                     std::fs::write(c.join(".git/modules/s/info/exclude"), ".env\n").unwrap();
                     std::fs::write(c.join("s/.env"), "x").unwrap();
                 },
-                "submodule s: has ignored files",
+                "submodule s: has ignored files. Seen now: no connected checkout on this host has its remote",
                 Class::Work,
             ),
         ];

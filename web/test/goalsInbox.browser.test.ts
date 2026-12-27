@@ -140,7 +140,7 @@ test('the leads’ answers the hub refuses are said in its words, not waited for
 
 // One time for all: notes of equal time are drawn in the order given, and a later one would be first.
 const NOTED_AT = new Date().toISOString();
-const note = (id: string, words: string) => ({id, words, project: 'storefront', question: 'Pay by invoice: keep it?', task: {id: 'task:acme/storefront/41', title: 'Invoice payment'}, by: agent('checkout-lead'), said: 'chat' as const, at: NOTED_AT, canUndo: false});
+const note = (id: string, words: string) => ({id, words, project: 'storefront', question: 'Pay by invoice: keep it?', task: {id: 'task:acme/storefront/41', title: 'Invoice payment', url: 'https://example.test/acme/storefront/41'}, by: agent('checkout-lead'), said: 'chat' as const, at: NOTED_AT, canUndo: false});
 
 test('new notes are one quiet line of the Inbox, with nothing to press there', () =>
   at('inbox', COMPUTER, async tab => {
@@ -159,7 +159,8 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('words three').waitFor();
       assert.equal(await tab.getByText('words four').count(), 0, 'three stand open');
       await tab.getByRole('link', {name: 'All notes (12), 1 more is new'}).waitFor();
-      await tab.getByText('About acme/storefront#41, Invoice payment').first().waitFor();
+      await tab.getByText(/About acme\/storefront#41.*, Invoice payment/).first().waitFor();
+      assert.equal(await tab.getByRole('link', {name: /acme\/storefront#41/}).first().getAttribute('href'), 'https://example.test/acme/storefront/41');
       await fits(tab);
       await until(tab, () => sent.length === 1);
       assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one', 'n-two', 'n-three']});

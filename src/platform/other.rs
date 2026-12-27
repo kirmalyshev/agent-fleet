@@ -97,6 +97,18 @@ pub fn terminal_of(_: u32) -> Option<PathBuf> {
     None
 }
 
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
+pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
+    None
+}
+
+pub(crate) fn mount_namespace(_: u32) -> Option<String> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }

@@ -1055,11 +1055,7 @@ fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
     if task.state() == TaskState::Failed {
         return Some("failed".into());
     }
-    let blocker = state
-        .blockers
-        .values()
-        .find(|b| b.task.as_deref() == Some(id));
-    if let Some(b) = blocker {
+    if let Some((_, b)) = state.holding(id).next() {
         return Some(b.what.clone());
     }
     task.blocked_by.iter().find_map(|on| {
