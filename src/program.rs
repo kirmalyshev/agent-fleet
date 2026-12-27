@@ -60,12 +60,64 @@ pub(crate) struct Program {
     /// The version of the program whose executable is `path`, for an installation that keeps one
     /// per version side by side; `None` when its path does not tell.
     pub version_of: Option<fn(&std::path::Path) -> Option<String>>,
+    /// How a session of it can go on apart from its pane (#2409); `None`: it cannot, and a pane
+    /// at its shell is proof that the session ended.
+    pub detaching: Option<Detaching>,
     /// Which of its command lines are no session.
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
     pub sign_in: Option<SignIn>,
     /// Where a host counts the tokens it spent (#1721).
     pub token_log: TokenLog,
+}
+
+type FolderOf = fn(&dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf>;
+type HeldBy = fn(&std::path::Path, u32) -> anyhow::Result<Option<(String, i64)>>;
+
+/// The records a program keeps of its sessions, for one whose session can outlive the pane it
+/// ran in (#2409).
+pub(crate) struct Detaching {
+    /// The folder they are in, from the environment of one of its processes.
+    pub folder: FolderOf,
+    /// The session its process `pid` says it holds, and when it wrote that, in ms; `Ok(None)`: it
+    /// wrote no such record.
+    pub held: HeldBy,
+    /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
+    pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
+    /// Whether the screen shows its list of sessions, not one of them.
+    pub lists: fn(&str) -> bool,
+    /// The variable that names its folder, when a person set one.
+    pub folder_var: &'static str,
+    /// Its commands that end a session, and that also take what the session left.
+    pub stop: &'static str,
+    pub remove: &'static str,
+    /// In the environment of a shell it started: the session that started it.
+    pub shell_session: &'static str,
+    /// In the same environment: a folder beside which the shells' output is written, in `tasks`.
+    pub shell_notes: &'static str,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Records {
+    /// What it wrote of sessions that run; one may have ended since.
+    pub live: Vec<Live>,
+    /// `(from, to)`: the session `from` went on as `to`, moved by the program itself. A copy a
+    /// person started is not one.
+    pub moved: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Live {
+    pub session: String,
+    pub pid: u32,
+    /// When it wrote that the session began, in ms: a process started later has only the pid.
+    pub since_ms: i64,
+    /// What `stop` and `remove` take; `None`: they take no such session.
+    pub job: Option<String>,
+    /// Not in a turn.
+    pub at_rest: bool,
+    /// It may have a worktree of its own, which `remove` would delete.
+    pub own_worktree: bool,
 }
 
 /// Where a program writes down what its answers cost.

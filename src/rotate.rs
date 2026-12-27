@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::json;
 
+use crate::ended::{self, Held};
 use crate::event::{COORDINATOR, Level, MsgSent};
 use crate::mux::{herdr_call, running_agent};
 use crate::state::State;
@@ -745,6 +746,24 @@ pub struct RecoveredRotation {
     pub reason: String,
     pub at_shell: bool,
     pub pane: String,
+    /// The swap had proved that the old session ended (`OldGone` or later).
+    pub old_gone: bool,
+}
+
+/// What to do after a recovered rotation. Without `OldGone` nothing proved that the old session
+/// ended: it may run in the background, and starting one beside it makes a second coordinator
+/// (#2409).
+pub fn after_recovery(r: &RecoveredRotation) -> String {
+    let start = format!("agent-fleet coordinator claude --pane {}", r.pane);
+    match (r.at_shell, r.old_gone) {
+        (true, true) => format!("start it with: {start}"),
+        (true, false) => format!(
+            "nothing proved that the old session ended, and it may run in the background: look \
+             first with: claude agents; end what is left of the old coordinator; only then start \
+             it with: {start}"
+        ),
+        (false, _) => "inspect the rotation and start it again".into(),
+    }
 }
 
 /// Whether `session` is the fresh coordinator incarnation that completes `rotation`. Once the
@@ -777,6 +796,7 @@ pub async fn recover_dead_rotation(
         pid_started,
         started,
         pane,
+        step,
         ..
     } = &rotation
     else {
@@ -801,6 +821,7 @@ pub async fn recover_dead_rotation(
             reason,
             at_shell,
             pane: pane.clone(),
+            old_gone: matches!(step, Step::OldGone | Step::Starting { .. }),
         })),
         Err(_) => Ok(None),
     }
@@ -1056,14 +1077,17 @@ async fn tell_step_proved(
 async fn leave(
     sock: &Mux,
     pane: &str,
+    held: Option<&Held>,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     steps: Option<&tokio::sync::mpsc::UnboundedSender<StepWrite>>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut left = Vec::new();
     let begun = tokio::time::Instant::now();
     let (deadline, cap) = (begun + w.exit, begun + w.exit + w.gone);
     let mut told = false;
     let mut answered = false;
+    let mut closed = false;
     // The first failed screen read is logged; herdr is asked again every turn of the loop.
     let mut unread = false;
     // herdr's last failed answer: logged only when it changes, and named if the wait runs out.
@@ -1075,9 +1099,9 @@ async fn leave(
             Ok(got) if got.get("agent").is_none() => {
                 bail!("herdr described {pane} without its agent: {got}")
             }
-            Ok(got) if running_agent(&got).is_none() => return Ok(()),
+            Ok(got) if running_agent(&got).is_none() => return Ok(left),
             Ok(_) => failed = None,
-            Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+            Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(left),
             // A closed pane never gets its old session back to leave: fail now, not after 24 h.
             Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => {
                 bail!("{pane} is closed; no new session started: {e:#}")
@@ -1089,6 +1113,29 @@ async fn leave(
                 }
                 failed = Some(e);
             }
+        }
+        // A session that went to the background leaves the program's list in the pane: no wait
+        // ends that.
+        if !closed
+            && screen(sock, pane)
+                .await
+                .is_ok_and(|t| ended::shows_list(&t))
+        {
+            let Some(held) = held else {
+                bail!(
+                    "the old session in {pane} went to the background and the pane shows the \
+                     program's list of sessions; no new session started: end it there, then close \
+                     the list"
+                );
+            };
+            let more = ended::finish_off(held, false, w.exit, w.retry)
+                .await
+                .with_context(|| {
+                    format!("the old session in {pane} went to the background and may still run; no new session started")
+                })?;
+            left.extend(more);
+            close_list(sock, pane, w).await?;
+            closed = true;
         }
         if !answered {
             match screen(sock, pane).await {
@@ -1255,20 +1302,53 @@ async fn swap(
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
-    herdr_call(
-        sock,
-        "agent.prompt",
-        json!({ "target": pane, "text": "/exit" }),
-    )
-    .await
-    .context("ask the old session to /exit; it is still the coordinator")?;
+    // What tells this session apart, while the pane still holds it (#2409).
+    let held = ended::capture(sock, pane).await.context(
+        "tell the old session apart before /exit; it was not told to exit and is still the \
+         coordinator",
+    )?;
+    // What had to be left of it, said once the new session is up.
+    let mut left = Vec::new();
+    if held.is_none() {
+        left.push(ended::PANE_ONLY.to_string());
+    }
+    // Already in the background, and the pane only views it: `/exit` would end nothing.
+    let moved = match held.as_ref() {
+        Some(h) => ended::elsewhere(h).context(
+            "tell whether the old session runs in the background; it was not told to exit and \
+             is still the coordinator",
+        )?,
+        None => false,
+    };
+    match held.as_ref().filter(|_| moved) {
+        Some(held) => {
+            left = ended::finish_off(held, false, w.exit, w.retry)
+                .await
+                .context("no new session started; the old one is still the coordinator")?;
+            close_list(sock, pane, w).await?;
+        }
+        None => {
+            herdr_call(
+                sock,
+                "agent.prompt",
+                json!({ "target": pane, "text": "/exit" }),
+            )
+            .await
+            .context("ask the old session to /exit; it is still the coordinator")?;
+        }
+    }
     tell_step(
         steps,
         Step::ExitSent {
             dialog_answered: false,
         },
     );
-    if let Err(e) = leave(sock, pane, w, late, steps).await {
+    let ended_in_leave = leave(sock, pane, held.as_ref(), w, late, steps).await;
+    if let Err(e) = ended_in_leave.map(|more| left.extend(more)) {
+        // The old session is proved gone: this one goes to the standing leads as it is.
+        if e.is::<AtShell>() {
+            return Err(e);
+        }
         // Leave the pane usable: a dialog still up would hold every later prompt.
         let (tail, esc) = match screen(sock, pane).await {
             Ok(t) => {
@@ -1285,6 +1365,20 @@ async fn swap(
             Err(r) => (format!("(unreadable: {r:#})"), String::new()),
         };
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
+    }
+    // The pane at its shell is not proof for a program that can move a session away from it.
+    if let Some(held) = &held
+        && ended::ask(held, true) != ended::Answer::Ended
+    {
+        let more = ended::finish_off(held, true, w.exit, w.retry)
+            .await
+            .map_err(|e| {
+                AtShell(format!(
+                    "the old session left {pane}, but its conversation may still run; no new \
+                     session started, so that there are never two: {e:#}. Look with: claude agents"
+                ))
+            })?;
+        left.extend(more);
     }
     if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
         return Err(AtShell(format!(
@@ -1305,6 +1399,9 @@ async fn swap(
         Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
         None => None,
     };
+    left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
+    let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
+    let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
     for try_n in 1..=START_TRIES {
         tell_step(
             steps,
@@ -1612,6 +1709,33 @@ fn exit_chosen(screen: &str) -> bool {
             .strip_prefix('❯')
             .is_some_and(|r| r.trim() == "1. Exit and stop tasks")
     })
+}
+
+/// Closes a program's list of sessions, back to the pane's shell: `ctrl+c` twice, once more if
+/// the program is still there after `w.retry`.
+async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
+    for _ in 0..2 {
+        keys(sock, pane, &["ctrl+c", "ctrl+c"])
+            .await
+            .with_context(|| format!("close the list of sessions in {pane}"))?;
+        let deadline = tokio::time::Instant::now() + w.retry;
+        while tokio::time::Instant::now() < deadline {
+            // Not by the screen: the list's lines stay above the shell's prompt.
+            match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+                Ok(got) if running_agent(&got).is_none() => return Ok(()),
+                Err(e) if format!("{e:#}").contains("agent_not_found") => return Ok(()),
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep((w.retry / 20).max(Duration::from_millis(1))).await;
+        }
+    }
+    // Only ever closed after the old session was ended, so nobody holds the role: the leads hear.
+    Err(AtShell(format!(
+        "the old session has ended, but {pane} still shows the program's list of sessions, and no \
+         new session started: close it there (ctrl+c twice), then start it with: agent-fleet \
+         coordinator claude --pane {pane}"
+    ))
+    .into())
 }
 
 async fn screen(sock: &Mux, pane: &str) -> Result<String> {
@@ -3043,7 +3167,8 @@ mod tests {
             ..Pane::default()
         };
         let (d, fake, done) = swap_to(pane, &new).await;
-        assert_eq!(done.unwrap(), None);
+        // This shell wrote no record of a session, and that is said.
+        assert_eq!(done.unwrap().as_deref(), Some(ended::PANE_ONLY));
         let shell = fake.shell.as_ref().unwrap().0.id();
         assert_eq!(crate::scan::cwd_of(shell), Some(new.display().to_string()));
         assert_eq!(starts(d.path()), 1);
@@ -3067,11 +3192,13 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("did not get to"), "why: {said}");
+        let folder = said.strip_suffix(&format!("; {}", ended::PANE_ONLY));
+        let folder = folder.expect("says the proof was the pane alone");
         assert_eq!(starts(d.path()), 1);
         assert_eq!(fake.typed.lock().unwrap().len(), 1);
         let prompt = std::fs::read_to_string(d.path().join("prompt.md")).unwrap();
         assert!(
-            prompt.starts_with("RULES") && prompt.contains(&said),
+            prompt.starts_with("RULES") && prompt.contains(folder),
             "{prompt}"
         );
     }
@@ -3220,7 +3347,10 @@ mod tests {
                             .as_ref()
                             .is_some_and(|f| f.exists());
                         let mut left = fake.winding_down.lock().unwrap();
-                        let fg = if up {
+                        let fg = if !*fake.exited.lock().unwrap() {
+                            // Read before `/exit`, to tell the old session apart.
+                            7
+                        } else if up {
                             9
                         } else if *left > 0 {
                             *left -= 1;
@@ -3446,8 +3576,90 @@ mod tests {
             .await
             .unwrap();
         let calls = fake.calls.lock().unwrap().clone();
+        // One read before `/exit`, to tell the old session apart, and one wait for the shell.
         let waits = calls.iter().filter(|c| *c == "pane.process_info").count();
-        assert_eq!(waits, 1, "{calls:?}");
+        assert_eq!(waits, 2, "{calls:?}");
+    }
+
+    /// Found with the real program (#2409): "not known" must not type `/exit`.
+    #[tokio::test]
+    async fn finish_tells_no_session_to_exit_while_its_records_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        std::fs::write(records.join("daemon/roster.json"), "{half").unwrap();
+        // The pane's shell stands for the program: it wrote the record of a session.
+        let shell = std::process::Command::new("sh")
+            .env("CLAUDE_CONFIG_DIR", &records)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = shell.id();
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        let pane = Pane {
+            shell: Some(Shell(shell)),
+            ..Pane::default()
+        };
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{why:#}").contains("was not told to exit"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    #[test]
+    fn the_start_command_follows_a_recovery_only_past_old_gone() {
+        let said = |at_shell, old_gone| {
+            after_recovery(&RecoveredRotation {
+                agent: "a".into(),
+                attempt: 1,
+                session: "s".into(),
+                reason: "gone".into(),
+                at_shell,
+                pane: "w:1".into(),
+                old_gone,
+            })
+        };
+        let start = "agent-fleet coordinator claude --pane w:1";
+        assert_eq!(said(true, true), format!("start it with: {start}"));
+        let unproved = said(true, false);
+        assert!(unproved.starts_with("nothing proved"), "{unproved}");
+        assert!(unproved.contains("claude agents") && unproved.ends_with(start));
+        assert!(!said(false, true).contains(start));
+    }
+
+    #[tokio::test]
+    async fn a_list_that_does_not_close_is_pressed_twice_and_said() {
+        let (_d, fake, sock, _) = rig(Pane::default(), 0).await;
+        *fake.exited.lock().unwrap() = true;
+        *fake.leave_after.lock().unwrap() = usize::MAX;
+
+        let why = close_list(&sock, "w:1", &FAST).await.unwrap_err();
+
+        // The old one has ended by then: the standing leads hear of it, with the start command.
+        assert!(why.is::<AtShell>(), "{why}");
+        assert!(why.to_string().ends_with("claude --pane w:1"), "{why}");
+        let calls = fake.calls.lock().unwrap().clone();
+        let pressed = calls.iter().filter(|c| *c == "agent.send_keys").count();
+        assert_eq!(pressed, 2, "{calls:?}");
     }
 
     #[tokio::test]
@@ -3468,8 +3680,15 @@ mod tests {
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
         assert_eq!(
-            calls[..5],
-            [rest[0], rest[1], rest[0], rest[1], "agent.prompt"],
+            calls[..6],
+            [
+                rest[0],
+                rest[1],
+                rest[0],
+                rest[1],
+                "pane.process_info",
+                "agent.prompt"
+            ],
             "{calls:?}"
         );
         assert_eq!(*fake.prompts.lock().unwrap(), ["/exit"]);
@@ -3496,7 +3715,9 @@ mod tests {
         };
         let err = format!(
             "{:#}",
-            leave(&sock, "w:1", &waits, None, None).await.unwrap_err()
+            leave(&sock, "w:1", None, &waits, None, None)
+                .await
+                .unwrap_err()
         );
         assert!(err.contains("herdr's last answer"), "{err}");
         assert!(err.contains("try again"), "{err}");
@@ -3516,7 +3737,7 @@ mod tests {
         };
         let err = tokio::time::timeout(
             Duration::from_secs(5),
-            leave(&sock, "w:1", &waits, None, None),
+            leave(&sock, "w:1", None, &waits, None, None),
         )
         .await
         .expect("no wait on a closed pane")
