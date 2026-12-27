@@ -16,6 +16,8 @@ pub(super) struct Halt {
     person: bool,
     what: String,
     next: String,
+    /// The command to run when that is done, where a plain `setup` would not do.
+    again: Option<String>,
 }
 
 impl Halt {
@@ -27,11 +29,26 @@ impl Halt {
         Self::of(true, what, next)
     }
 
+    /// A stop before anything of the call is written down: only the same call keeps its choices.
+    pub(super) fn before_anything(
+        what: impl Into<String>,
+        next: impl Into<String>,
+        again: String,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: true,
+            what: what.into(),
+            next: next.into(),
+            again: Some(again),
+        })
+    }
+
     fn of(person: bool, what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(Halt {
             person,
             what: what.into(),
             next: next.into(),
+            again: None,
         })
     }
 }
@@ -134,7 +151,9 @@ fn render(halt: &Halt, here: &[String]) -> String {
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
-    out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
+    if halt.again.is_none() {
+        out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
+    }
     out
 }
 
@@ -146,6 +165,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         next: "fix what is named above; if it is not clear, show all of this to someone who \
                can help"
             .into(),
+        again: None,
     });
     let token_file = ctx.cli.token_file.clone();
     let token = std::fs::read_to_string(token_file.unwrap_or_else(|| ctx.paths.token()));
@@ -163,6 +183,13 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
     };
     let said = render(&halt, &here);
     print!("{}", named(&clean(said)));
+    // As it was given, so not passed through `named`.
+    if let Some(command) = &halt.again {
+        println!(
+            "  Then run the same command again:\n    {}",
+            clean(command.clone())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +241,7 @@ mod tests {
             person: false,
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
+            again: None,
         };
         let said = render(&halt, &[]);
         let tea = in_fleet(&said, "tea");
@@ -233,6 +261,7 @@ mod tests {
     #[test]
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
+            again: None,
             person,
             what: "w".into(),
             next: "n1\nn2".into(),

@@ -59,12 +59,22 @@ pub enum GivenPhase {
     #[default]
     Open,
     /// The coordinator found nothing to do, and said so.
-    Answered { words: String, at: DateTime<Utc> },
+    Answered {
+        words: String,
+        at: DateTime<Utc>,
+        /// Who reported, kept for `setup`'s test alone: its card is that coordinator's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
 }
 
 enum Move {
     Link,
-    Answer { words: String, at: DateTime<Utc> },
+    Answer {
+        words: String,
+        at: DateTime<Utc>,
+        by: Option<String>,
+    },
 }
 
 impl GivenPhase {
@@ -75,9 +85,21 @@ impl GivenPhase {
     fn next(&self, m: Move) -> Option<Self> {
         match (self, m) {
             (Self::Open, Move::Link) => Some(Self::Open),
-            (Self::Open, Move::Answer { words, at }) => Some(Self::Answered { words, at }),
+            (Self::Open, Move::Answer { words, at, by }) => Some(Self::Answered { words, at, by }),
             (Self::Answered { .. }, _) => None,
         }
+    }
+}
+
+/// What the chat id of `setup`'s own test starts with (#2151): by it the test is told from work
+/// of a person.
+pub(crate) const SETUP_TEST_CHAT: &str = "setuptest";
+
+impl GivenWork {
+    /// Whether this is `setup`'s test of the fleet.
+    pub(crate) fn is_setup_test(&self) -> bool {
+        let id = self.chat.as_deref().and_then(|c| c.rsplit('/').next());
+        id.is_some_and(|id| id.starts_with(SETUP_TEST_CHAT))
     }
 }
 
@@ -129,6 +151,21 @@ pub enum Outcome {
 }
 
 impl State {
+    /// The card `setup`'s test `task` ends in: the ask its report names, raised after the task
+    /// by the coordinator who reported; a report folded by an older hub names no reporter, so
+    /// then by the coordinator.
+    pub(crate) fn test_card<'a>(&self, task: &str, work: &'a GivenWork) -> Option<&'a str> {
+        let GivenPhase::Answered { words, by, .. } = &work.phase else {
+            return None;
+        };
+        let card = words.trim();
+        let ask = self.asks.get(card)?.ask();
+        // Ids are ULIDs, so a card raised later sorts after the task.
+        let by = by.as_deref().or_else(|| self.coordinator());
+        let is_it = work.is_setup_test() && card > task && by == Some(&ask.by);
+        is_it.then_some(card)
+    }
+
     /// Follows the three events that tie agents and tasks to a board task.
     pub(super) fn follow_given(&mut self, e: &Event, k: &Known) {
         match k {
@@ -153,15 +190,13 @@ impl State {
                 if self.refuses_board_answer(e).is_some() {
                     return;
                 }
-                let answer = Move::Answer {
-                    words: m.text.trim().to_string(),
-                    at: e.ts,
-                };
+                let (words, at) = (m.text.trim().to_string(), e.ts);
                 let Some(id) = self.given_named(&m.reference).map(|(id, _)| id.clone()) else {
                     return;
                 };
                 if let Some(work) = self.given_work.get_mut(&id)
-                    && let Some(next) = work.phase.next(answer)
+                    && let by = work.is_setup_test().then(|| e.actor.id.clone())
+                    && let Some(next) = work.phase.next(Move::Answer { words, at, by })
                 {
                     work.phase = next;
                 }

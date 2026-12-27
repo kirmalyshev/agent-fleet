@@ -97,6 +97,8 @@ user 'git config --global core.sshCommand /home/u/ssh-here && git config --globa
   git init -q --bare -b main origin.git && git init -q -b main repo &&
   git -C repo remote add origin git@github.com:o/r.git &&
   git -C repo commit -q --allow-empty -m one && git -C repo push -q -u origin main'
+# Its claude was told to trust the checkout, or `setup` would stop for the person.
+user 'printf "{\"projects\":{\"%s\":{\"hasTrustDialogAccepted\":true}}}" "$HOME/repo" >.claude.json'
 # A busy machine under the container queues a spawn, the coordinator's own included.
 user 'agent-fleet init >/dev/null &&
   sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'
@@ -206,6 +208,15 @@ up
 for _ in $(seq 60); do user 'systemctl --user is-active -q agent-fleet-host' && break; sleep 2; done
 active
 answers
+
+echo "== setup at once after the restart starts the coordinator that the list still names"
+user 'cd repo && agent-fleet setup </dev/null' >"$out" || { cat "$out"; fail "setup after the restart failed"; }
+cat "$out"
+grep -q "which no longer runs\|the coordinator is up" "$out" || fail "setup said nothing of the coordinator"
+windows=$(user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"')
+[ "$(echo "$windows" | grep -cx coordinator)" = 1 ] || fail "not one coordinator: $windows"
+for _ in $(seq 30); do root pgrep -u u -f 'claude .*--name coordinator' >/dev/null && break; sleep 2; done
+root pgrep -u u -f 'claude .*--name coordinator' >/dev/null || fail "no coordinator runs"
 
 echo "== a hub that cannot start gives up and is named"
 user 'systemctl --user stop agent-fleet-hub'
