@@ -1437,8 +1437,8 @@ pub struct HostHealth {
     /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
-    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).
-    /// No host writes it yet: the hub and every host must read it first.
+    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598);
+    /// absent from an older host, one with no `[heavy]` section, or one that could not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy: Option<HeavyQueue>,
     /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).

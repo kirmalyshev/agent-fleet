@@ -3327,6 +3327,7 @@ fn board_json(
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
+    put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
