@@ -218,7 +218,7 @@ pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
     None
 }
 
-pub(crate) fn bound_file(_: u64) -> Option<(u64, u32)> {
+pub(crate) fn mount_namespace(_: u32) -> Option<String> {
     None
 }
 

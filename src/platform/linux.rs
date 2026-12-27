@@ -263,75 +263,16 @@ fn listening_in(table: &str, held: &HashSet<String>) -> Vec<super::Listening> {
     let mine = |r: &&(bool, &str, String)| r.0 && held.contains(r.1);
     rows.iter()
         .filter(mine)
-        .map(|(_, inode, path)| super::Listening {
-            inode: inode.parse().unwrap_or(0),
+        .map(|(_, _, path)| super::Listening {
             path: path.clone(),
             connected: rows.iter().filter(|r| r.2 == *path && !mine(r)).count(),
         })
         .collect()
 }
 
-/// Asked of `sock_diag`: the text table gives a bound path, never which file it is.
-pub(crate) fn bound_file(inode: u64) -> Option<(u64, u32)> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // `linux/sock_diag.h`, `linux/unix_diag.h`.
-    const BY_FAMILY: u16 = 20;
-    const SHOW_VFS: u32 = 2;
-    const VFS: u16 = 1;
-    let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
-    // SAFETY: a socket call with constants; the descriptor is checked, then owned.
-    let fd = unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_SOCK_DIAG) };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `fd` is open and nobody else's.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // `nlmsghdr` (length, type, flags, sequence, port), then `unix_diag_req` (family, protocol,
-    // padding, states, inode, what to show, no cookie).
-    let mut ask = Vec::with_capacity(40);
-    ask.extend(40u32.to_ne_bytes());
-    ask.extend(BY_FAMILY.to_ne_bytes());
-    ask.extend((libc::NLM_F_REQUEST as u16).to_ne_bytes());
-    ask.extend([0; 8]);
-    ask.extend([libc::AF_UNIX as u8, 0, 0, 0]);
-    ask.extend(u32::MAX.to_ne_bytes());
-    ask.extend(u32::try_from(inode).ok()?.to_ne_bytes());
-    ask.extend(SHOW_VFS.to_ne_bytes());
-    ask.extend([0xff; 8]);
-    // SAFETY: the pointer and length are those of `ask`.
-    let sent = unsafe { libc::send(fd.as_raw_fd(), ask.as_ptr().cast(), ask.len(), 0) };
-    if usize::try_from(sent).ok()? != ask.len() {
-        return None;
-    }
-    let mut got = [0u8; 1024];
-    // The kernel answers within the send, so nothing is waited for.
-    // SAFETY: the pointer and length are those of `got`.
-    let n = unsafe {
-        let to = got.as_mut_ptr().cast();
-        libc::recv(fd.as_raw_fd(), to, got.len(), libc::MSG_DONTWAIT)
-    };
-    let got = got.get(..usize::try_from(n).ok()?)?;
-    let word = |b: &[u8], at: usize| Some(u32::from_ne_bytes(b.get(at..at + 4)?.try_into().ok()?));
-    let half = |b: &[u8], at: usize| Some(u16::from_ne_bytes(b.get(at..at + 2)?.try_into().ok()?));
-    if half(got, 4)? != BY_FAMILY {
-        return None;
-    }
-    // Past the header and `unix_diag_msg`, the attributes: length, type, value.
-    let mut at = 32;
-    let end = (word(got, 0)? as usize).min(got.len());
-    while at + 4 <= end {
-        let len = half(got, at)? as usize;
-        if len < 4 {
-            break;
-        }
-        if half(got, at + 2)? == VFS {
-            let (ino, dev) = (word(got, at + 4)?, word(got, at + 8)?);
-            // The kernel's own device number: 12 bits major, 20 bits minor.
-            return Some((libc::makedev(dev >> 20, dev & 0xf_ffff), ino));
-        }
-        at += len.next_multiple_of(4);
-    }
-    None
+pub(crate) fn mount_namespace(pid: u32) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()?;
+    Some(link.to_str()?.to_string())
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {

@@ -1,8 +1,8 @@
 //! #2567: a tmux server a retired agent left in its scratch, with what its panes run.
 //!
 //! A server is found by the folder it stands in. One that stands at `/` is found by its socket,
-//! and then also has to have started within that agent's life, and its socket's file has to be
-//! proved the one listened on.
+//! and then also has to have started within that agent's life, to see the file system the host
+//! sees, and its agent's scratch folder has to be gone, with no held copy of it.
 //! `scan::fleet_pids` spares every multiplexer by its name, so that a person's own is never
 //! signalled. This is the one way past that, and it is narrow: the server stands in the scratch
 //! of an agent the hub's record says is retired, the kernel says the socket it listens on lies
@@ -30,8 +30,8 @@ pub(crate) struct Look<'a> {
     pub exe: &'a (dyn Fn(u32) -> Option<(String, bool)> + Send + Sync),
     pub owner: &'a (dyn Fn(u32) -> Option<u32> + Send + Sync),
     pub listening: &'a (dyn Fn(u32) -> Option<Vec<Listening>> + Send + Sync),
-    /// `platform::bound_file`.
-    pub bound: &'a (dyn Fn(u64) -> Option<(u64, u32)> + Send + Sync),
+    /// `platform::mount_namespace`.
+    pub mounts: &'a (dyn Fn(u32) -> Option<String> + Send + Sync),
     pub uid: u32,
 }
 
@@ -50,7 +50,7 @@ fn look() -> Look<'static> {
         exe: &crate::scan::exe_of,
         owner: &crate::platform::owner,
         listening: &crate::platform::listening,
-        bound: &crate::platform::bound_file,
+        mounts: &crate::platform::mount_namespace,
         // SAFETY: getuid has no precondition and cannot fail.
         uid: unsafe { libc::getuid() },
     }
@@ -178,16 +178,51 @@ fn lives(state: &State, agent: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
         .collect()
 }
 
+/// Neither `dir`, `<base>/<session>/<name>`, nor a copy of it moved aside stands. Only "not
+/// found" says so: whatever else cannot be told reads as standing.
+fn gone(dir: &str) -> Result<(), String> {
+    use std::io::ErrorKind::NotFound;
+    let dir = Path::new(dir);
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == NotFound => {}
+        Ok(_) => return Err("its agent's scratch folder still stands".into()),
+        Err(e) => return Err(format!("its agent's scratch folder cannot be read: {e}")),
+    }
+    let parts = || {
+        let session = dir.parent()?;
+        Some((
+            session.parent()?,
+            session.file_name()?,
+            dir.file_name()?.to_str()?,
+        ))
+    };
+    let (base, session, name) = parts().ok_or("its agent's scratch folder has no parent")?;
+    let held = base.join(crate::tmpdir::repos::HELD).join(session);
+    let unread = |e: std::io::Error| format!("the held copies cannot be listed: {e}");
+    let list = match std::fs::read_dir(held) {
+        Ok(list) => list,
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(e) => return Err(unread(e)),
+    };
+    // `<name>@<seconds>`, and the notes beside it, `.from` and `.stays`.
+    for entry in list {
+        let entry = entry.map_err(unread)?.file_name();
+        if entry.to_string_lossy().split('@').next() == Some(name) {
+            return Err("a held copy of its agent's scratch folder stands".into());
+        }
+    }
+    Ok(())
+}
+
 /// What a server at `/` has to show beside the rest: it is the agent's own by when it started,
-/// and the file at its socket's path is the one it listens on.
+/// its socket's path means what it means here, and nothing is left of the folder it was in.
 fn at_root(
+    server: u32,
     p: &Proc,
     lives: &[(DateTime<Utc>, DateTime<Utc>)],
-    sockets: &[Listening],
     dir: &ScratchDir,
     look: &Look<'_>,
 ) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let started = p.started.ok_or("its start time is not known")?;
     // A start time is told to the second.
     let within = |(up, gone): &(DateTime<Utc>, DateTime<Utc>)| {
@@ -196,23 +231,12 @@ fn at_root(
     if !lives.iter().any(within) {
         return Err("it is not shown to have started within that agent's life".into());
     }
-    for s in sockets {
-        let placed = dir
-            .place(&s.path)
-            .ok_or("its socket is outside the scratch")?;
-        let led = std::fs::canonicalize(&s.path).map(|l| crate::scan::real(&l.to_string_lossy()));
-        if led.ok() != Some(placed.clone()) {
-            return Err("its socket's path does not resolve to itself".into());
-        }
-        let there = std::fs::symlink_metadata(&placed).ok();
-        let same = there
-            .filter(|m| m.file_type().is_socket())
-            .is_some_and(|m| (look.bound)(s.inode) == Some((m.dev(), m.ino() as u32)));
-        if !same {
-            return Err("the file at its socket's path is not proved the one listened on".into());
-        }
+    // A container on the same network can have bound the same text.
+    let own = (look.mounts)(std::process::id());
+    if own.is_none() || (look.mounts)(server) != own {
+        return Err("it is not shown to see the file system this host sees".into());
     }
-    Ok(())
+    gone(&dir.real)
 }
 
 /// Every part of the server `server` in `agent`'s scratch `dir` proved, or the first that is not.
@@ -250,7 +274,7 @@ fn prove(
         }
     }
     if let Stands::AtRoot(lives) = stands {
-        at_root(p, lives, &sockets, dir, look)?;
+        at_root(server, p, lives, dir, look)?;
     }
     stoppable(server, p, claimed, kept, look)?;
     let under: HashSet<u32> = procs.tree(server).into_iter().collect();

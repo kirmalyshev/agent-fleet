@@ -19,8 +19,8 @@ struct Fx {
     exe: HashMap<u32, String>,
     owner: HashMap<u32, u32>,
     listening: Option<Vec<Listening>>,
-    /// What the kernel says of the socket's file, when not what stands at its path.
-    bound: Option<(u64, u32)>,
+    /// The mount namespace of a process that is not in this host's.
+    mounts: HashMap<u32, Option<String>>,
 }
 
 fn words(all: &[&str]) -> Vec<String> {
@@ -52,7 +52,7 @@ impl Fx {
             exe: HashMap::new(),
             owner: HashMap::new(),
             listening: None,
-            bound: None,
+            mounts: HashMap::new(),
         };
         let socket = format!("{scratch}/t/s.sock");
         fx.add(
@@ -64,7 +64,6 @@ impl Fx {
         fx.listening = Some(vec![Listening {
             path: socket.clone(),
             connected: 0,
-            inode: 77,
         }]);
         fx.add(11, 10, "bash", &["-bash"]);
         let script = format!("{scratch}/bin/claude");
@@ -100,14 +99,12 @@ impl Fx {
         };
         let owner = |pid| self.owner.get(&pid).copied();
         let listening = |_| self.listening.clone();
-        let bound = |_| {
-            use std::os::unix::fs::MetadataExt as _;
-            let path = &self.listening.as_ref()?.first()?.path;
-            let at = std::fs::symlink_metadata(path).ok()?;
-            self.bound.or(Some((at.dev(), at.ino() as u32)))
+        let mounts = |pid| {
+            let other = self.mounts.get(&pid).cloned();
+            other.unwrap_or_else(|| Some("mnt:[1]".into()))
         };
         let look = Look {
-            bound: &bound,
+            mounts: &mounts,
             argv: &argv,
             environ: &environ,
             exe: &exe,
@@ -379,12 +376,10 @@ fn hours(n: i64) -> DateTime<Utc> {
 }
 
 impl Fx {
-    /// The same server standing at `/`, its socket's file there, its agent's life known.
+    /// The same server standing at `/`, its agent's life known and its scratch removed.
     fn at_root() -> Self {
         let mut fx = Self::new();
-        std::fs::create_dir_all(fx.base.join("s/t-1/t")).unwrap();
-        let socket = fx.base.join("s/t-1/t/s.sock");
-        drop(std::os::unix::net::UnixListener::bind(socket).unwrap());
+        std::fs::remove_dir_all(fx.base.join("s/t-1")).unwrap();
         fx.procs.0.get_mut(&10).unwrap().cwd = Some("/".into());
         fx.state
             .retires
@@ -394,14 +389,18 @@ impl Fx {
 }
 
 #[test]
-fn a_server_at_the_root_is_its_agents_by_its_socket() {
-    assert_eq!(Fx::at_root().ended(), [10, 11, 12]);
+fn a_server_at_the_root_is_its_agents_by_its_socket_once_the_scratch_is_gone() {
+    let fx = Fx::at_root();
+    assert_eq!(fx.ended(), [10, 11, 12]);
+    // Another agent's held copy, of a name that begins the same, says nothing of this one.
+    std::fs::create_dir_all(fx.base.join(".held/s/t-10@1")).unwrap();
+    assert_eq!(fx.ended(), [10, 11, 12]);
 }
 
 #[test]
 fn a_server_at_the_root_stays_on_any_doubt() {
     type Change = fn(&mut Fx);
-    let cases: [(&str, Change, &str); 6] = [
+    let cases: [(&str, Change, &str); 9] = [
         (
             "it started before that life",
             |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(-2)),
@@ -422,24 +421,41 @@ fn a_server_at_the_root_stays_on_any_doubt() {
             "within that agent's life",
         ),
         (
-            "the path leads through a link",
+            "it is in another mount namespace",
             |f| {
-                let dir = f.base.join("s/t-1");
-                std::os::unix::fs::symlink(dir.join("t"), dir.join("by")).unwrap();
-                let path = dir.join("by/s.sock").to_string_lossy().into_owned();
-                f.listening.as_mut().unwrap()[0].path = path;
+                f.mounts.insert(10, Some("mnt:[2]".into()));
             },
-            "does not resolve to itself",
+            "file system",
         ),
         (
-            "another file stands at the path",
-            |f| f.bound = Some((0, 0)),
-            "not proved the one listened on",
+            "its mount namespace cannot be read",
+            |f| {
+                f.mounts.insert(10, None);
+            },
+            "file system",
         ),
         (
-            "no file stands at the path",
-            |f| std::fs::remove_file(f.base.join("s/t-1/t/s.sock")).unwrap(),
-            "does not resolve to itself",
+            "the scratch folder stands",
+            |f| std::fs::create_dir_all(f.base.join("s/t-1")).unwrap(),
+            "still stands",
+        ),
+        (
+            "a held copy stands",
+            |f| std::fs::create_dir_all(f.base.join(".held/s/t-1@5")).unwrap(),
+            "held copy",
+        ),
+        (
+            "only a held copy's note stands",
+            |f| {
+                std::fs::create_dir_all(f.base.join(".held/s")).unwrap();
+                std::fs::write(f.base.join(".held/s/t-1@5.from"), "x").unwrap();
+            },
+            "held copy",
+        ),
+        (
+            "the held copies cannot be listed",
+            |f| std::fs::write(f.base.join(".held"), "x").unwrap(),
+            "cannot be listed",
         ),
     ];
     for (name, change, why) in cases {
@@ -467,6 +483,19 @@ fn a_server_at_the_root_stays_on_any_doubt() {
         change(&mut fx);
         assert!(fx.judged().is_empty(), "{name}");
     }
+}
+
+#[test]
+fn a_scratch_folder_that_cannot_be_read_is_not_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("s"),
+        "a file where the session's folder would be",
+    )
+    .unwrap();
+    let at = dir.path().join("s/t-1");
+    let why = gone(&at.to_string_lossy()).unwrap_err();
+    assert!(why.contains("cannot be read"), "{why}");
 }
 
 /// Real tmux servers on sockets of their own, ended with the test.
@@ -607,18 +636,19 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
     client.wait().unwrap();
 }
 
-/// A server that stands at `/` goes by its socket, which `sock_diag` proves to be the file there.
+/// A server that stands at `/` goes by its socket, once nothing is left of its scratch.
 #[tokio::test]
-async fn a_real_server_at_the_root_is_ended_and_one_whose_socket_file_was_replaced_stays() {
-    if crate::platform::listening(std::process::id()).is_none()
-        || std::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .is_err()
+async fn a_real_server_at_the_root_is_ended_and_one_with_a_held_copy_stays() {
+    if crate::platform::listening(std::process::id()).is_none() {
+        return; // Where the system does not tell sockets, every server stays.
+    }
+    if std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err()
     {
         assert!(
-            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none()
-                || crate::platform::listening(std::process::id()).is_none(),
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
             "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
         );
         return;
@@ -634,16 +664,18 @@ async fn a_real_server_at_the_root_is_ended_and_one_whose_socket_file_was_replac
         view.state.retires.insert(name.into(), removed);
     }
     let (_, left) = servers.start_in(&base, "t-1", root);
-    let (replaced, stays) = servers.start_in(&base, "t-2", root);
-    // Another file under the same name: the server listens on the one that is gone.
-    std::fs::remove_file(&replaced).unwrap();
-    std::fs::write(replaced.with_extension("new"), "").unwrap();
-    let other = std::os::unix::net::UnixListener::bind(replaced.with_extension("o")).unwrap();
-    std::fs::rename(replaced.with_extension("o"), &replaced).unwrap();
+    let _ends = Ends(left);
+    let (_, stays) = servers.start_in(&base, "t-2", root);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let procs = Procs::read();
     assert_eq!(procs.0[&left].cwd.as_deref(), Some("/"));
     let under = procs.tree(left);
+    // As a retire leaves them: one scratch removed, the other moved aside, socket and all.
+    std::fs::remove_dir_all(base.join("s/t-1")).unwrap();
+    let held = base.join(".held/s/t-2@1");
+    std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+    std::fs::rename(base.join("s/t-2"), &held).unwrap();
+    servers.0.push(held.join("s"));
 
     let view = Arc::new(view);
     for _ in 0..20 {
@@ -659,12 +691,18 @@ async fn a_real_server_at_the_root_is_ended_and_one_whose_socket_file_was_replac
     }
     assert!(
         crate::scan::alive(stays),
-        "its socket's file is not the one it listens on"
+        "a held copy of its scratch stands"
     );
-    drop(other);
-    // So that the drop can reach it: tmux makes its socket anew at USR1.
-    std::fs::remove_file(&replaced).unwrap();
-    // SAFETY: a signal to the server this test started.
-    unsafe { libc::kill(stays as i32, libc::SIGUSR1) };
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+}
+
+/// Ends a server this test started whose socket is removed, should the rule not have.
+struct Ends(u32);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if crate::scan::alive(self.0) {
+            // SAFETY: a signal to a server this test started.
+            unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+        }
+    }
 }
