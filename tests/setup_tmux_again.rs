@@ -28,6 +28,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
         "setup has started nothing yet",
         &folder.display().to_string(),
         "&& claude\n",
+        "Trust your folder:  cd ",
     ] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }

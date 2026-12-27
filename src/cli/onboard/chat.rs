@@ -52,6 +52,28 @@ restart of this computer.
 Otherwise it runs in herdr, a program in a terminal window, and asks you there.
 Shall the coordinator be a chat in T3 Code (yes/no)";
 
+/// What a person at a terminal is asked. Nothing while T3 Code is closed: this run goes on to
+/// make the fleet, so it could not be run again for the offer.
+pub(super) fn question(offer: Offer) -> Option<&'static str> {
+    (offer == Offer::Chat).then_some(QUESTION)
+}
+
+/// Whether a good run ends by saying how to move the coordinator into a chat: it sits in herdr
+/// (`home`), is Claude, and T3 Code is installed, open or not. Not after a move that just said
+/// why it failed, with the same command.
+fn later(kind: MuxKind, claude: bool, home: bool, t3: bool, said_why: bool) -> bool {
+    kind == MuxKind::Herdr && claude && home && t3 && !said_why
+}
+
+/// Says [`MOVE_LATER`] where [`later`] holds. `program` is the coordinator's.
+pub(super) fn say_later(data: &Path, kind: MuxKind, program: Option<&str>, said_why: bool) {
+    let claude = program.is_some_and(crate::program::start::claude_setup);
+    let t3 = crate::mux::find_t3().is_some();
+    if later(kind, claude, home(data), t3, said_why) {
+        println!("{}", super::named(MOVE_LATER));
+    }
+}
+
 fn choice(herdr: &str) -> String {
     format!(
         "  Your choice: where you talk to the coordinator, who takes your wishes.
@@ -210,18 +232,19 @@ fn home(data: &Path) -> bool {
 
 /// Moves the coordinator into the chat, where the person said yes to it and no run has tried
 /// yet. A move that fails leaves a fleet that works: it is said, and the run goes on.
-pub(super) async fn move_in(ctx: &Ctx) -> Result<()> {
+/// Answers whether it said that the move did not work.
+pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
     let data = &ctx.paths.dir;
     if !home(data) || !run::chat_to_do(data)? {
-        return Ok(());
+        return Ok(false);
     }
     run::note_chat_tried(data)?;
     println!();
     match crate::cli::coordinator_move::into_chat_for_setup(ctx).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(false),
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
-            Ok(())
+            Ok(true)
         }
         // Still on its way, or a seat nobody can read: where it is, is not said here.
         Err(e) => {
@@ -232,7 +255,7 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<()> {
                      `agent-fleet doctor` says where it is."
                 ))
             );
-            Ok(())
+            Ok(true)
         }
     }
 }
@@ -309,6 +332,23 @@ mod tests {
             })
             .collect();
         assert!(at.is_sorted(), "{said}");
+    }
+
+    #[test]
+    fn with_t3_code_closed_a_person_is_not_told_to_run_again_and_the_end_says_the_move() {
+        assert_eq!(question(Offer::Closed), None);
+        assert_eq!(question(Offer::Chat), Some(QUESTION));
+        // Open or closed, installed is enough.
+        assert!(later(MuxKind::Herdr, true, true, true, false));
+        for (kind, claude, home, t3, said_why) in [
+            (MuxKind::Tmux, true, true, true, false),
+            (MuxKind::Herdr, false, true, true, false),
+            (MuxKind::Herdr, true, false, true, false),
+            (MuxKind::Herdr, true, true, false, false),
+            (MuxKind::Herdr, true, true, true, true),
+        ] {
+            assert!(!later(kind, claude, home, t3, said_why));
+        }
     }
 
     #[test]

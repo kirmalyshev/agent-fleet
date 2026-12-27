@@ -200,9 +200,18 @@ echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup 
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
+if grep -qF "the coordinator is in herdr" "$t/out"; then echo "setup-e2e: offered a chat with no T3 Code" >&2; exit 1; fi
+# T3 Code installed, and not open (#2227): a good run ends by saying how to move into a chat.
+mkdir -p "$t/home/.local/bin"
+printf '#!/bin/sh\nexit 0\n' >"$t/home/.local/bin/t3"
+chmod +x "$t/home/.local/bin/t3"
 # Over ssh the browser here is not the person's: it does not run.
 (cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
 said "in your own terminal"
+said "the coordinator is in herdr. For a chat in T3 Code:"
+[ "$(grep -cF "agent-fleet coordinator move --to t3code" "$t/out")" -eq 1 ] ||
+  { echo "setup-e2e: the move is not said once" >&2; exit 1; }
+rm "$t/home/.local/bin/t3"
 opens 0
 show
 exits 0

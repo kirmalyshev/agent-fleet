@@ -92,7 +92,8 @@ agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --ag
 
 `--agreed work-without-asking` writes down, with the time, their yes to agents running commands
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
-Without that yes, leave it out. `--agreed test-task` is their yes to the test: without it nothing is
+Without that yes a new fleet is not set up at all: no yes, no fleet, and that is a fine answer. Leave
+it there and tell them so. `--agreed test-task` is their yes to the test: without it nothing is
 tested and nothing is spent on a test.
 
 A new fleet may have more to ask than this: where they talk to the coordinator (a chat in T3 Code,
@@ -104,8 +105,10 @@ With the coordinator in a chat, the person approves in T3 Code what the new chat
 the start: tell them so before you run the command. setup waits for that; if your command is cut
 off, the move goes on by itself, and `agent-fleet doctor` says where it is.
 
-With the test, setup runs for some minutes, at most about 15 in all. Many AI programs end a command
-after a few minutes: let it run up to 15 minutes, or run it in the background. If it was cut off,
+With the test, setup runs for some minutes, at most about 15 in all. With the coordinator in a chat,
+the move before the test may also wait up to 30 minutes for the person to approve: at most about 45 in
+all. Many AI programs end a command after a few minutes: let it run that long, or run it in the
+background. If it was cut off,
 run `agent-fleet setup --test`, which goes on with the same task.
 
 The test ends with a card in the board's **Inbox**: "Your fleet

@@ -968,6 +968,8 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
     ))
 }
 
+const PROJECT_FOLDER: &str = "your project's folder";
+
 /// The folders Claude is started in: the coordinator's own, when it has one, and last the
 /// project's checkout. None with no repository.
 fn claude_folders(dir: &Path, choice: &Choice) -> Vec<(PathBuf, &'static str)> {
@@ -984,48 +986,77 @@ fn claude_folders(dir: &Path, choice: &Choice) -> Vec<(PathBuf, &'static str)> {
     let own = rotate::coordinator_folder(dir).ok().flatten();
     let own = own.filter(|own| std::fs::canonicalize(&repo).ok().as_ref() != Some(own));
     let own = own.map(|f| (f, "the folder the coordinator works in"));
-    own.into_iter()
-        .chain([(repo, "your project's folder")])
+    own.into_iter().chain([(repo, PROJECT_FOLDER)]).collect()
+}
+
+/// The program of the coordinator that is up.
+async fn coordinator_program(ctx: &Ctx) -> Option<String> {
+    let state = state(ctx).await?;
+    let id = state.coordinator()?;
+    state.agents.get(id)?.kind.clone()
+}
+
+/// What this call was given, after the program's own name.
+fn typed_args() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
         .collect()
 }
 
-/// This call with its choices and the yes already given, for the person's agent to complete.
-fn next_command(instance: &str, answers: &Answers, choice: &Choice) -> String {
+/// This call for the person's agent to run next: every word it was given, so that no choice is
+/// lost, then what was found and the yes a new fleet cannot do without. A folder or file is
+/// named whole: the call may be run from elsewhere.
+fn next_command(typed: &[String], instance: &str, choice: &Choice) -> String {
+    let whole = |p: &str| {
+        let real = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p));
+        real.map_or_else(|_| p.to_string(), |p| p.to_string_lossy().into_owned())
+    };
     // By its name where `PATH` leads to this very program, else by its whole path.
     let exe = own_program().ok().filter(|exe| {
         let path = std::env::var_os("PATH").unwrap_or_default();
         setup::on(&path, "agent-fleet").as_ref() != Some(exe)
     });
-    let mut words = vec![match exe {
-        Some(exe) => sh_quote(&exe.to_string_lossy()),
-        None => "agent-fleet".to_string(),
-    }];
-    if instance != DEFAULT_INSTANCE {
-        words.extend(["--instance".into(), sh_quote(instance)]);
+    let mut words = vec![exe.map_or_else(
+        || "agent-fleet".to_string(),
+        |exe| exe.to_string_lossy().into_owned(),
+    )];
+    let given = |flag: &str| {
+        typed
+            .iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
+    };
+    if instance != DEFAULT_INSTANCE && !given("--instance") {
+        words.extend(["--instance".into(), instance.into()]);
     }
-    words.push("setup".into());
+    let mut path_next = false;
+    for word in typed {
+        let paths = ["--checkout", "--token-file"];
+        words.push(match word.split_once('=') {
+            Some((flag, value)) if paths.contains(&flag) => format!("{flag}={}", whole(value)),
+            _ if path_next => whole(word),
+            _ => word.clone(),
+        });
+        path_next = paths.contains(&word.as_str());
+    }
     if let Some((slug, checkout)) = &choice.repo {
-        let checkout = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.clone());
-        words.extend(["--repo".into(), sh_quote(slug)]);
-        let checkout = sh_quote(&checkout.to_string_lossy());
-        words.extend(["--checkout".into(), checkout]);
+        if !given("--repo") {
+            words.extend(["--repo".into(), slug.clone()]);
+        }
+        if !given("--checkout") {
+            words.extend(["--checkout".into(), whole(&checkout.to_string_lossy())]);
+        }
     }
-    words.extend(["--program".into(), choice.program.into()]);
-    if choice.no_forge {
-        words.push("--no-forge".into());
+    if !given("--program") {
+        words.extend(["--program".into(), choice.program.into()]);
     }
-    if let Some(session) = &answers.session {
-        words.extend(["--session".into(), sh_quote(session)]);
+    let yes = Agreed::WorkWithoutAsking.word();
+    let said = typed.windows(2).any(|w| w[0] == "--agreed" && w[1] == yes)
+        || typed.contains(&format!("--agreed={yes}"));
+    if !said {
+        words.extend(["--agreed".into(), yes.into()]);
     }
-    if let Some(port) = answers.port {
-        words.extend(["--port".into(), port.to_string()]);
-    }
-    let mut agreed = vec![Agreed::WorkWithoutAsking];
-    let given = answers.agreed.iter().copied();
-    agreed.extend(given.filter(|a| *a != Agreed::WorkWithoutAsking));
-    for yes in agreed {
-        words.extend(["--agreed".into(), yes.word().into()]);
-    }
+    let words: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
     words.join(" ")
 }
 
@@ -1052,16 +1083,12 @@ fn before_a_new_fleet(
         false => chat::offer(kind, choice.program),
     };
     if person {
-        match offer {
-            Offer::Chat => {
-                let yes = ask(chat::QUESTION, "no")? == "yes";
-                answers.agreed.push(match yes {
-                    true => Agreed::CoordinatorInT3Code,
-                    false => Agreed::CoordinatorInHerdr,
-                });
-            }
-            Offer::Closed => println!("{}", chat::OPEN_T3.trim_start()),
-            Offer::No => {}
+        if let Some(question) = chat::question(offer) {
+            let yes = ask(question, "no")? == "yes";
+            answers.agreed.push(match yes {
+                true => Agreed::CoordinatorInT3Code,
+                false => Agreed::CoordinatorInHerdr,
+            });
         }
         return Ok(());
     }
@@ -1076,7 +1103,13 @@ fn before_a_new_fleet(
     let trust: Vec<(&'static str, String)> = folders
         .iter()
         .filter(|(f, _)| lean::root_has_not_trusted(f))
-        .map(|(f, name)| (*name, lean::root_trust_command(f)))
+        .map(|(f, name)| {
+            let drawn = match *name {
+                PROJECT_FOLDER => "your folder",
+                own => own,
+            };
+            (drawn, lean::root_trust_command(f))
+        })
         .collect();
     let start = folders
         .last()
@@ -1109,7 +1142,7 @@ fn before_a_new_fleet(
         gh,
         trust,
         start,
-        command: next_command(&ctx.cli.instance, answers, choice),
+        command: next_command(&typed_args(), &ctx.cli.instance, choice),
     };
     Err(Halt::asks(stop.said()))
 }
@@ -2097,6 +2130,14 @@ async fn steps(
     journal: &mut Journal,
 ) -> Result<()> {
     let person = remote_board::person_reads();
+    let said = |what| answers.agreed.contains(&what);
+    if said(Agreed::CoordinatorInT3Code) && said(Agreed::CoordinatorInHerdr) {
+        return Err(Halt::failed(
+            "`coordinator-in-t3code` and `coordinator-in-herdr` were both said, and only one can \
+             be meant; nothing was changed",
+            "give one of them",
+        ));
+    }
     // Before anything starts: the file may name another multiplexer than the usual one.
     let kind = multiplexer_of(dir)?;
     let before = Made::load(&ctx.paths.dir)?;
@@ -2140,6 +2181,8 @@ async fn steps(
     }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
         migrate::run(ctx, dir, kind, &answers, person).await?;
+        let coordinator = coordinator_program(ctx).await;
+        chat::say_later(&ctx.paths.dir, kind, coordinator.as_deref(), false);
         if answers.test {
             println!(
                 "{}",
@@ -2181,8 +2224,8 @@ async fn steps(
         if answers.agreed.contains(&Agreed::CoordinatorInT3Code)
             && !run::said_yes(&ctx.paths.dir, Agreed::CoordinatorInT3Code)?
         {
+            // Not written down: the end of the run says how the person moves it.
             answers.agreed.retain(|a| *a != Agreed::CoordinatorInT3Code);
-            println!("{}", named(chat::MOVE_LATER));
         }
     }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
@@ -2258,7 +2301,7 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person).await?;
     journal.reached(Step::CoordinatorUp)?;
-    chat::move_in(ctx).await?;
+    let not_moved = chat::move_in(ctx).await?;
     let at_boot = match panes.services {
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
         None => None,
@@ -2288,10 +2331,10 @@ async fn steps(
         println!("{}\n\n{}", chat::SEATED, named(chat::IN_CHAT));
     } else {
         println!("{}", named(after_restart(at_boot, kind)));
-        if run::said_yes(&ctx.paths.dir, Agreed::CoordinatorInHerdr)? {
-            println!("{}", named(chat::MOVE_LATER));
-        }
     }
+    let coordinator = coordinator_program(ctx).await;
+    let coordinator = coordinator.as_deref().unwrap_or(choice.program);
+    chat::say_later(&ctx.paths.dir, kind, Some(coordinator), not_moved);
     println!(
         "{}",
         named("`agent-fleet setup --remove` takes away what setup started.")
@@ -2717,6 +2760,59 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A choice of `setup` that the next command would lose is one the person's agent does not
+    /// know it made (#2227).
+    #[test]
+    fn the_next_command_keeps_every_choice_setup_takes() {
+        // These are other commands: none of them comes to the stop.
+        const LEFT_OUT: [&str; 6] = ["guide", "check", "remove", "chat-skill", "help", "version"];
+        let cli = crate::cli::Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let all = cli.get_arguments().chain(setup.get_arguments());
+        let choice = Choice {
+            program: "claude",
+            repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
+            no_forge: false,
+        };
+        let mut seen = 0;
+        for arg in all {
+            let Some(long) = arg.get_long().filter(|l| !LEFT_OUT.contains(l)) else {
+                continue;
+            };
+            let mut typed = vec!["setup".to_string(), format!("--{long}")];
+            if arg.get_action().takes_values() {
+                typed.push("/nowhere/value".into());
+            }
+            let said = next_command(&typed, DEFAULT_INSTANCE, &choice);
+            assert!(
+                said.contains(&typed[1..].join(" ")),
+                "--{long} is lost: {said}"
+            );
+            seen += 1;
+        }
+        assert!(seen > 10, "{seen}");
+    }
+
+    #[test]
+    fn the_next_command_adds_what_was_found_once() {
+        let choice = Choice {
+            program: "claude",
+            repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
+            no_forge: false,
+        };
+        let typed: Vec<String> = ["setup", "--agreed", "work-without-asking", "--repo=o/r"]
+            .map(String::from)
+            .into();
+        let said = next_command(&typed, "tea", &choice);
+        assert!(
+            said.ends_with(
+                "--instance tea setup --agreed work-without-asking '--repo=o/r' --checkout \
+                 /nowhere/repo --program claude"
+            ),
+            "{said}"
+        );
+    }
+
     use super::*;
 
     /// A window's name and an asker's id come from other programs: neither may draw over the
