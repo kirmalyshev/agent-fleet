@@ -29,7 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{Fit, Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Took, Typist, refused};
+use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -45,6 +45,8 @@ pub const PROTOCOL: &str = "agent-fleet.pane";
 const MAX_INPUT: usize = 1 << 20;
 /// How often an open pane is checked for a new size or a new occupant.
 const CHECK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+/// How often a view is told the hub's clock, for what is typed to come back with.
+const BEAT: Duration = Duration::from_secs(1);
 /// A browser that takes nothing for this long is gone.
 const STALLED: Duration = Duration::from_secs(30);
 /// The sizes `Fit to this screen` may ask for.
@@ -55,6 +57,8 @@ const ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 #[derive(Clone)]
 pub struct Local {
     pub host: String,
+    /// The data dir, where a host of this computer says its name.
+    pub data: Option<PathBuf>,
     /// The herdr binary.
     pub herdr: String,
     /// The `orca` CLI.
@@ -72,6 +76,7 @@ impl Default for Local {
                 .nodename()
                 .to_string_lossy()
                 .into_owned(),
+            data: None,
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
             orca: std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| ORCA_BIN.into()),
             size: tty_size,
@@ -134,6 +139,21 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
+/// Whether agents of `host` run on the hub's own computer: under the hub's name, or under the
+/// one a host running here gives (#2500).
+fn is_here(local: &Local, host: &str) -> bool {
+    host == local.host
+        || (local.data.as_deref())
+            .and_then(crate::fleet_config::host_here)
+            .is_some_and(|here| here == host)
+}
+
+/// Asked again of an open view, which must not outlive the host it was opened for.
+fn no_longer_here(hub: &Shared, seat: &Seat) -> Option<String> {
+    let local = hub.lock().unwrap_or_else(|e| e.into_inner()).local.clone();
+    (!is_here(&local, &seat.host)).then(|| elsewhere(&seat.host))
+}
+
 /// Where a seat's terminal is, or why the view has none. `fleet` is the instance whose tmux
 /// server this hub may talk to.
 async fn locate(
@@ -143,7 +163,7 @@ async fn locate(
     sessions: &Result<BTreeMap<String, PathBuf>, String>,
     orca: &OrcaPanes,
 ) -> Result<View, String> {
-    if seat.host != local.host {
+    if !is_here(local, &seat.host) {
         let why = elsewhere(&seat.host);
         return Err(format!("{why}: {}", peek(&seat.agent)));
     }
@@ -204,7 +224,7 @@ pub(super) async fn get_panes(
     let orca = OrcaPanes::new();
     for (s, offered) in seats.iter().zip(offered) {
         let mut v = json!(s);
-        if s.host == local.host {
+        if is_here(&local, &s.host) {
             let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
             v["reason"] = json!(found.err());
         } else {
@@ -321,7 +341,7 @@ async fn open(
         );
     };
     seat.peer = peer;
-    if seat.host != local.host {
+    if !is_here(&local, &seat.host) {
         return match ws {
             Ok(ws) => ws
                 .protocols([PROTOCOL])
@@ -359,7 +379,7 @@ fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
 /// Refused unless the fold still has this agent in this pane and the multiplexer still sees it
 /// running there: text must never reach a shell or a new occupant.
 async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), String> {
-    if let Some(why) = replaced(hub, seat) {
+    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
         return Err(why);
     }
     target
@@ -436,6 +456,20 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
             }
         }
     };
+    // Apart from the pane's calls, so a slow one does not age what is typed (#2632).
+    let beats = {
+        let out = out.clone();
+        async move {
+            let mut tick = tokio::time::interval(BEAT);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if out.send(Message::Text(beat().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
     let reader = {
         let heard = heard.clone();
         async move {
@@ -469,6 +503,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         () = reader => {}
         () = input => {}
         () = prober => {}
+        () = beats => {}
     }
     drop(out);
     let abort = writer.abort_handle();
@@ -515,8 +550,7 @@ impl Gate for Own {
 }
 
 impl Typist for Own {
-    // Its own machine's panes: nothing waits on a line between.
-    async fn take(&self, input: Input, _: Option<u64>) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
@@ -537,7 +571,18 @@ impl Typist for Own {
                 Err(why) => Took::Answer(refused(&why)),
             },
             Input::Probe => Took::Quiet,
-            typed => pane_input::write(self, &self.target, typed).await,
+            typed => {
+                let timely = Timely {
+                    gate: self,
+                    beat,
+                    // A tab opened by a build before the beats sends none, and must not go
+                    // dumb (#2632). It can be `false` once no such tab is left: a release
+                    // after the one that brought the beats.
+                    may_lack: true,
+                    clock: wall_ms,
+                };
+                pane_input::write(&timely, &self.target, typed).await
+            }
         }
     }
 }
@@ -621,7 +666,7 @@ async fn show(
                     }
                 },
                 _ = check.tick() => {
-                    if let Some(why) = replaced(hub, seat) {
+                    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
                         return Some(why);
                     }
                     match target.size(local.size).await {

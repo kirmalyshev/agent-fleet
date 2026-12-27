@@ -137,6 +137,8 @@ SSH
 user() {
   root su - u -c "export XDG_RUNTIME_DIR=/run/user/$uid LANG=C.UTF-8 ${proof:+AGENT_FLEET_TEST_PROOF_S=$proof}; PATH=\$HOME/.local/bin:\$PATH; $1"
 }
+# A retire is a person's (#2674): it runs at a terminal, which `script` gives.
+person() { user "script -qec '$1' /dev/null </dev/null"; }
 root systemctl start "user@$uid.service"
 user 'git config --global core.sshCommand /home/u/ssh-here && git config --global ssh.variant simple &&
   git config --global user.name a && git config --global user.email a@example.com &&
@@ -328,7 +330,7 @@ user 'agent-fleet setup --remove </dev/null' >"$out" || true
 cat "$out"
 grep -q "nothing was taken away" "$out" || fail "--remove did not refuse with agents up"
 for agent in $(user "agent-fleet ps" | grep -o 's-first-agent' | head -1); do
-  user "cd repo && agent-fleet retire $agent" || true
+  person "cd repo && agent-fleet retire $agent" || true
 done
 user 'tmux -L agent-fleet-default kill-window -a -t fleet 2>/dev/null; tmux -L agent-fleet-default kill-window -t fleet 2>/dev/null' || true
 sleep 70
@@ -475,7 +477,7 @@ windows | grep -qi during || { cat "$out"; user 'agent-fleet ps'; fail "the spaw
 echo "== --remove after a move leaves no tmux server"
 # `--remove` takes nothing while an agent other than the coordinator runs.
 for agent in $(user 'agent-fleet ps' | grep -o '^agent:[^ ]*' | grep -v '/coordinator$'); do
-  user "agent-fleet retire ${agent##*/} --as $coordinator </dev/null" >"$out" 2>&1 ||
+  person "agent-fleet retire ${agent##*/} --as $coordinator" >"$out" 2>&1 ||
     { cat "$out"; fail "${agent##*/} was not retired"; }
 done
 for _ in $(seq 120); do
@@ -561,7 +563,7 @@ root rm /home/u/.local/share/agent-fleet/setup.json
 # `--remove` takes nothing while an agent other than the coordinator runs.
 # Its name begins with the profile the spawn picked.
 last=$(user 'agent-fleet ps' | grep -o '^agent:[^ ]*after-the-move' | head -1)
-user "agent-fleet retire ${last##*/} --as $coordinator </dev/null" >"$out" 2>&1 ||
+person "agent-fleet retire ${last##*/} --as $coordinator" >"$out" 2>&1 ||
   { cat "$out"; fail "the agent was not retired"; }
 # The window goes before the retirement is on record, and the record is what `--remove` reads.
 for _ in $(seq 120); do user 'agent-fleet ps' | grep -q after-the-move || break; sleep 1; done
