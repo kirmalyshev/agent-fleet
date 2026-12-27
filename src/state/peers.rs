@@ -64,7 +64,7 @@ pub struct PeerTell {
     pub kind: String,
     #[serde(rename = "ref")]
     pub reference: String,
-    /// The first 16384 characters.
+    /// The first 1000 characters.
     pub text: String,
     pub since: DateTime<Utc>,
     pub phase: PeerPhase,
