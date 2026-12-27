@@ -171,6 +171,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     )
 }
 
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // The age since boot, both sides in the kernel's own units, taken from the clock of now.
+    let up: f64 = text("/proc/uptime")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = up - start_ticks(pid)? as f64 / clock_tick() as f64;
+    Some(Utc::now() - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
+}
+
 pub fn memory_pressed() -> bool {
     false
 }
