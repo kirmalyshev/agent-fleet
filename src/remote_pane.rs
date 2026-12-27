@@ -24,6 +24,11 @@ pub(crate) const SETTING: &str = "panes.toml";
 /// In the host's data dir: how its connection to the hub stands, for `doctor`.
 pub(crate) const LINK: &str = "panes-link";
 pub(crate) const CONNECTED: &str = "connected";
+/// Who can read once reading is on, said wherever it is turned on. The guide and the protocol
+/// hold the same words, and a test compares them.
+pub(crate) const WHO_READS: &str = "Once reading of a machine is on, whoever holds the hub's \
+    shared token or a paired phone sees the screens of its coordinator and leads, with whatever \
+    stands on them, secrets included. Every agent on the hub's machine could too.";
 
 /// What the hub asks of a host: never a pane id, never a command.
 #[derive(Serialize, Deserialize)]
@@ -181,4 +186,25 @@ pub(crate) fn gone(why: &str, is_final: bool) -> String {
         said["final"] = true.into();
     }
     said.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_can_read_is_said_in_the_same_words_in_the_docs() {
+        // A quoted block's `>` and the line breaks are the page's own.
+        let flat = |t: &str| {
+            let words = t.split_whitespace().filter(|w| *w != ">");
+            words.collect::<Vec<_>>().join(" ")
+        };
+        assert!(WHO_READS.ends_with("Every agent on the hub's machine could too."));
+        for doc in [
+            include_str!("../docs/GUIDE.md"),
+            include_str!("../docs/PROTOCOL.md"),
+        ] {
+            assert!(flat(doc).contains(&flat(WHO_READS)));
+        }
+    }
 }

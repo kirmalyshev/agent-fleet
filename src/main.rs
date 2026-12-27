@@ -682,9 +682,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             if token_file.is_some() {
                 println!(
-                    "From now on whoever holds the hub's shared token, or a paired phone, sees the \
-                     screens of this machine's coordinator and leads, with whatever stands on \
-                     them, secrets included. `agent-fleet panes off` ends it."
+                    "{} `agent-fleet panes off` ends it.",
+                    remote_pane::WHO_READS
                 );
             }
             remote_pane::turn(&dir, token_file)?;
