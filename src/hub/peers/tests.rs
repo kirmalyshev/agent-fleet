@@ -315,6 +315,35 @@ async fn both_sides_say_whether_the_link_is_up_and_which_of_them_dials() {
     assert!(links(&a).await.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_way_of_a_link_is_refused_where_it_is_made() {
+    let (a, b, token) = linked().await;
+    let out = a.dir.path().join("for-b");
+    let refused = crate::hub::mint(&a.dir.path().join("hub-tokens"), "peer:b", &out);
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains("already dialed"), "{why}");
+    assert!(!out.exists(), "a token written for nothing");
+    let why = peers::add(b.dir.path(), &dialed("a", &a.url, &token));
+    let why = why.unwrap_err().to_string();
+    assert!(why.contains("already dials in"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_read_ends_no_link() {
+    let (a, b, _) = linked().await;
+    // A directory in its place: nobody can read it, root neither.
+    for (side, file) in [(&a, peers::DIALED), (&b, peers::TOKENS)] {
+        let path = side.dir.path().join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    tokio::time::sleep(TICK * 3).await;
+    for (from, agent, to) in [(&a, LEAD, "peer:b/boss"), (&b, BOSS, "peer:a/lead")] {
+        let (status, said) = from.tell(agent, to, "FYI").await;
+        assert_eq!(status, 200, "{said}");
+    }
+}
+
 #[test]
 fn a_link_that_ends_soon_waits_longer_each_time_until_one_has_lived() {
     let mut peers = Peers::default();

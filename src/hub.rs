@@ -2354,6 +2354,7 @@ pub fn mint(table: &Path, scope: &str, out: &Path) -> Result<()> {
     if let Some(peer) = scope.strip_prefix("peer:") {
         crate::peers::check_name(peer)?;
         let dir = table.parent().context("the token table has no directory")?;
+        crate::peers::may_let_in(dir, peer)?;
         let token = crate::client::write_new_token(out)?;
         return crate::peers::let_in(dir, peer, &token);
     }

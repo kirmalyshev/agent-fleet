@@ -4,7 +4,7 @@
 //! sends words, never an event, and this hub writes its own.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,9 @@ pub(super) struct Peers {
     /// The peers whose link another connection took, or ended soon after it was up, and when
     /// last: while so, its comings and goings are not said.
     unsteady: BTreeMap<String, Instant>,
+    /// What was last said of each file of the links that could not be read, or of names that
+    /// stand in both.
+    said: BTreeMap<&'static str, String>,
     /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
     /// the far hub's table ignores a repeat.
     receipted: BTreeMap<String, Receipt>,
@@ -181,7 +184,7 @@ impl Peers {
                 if !self.unsteady(peer) {
                     // Also what a stolen token looks like.
                     eprintln!(
-                        "agent-fleet hub: a second connection with the token of hub {peer} took the place of the first"
+                        "agent-fleet hub: a new connection of hub {peer} took the place of the old one; after a lost line that is normal, if it keeps on, its token is used twice"
                     );
                 }
                 self.unsteady.insert(peer.to_string(), Instant::now());
@@ -199,19 +202,59 @@ impl Peers {
         Some(link)
     }
 
-    /// Ends every link whose line is gone from its file: `peer rm`, or a new `mint-token`.
+    /// `what`, when it was not the last thing said under `key`; "" forgets it.
+    fn say_once(&mut self, key: &'static str, what: String) {
+        let last = self.said.entry(key).or_default();
+        if *last != what {
+            if !what.is_empty() {
+                eprintln!("agent-fleet hub: {what}");
+            }
+            *last = what;
+        }
+    }
+
+    /// `read`, or `None` with why said once.
+    fn readable<T>(&mut self, key: &'static str, read: anyhow::Result<T>) -> Option<T> {
+        let why = read
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        self.say_once(key, why);
+        read.ok()
+    }
+
+    /// Ends every link whose line is gone from its file: `peer rm`, or a new `mint-token`. A file
+    /// that cannot be read says nothing of its links: they stay.
     fn prune(&mut self) {
-        let Some(dir) = &self.dir else { return };
-        let dialed = peers::dialed(&dir.join(peers::DIALED)).unwrap_or_default();
-        let tokens = peers::tokens(&dir.join(peers::TOKENS)).unwrap_or_default();
+        let Some(dir) = self.dir.clone() else { return };
+        let dialed = self.readable(peers::DIALED, peers::dialed(&dir.join(peers::DIALED)));
+        let tokens = self.readable(peers::TOKENS, peers::tokens(&dir.join(peers::TOKENS)));
+        if let (Some(dialed), Some(tokens)) = (&dialed, &tokens) {
+            let both: Vec<&str> = dialed
+                .iter()
+                .filter(|d| tokens.iter().any(|(n, _)| *n == d.name))
+                .map(|d| d.name.as_str())
+                .collect();
+            let what = match both.is_empty() {
+                true => String::new(),
+                false => format!(
+                    "hub {} both dials in and is dialed: each way takes the other's place; `agent-fleet peer rm` it and set up one",
+                    both.join(", ")
+                ),
+            };
+            self.say_once("both", what);
+        }
         let gone: Vec<String> = self
             .links
             .iter()
             .filter(|(name, link)| match &*link.stands {
-                Stands::Dialed(entry) => !dialed.contains(entry),
-                Stands::Token(token) => !tokens
-                    .iter()
-                    .any(|(n, t)| n == *name && same(t.as_bytes(), token.as_bytes())),
+                Stands::Dialed(entry) => dialed.as_ref().is_some_and(|d| !d.contains(entry)),
+                Stands::Token(token) => tokens.as_ref().is_some_and(|tokens| {
+                    !tokens
+                        .iter()
+                        .any(|(n, t)| n == *name && same(t.as_bytes(), token.as_bytes()))
+                }),
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -823,12 +866,13 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
     // The dropped set aborts the dials with the hub.
     let mut dials = tokio::task::JoinSet::new();
     let mut up: BTreeMap<String, (Dialed, tokio::task::AbortHandle)> = BTreeMap::new();
-    let mut unread = String::new();
     while let Some(hub) = hub.upgrade() {
-        let dialed = read_dialed(&dir, &mut unread);
+        // A `peers` file that cannot be read leaves the dials as they are.
+        let read = peers::dialed(&dir.join(peers::DIALED)).ok();
+        let dialed = read.clone().unwrap_or_default();
         while dials.try_join_next().is_some() {}
         up.retain(|name, (entry, task)| {
-            let wanted = dialed.iter().any(|d| d.name == *name && d == entry);
+            let wanted = read.is_none() || dialed.iter().any(|d| d.name == *name && d == entry);
             if !wanted {
                 task.abort();
             }
@@ -886,24 +930,6 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
         }
         drop(hub);
         tokio::time::sleep(TICK).await;
-    }
-}
-
-/// The `peers` file; a broken one dials nobody and is said once.
-fn read_dialed(dir: &Path, said: &mut String) -> Vec<Dialed> {
-    match peers::dialed(&dir.join(peers::DIALED)) {
-        Ok(d) => {
-            said.clear();
-            d
-        }
-        Err(e) => {
-            let e = format!("{e:#}");
-            if *said != e {
-                eprintln!("agent-fleet hub: {e}");
-                *said = e;
-            }
-            Vec::new()
-        }
     }
 }
 

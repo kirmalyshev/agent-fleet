@@ -153,6 +153,16 @@ pub(crate) fn dialed(file: &Path) -> Result<Vec<Dialed>> {
     Ok(out)
 }
 
+/// Refuses a token for a hub that is dialed already: each way's link would take the other's
+/// place for ever.
+pub(crate) fn may_let_in(dir: &Path, name: &str) -> Result<()> {
+    ensure!(
+        !dialed(&dir.join(DIALED))?.iter().any(|d| d.name == name),
+        "hub {name} is already dialed; one direction carries both: `agent-fleet peer rm {name}` first"
+    );
+    Ok(())
+}
+
 /// Lets `name` in with `token` and with no older one: a new token is how one is taken back.
 pub(crate) fn let_in(dir: &Path, name: &str, token: &str) -> Result<()> {
     let scope = format!("peer:{name}");
@@ -221,6 +231,13 @@ pub(crate) fn add(dir: &Path, new: &Dialed) -> Result<()> {
         "a url and a token hold no space"
     );
     ensure!(!new.token.is_empty(), "the token file is empty");
+    ensure!(
+        !tokens(&dir.join(TOKENS))?
+            .iter()
+            .any(|(n, _)| *n == new.name),
+        "hub {0} already dials in; one direction carries both: `agent-fleet peer rm {0}` first",
+        new.name
+    );
     let file = dir.join(DIALED);
     let mut kept = lines(&file)?;
     kept.retain(|l| l.split_whitespace().next() != Some(&new.name));
