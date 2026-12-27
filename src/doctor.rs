@@ -216,6 +216,19 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// #2791: a lead past its limit that no host asks to hand itself over, and why.
+pub fn rotate_refused_findings(refused: Vec<(String, String)>) -> Vec<Finding> {
+    refused
+        .into_iter()
+        .map(|(lead, why)| {
+            let detail = format!(
+                "due to hand itself over and not asked, as the handover would be refused: {why}"
+            );
+            finding("rotate-refused", lead, detail)
+        })
+        .collect()
+}
+
 /// How long a move of the coordinator may stand in one state before it is said.
 const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
@@ -238,6 +251,18 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
             "coordinator-unproved",
             "coordinator",
             format!("{why}. The record is in {}", file.display()),
+        )
+    });
+    let unread = crate::ended::unproved::unread(data_dir).map(|why| {
+        let file = crate::ended::unproved::path(data_dir);
+        finding(
+            "coordinator-unread",
+            "coordinator",
+            format!(
+                "whether an earlier coordinator runs is not known: {why}. It was only seen at \
+                 work, so a coordinator is still started. The record is in {}",
+                file.display()
+            ),
         )
     });
     let seat = match crate::seat::read(data_dir) {
@@ -277,7 +302,7 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
         )],
         _ => Vec::new(),
     };
-    seat.into_iter().chain(unproved).collect()
+    seat.into_iter().chain(unproved).chain(unread).collect()
 }
 
 /// `comeback`: the return after a crash waits for room (#2215).

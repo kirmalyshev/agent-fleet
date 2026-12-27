@@ -1524,6 +1524,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                let (host, data) = (ctx.host_name(), &ctx.paths.dir);
+                let refused = rotate::refused_rotations(&state, &host, data, &d, now);
+                f.extend(doctor::rotate_refused_findings(refused));
+            }
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
@@ -1822,6 +1827,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
+        Cmd::HandOver { .. } => return cli::handover::run(&ctx).await,
         Cmd::Run {
             heavy,
             detach,

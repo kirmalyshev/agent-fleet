@@ -22,6 +22,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
@@ -157,8 +158,8 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
 pub fn made_at(tree: &str) -> Option<SystemTime> {
     let gd = crate::scan::worktree_gitdir(tree)?;
     #[cfg(test)]
-    if gd.join(MADE_LONG_AGO).exists() {
-        return Some(SystemTime::now() - Duration::from_secs(30 * 24 * 3600));
+    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
+        return m.modified().ok();
     }
     std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
         std::fs::metadata(gd.join("commondir"))
@@ -174,8 +175,16 @@ const MADE_LONG_AGO: &str = "made-long-ago";
 /// For a fixture that writes its history in the past: a directory's birth cannot be set.
 #[cfg(test)]
 pub(crate) fn made_long_ago(tree: &std::path::Path) {
+    let days = Duration::from_secs(30 * 24 * 3600);
+    made_then(tree, SystemTime::now() - days);
+}
+
+/// The same for a tree made at `at`: the time of the mark's file.
+#[cfg(test)]
+pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
     let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
-    std::fs::write(gd.join(MADE_LONG_AGO), "").unwrap();
+    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
+    mark.set_modified(at).unwrap();
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
@@ -2015,7 +2024,7 @@ const SCRATCH_MIN_DEPTH: usize = 4;
 
 /// Whether `m` (an lstat) is a real directory of this user that no one else may write in: no
 /// other user can then rename or replace it, or anything in a path made only of such dirs.
-fn private_dir(m: &std::fs::Metadata) -> bool {
+pub(crate) fn private_dir(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: getuid only reads the process's real user id.
     m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.permissions().mode() & 0o022 == 0
