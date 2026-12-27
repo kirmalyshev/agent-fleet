@@ -26,6 +26,7 @@ pub(super) const CLAUDE: Program = Program {
     cache_dir: Some("claude"),
     ends_turn_with: None,
     turn_prompt: Some(crate::shown::prompted),
+    typed: Some(crate::typed::since),
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
@@ -33,6 +34,7 @@ pub(super) const CLAUDE: Program = Program {
         input_box: claude_ready,
         typed: Some(typed),
         box_closed: true,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

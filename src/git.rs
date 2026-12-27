@@ -210,13 +210,24 @@ pub(crate) enum CaughtUp {
     },
 }
 
+/// Whether a stash's own words, `WIP on <branch>: …` or `On <branch>: …`, name a branch other
+/// than `main`. A detached HEAD's `(no branch)` names none: no branch name holds a space.
+fn of_another_branch(words: &str, main: &str) -> bool {
+    let named = words.strip_prefix("WIP on ");
+    named
+        .or_else(|| words.strip_prefix("On "))
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(branch, _)| !branch.contains(' ') && branch != main)
+}
+
 /// Fast-forwards the checkout `dir` to `origin/HEAD` when it is only behind it (#2011), so that
 /// the repository's scripts run from the files they were merged with: on the default branch,
-/// nothing uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect
-/// stopped, and no process in it (`busy` says why not). A checked-out submodule moves with it,
-/// when its new commit is there or can be fetched. No file that git ignores is overwritten. Only
-/// for a repository with a `.agent-fleet` on `origin/HEAD`. One that fails a condition is left as
-/// it is. `busy` is asked last, right before the merge: the fetches before it take their time.
+/// nothing uncommitted or untracked, no stash but another branch's, no commit ahead, no rebase,
+/// merge or bisect stopped, and no process in it (`busy` says why not). A checked-out submodule
+/// moves with it, when its new commit is there or can be fetched. No file that git ignores is
+/// overwritten. Only for a repository with a `.agent-fleet` on `origin/HEAD`. One that fails a
+/// condition is left as it is. `busy` is asked last, right before the merge: the fetches before
+/// it take their time.
 pub(crate) async fn catch_up<F, Fut>(dir: &Path, busy: F) -> CaughtUp
 where
     F: Fn() -> Fut,
@@ -255,7 +266,8 @@ where
         why,
     };
     let on = ask(&["symbolic-ref", "--short", "HEAD"]).await.ok();
-    if on.as_deref() != branch.strip_prefix("origin/") {
+    let main = branch.strip_prefix("origin/");
+    if on.as_deref() != main {
         return held("it is not on the default branch".into());
     }
     if count(ask(&["rev-list", "--count", "origin/HEAD..HEAD"]).await) != Some(0) {
@@ -264,7 +276,14 @@ where
     if ask(&["status", "--porcelain"]).await != Ok(String::new()) {
         return held("it has uncommitted or untracked changes".into());
     }
-    if ask(&["stash", "list"]).await != Ok(String::new()) {
+    // git has one stash list for all worktrees of a repository, and a fast-forward touches no
+    // stash: only one of the default branch, or of no branch it names, holds the pull (#2714).
+    // No removal asks this: there every stash is work.
+    let Ok(stashes) = ask(&["stash", "list", "--format=%gs"]).await else {
+        return held("its stash list cannot be read".into());
+    };
+    let other = |s: &str| main.is_some_and(|m| of_another_branch(s, m));
+    if !stashes.lines().all(other) {
         return held("it has a stash".into());
     }
     let Ok(git_dir) = ask(&["rev-parse", "--absolute-git-dir"]).await else {
@@ -662,6 +681,28 @@ mod catch_up_tests {
             std::fs::read_to_string(co.join("local.conf")).unwrap(),
             "mine"
         );
+    }
+
+    /// #2714: the one stash list holds every worktree's stashes.
+    #[tokio::test]
+    async fn a_stash_of_another_branch_in_a_second_worktree_does_not_hold_the_pull() {
+        let (d, co, _old, new) = behind();
+        let side = d.path().join("side");
+        let at = side.to_str().unwrap();
+        git(&co, &["worktree", "add", "-q", "-b", "side", at]);
+        for message in [&["stash", "-q"][..], &["stash", "push", "-q", "-m", "mine"]] {
+            std::fs::write(side.join(".agent-fleet/a"), "x").unwrap();
+            git(&side, message);
+        }
+        let before = git(&co, &["stash", "list"]);
+        let got = catch_up(&co, free).await;
+        assert!(matches!(got, CaughtUp::Moved { .. }), "{got:?}");
+        assert_eq!(git(&co, &["rev-parse", "HEAD"]), new);
+        assert_eq!(git(&co, &["stash", "list"]), before, "no stash is touched");
+        assert!(!of_another_branch("WIP on main: 1a2b3c4 x", "main"));
+        assert!(!of_another_branch("On main: mine", "main"));
+        assert!(!of_another_branch("WIP on (no branch): 1a2b3c4 x", "main"));
+        assert!(!of_another_branch("words of somebody's own", "main"));
     }
 
     /// Each condition alone holds the pull, and says itself.

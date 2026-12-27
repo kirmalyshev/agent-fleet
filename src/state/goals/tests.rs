@@ -1315,3 +1315,212 @@ fn a_wait_on_the_pr_form_ends_with_its_pull_request() {
         assert_eq!(ended, [(id, l.goal().project.clone())], "{pr}");
     }
 }
+
+// The order of goals and of a goal's tasks (#2576).
+
+fn ordered(goal: &str, before: Option<&str>) -> Known {
+    Known::GoalOrdered(GoalOrdered {
+        goal: goal.into(),
+        before: before.map(str::to_string),
+    })
+}
+
+fn task_ordered(before: Option<&str>) -> Known {
+    Known::TaskOrdered(TaskOrdered {
+        before: before.map(str::to_string),
+    })
+}
+
+/// The order as ids, a `*` after what the person placed.
+fn places(order: &[Place]) -> Vec<String> {
+    let mark = |p: &Place| format!("{}{}", p.id, if p.person { "*" } else { "" });
+    order.iter().map(mark).collect()
+}
+
+impl Log {
+    /// Four open goals, `goal:a` the oldest.
+    fn with_four_goals() -> Self {
+        let mut l = Log::new();
+        for g in ["goal:a", "goal:b", "goal:c", "goal:d"] {
+            l.by(PERSON, created(g, false));
+        }
+        l
+    }
+
+    /// Tries a move: the hub refuses it and the fold leaves every order as it is.
+    fn no_move(&mut self, actor: &str, body: Known, task: Option<&str>) {
+        let e = self.event(actor, body, task, None);
+        assert!(
+            self.s.refuses_order(&e).is_some(),
+            "{actor}: the hub took it"
+        );
+        let (goals, order) = (self.s.goals.clone(), self.s.goal_order.clone());
+        self.apply(&e);
+        assert_eq!(
+            (&self.s.goals, &self.s.goal_order),
+            (&goals, &order),
+            "{actor}"
+        );
+    }
+}
+
+#[test]
+fn a_goal_stands_before_the_one_the_move_names_or_last_of_the_placed() {
+    let mut l = Log::with_four_goals();
+    l.by(ROOT, ordered("goal:c", None));
+    l.by(ROOT, ordered("goal:d", None));
+    assert_eq!(places(&l.s.goal_order), ["goal:c", "goal:d"]);
+    l.by(ROOT, ordered("goal:d", Some("goal:c")));
+    assert_eq!(places(&l.s.goal_order), ["goal:d", "goal:c"]);
+}
+
+#[test]
+fn a_move_before_an_unplaced_goal_places_those_ahead_of_it_where_they_stand() {
+    let mut l = Log::with_four_goals();
+    l.by(PERSON, ordered("goal:d", Some("goal:b")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a", "goal:d*", "goal:b"]);
+}
+
+#[test]
+fn an_agent_carries_nothing_past_what_the_person_placed() {
+    // The person put A before B: A* B, then C and D unplaced.
+    let mut l = Log::with_four_goals();
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    l.by(ROOT, ordered("goal:b", None));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b"]);
+    // A itself, B over A, an unplaced one over A, and one that would place neighbours.
+    l.no_move(ROOT, ordered("goal:a", None), None);
+    l.no_move(ROOT, ordered("goal:b", Some("goal:a")), None);
+    l.no_move(ROOT, ordered("goal:d", Some("goal:a")), None);
+    let e = l.event(ROOT, ordered("goal:d", Some("goal:a")), None, None);
+    let why = l.s.refuses_order(&e).unwrap();
+    assert!(
+        why.starts_with("goal:a: the person placed it; ask them"),
+        "{why}"
+    );
+    // Below A it is free, placing neighbours too.
+    l.by(ROOT, ordered("goal:d", Some("goal:b")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:d", "goal:b"]);
+    l.by(ROOT, ordered("goal:b", Some("goal:d")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b", "goal:d"]);
+}
+
+#[test]
+fn an_agent_orders_freely_on_one_side_of_the_persons_places_and_not_across() {
+    let mut l = Log::with_four_goals();
+    l.by(ROOT, ordered("goal:a", None));
+    l.by(ROOT, ordered("goal:b", None));
+    l.by(PERSON, ordered("goal:c", None));
+    l.by(ROOT, ordered("goal:b", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b", "goal:a", "goal:c*"]);
+    // Down past it: what the person put below another stays below.
+    l.no_move(ROOT, ordered("goal:b", None), None);
+    l.no_move(ROOT, ordered("goal:a", Some("goal:d")), None);
+}
+
+#[test]
+fn the_person_makes_every_move_an_agent_may_not() {
+    let mut l = Log::with_four_goals();
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    l.by(PERSON, ordered("goal:b", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b*", "goal:a*"]);
+    l.by(PERSON, ordered("goal:d", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b*", "goal:d*", "goal:a*"]);
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b*", "goal:d*"]);
+}
+
+#[test]
+fn a_move_the_order_cannot_take_changes_nothing() {
+    let mut l = Log::with_four_goals();
+    l.by(ROOT, created("goal:idea", true));
+    l.by(PERSON, closed_goal("goal:d", GoalOutcome::Dropped));
+    for actor in [LEAD, WORKER] {
+        l.no_move(actor, ordered("goal:a", None), None);
+    }
+    for (goal, before) in [
+        ("goal:a", Some("goal:d")),
+        ("goal:a", Some("goal:idea")),
+        ("goal:a", Some("goal:none")),
+        ("goal:a", Some("goal:a")),
+        ("goal:d", None),
+        ("goal:idea", None),
+        ("goal:none", None),
+    ] {
+        l.no_move(ROOT, ordered(goal, before), None);
+    }
+}
+
+#[test]
+fn an_ended_goal_leaves_the_order_and_comes_back_unplaced() {
+    let mut l = Log::with_four_goals();
+    l.by(ROOT, ordered("goal:a", None));
+    l.by(ROOT, ordered("goal:b", None));
+    let close = l.by(PERSON, closed_goal("goal:a", GoalOutcome::Reached));
+    assert_eq!(places(&l.s.goal_order), ["goal:b"]);
+    let reopen = Known::GoalReopened(GoalReopened {
+        goal: "goal:a".into(),
+    });
+    l.re(PERSON, reopen, &close);
+    assert_eq!(places(&l.s.goal_order), ["goal:b"]);
+}
+
+#[test]
+fn a_goals_tasks_are_ordered_and_leave_with_the_goal_or_their_end() {
+    let mut l = Log::with_four_goals();
+    for t in ["task:p/1", "task:p/2", "task:p/3", "task:p/4", "task:p/5"] {
+        l.task(t, ROOT);
+    }
+    for t in ["task:p/1", "task:p/2", "task:p/3", "task:p/4"] {
+        l.set_goal(ROOT, t, Some("goal:a"));
+    }
+    let order = |l: &Log| places(&l.s.goals["goal:a"].order);
+    // Nobody placed any: the newest first, so a move before the oldest places all of them.
+    l.say(
+        PERSON,
+        task_ordered(Some("task:p/1")),
+        Some("task:p/2"),
+        None,
+    );
+    assert_eq!(order(&l), ["task:p/4", "task:p/3", "task:p/2*", "task:p/1"]);
+    l.no_move(ROOT, task_ordered(None), Some("task:p/2"));
+    l.no_move(ROOT, task_ordered(None), Some("task:p/5"));
+    l.no_move(ROOT, task_ordered(Some("task:p/5")), Some("task:p/1"));
+    l.no_move(LEAD, task_ordered(None), Some("task:p/1"));
+
+    l.set_goal(ROOT, "task:p/4", Some("goal:b"));
+    l.set_goal(ROOT, "task:p/3", None);
+    assert_eq!(order(&l), ["task:p/2*", "task:p/1"]);
+    let assignment = l.assign("task:p/2", WORKER);
+    let done = Known::TaskState(TaskStateChanged {
+        state: TaskState::Completed,
+        reason: None,
+    });
+    l.say(WORKER, done, Some("task:p/2"), Some(&assignment));
+    assert_eq!(order(&l), ["task:p/1"]);
+    l.by(PERSON, closed_goal("goal:a", GoalOutcome::Dropped));
+    assert!(order(&l).is_empty());
+}
+
+#[test]
+fn a_state_with_no_order_reads_and_one_with_an_order_keeps_it() {
+    let mut l = Log::with_four_goals();
+    let bare = serde_json::to_value(&l.s).unwrap();
+    assert!(bare.get("goal_order").is_none() && bare["goals"]["goal:a"].get("order").is_none());
+    l.by(PERSON, ordered("goal:a", None));
+    l.task(T, ROOT);
+    l.set_goal(ROOT, T, Some("goal:a"));
+    l.say(ROOT, task_ordered(None), Some(T), None);
+    let back: State = serde_json::from_value(serde_json::to_value(&l.s).unwrap()).unwrap();
+    assert_eq!(back.goal_order, l.s.goal_order);
+    assert_eq!(back.goals["goal:a"].order, l.s.goals["goal:a"].order);
+    assert_eq!(places(&back.goals["goal:a"].order), [T]);
+}
+
+fn closed_goal(goal: &str, outcome: GoalOutcome) -> Known {
+    Known::GoalClosed(GoalClosed {
+        goal: goal.into(),
+        outcome,
+        why: None,
+    })
+}

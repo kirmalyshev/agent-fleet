@@ -914,6 +914,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 .presence(Known::AskWithdrawn(AskWithdrawn {
                     reason: "the list of ownerless worktrees changed".into(),
                     answer: None,
+                    standing: None,
                 }))
                 .re(ask),
         };

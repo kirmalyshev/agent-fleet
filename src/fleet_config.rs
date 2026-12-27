@@ -279,6 +279,11 @@ pub struct MergeConfig {
     /// the key comes out.
     #[serde(default)]
     pub label_checks: Vec<LabelCheck>,
+    /// The workflows, by the name GitHub shows, whose push runs of a merge `merge --batch` cancels
+    /// once it has merged over it (#2696). Off when empty: elsewhere a push run may be a deploy.
+    /// Set it only once every machine that merges runs a binary that knows the key, as above.
+    #[serde(default)]
+    pub ends_older_runs: Vec<String>,
     /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
     /// in place of the machine-wide keys. A repository's file refuses it.
     #[serde(default)]
@@ -920,10 +925,11 @@ pub fn no_checkout(repo: &str) -> anyhow::Error {
 }
 
 /// The top keys a repository's fleet.toml may hold and still add to the machine's file (#2027).
-const ADDED: [&str; 4] = ["ready", "retire", "sweep", "heavy"];
+const ADDED: [&str; 5] = ["ready", "retire", "sweep", "heavy", "coordinator"];
 
 /// Whether `src` is a repository's fleet.toml that adds to the machine's and does not replace
-/// it: it holds `ADDED` keys only. Its `[sweep]` is read from the file itself (`sweep`).
+/// it: it holds `ADDED` keys only. Its `[sweep]` is read from the file itself (`sweep`), and so is
+/// its `[coordinator]` (`repo_rotate_at_tokens`).
 pub(crate) fn is_addition(src: &str) -> bool {
     src.parse::<toml::Table>()
         .is_ok_and(|t| !t.is_empty() && t.keys().all(|k| ADDED.contains(&k.as_str())))

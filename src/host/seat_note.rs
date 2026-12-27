@@ -74,7 +74,7 @@ async fn look(noting: Noting, until: Instant) -> Result<()> {
     // The process table and the program's records are read off the async threads.
     tokio::task::spawn_blocking(move || {
         let _noting = noting;
-        let held = crate::ended::held_in(shell)?;
+        let held = crate::ended::held_of(shell)?;
         crate::ended::unproved::seen(&data, held.as_ref(), until)
     })
     .await?

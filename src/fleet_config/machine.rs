@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::event::HeldRelease;
+
 use super::{IdleConfig, IdleRepos, LeadDecl, LeadLimits, WatchPrs};
 
 /// `[tells]` in the machine's fleet.toml: host-wide doorbell delivery. The coordinator digest
@@ -326,8 +328,8 @@ impl SweepConfig {
     }
 }
 
-/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
-/// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
+/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. A repository's
+/// file sets only `rotate_at_tokens`, for its leads (`repo_rotate_at_tokens`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorConfig {
@@ -566,18 +568,40 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
         .collect())
 }
 
-/// The context size past which a lead or the coordinator is asked to rotate when the
-/// machine's fleet.toml sets none (#1168: about 80% of a long session's cost is re-reading it).
-pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 400_000;
+/// The context size past which the coordinator is asked to rotate when the machine's fleet.toml
+/// sets none (#1168: about 80% of a long session's cost is re-reading it; #2506: 400k was never
+/// met, sessions compact before it).
+pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 150_000;
 
-/// The machine's rotation threshold in context tokens: `[coordinator] rotate_at_tokens`, else
-/// `DEFAULT_ROTATE_AT_TOKENS`. Implementers are never capped (`rotate::lead_rotations`).
+/// The same for a domain-lead: a lead stands at 93k to 147k after a compaction, so 150k would ask
+/// it again within the hour (#2506).
+pub const DEFAULT_LEAD_ROTATE_AT_TOKENS: u64 = 250_000;
+
+/// The coordinator's threshold in context tokens: `[coordinator] rotate_at_tokens`, else
+/// `DEFAULT_ROTATE_AT_TOKENS`.
 pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
     Ok(Some(
         coordinator_config(dir)?
             .rotate_at_tokens
             .unwrap_or(DEFAULT_ROTATE_AT_TOKENS),
     ))
+}
+
+/// The machine's threshold for domain-leads: the same key, else `DEFAULT_LEAD_ROTATE_AT_TOKENS`.
+/// Implementers are never capped (`rotate::lead_rotations`).
+pub fn lead_rotate_at_tokens(dir: &Path) -> Result<u64> {
+    Ok(coordinator_config(dir)?
+        .rotate_at_tokens
+        .unwrap_or(DEFAULT_LEAD_ROTATE_AT_TOKENS))
+}
+
+/// What the repository checked out at `checkout` sets for its own leads, over the machine's:
+/// `[coordinator] rotate_at_tokens` of its `.agent-fleet/fleet.toml`.
+pub fn repo_rotate_at_tokens(checkout: &Path) -> Option<u64> {
+    let src = std::fs::read_to_string(checkout.join(".agent-fleet/fleet.toml")).ok()?;
+    let table: toml::Table = src.parse().ok()?;
+    let set = table.get("coordinator")?.get("rotate_at_tokens")?;
+    u64::try_from(set.as_integer()?).ok().filter(|n| *n > 0)
 }
 
 /// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
@@ -652,6 +676,11 @@ pub struct UpdateConfig {
     /// does not know the key takes nothing, so it is written only once every host runs one that
     /// does.
     pub download: Option<bool>,
+    /// The one release this machine takes, whatever `follow` says, an older one too (#2003).
+    /// Written by hand until a command writes it. A release that does not know the key refuses
+    /// the table and so takes nothing: an older program holds too.
+    /// `hold = { release = "0.1.5", commit = "<40 hex>", since = "<RFC 3339>" }`.
+    pub hold: Option<HeldRelease>,
 }
 
 /// The machine's `[update]`, `follow = "main"` when there is no fleet.toml or no table. Only this
@@ -669,9 +698,22 @@ pub fn update_config(dir: &Path) -> Result<UpdateConfig> {
     let Some(update) = table.remove("update") else {
         return Ok(Default::default());
     };
-    update
+    let update: UpdateConfig = update
         .try_into()
-        .with_context(|| format!("{}: [update]", p.display()))
+        .with_context(|| format!("{}: [update]", p.display()))?;
+    if let Some(hold) = &update.hold {
+        let full =
+            |c: &str| c.len() == 40 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if crate::version::triple(&hold.release).is_none() || !full(&hold.commit) {
+            bail!(
+                "{}: [update] hold wants a release like \"0.1.5\" and its full commit, not {:?} and {:?}",
+                p.display(),
+                hold.release,
+                hold.commit
+            );
+        }
+    }
+    Ok(update)
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or

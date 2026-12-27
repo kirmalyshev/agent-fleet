@@ -140,7 +140,7 @@ impl State {
             return;
         }
         if matches!(TellKind::parse(&d.kind), TellKind::Ack | TellKind::Answer) {
-            self.peer_answer(&e.actor.id, &d.to, &d.reference, ts);
+            self.peer_answer(&e.actor.id, &d.to, &d.reference, e.re.as_deref(), ts);
         }
         let text = match d.text.char_indices().nth(PEER_TEXT) {
             Some((end, _)) => format!("{}…", &d.text[..end]),
@@ -160,26 +160,40 @@ impl State {
             });
     }
 
-    /// A reply `from` → `to` answers every open tell on `reference` that went the other way
-    /// between the same agent here and the same hub there.
-    fn peer_answer(&mut self, from: &str, to: &str, reference: &str, at: DateTime<Utc>) {
+    /// A reply `from` → `to` answers the tell it names (`re`) among those that went the other way
+    /// between the same agent here and the same hub there, else every one of them on `reference`.
+    fn peer_answer(
+        &mut self,
+        from: &str,
+        to: &str,
+        reference: &str,
+        named: Option<&str>,
+        at: DateTime<Utc>,
+    ) {
         // The agent here as it is called now; `coordinator` is its holder.
         let here = |id: &str| {
             let id = self.recipient(id).unwrap_or(id);
             self.current(id).to_string()
         };
-        let answered: Vec<String> = self
+        let between: Vec<(&String, &PeerTell)> = self
             .peer_tells
             .iter()
-            .filter(|(_, p)| p.reference == reference)
             .filter(|(_, p)| match peer_of(to) {
                 Some(peer) => !p.outgoing() && p.peer() == peer && here(&p.to) == here(from),
                 None => {
                     p.outgoing() && Some(p.peer()) == peer_of(from) && here(&p.from) == here(to)
                 }
             })
-            .map(|(id, _)| id.clone())
             .collect();
+        let one = between.iter().find(|(id, _)| Some(id.as_str()) == named);
+        let answered: Vec<String> = match one {
+            Some((id, _)) => vec![(*id).clone()],
+            None => between
+                .iter()
+                .filter(|(_, p)| p.reference == reference)
+                .map(|(id, _)| (*id).clone())
+                .collect(),
+        };
         for id in answered {
             self.peer_move(&id, PeerPhase::Answered { at });
         }
@@ -430,6 +444,55 @@ mod tests {
                 .map(|(id, p)| ((*id).clone(), p.unanswered())),
             Some((other, true))
         );
+    }
+
+    #[test]
+    fn an_answer_that_names_its_tell_answers_that_one_alone() {
+        let mut s = State::default();
+        up(&mut s);
+        let first = sent(&mut s, 2, "ASK", "r");
+        let second = sent(&mut s, 3, "ASK", "r");
+        let answer = tell(ME, "ANSWER", "r", "a");
+        s.apply(&event(4, ActorKind::Hub, THERE, answer, Some(&second)));
+        assert_eq!(word(&s, &first), "sent");
+        assert_eq!(word(&s, &second), "answered");
+    }
+
+    #[test]
+    fn a_tell_from_another_hub_settles_no_wait_and_gives_nobody_work() {
+        let mut s = State::default();
+        up(&mut s);
+        let role = Known::AgentRole(AgentRole {
+            agent: "agent:h/s/worker".into(),
+            level: Some(Level::Implementer),
+            lead: Some(ME.into()),
+            domain: None,
+        });
+        s.apply(&event(2, ActorKind::Host, "host:h", role, None));
+        let worker = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/worker".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        s.apply(&event(2, ActorKind::Host, "host:h", worker, None));
+        let asked = tell(ME, "ASK", "r", "?");
+        s.apply(&event(3, ActorKind::Agent, "agent:h/s/worker", asked, None));
+        let waits = |s: &State| {
+            s.lead_load
+                .waits
+                .iter()
+                .filter(|w| w.ended.is_none())
+                .count()
+        };
+        assert_eq!(waits(&s), 1);
+        for kind in ["ANSWER", "ACK", "DONE", "INFO"] {
+            let word = tell("agent:h/s/worker", kind, "r", "w");
+            s.apply(&event(4, ActorKind::Hub, THERE, word, None));
+            assert_eq!(waits(&s), 1, "{kind}");
+        }
+        assert!(!s.told.contains_key("agent:h/s/worker"), "no new work");
     }
 
     #[test]

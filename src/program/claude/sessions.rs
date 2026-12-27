@@ -14,6 +14,9 @@ pub(super) const DETACHING: Detaching = Detaching {
     folder,
     held,
     records,
+    unreadable,
+    has_background,
+    background,
     folder_var: "CLAUDE_CONFIG_DIR",
     stop: "stop",
     remove: "rm",
@@ -68,6 +71,46 @@ fn held(folder: &Path, pid: u32) -> Result<Option<(String, i64)>> {
         bail!("{} lacks its session or start", file.display());
     };
     Ok(Some((session.to_string(), since_ms)))
+}
+
+fn has_background(folder: &Path) -> bool {
+    !matches!(found(&folder.join("daemon/roster.json")), Ok(false))
+}
+
+fn background(folder: &Path, pid: u32) -> bool {
+    let record = read(&folder.join(format!("sessions/{pid}.json")));
+    record.ok().flatten().is_some_and(|r| r["kind"] == "bg")
+}
+
+// `records` stops at the first; this asks every file, and `records` for what only it sees (a
+// record without its fields).
+fn unreadable(folder: &Path) -> Vec<String> {
+    let mut why = Vec::new();
+    let mut files = vec![folder.join("daemon/roster.json")];
+    match entries(&folder.join("sessions")) {
+        Ok(all) => files.extend(
+            all.into_iter()
+                .filter(|f| f.extension().is_some_and(|e| e == "json")),
+        ),
+        Err(e) => why.push(format!("{e:#}")),
+    }
+    match entries(&folder.join("jobs")) {
+        Ok(all) => files.extend(
+            all.into_iter()
+                .filter(|j| j.is_dir())
+                .map(|j| j.join("state.json")),
+        ),
+        Err(e) => why.push(format!("{e:#}")),
+    }
+    why.extend(
+        files
+            .iter()
+            .filter_map(|f| Some(format!("{:#}", read(f).err()?))),
+    );
+    if why.is_empty() {
+        why.extend(records(folder).err().map(|e| format!("{e:#}")));
+    }
+    why
 }
 
 fn records(folder: &Path) -> Result<Records> {
@@ -125,6 +168,9 @@ fn records(folder: &Path) -> Result<Records> {
                 if source == "spare" && !found(&folder.join("jobs").join(job).join("state.json"))? {
                     out.live.retain(|l| l.session != session);
                     continue;
+                }
+                if source == "shell" || source == "spare" {
+                    out.born.insert(session.to_string());
                 }
                 // `slash` is the program moving a session; `shell` is a person's own `--bg`. A
                 // move names the old transcript; `/fork` names a copy of its own.

@@ -2,7 +2,7 @@
 
 An app for iOS and Android that shows the hub's own board over an encrypted connection (#1853).
 `core/` is the connection, without a window; `app/` is the Tauri app around it. It is in no shop:
-it is built from here, for one's own phones.
+it is built from here, for one's own phones. On the phone, look for **Agent Fleet**.
 
 The name a person reads is `CFBundleDisplayName` in `app/Info.ios.plist`, for both systems;
 `productName` stays `agent-fleet`, which names the app's files and its process.

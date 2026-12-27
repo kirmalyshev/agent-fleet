@@ -139,7 +139,8 @@ pub struct Link<T> {
 #[derive(Debug)]
 enum State<T> {
     Idle,
-    Connecting,
+    /// With the tunnel it has started, so that a newer attempt can end it.
+    Connecting(Option<T>),
     /// With what holds it up: the tunnel, when there is one.
     Open(Option<T>),
 }
@@ -157,32 +158,56 @@ impl<T> Link<T> {
     /// Any state → connecting. Hands back the replaced tunnel, to be ended.
     pub fn start(&mut self) -> (u64, Option<T>) {
         let old = self.close();
-        self.state = State::Connecting;
+        self.state = State::Connecting(None);
         (self.attempt, old)
     }
 
-    /// Connecting → open, for the current attempt only; else the tunnel comes back.
-    pub fn opened(&mut self, attempt: u64, tunnel: Option<T>) -> Result<(), Option<T>> {
-        if attempt != self.attempt || !matches!(self.state, State::Connecting) {
+    /// Whether `attempt` is the current one and still connecting.
+    pub fn is_connecting(&self, attempt: u64) -> bool {
+        attempt == self.attempt && matches!(self.state, State::Connecting(_))
+    }
+
+    /// Takes the tunnel of a connecting attempt, from the moment it runs; else it comes back.
+    pub fn hold(&mut self, attempt: u64, tunnel: T) -> Result<(), T> {
+        if !self.is_connecting(attempt) {
             return Err(tunnel);
         }
-        self.state = State::Open(tunnel);
+        self.state = State::Connecting(Some(tunnel));
         Ok(())
+    }
+
+    /// Connecting → open, for the current attempt only.
+    pub fn opened(&mut self, attempt: u64) -> bool {
+        if !self.is_connecting(attempt) {
+            return false;
+        }
+        if let State::Connecting(tunnel) = std::mem::replace(&mut self.state, State::Idle) {
+            self.state = State::Open(tunnel);
+        }
+        true
+    }
+
+    /// Connecting → idle, for the current attempt only. Hands back its tunnel, to be ended.
+    pub fn failed(&mut self, attempt: u64) -> Option<T> {
+        if !self.is_connecting(attempt) {
+            return None;
+        }
+        self.close()
     }
 
     /// Any state → idle. Hands back the tunnel, to be ended.
     pub fn close(&mut self) -> Option<T> {
         self.attempt += 1;
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Open(tunnel) => tunnel,
-            _ => None,
+            State::Connecting(tunnel) | State::Open(tunnel) => tunnel,
+            State::Idle => None,
         }
     }
 
-    /// The open tunnel of `attempt`, to look at.
+    /// The tunnel of `attempt`, to look at.
     pub fn tunnel(&mut self, attempt: u64) -> Option<&mut T> {
         match &mut self.state {
-            State::Open(t) if attempt == self.attempt => t.as_mut(),
+            State::Connecting(t) | State::Open(t) if attempt == self.attempt => t.as_mut(),
             _ => None,
         }
     }
@@ -293,15 +318,32 @@ mod tests {
         let (first, none) = link.start();
         assert_eq!(none, None);
         let (second, _) = link.start();
-        assert_eq!(link.opened(first, Some("old")), Err(Some("old")));
-        assert_eq!(link.tunnel(first), None);
-        assert_eq!(link.opened(second, Some("new")), Ok(()));
-        assert_eq!(link.opened(second, Some("twice")), Err(Some("twice")));
+        assert_eq!(link.hold(first, "old"), Err("old"));
+        assert!(!link.opened(first));
+        assert_eq!(link.failed(first), None);
+        assert_eq!(link.hold(second, "new"), Ok(()));
+        assert!(link.opened(second));
+        assert!(!link.opened(second));
+        assert_eq!(link.hold(second, "twice"), Err("twice"));
         assert_eq!(link.tunnel(second), Some(&mut "new"));
         let (third, replaced) = link.start();
         assert_eq!(replaced, Some("new"));
         assert_eq!(link.tunnel(second), None);
         assert_eq!(link.close(), None);
-        assert_eq!(link.opened(third, None), Err(None));
+        assert!(!link.opened(third));
+    }
+
+    /// The port is free for the newer attempt only once the older one's ssh has ended.
+    #[test]
+    fn a_newer_attempt_gets_the_tunnel_of_the_connecting_one_to_end() {
+        let mut link: Link<&str> = Link::default();
+        let (first, _) = link.start();
+        assert_eq!(link.hold(first, "ssh"), Ok(()));
+        assert_eq!(link.tunnel(first), Some(&mut "ssh"));
+        let (second, replaced) = link.start();
+        assert_eq!(replaced, Some("ssh"));
+        assert_eq!(link.hold(second, "other"), Ok(()));
+        assert_eq!(link.failed(second), Some("other"));
+        assert!(!link.is_connecting(second));
     }
 }

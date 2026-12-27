@@ -27,6 +27,8 @@ export type Fleet = Board & {
     episodes?: Record<string, {cause?: string; detail?: string}>;
   };
   worktree_of?: Record<string, string>;
+  /** Each machine's heavy queue (#2598); a hub from before sends none. */
+  heavy?: HeavyQueue[];
 };
 
 export const TERMINAL = ['completed', 'failed', 'canceled'];
@@ -63,6 +65,19 @@ const push = <T>(into: Map<string, T[]>, key: string, item: T) => {
   if (list) list.push(item);
   else into.set(key, [item]);
 };
+
+export type HeavyJob = {pid: number; since: string; agent?: string | null; scope?: string | null};
+export type HeavyQueue = {host: string; count: number; running: HeavyJob[]; waiting: HeavyJob[]; next?: string | null; oldest_only: boolean};
+
+/** An agent that is done or idle while its job waits: where the job stands, as `ps` says it shorter. */
+export function heavyWait({heavy = []}: {heavy?: HeavyQueue[]}, id: string, state?: string): string | undefined {
+  if (state !== 'done' && state !== 'idle') return undefined;
+  for (const q of heavy) {
+    const at = q.waiting.findIndex(w => w.agent === id);
+    if (at >= 0) return `waits for the machine, place ${at + 1} of ${q.waiting.length}`;
+  }
+  return undefined;
+}
 
 export function indexes({state, findings, worktree_of}: Fleet): Indexes {
   const bySubject = new Map<string, Finding[]>();

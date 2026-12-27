@@ -47,6 +47,9 @@ fn line(due: &[Due], program: &str, hooked: bool) -> String {
     )
 }
 
+/// How long a send to a chat may hold the typing lock.
+const SEND: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Host {
     pub(super) async fn ring_chat(
         &self,
@@ -118,6 +121,14 @@ impl Host {
         let Some(_busy) = self.ring_guard(format!("doorbell {}", first.id)) else {
             return;
         };
+        // Looked at again under the lock, right before the send (#2714).
+        let Some(mut typing) = self.typing_lock().await else {
+            return;
+        };
+        if self.being_briefed(pane) || !matches!(self.cfg.mux.question(pane).await, Question::Clear)
+        {
+            return;
+        }
         let before = crate::mux::times_shown(&messages, &text);
         for d in &left {
             if let Some(ring) = rings.get_mut(&d.id) {
@@ -129,7 +140,14 @@ impl Host {
         bump(&self.n.rings);
         let rung = chrono::Utc::now();
         let params = json!({ "target": pane, "text": text });
-        if let Err(err) = herdr_call(&self.cfg.mux, "agent.prompt", params).await {
+        let send = tokio::time::timeout(SEND, herdr_call(&self.cfg.mux, "agent.prompt", params));
+        let sent = match typing.over(send).await {
+            Ok(sent) => sent,
+            // It may still land: the line is looked for before it is sent again.
+            Err(e) => Err(e.into()),
+        };
+        drop(typing);
+        if let Err(err) = sent {
             // `NotTaken` says nothing went out, so nothing is to be looked for.
             if err.downcast_ref::<NotTaken>().is_some() {
                 for d in &left {

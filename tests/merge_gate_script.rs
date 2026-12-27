@@ -59,6 +59,10 @@ fn setup(t: &Path) -> (PathBuf, String) {
     );
     git(&work, &["checkout", "-q", "-b", "main"]);
     commit(&work, "base.txt", "1");
+    // The gate reads its replay list out of the commits.
+    std::fs::create_dir_all(work.join("scripts")).unwrap();
+    let list = include_str!("../scripts/replay-files.txt");
+    commit(&work, "scripts/replay-files.txt", list);
     git(&work, &["push", "-q", "origin", "main"]);
     git(&work, &["checkout", "-q", "-b", "pr"]);
     let head = commit(&work, "pr.txt", "pr");
@@ -93,7 +97,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in 'build -q') case $PWD in *merge-gate.replay) eval \"${FAKE_BASE-}\" ;; esac ;; clippy*) eval \"${FAKE_CLIPPY-}\" ;; 'test --no-run'*) eval \"${FAKE_COMPILE-}\" ;; esac\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -104,6 +108,15 @@ fn setup(t: &Path) -> (PathBuf, String) {
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
         .arg("#!/bin/sh\necho \"$*\" >> \"$FAKE_CARGO_LOG.gh\"\n[ \"$2\" != view ] || { printf '%s\\n' \"${FAKE_SEEN-}\"; exit \"${FAKE_VIEW_EXIT:-0}\"; }\n")
         .arg(bin.join("gh"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    // The toolchain the kept program of the replay is noted with.
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\n[ \"${FAKE_RUSTC-}\" = none ] || echo \"rustc ${FAKE_RUSTC:-1}\"\n")
+        .arg(bin.join("rustc"))
         .status()
         .unwrap()
         .success();
@@ -618,6 +631,7 @@ fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
             "docker",
             "echo \"$*\" >> \"$FAKE_CARGO_LOG.docker\"\n\
              [ \"$1\" != image ] || exit \"${FAKE_NO_IMAGE:-0}\"\n\
+             [ \"$1\" != run ] || [ -z \"$FAKE_WEBKIT_ONCE\" ] || [ -e \"$FAKE_CARGO_LOG.once\" ] || { : >\"$FAKE_CARGO_LOG.once\"; exit 1; }\n\
              [ \"$1\" != run ] || { echo \"ℹ pass ${FAKE_PASSES:-3}\"; printf 'test at test/a.ts:359:3\\n✖ a tap (7.5ms)\\n'; exit \"${FAKE_WEBKIT_EXIT:-0}\"; }",
         ),
     ] {
@@ -656,6 +670,11 @@ fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
         !err.contains("failed on the merge result") && runs() == 0,
         "{err}"
     );
+
+    // Red beside the other steps and green alone: it passes, and says so.
+    let (ok, out, err) = gate(&head, &[("FAKE_WEBKIT_ONCE", "1")]);
+    assert!(ok && out.contains("one run by itself"), "{out}{err}");
+    assert_eq!(runs(), 2);
 
     for big in ["web/bun.lock", "web/src/theme/fleetTheme.ts"] {
         let head = pr_that_writes(&work, big);
@@ -805,9 +824,12 @@ fn a_test_that_passes_on_its_second_run_is_named_last_and_listed_once() {
         r.cargo
     );
     assert!(r.err.contains("REPLAY SKIPPED"), "{}", r.err);
-    let last = "merge gate: passed on a second run: --bin agent-fleet merge::tests::a\n\
-                merge gate: passed on a second run: --bin agent-fleet hub::served_tests::b\n";
-    assert!(r.err.ends_with(last), "{}", r.err);
+    // The last two lines, each with its clock time in front.
+    let last: Vec<&str> = r.err.lines().rev().take(2).collect();
+    for (line, test) in last.iter().zip(["hub::served_tests::b", "merge::tests::a"]) {
+        let end = format!(" merge gate: passed on a second run: --bin agent-fleet {test}");
+        assert!(line.ends_with(&end), "{}", r.err);
+    }
     assert_eq!(
         r.gh.matches("issue comment 2536 --repo o/r").count(),
         1,
@@ -1103,6 +1125,94 @@ fn what_maps_to_no_test_runs_the_whole_suite_and_says_why() {
 }
 
 #[test]
+fn a_changed_script_runs_the_tests_that_name_it() {
+    let base = [
+        ("tests/y.rs", "const S: &str = \"scripts/run.sh\";\n"),
+        ("tests/z.rs", "const S: &str = \"scripts/outer.sh\";\n"),
+        ("src/a.rs", "// scripts/run.sh\n#[test]\nfn t() {}\n"),
+        ("scripts/outer.sh", "scripts/inner.sh\n"),
+        (".github/workflows/w.yml", "run: scripts/ci-only.sh\n"),
+    ];
+    let changes = [
+        ("scripts/run.sh", "x\n"),
+        ("scripts/inner.sh", "x\n"),
+        ("scripts/ci-only.sh", "x\n"),
+        ("scripts/nobody.sh", "x\n"),
+    ];
+    let (ok, out, err, args) = short_gate(&base, &changes, &[], &["a::t"]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(out.contains("no test names scripts/nobody.sh"), "{out}");
+    for target in ["--test y ", "--test z ", "--test ci_workflow "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+    assert!(args.contains(" a::t"), "{args}");
+}
+
+/// A list of tests/ runs the test that reads it; one no code names still runs everything.
+#[test]
+fn a_changed_list_of_tests_runs_the_test_that_names_it() {
+    let base = [("tests/y.rs", "const L: &str = \"names.txt\";\n")];
+    // It names itself, which is no test.
+    let (ok, out, err, args) = short_gate(&base, &[("tests/names.txt", "names.txt\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(args.contains("--test y "), "{args}");
+    let (ok, out, err, _) = short_gate(&base, &[("tests/lone.txt", "lone.txt\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    let said = "whole suite: tests/lone.txt is named by no test";
+    assert!(out.contains(said), "{out}");
+}
+
+#[test]
+fn a_changed_workflow_runs_ci_workflow_and_the_tests_that_name_it() {
+    let base = [
+        ("tests/w.rs", "const W: &str = \"workflows/release.yml\";\n"),
+        ("tests/ci_workflow.rs", ""),
+        ("tests/built_workflow.rs", "// reads a name it builds\n"),
+    ];
+    let change = [(".github/workflows/release.yml", "x\n")];
+    let (ok, out, err, args) = short_gate(&base, &change, &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    for target in ["--test ci_workflow ", "--test built_workflow ", "--test w "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+}
+
+#[test]
+fn a_change_of_the_gates_own_script_runs_the_whole_suite() {
+    let (ok, out, err, args) = short_gate(&[], &[("scripts/webkit-gate.sh", "exit 0\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("is the gate's own"), "{out}");
+    assert!(args.contains("test --no-fail-fast --bins "), "{args}");
+}
+
+/// A file of src/platform/ for another system has tests no suite here compiles: no whole suite
+/// for it. Any other file with tests and none named still gets one.
+#[test]
+fn a_file_of_another_system_asks_for_no_test_of_its_own() {
+    let platform = "#[cfg(target_os = \"linux\")]\nmod linux;\n\
+                    #[cfg(target_os = \"macos\")]\nmod macos;\n\
+                    pub(crate) mod tools;\n";
+    let base = [("src/platform.rs", platform)];
+    let other = match std::env::consts::OS {
+        "macos" => "src/platform/linux.rs",
+        _ => "src/platform/macos.rs",
+    };
+    let (ok, out, err, args) = short_gate(&base, &[(other, A_TEST)], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("is of another system"), "{out}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(!args.contains("--bins"), "{args}");
+    let tools = [("src/platform/tools.rs", A_TEST)];
+    let (ok, out, err, _) = short_gate(&base, &tools, &[], &[]);
+    assert!(ok, "{out}{err}");
+    let said = "whole suite: src/platform/tools.rs has tests and none is named platform::tools::";
+    assert!(out.contains(said), "{out}");
+}
+
+#[test]
 fn a_short_check_that_fails_or_runs_nothing_is_red() {
     let change = [("src/a.rs", "")];
     for env in [("FAKE_CARGO_FAIL", "short"), ("FAKE_PASSED", "0")] {
@@ -1185,4 +1295,361 @@ fn a_tree_github_already_passed_is_not_built_again() {
             "{checks} {head}: {out}"
         );
     }
+}
+
+/// The gate on a change of the reducer and of the board page, so that WebKit runs beside the
+/// builds and the fold beside the tests; as `agent-fleet merge` starts it (`leads`: the leader of
+/// its process group) or not. Returns (exit code, stdout, stderr, the pid the stand-in container
+/// wrote, the pid a step in front wrote).
+fn side_gate(leads: bool, env: &[(&str, &str)]) -> Sided {
+    use std::os::unix::process::CommandExt;
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    let package = r#"{"packageManager": "bun@0.0.0", "playwright": "1.2.3"}"#;
+    commit(&work, "web/package.json", package);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+    // From `pr`, whose `pr.txt` maps to no test, the whole suite runs; from `main`, the named tests.
+    let short = env.iter().any(|(k, _)| *k == "FROM_MAIN");
+    let from = if short { "main" } else { "pr" };
+    git(&work, &["checkout", "-q", "-b", "red", from]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    commit(&work, "src/state.rs", "x");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    let head = commit(&work, "web/a.ts", "x");
+    let to = "red:refs/pull/7/head";
+    git(&work, &["push", "-q", "-f", "origin", to]);
+    git(&work, &["checkout", "-q", "main"]);
+    // A stand-in container runs until it is removed.
+    let docker = "[ \"$1\" != rm ] || kill \"$(cat \"$FAKE_CARGO_LOG.pid\")\"\n\
+                  [ \"$1\" != run ] || { echo $$ >\"$FAKE_CARGO_LOG.pid\"; echo 'ℹ pass 1'; exec sleep ${FAKE_CONTAINER:-60}; }";
+    for (name, body) in [
+        ("bun", "[ \"$1\" != --version ] || echo 0.0.0"),
+        ("docker", docker),
+    ] {
+        let ok = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .arg(t.path().join("bin").join(name))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+    let mut cmd = Command::new("sh");
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with("AGENT_FLEET_REPLAY_") || name.starts_with("AGENT_FLEET_GATE_") {
+            cmd.env_remove(name);
+        }
+    }
+    if leads {
+        cmd.process_group(0);
+    }
+    let path = std::env::var("PATH").unwrap();
+    let out = cmd
+        .args(["scripts/merge-gate.sh", &head])
+        .current_dir(&work)
+        .env("PATH", format!("{}:{path}", t.path().join("bin").display()))
+        .env("AGENT_FLEET_MERGE_PR", "o/r#7")
+        .env("AGENT_FLEET_MERGE_BASE", &base)
+        .env("AGENT_FLEET_REPLAY_DB", t.path().join("events.db"))
+        .env_remove("AGENT_FLEET_MERGE_STACK")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("FAKE_CARGO_LOG", t.path().join("cargo.log"))
+        .env("FAKE_LIST", t.path().join("list"))
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::read_to_string(t.path().join("cargo.log.pid")).ok(),
+        std::fs::read_to_string(t.path().join("cargo.log.front")).ok(),
+    )
+}
+
+type Sided = (Option<i32>, String, String, Option<String>, Option<String>);
+
+fn runs_still(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
+    // Red in the chain of builds, clippy or the base tip's, while WebKit still runs. The first
+    // red is told, WebKit is stopped, and the refusal keeps its exit code also where the gate
+    // signals its own group.
+    let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
+    for (var, said) in [
+        ("FAKE_CLIPPY", "cargo clippy"),
+        ("FAKE_BASE", "cannot build the base tip"),
+    ] {
+        for leads in [false, true] {
+            let (code, out, err, pid, _) = side_gate(leads, &[(var, waits)]);
+            assert_eq!(code, Some(1), "{var} {leads}: {out}{err}");
+            assert!(err.contains(said), "{out}{err}");
+            assert!(out.contains("stopped: the webkit step"), "{out}{err}");
+            assert!(!err.contains("WebKit tests failed"), "{err}");
+            assert!(
+                !runs_still(&pid.unwrap()),
+                "{var} {leads}: WebKit still runs"
+            );
+        }
+    }
+
+    // A step killed before it could say how it ended is a refusal, not a pass. Here the fold,
+    // while WebKit still runs beside it.
+    let env = [("FAKE_REPLAY_SAYS", "$(kill -9 $PPID)")];
+    let (code, out, err, pid, _) = side_gate(false, &env);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("the fold step ended with no result"),
+        "{out}{err}"
+    );
+    assert!(!runs_still(&pid.unwrap()), "{out}{err}");
+}
+
+/// The fold starts beside the compile where the memory is there, else after it: on the named
+/// tests and on the whole suite.
+#[test]
+fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
+    for whole in [false, true] {
+        for (min, said, early) in [
+            ("0", "the fold runs beside the other steps", true),
+            ("999999999", "the fold starts after the compile", false),
+        ] {
+            let mut env = vec![
+                ("AGENT_FLEET_GATE_FOLD_MIN_MB", min),
+                ("FAKE_CONTAINER", "0"),
+            ];
+            if !whole {
+                env.push(("FROM_MAIN", "1"));
+            }
+            let (code, out, err, _, _) = side_gate(false, &env);
+            assert_eq!(code, Some(0), "{whole} {min}: {out}{err}");
+            assert_eq!(out.contains("whole suite: "), whole, "{out}");
+            assert!(out.contains(said), "{out}");
+            let at = |line: &str| out.find(line).unwrap_or_else(|| panic!("{line}: {out}"));
+            let compile = at("merge gate: cargo test --no-run");
+            assert_eq!(at("replay: the fold starts") < compile, early, "{out}");
+            let clippy = at("merge gate: cargo clippy");
+            assert_eq!(at("replay: the fold starts") < clippy, early, "{out}");
+            at("replay: building the merged program took");
+            at("replay: folding the log both ways took");
+        }
+    }
+}
+
+/// Started beside the compile, a fold is stopped by a red step after it, and still refuses on a
+/// difference.
+#[test]
+fn a_fold_beside_the_compile_is_stopped_by_a_red_step_and_still_refuses() {
+    let beside = ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0");
+    let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
+    for red in [
+        ("FAKE_CLIPPY", waits),
+        ("FAKE_COMPILE", waits),
+        ("FAKE_CARGO_FAIL", "test --no-fail-fast"),
+    ] {
+        let env = [beside, red, ("FAKE_REPLAY_SAYS", "$(sleep 60)")];
+        let from = std::time::Instant::now();
+        let (code, out, err, _, _) = side_gate(false, &env);
+        assert_eq!(code, Some(1), "{red:?}: {out}{err}");
+        assert!(err.contains("failed on the merge result"), "{err}");
+        assert!(out.contains("stopped: the fold step"), "{out}{err}");
+        assert!(from.elapsed().as_secs() < 40, "it waited for the fold");
+    }
+    let differs = "replay: 1 places differ in 1 shapes\\n  1 x /tasks";
+    let env = [
+        beside,
+        ("FAKE_REPLAY_SAYS", differs),
+        ("FAKE_REPLAY_EXIT", "1"),
+        ("FAKE_CONTAINER", "0"),
+    ];
+    let (code, out, err, _, _) = side_gate(false, &env);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(
+        err.contains("the fold of the event log changed"),
+        "{out}{err}"
+    );
+}
+
+/// A TERM sent to the gate alone, as `agent-fleet kill` sends it, is answered at once and not
+/// when the step in front ends; that step and the one beside it are stopped.
+#[test]
+fn a_term_to_the_gate_alone_ends_it_at_once_with_its_steps() {
+    let term = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; \
+                echo $$ >\"$FAKE_CARGO_LOG.front\"; kill -TERM $PPID; exec sleep 60";
+    let from = std::time::Instant::now();
+    let (code, out, err, container, front) = side_gate(false, &[("FAKE_CLIPPY", term)]);
+    assert_eq!(code, Some(143), "{out}{err}");
+    assert!(
+        from.elapsed().as_secs() < 40,
+        "it waited for the step: {out}{err}"
+    );
+    for pid in [container, front] {
+        assert!(!runs_still(&pid.unwrap()), "{out}{err}");
+    }
+}
+
+/// A PR of the reducer as the head of #7: (the checkout, its head, the base tip).
+fn reducer_pr(t: &Path) -> (PathBuf, String, String) {
+    let (work, _) = setup(t);
+    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(&work, "src/state.rs", "x");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    (work, head, tip)
+}
+
+/// With memory to spare both programs are built before clippy, so that the fold runs beside every
+/// cargo step; short of it, the merged one after the compile. A red build of it blames the PR.
+#[test]
+fn both_programs_of_the_replay_are_built_first_when_the_memory_holds_the_fold() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let cargo = t.path().join("cargo.log.args");
+    for (min, order) in [
+        ("0", ["build -q", "build -q", "clippy", "test"]),
+        ("999999999", ["build -q", "clippy", "test", "build -q"]),
+    ] {
+        let _ = std::fs::remove_file(&cargo);
+        let env = [
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", min),
+        ];
+        let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+        assert!(ok, "{err}");
+        let ran = std::fs::read_to_string(&cargo).unwrap();
+        let at: Vec<&str> = ran
+            .lines()
+            .filter(|l| *l != "fmt --check")
+            .take(4)
+            .collect();
+        for (ran, meant) in at.iter().zip(order) {
+            assert!(ran.starts_with(meant), "{min}: {at:?}");
+        }
+    }
+    let env = [
+        ("AGENT_FLEET_REPLAY_DB", db),
+        ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ("FAKE_CARGO_FAIL", "build -q"),
+        // The base tip's build alone is let through.
+        ("FAKE_BASE", "FAKE_CARGO_FAIL=none"),
+    ];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(
+        !ok && err.contains("cargo build failed on the merge result"),
+        "{err}"
+    );
+}
+
+/// The merged program of a gate that passed is the next one's base program where its base is that
+/// very tree, built by the same toolchain in the same environment, and the file is the one noted.
+/// Anything else builds the base tip and says why; a red gate keeps nothing.
+#[test]
+fn the_kept_program_stands_for_the_base_only_where_everything_matches() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let program = t.path().join("merge-gate.program");
+    let key = t.path().join("merge-gate.program.key");
+    let run = |base: &str, head: &str, more: &[(&str, &str)]| {
+        let mut env = vec![
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ];
+        env.extend_from_slice(more);
+        gate_output(t.path(), &work, head, base, &env)
+    };
+
+    // A red gate keeps nothing, nor does a build from a tree that was changed.
+    let differs = [("FAKE_REPLAY_EXIT", "1"), ("FAKE_REPLAY_SAYS", "no")];
+    let (ok, out, err) = run(&tip, &head, &differs);
+    assert!(!ok && !key.exists(), "{out}{err}");
+    let dirt = [("FAKE_BASE", "echo y >>../merge-gate.result/src/state.rs")];
+    let (ok, out, err) = run(&tip, &head, &dirt);
+    assert!(ok && !key.exists(), "{out}{err}");
+    assert!(out.contains("this program is not kept"), "{out}");
+
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && program.exists() && key.exists(), "{out}{err}");
+    assert!(out.contains("no program is kept: building"), "{out}");
+
+    // Main takes the PR: its tree is the one that was built. The next PR is on it.
+    git(&work, &["merge", "-q", "--no-ff", "--no-edit", "red"]);
+    let next_base = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "red2"]);
+    let next = commit(&work, "src/state.rs", "z");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red2:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let noted = (
+        std::fs::read(&program).unwrap(),
+        std::fs::read(&key).unwrap(),
+    );
+    let restore = || {
+        std::fs::write(&program, &noted.0).unwrap();
+        std::fs::write(&key, &noted.1).unwrap();
+    };
+
+    // Taken: the base tip is not built, which would fail here.
+    let (ok, out, err) = run(&next_base, &next, &[("FAKE_BASE", "exit 1")]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("the base program is the kept one"), "{out}");
+
+    for (env, why) in [
+        (("FAKE_RUSTC", "2"), "differs in its toolchain"),
+        (("FAKE_RUSTC", "none"), "the toolchain cannot be read"),
+        (("RUSTFLAGS", "-Cdebuginfo=0"), "differs in its env"),
+    ] {
+        restore();
+        let (ok, out, err) = run(&next_base, &next, &[env]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains(why) && out.contains("building the base tip took"),
+            "{out}"
+        );
+    }
+    restore();
+    let other_command = String::from_utf8_lossy(&noted.1).replace("cargo build", "cargo b");
+    std::fs::write(&key, other_command).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(ok && out.contains("differs in its command"), "{out}{err}");
+    restore();
+    let mut other = noted.0.clone();
+    other.extend_from_slice(b"# touched\n");
+    std::fs::write(&program, other).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(
+        ok && out.contains("not the one that was noted"),
+        "{out}{err}"
+    );
+    // Another tree: the note is of the merge result, not of the tip before it.
+    restore();
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && out.contains("differs in its tree"), "{out}{err}");
 }

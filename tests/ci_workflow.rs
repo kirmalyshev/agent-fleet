@@ -1364,6 +1364,7 @@ fn a_desktop_job_runs_only_for_what_it_reads_or_does_not_know() {
         ("rust-toolchain.toml", all.clone()),
         (".github/workflows/desktop.yml", all.clone()),
         ("scripts/desktop-skip.sh", all.clone()),
+        ("scripts/apt-install.sh", vec!["linux", "bundle-linux"]),
         ("newdir/file", all.clone()),
         (".cargo/config.toml", all.clone()),
         (".gitattributes", all.clone()),
@@ -1545,4 +1546,110 @@ fn main_has_one_group_for_ios_and_never_ends_a_running_one() {
         "      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}\n      \
          cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
     ));
+}
+
+/// A slow mirror: the download of a job's system packages gets three tries, each with its own
+/// limit, apart from the install.
+#[cfg(target_os = "linux")]
+#[test]
+fn system_packages_download_in_three_bounded_tries_and_then_install() {
+    let ran = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        // Root's commands: the edit of the mirrors is left out, the rest runs as the test.
+        let sudo = "#!/bin/sh\n[ \"$1\" = sed ] || exec \"$@\"\n";
+        let apt = format!(
+            "#!/bin/sh\nd='{}'\necho \"$*\" >>\"$d/ran\"\ncase $* in *--download-only*) \
+             echo x >>\"$d/tries\"; n=$(wc -l <\"$d/tries\"); {body} ;; esac\n",
+            dir.path().display()
+        );
+        for (name, body) in [("sudo", sudo), ("apt-get", apt.as_str())] {
+            // A child writes it: a descriptor held here would be shared by another test's fork.
+            let written = Command::new("sh")
+                .args([
+                    "-c",
+                    "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                    "sh",
+                    body,
+                ])
+                .arg(dir.path().join(name))
+                .status()
+                .unwrap();
+            assert!(written.success());
+        }
+        let path = std::env::var("PATH").unwrap();
+        let status = Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/apt-install.sh"))
+            .arg("libx-dev")
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("APT_TRY_SECONDS", "2")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+        let tries = ran
+            .lines()
+            .filter(|l| l.contains("--download-only"))
+            .count();
+        let installed = ran
+            .lines()
+            .any(|l| l == "install -y --no-install-recommends libx-dev");
+        (status.code().unwrap(), tries, installed)
+    };
+    assert_eq!(ran("exit 0"), (0, 1, true));
+    // The first two hang or fail: the third downloads.
+    assert_eq!(
+        ran("[ $n != 1 ] || exec sleep 60; [ $n = 3 ]"),
+        (0, 3, true)
+    );
+    // All three fail: red, and nothing is installed.
+    assert_eq!(ran("exit 100"), (1, 3, false));
+    for (text, steps) in [
+        (include_str!("../.github/workflows/mobile.yml"), 1),
+        (include_str!("../.github/workflows/desktop.yml"), 2),
+    ] {
+        assert_eq!(text.matches("/apt-install.sh libwebkit2gtk").count(), steps);
+        assert!(!text.contains("apt-get"), "a download with no second try");
+    }
+}
+
+/// A run of `homebrew.yml` that only checks a release starts from any branch, with that branch's
+/// files: it must not come near the tap's key.
+#[test]
+fn a_run_that_only_checks_a_release_never_reaches_the_taps_key() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/homebrew.yml"),
+    )
+    .unwrap();
+    let key = job(&text, "homebrew");
+    assert!(
+        key.contains("\n    if: startsWith(github.ref, 'refs/tags/') && !inputs.version\n"),
+        "{key}"
+    );
+    // What only that job may hold, held nowhere else.
+    let rest = text.replace(key, "");
+    for secret in ["secrets.", "environment:", "secrets: inherit"] {
+        assert!(!rest.contains(secret), "{secret} outside the homebrew job");
+    }
+    for name in [
+        "homebrew-proof",
+        "homebrew-proof-mac",
+        "homebrew-proof-mac-again",
+    ] {
+        let proof = job(&text, name);
+        assert!(
+            proof.contains("(inputs.version || (needs.homebrew.result == 'success'"),
+            "{proof}"
+        );
+        assert!(
+            proof.contains("VERSION: ${{ inputs.version || github.ref_name }}"),
+            "{proof}"
+        );
+        // It is checked before anything uses it.
+        let check = proof
+            .find("[[ $VERSION =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]")
+            .unwrap();
+        assert!(check < proof.find("brew install").unwrap(), "{proof}");
+    }
+    // What was typed reaches a shell through the environment alone.
+    assert_eq!(text.matches("inputs.version").count(), 7, "{text}");
 }

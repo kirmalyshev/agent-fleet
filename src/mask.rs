@@ -8,6 +8,22 @@
 
 use std::ops::Range;
 
+/// The most of one record that is kept, in bytes: what a person typed, and an agent's answer.
+pub const PROMPT_KEPT: usize = 8 * 1024;
+pub const REPLY_KEPT: usize = 4 * 1024;
+
+/// What of `text` is kept, `most` bytes of it: cut to twice that, masked, then cut. A secret the
+/// first cut split stands past what the second keeps.
+pub fn kept(text: &str, most: usize) -> String {
+    let first = &text[..text.floor_char_boundary(2 * most)];
+    let mut out = mask(first);
+    if out.len() > most {
+        out.truncate(out.floor_char_boundary(most));
+        out.push('…');
+    }
+    out
+}
+
 pub const MASK: &str = "[masked]";
 
 /// `text` with everything that looks like a secret replaced by [`MASK`].

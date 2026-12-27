@@ -77,8 +77,7 @@ impl State {
             _ => {}
         }
         let waits = |on: &String| self.tasks.get(on).is_none_or(|t| !t.state().is_terminal());
-        let blocked = task.blocked_by.iter().any(waits)
-            || (self.blockers.values()).any(|b| b.task.as_deref() == Some(id));
+        let blocked = task.blocked_by.iter().any(waits) || self.holding(id).next().is_some();
         Some(if blocked {
             TaskRow::Blocked
         } else if task.owner().is_some() {

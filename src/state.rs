@@ -2,6 +2,7 @@
 
 pub(crate) use crate::agent_id::agent_host;
 use crate::idle_state::{Episode, RingEvent, WakeEvent};
+use crate::short_cmd::ShortCmd;
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -158,6 +159,10 @@ pub struct State {
     /// `auto_retire` waits for a fresh report. Gone when its life ends.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` from the agent's own lead chain, or the coordinator where it has no
+    /// lead: what answers a question it put to its lead (#2714).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_told: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -211,7 +216,7 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
-    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
     /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
@@ -370,6 +375,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when its life ends.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
+    /// #2506: the highest context size each agent's sessions held when one was compacted. Kept
+    /// when its life ends: it tells a rotation threshold that is never met.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compacted_peak: BTreeMap<String, u64>,
     /// #811: when each up agent's context was last reset without a new program (`/clear`,
     /// a manual `/compact`, a new session): what was typed before it is gone. Gone with its down.
     #[serde(default)]
@@ -411,6 +420,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The placed goals, the first first: one order for the whole hub (#2576).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_order: Vec<Place>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -485,6 +497,9 @@ pub struct Host {
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
+    /// The release it holds, as its last `host.health` said (#2003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::event::HeldRelease>,
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
@@ -1165,6 +1180,9 @@ pub struct RefusedPane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Watch {
     pub host: String,
+    /// The repository whose `[chores.watch]` names it: the report's `project`.
+    #[serde(default)]
+    pub repo: String,
     pub name: String,
     pub ok: bool,
     pub line: String,
@@ -1550,7 +1568,8 @@ impl State {
             }),
             quotas: self.quotas.clone(),
             tasks,
-            blockers: self.blockers.clone(),
+            // The page calls a task blocked by what it gets here (#2714).
+            blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
@@ -1637,6 +1656,7 @@ impl State {
         self.idle.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
+        self.lead_told.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2232,7 +2252,7 @@ impl State {
                     host: d.host.clone(),
                     pane: d.pane.clone(),
                     agent: d.agent.clone(),
-                    command: d.command.clone(),
+                    command: d.command.to_string(),
                     ts,
                 });
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
@@ -2241,9 +2261,10 @@ impl State {
             // Only the named host's own report counts: another host cannot clear or forge it.
             Known::WatchReported(d) if e.actor.id == format!("host:{}", d.host) => {
                 self.watches.insert(
-                    format!("{}:{}", d.host, d.name),
+                    format!("{}:{}:{}", d.host, e.project, d.name),
                     Watch {
                         host: d.host.clone(),
+                        repo: e.project.clone(),
                         name: d.name.clone(),
                         ok: d.ok,
                         line: d.line.clone(),
@@ -2360,6 +2381,10 @@ impl State {
                         .or_insert(Compactions { count: 0, last: ts });
                     c.count += 1;
                     c.last = c.last.max(ts);
+                    if let Some(size) = self.context.get(&d.agent) {
+                        let peak = self.compacted_peak.entry(d.agent.clone()).or_default();
+                        *peak = (*peak).max(size.tokens);
+                    }
                     // The typed prompt may be gone from the context (#811).
                     self.move_rung(&d.agent, MailEvent::Untake);
                 }
@@ -2479,6 +2504,7 @@ impl State {
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
+                        held: d.held.clone(),
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
@@ -2533,13 +2559,21 @@ impl State {
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
             | Known::Handoff(_)
-            | Known::TaskRecord(_) => self.fold_tasks(e, k),
+            | Known::TaskRecord(_)
+            | Known::TaskDue(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Hub
+                    && d.kind == STILL_WAITING
+                    && e.re.is_none()
+                    && let Some(task) = &e.task
+                {
+                    self.note_due_ring(task, &d.to, ts);
+                }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                 }
@@ -2561,6 +2595,11 @@ impl State {
                     // A group letter is new work only from its lead.
                     && (d.group.is_none() || self.is_lead_of(&e.actor.id, &to))
                 {
+                    if self.is_lead_of(&e.actor.id, &to)
+                        || self.chain(&to).contains(&e.actor.id.as_str())
+                    {
+                        self.lead_told.insert(to.clone(), ts);
+                    }
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
@@ -3018,10 +3057,13 @@ impl State {
             | Known::GoalClosed(_)
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
-            | Known::TaskLooked(_) => self.fold_goals(e, k),
+            | Known::TaskLooked(_)
+            | Known::GoalOrdered(_)
+            | Known::TaskOrdered(_) => self.fold_goals(e, k),
             // Decisions and what was said would grow the state for ever: they are read off the
             // log.
             Known::SaidKept(_)
+            | Known::JournalNoted(_)
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
@@ -3055,7 +3097,7 @@ impl State {
                                 host: d.host.clone(),
                                 pid: d.pid,
                                 agent: d.agent.clone(),
-                                cmd: d.cmd.clone(),
+                                cmd: d.cmd.as_ref().map(ShortCmd::to_string),
                                 started,
                                 since: ts,
                                 confirmed,
@@ -3298,6 +3340,7 @@ impl State {
         self.follow_given(e, k);
         self.ci_told(e, k);
         self.mark_finished(k, e.ts);
+        self.tidy_orders();
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -3586,9 +3629,18 @@ mod tests {
             ps.contains("CONTEXT") && ps.contains("160000") && ps.contains("cs1"),
             "{ps}"
         );
-        let f = crate::doctor::context_findings(&s, 150_000);
+        // Only the coordinator and leads are named.
+        let role = Role {
+            level: crate::event::Level::DomainLead,
+            lead: None,
+            domain: None,
+            by: a.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(a.into(), role);
+        let f = crate::doctor::context_findings(&s, &|_| 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
-        assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        assert!(crate::doctor::context_findings(&s, &|_| 200_000).is_empty());
         let up = |s: &mut State, pane: Option<&str>| {
             s.apply(
                 &ev(
@@ -6292,9 +6344,25 @@ mod tests {
         let evs = vec![report("h", false), report("g", true), report("g", false)];
         let s = State::fold(&evs);
         assert_eq!(s.watches.len(), 1, "{:?}", s.watches);
-        assert!(!s.watches["h:n"].ok);
+        assert!(s.watches.values().all(|w| !w.ok));
         let s = State::fold(&[report("h", false), report("h", true)]);
-        assert!(s.watches["h:n"].ok, "the latest own report wins");
+        assert!(
+            s.watches.values().all(|w| w.ok),
+            "the latest own report wins"
+        );
+        // #2714: one name in two repositories is two watches.
+        let in_repo = |repo: &str, ok: bool| {
+            let mut e = report("h", ok);
+            e.project = repo.into();
+            e
+        };
+        let s = State::fold(&[in_repo("o/a", false), in_repo("o/b", true)]);
+        let seen: Vec<_> = s
+            .watches
+            .values()
+            .map(|w| (w.repo.as_str(), w.ok))
+            .collect();
+        assert_eq!(seen, [("o/a", false), ("o/b", true)]);
     }
 
     #[test]
@@ -6935,6 +7003,7 @@ mod tests {
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
                     numbers_apart: None,
+                    held: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7156,6 +7225,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7463,6 +7533,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7520,6 +7591,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7582,6 +7654,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7613,6 +7686,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -7691,6 +7765,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7748,6 +7823,7 @@ mod tests {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
             numbers_apart: None,
+            held: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,

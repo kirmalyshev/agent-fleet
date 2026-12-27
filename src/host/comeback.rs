@@ -303,7 +303,7 @@ impl Host {
                 if !open && !given {
                     if first {
                         let verdict = match e.state {
-                            Return::Back => Verdict::Back(Way::Runs),
+                            Return::Unlisted | Return::Back => Verdict::Back(Way::Runs),
                             _ => Verdict::Cannot("a start of it is under way".into()),
                         };
                         all.push(self.comeback_line(&state, agent, e, verdict));
@@ -342,7 +342,7 @@ impl Host {
                                 .into(),
                         ))
                     }
-                    Verdict::Back(Way::Runs) => Some(Return::Back),
+                    Verdict::Back(Way::Runs) => Some(Return::Unlisted),
                     _ if given => None,
                     Verdict::Back(_) if e.typed => Some(Return::GivenUp(
                         "its line was typed and nothing runs; it is not typed again".into(),
@@ -552,7 +552,36 @@ impl Host {
             agents,
             at_shell,
         };
-        save(&self.cfg.data_dir, UP, &now);
+        // Who is up is on disk before an entry stops being one on its way.
+        if save(&self.cfg.data_dir, UP, &now) {
+            self.comeback_named(&now);
+        }
+    }
+
+    /// Takes what a listing of the list's own server says of those back and not yet listed.
+    /// One it does not name may only not be there yet, unless it was booked at its shell.
+    fn comeback_named(&self, up: &Up) {
+        let data = &self.cfg.data_dir;
+        let Some(mut list) = load::<List>(data, LIST) else {
+            return;
+        };
+        if list.server != up.server {
+            return;
+        }
+        for (agent, e) in &mut list.agents {
+            if e.state != Return::Unlisted {
+                continue;
+            }
+            let to = if up.agents.contains_key(agent) {
+                Return::Back
+            } else if e.at_shell {
+                Return::Left("it ended at its shell while the server lived".into())
+            } else {
+                continue;
+            };
+            let _ = e.to(to, e.attempt, Utc::now());
+        }
+        save(data, LIST, &list);
     }
 
     /// Just before the host writes `agent`'s down: what it holds, while it still does.
@@ -603,7 +632,8 @@ impl Host {
             && let Some(e) = list.agents.get_mut(agent)
         {
             e.at_shell = true;
-            over = matches!(e.state, Return::Back | Return::Left(_));
+            // One not yet listed takes it in both, as a listed one does.
+            over = matches!(e.state, Return::Unlisted | Return::Back | Return::Left(_));
             save(data, LIST, &list);
         }
         if over
@@ -1018,7 +1048,7 @@ mod tests {
         *fake.list.lock().unwrap() = vec![row.clone()];
         let late = host.comeback_report(now).await.unwrap();
         assert_eq!(late, "agent:h/s/a: runs after all");
-        assert_eq!(list(&data).agents[AGENT].state, Return::Back);
+        assert_eq!(list(&data).agents[AGENT].state, Return::Unlisted);
     }
 
     /// A tmux crash writes the downs before any new server answers: what the agent held is
@@ -1166,6 +1196,127 @@ mod tests {
         host.comeback_at_shell(AGENT);
         host.comeback_look(&ServerId::other());
         assert!(list(&data).agents[AGENT].at_shell);
+    }
+
+    /// A list of this server with `AGENT` wanted, and a claude of its record running in its
+    /// pane: the next report finds it back. Nothing has listed it yet.
+    async fn found_back(dir: &Path) -> (std::sync::Arc<Host>, std::sync::Arc<FakeHerdr>, ServerId) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(&data, &proved());
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
+        *fake.bare.lock().unwrap() = vec![json!({ "pane_id": "w:1" })];
+        *fake.front.lock().unwrap() = Some(7);
+        *fake.list.lock().unwrap() =
+            vec![json!({ "pane_id": "w:1", "name": "a", "agent": "claude",
+            "agent_session": { "value": "ses" } })];
+        let entry = Entry {
+            pane: "w:1".into(),
+            ..Entry::default()
+        };
+        let under = Up {
+            server: Some(server.clone()),
+            ..Default::default()
+        };
+        save(&data, UP, &under);
+        let stored = List {
+            at: Utc::now() - WAIT,
+            server: Some(server.clone()),
+            agents: BTreeMap::from([(AGENT.to_string(), entry)]),
+            ..List::default()
+        };
+        save(&data, LIST, &stored);
+        host.comeback_report(Utc::now()).await;
+        let got = serde_json::to_value(&list(&data).agents[AGENT].state).unwrap();
+        assert_eq!(got["name"], "back");
+        (host, fake, server)
+    }
+
+    /// #2787: the server ends again before a listing has named the one brought back.
+    #[tokio::test]
+    async fn one_back_and_not_yet_listed_is_on_the_next_crashs_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = found_back(dir.path()).await;
+        host.comeback_look(&ServerId::other());
+        let got = list(&host.cfg.data_dir).agents;
+        assert_eq!(got.get(AGENT).map(|e| &e.state), Some(&Return::Wanted));
+    }
+
+    /// Where `AGENT` stands on the list of the crash that now follows; `None`: not on it.
+    fn after_a_crash(host: &Host) -> Option<Entry> {
+        host.comeback_look(&ServerId::other());
+        list(&host.cfg.data_dir).agents.get(AGENT).cloned()
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_names_it_makes_it_back_and_it_is_up_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, server) = found_back(dir.path()).await;
+        let data = host.cfg.data_dir.clone();
+        host.comeback_listed(server, of(AGENT));
+        assert_eq!(list(&data).agents[AGENT].state, Return::Back);
+        assert!(up(&data).agents.contains_key(AGENT));
+        assert_eq!(after_a_crash(&host).unwrap().state, Return::Wanted);
+    }
+
+    #[tokio::test]
+    async fn one_not_named_and_not_at_its_shell_stays_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, server) = found_back(dir.path()).await;
+        let data = host.cfg.data_dir.clone();
+        host.comeback_listed(server, of("agent:h/s/b"));
+        assert_eq!(list(&data).agents[AGENT].state, Return::Unlisted);
+        assert_eq!(after_a_crash(&host).unwrap().state, Return::Wanted);
+    }
+
+    #[tokio::test]
+    async fn one_quit_at_its_shell_before_it_was_listed_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, server) = found_back(dir.path()).await;
+        host.comeback_at_shell(AGENT);
+        host.comeback_listed(server, of("agent:h/s/b"));
+        let e = &list(&host.cfg.data_dir).agents[AGENT];
+        assert!(matches!(&e.state, Return::Left(why) if why.contains("shell")));
+        assert_eq!(after_a_crash(&host), None);
+    }
+
+    /// As for a listed one: no listing of the living server has left it out.
+    #[tokio::test]
+    async fn a_crash_before_the_listing_brings_the_one_at_its_shell_back_with_its_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = found_back(dir.path()).await;
+        host.comeback_at_shell(AGENT);
+        let e = after_a_crash(&host).unwrap();
+        assert_eq!((e.state, e.at_shell), (Return::Wanted, true));
+    }
+
+    #[tokio::test]
+    async fn one_closed_before_it_was_listed_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = found_back(dir.path()).await;
+        host.comeback_ended(AGENT);
+        assert_eq!(after_a_crash(&host), None);
+    }
+
+    /// A retire's end is in the log alone.
+    #[tokio::test]
+    async fn one_the_log_ended_before_it_was_listed_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = found_back(dir.path()).await;
+        let session = host.view().unwrap().state.session_of(AGENT);
+        let down = Known::AgentDown(AgentDown {
+            session,
+            agent: AGENT.into(),
+            reason: Some("retired".into()),
+        });
+        host.publish(host.presence(down)).await;
+        host.comeback_report(Utc::now()).await;
+        let e = &list(&host.cfg.data_dir).agents[AGENT];
+        assert!(matches!(e.state, Return::Left(_)), "{e:?}");
+        assert_eq!(after_a_crash(&host), None);
     }
 
     #[tokio::test]

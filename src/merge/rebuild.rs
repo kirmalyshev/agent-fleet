@@ -34,9 +34,80 @@ pub(super) async fn merge_tree(
         return Ok(tree);
     }
     let conflicted = || format!("conflicts in {}", conflicts.join(", "));
+    let Some((script, built)) = script_of(a, co, base, say)
+        .await
+        .map_err(|e| format!("{}; {e}", conflicted()))?
+    else {
+        return Err(conflicted());
+    };
+    if !conflicts.iter().all(|c| built.contains(c)) {
+        return Err(conflicted());
+    }
+    say(format!(
+        "#{}: {} and {} {}, all built files: building them",
+        a.pr,
+        short(pr_side),
+        short(base_side),
+        conflicted()
+    ));
+    freshly_built(a, co, &script, &built, &tree, pr_side, base_side, say).await
+}
+
+/// [`merge_tree`] with the built files built also where git merges them clean: two clean sides
+/// may give a built file that matches neither source (#2006).
+pub(super) async fn built_tree(
+    a: &Ask<'_>,
+    co: &Path,
+    base: &str,
+    pr_side: &str,
+    base_side: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    let (tree, conflicts) = git_merge_tree(co, pr_side, base_side).await?;
+    let Some((script, built)) = script_of(a, co, base, say).await? else {
+        return Err(format!("{base} has no {SCRIPT}"));
+    };
+    if !conflicts.iter().all(|c| built.contains(c)) {
+        return Err(format!("conflicts in {}", conflicts.join(", ")));
+    }
+    freshly_built(a, co, &script, &built, &tree, pr_side, base_side, say).await
+}
+
+/// Whether `found`, the tree of a merge of `base_side` into `pr_side` that git merges clean as
+/// `clean`, differs from that only in built files, and in them is what the build gives.
+pub(super) async fn is_rebuild(
+    a: &Ask<'_>,
+    co: &Path,
+    base: &str,
+    (pr_side, base_side): (&str, &str),
+    (clean, found): (&str, &str),
+    say: &(dyn Fn(String) + Sync),
+) -> Result<bool, String> {
+    let (_, conflicts) = git_merge_tree(co, pr_side, base_side).await?;
+    // With conflicts, `clean` is already the built answer.
+    if !conflicts.is_empty() {
+        return Ok(false);
+    }
+    let Some((_, built)) = script_of(a, co, base, say).await? else {
+        return Ok(false);
+    };
+    let differs = diff_names(co, clean, found).await?;
+    if !differs.iter().all(|p| built.contains(p)) {
+        return Ok(false);
+    }
+    Ok(built_tree(a, co, base, pr_side, base_side, say).await? == found)
+}
+
+/// The base branch's script and the paths it says it builds; `None` without one.
+async fn script_of(
+    a: &Ask<'_>,
+    co: &Path,
+    base: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Option<(String, Vec<String>)>, String> {
     let script = format!("refs/remotes/origin/{base}:{SCRIPT}");
     let Ok(script) = git(co, &["show", &script]).await else {
-        return Err(conflicted());
+        return Ok(None);
     };
     let listed = grouped(
         sh(&script, co, &["--list"]),
@@ -48,24 +119,30 @@ pub(super) async fn merge_tree(
     .await
     .map_err(|e| format!("{e:#}"))?;
     if !listed.status.success() {
-        return Err(format!("{}; {SCRIPT} --list failed", conflicted()));
+        return Err(format!("{SCRIPT} --list failed"));
     }
     let listed = String::from_utf8_lossy(&listed.stdout);
-    let built: Vec<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
-    if !conflicts.iter().all(|c| built.contains(&c.as_str())) {
-        return Err(conflicted());
-    }
-    say(format!(
-        "#{}: {} and {} {}, all built files: building them",
-        a.pr,
-        short(pr_side),
-        short(base_side),
-        conflicted()
-    ));
-    let commit = commit(co, &tree, pr_side, base_side, "the unbuilt merge").await?;
-    let new = build(a, co, &script, &commit, &built, say).await?;
+    let built = listed.lines().filter(|l| !l.is_empty()).map(str::to_string);
+    Ok(Some((script, built.collect())))
+}
+
+/// `tree`, git's merge of the two sides, with the built files built from its sources.
+#[allow(clippy::too_many_arguments)]
+async fn freshly_built(
+    a: &Ask<'_>,
+    co: &Path,
+    script: &str,
+    built: &[String],
+    tree: &str,
+    pr_side: &str,
+    base_side: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<String, String> {
+    let built: Vec<&str> = built.iter().map(String::as_str).collect();
+    let commit = commit(co, tree, pr_side, base_side, "the unbuilt merge").await?;
+    let new = build(a, co, script, &commit, &built, say).await?;
     // The build runs the PR's code, so what it left in the index is checked, not trusted.
-    let touched = diff_names(co, &tree, &new).await?;
+    let touched = diff_names(co, tree, &new).await?;
     if let Some(p) = touched.iter().find(|p| !built.contains(&p.as_str())) {
         return Err(format!("the build changed {p}, which is not a built file"));
     }
@@ -186,7 +263,7 @@ async fn build(
         Ok(_) => build_in(a, &path, script, built, say).await,
         Err(e) => Err(format!("git worktree add: {e}")),
     };
-    match (out, GateTree::Scratch(path).cleanup(&co).await) {
+    match (out, GateTree(path).cleanup(&co).await) {
         (out, Ok(())) => out,
         (Ok(_), Err(c)) => Err(format!("build worktree cleanup: {c}")),
         (Err(e), Err(c)) => Err(format!("{e}; build worktree cleanup: {c}")),
@@ -280,12 +357,14 @@ async fn own_change(co: &Path, from: &str, to: &str, built: &[&str]) -> Result<S
     Ok(kept.join("\n"))
 }
 
-/// Merges `origin/<base>` into the PR's conflicting `head` and pushes that merge to the PR's
-/// branch: a plain push, so a branch that moved refuses it. Ok is the new head.
+/// Merges `origin/<base>` into the PR's `head` with the built files built and pushes that merge
+/// to the PR's branch: a plain push, so a branch that moved refuses it. `also_clean`: built also
+/// where git merges them clean. Ok is the new head.
 pub(super) async fn push(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    also_clean: bool,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String, String> {
     let n = a.pr;
@@ -308,7 +387,10 @@ pub(super) async fn push(
         .await
         .map_err(|e| format!("git fetch in {}: {e}", co.display()))?;
     let tip = git(&co, &["rev-parse", &remote]).await?;
-    let tree = merge_tree(a, &co, base, head, &tip, say).await?;
+    let tree = match also_clean {
+        true => built_tree(a, &co, base, head, &tip, say).await?,
+        false => merge_tree(a, &co, base, head, &tip, say).await?,
+    };
     let message = format!("Merge branch '{base}' and rebuild the built files");
     let new = commit(&co, &tree, head, &tip, &message).await?;
     // A branch rewound while the build ran would still take a plain push.

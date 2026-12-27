@@ -63,13 +63,8 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
     s.tasks
         .iter()
         .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
-        .flat_map(|(tid, _)| {
-            s.blockers
-                .values()
-                .filter(move |b| b.task.as_deref() == Some(tid))
-        })
         // An answered question holds nothing, whatever its wake time (#1225).
-        .filter(|b| !s.blocker_answered(id, b))
+        .flat_map(|(tid, _)| s.holding(tid).map(|(_, b)| b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }
@@ -133,6 +128,10 @@ pub(crate) fn ended_keeps(
     use crate::recommend::Keep;
     let mut keeps = crate::recommend::keeps(s, id, a, now);
     keeps.retain(|k| !matches!(k, Keep::Unpushed(_) | Keep::Dirty(_)));
+    // A replaced agent's PR is its successor's, which works on in the same tree (#2698).
+    if s.superseded(id).is_some() {
+        keeps.retain(|k| !matches!(k, Keep::OpenPr(_)));
+    }
     // A background job or a kept process may never end: once every task of the agent has
     // ended and it has idled `HELD_CAP`, neither counts.
     let spent = matches!(a.state, AgentState::Idle | AgentState::Done)
@@ -257,7 +256,10 @@ pub fn due(
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let finished = !mine.is_empty() && mine.iter().all(|t| t.state().is_terminal());
+        // A handoff moves its tasks away, so a replaced agent may have none left (#2698).
+        let replaced = s.superseded(id).is_some();
+        let finished =
+            (replaced || !mine.is_empty()) && mine.iter().all(|t| t.state().is_terminal());
         // #903: with `auto_retire` on, a task that ended is the retire ask, the way a
         // recorded review is for its reviewer above (#712) — once per idle stretch. Here it is
         // only a candidate: the host asks once the pane sat quiet (`Quiet`, #1390). The host's
@@ -408,15 +410,11 @@ pub fn due(
                     "IDLE",
                     if is_lead {
                         format!("{name} {}: {what}", ago(now, a.since))
-                    } else if c.auto_retire && sp.is_some_and(|sp| !sp.adopted) {
-                        format!(
-                            "{name} {}: {what} — nothing to do; the cleanup takes it once its task is closed",
-                            ago(now, a.since)
-                        )
                     } else {
                         format!(
-                            "{name} {}: {what} — to close it by hand, the person's yes: agent-fleet ask retire {name} '<why>'",
-                            ago(now, a.since)
+                            "{name} {}: {what} — {}",
+                            ago(now, a.since),
+                            s.how_it_closes(id, Some(c.auto_retire))
                         )
                     },
                 )
@@ -1027,6 +1025,41 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
+    }
+
+    /// #2698: a replaced agent's successor works on in its tree; that PR keeps nobody else.
+    #[test]
+    fn a_replaced_agent_is_retired_whatever_its_successors_pr() {
+        const A: &str = "agent:h/s/a";
+        let mut s = state();
+        spawned(&mut s, A);
+        on_screen(&mut s, A);
+        merged(&mut s);
+        let open = crate::pr_lifecycle::OpenPr {
+            implementer: Some(A.into()),
+            ..Default::default()
+        };
+        let open = crate::pr_lifecycle::PrLifecycle::Open(Box::new(open));
+        s.prs.insert("o/r#7".into(), open);
+        assert!(
+            retire_acts(acts(&s, 20, opted_in())).is_empty(),
+            "its own PR"
+        );
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/a-2".into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        // The handoff took its tasks along.
+        let task = s.tasks.remove("task:p/t").unwrap();
+        assert_eq!(retire_acts(acts(&s, 20, opted_in())).len(), 1);
+        // One it still owns keeps it.
+        drop(task);
+        let working = crate::event::TaskState::Working;
+        let owned = crate::state::task_for_test("p", "u", working, Some(A.into()), t0());
+        s.tasks.insert("task:p/u".into(), owned);
+        assert!(retire_acts(acts(&s, 20, opted_in())).is_empty());
     }
 
     /// #1382: somebody started an adopted agent by hand; only a retire by name closes it.
@@ -2026,9 +2059,10 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(
-            text.contains("the cleanup takes it") && text.starts_with("a "),
+            text.contains("it has no task: give it one") && text.starts_with("a "),
             "{text}"
         );
+        assert!(!text.contains("agent-fleet retire"), "{text}");
         // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 60, Config::default()).is_empty());
@@ -2399,14 +2433,14 @@ mod tests {
             },
         );
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
-        s.told
+        s.lead_told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
         // #1225: nor does its wake time delay the ring.
         let wake = Some(t0() + Duration::minutes(120));
         s.blockers.get_mut("b1").unwrap().wake_at = wake;
         assert!(!acts(&s, 30, Config::default()).is_empty());
-        s.told.remove("agent:h/s/a");
+        s.lead_told.remove("agent:h/s/a");
         assert!(
             acts(&s, 30, Config::default()).is_empty(),
             "unanswered waits"

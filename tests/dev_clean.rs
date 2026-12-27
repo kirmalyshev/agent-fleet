@@ -317,6 +317,121 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     assert!(ls.contains("lies below it"), "{ls}");
 }
 
+/// `dev clean` of the one repository `a` under `t`, whose `gh` calls `branch` merged.
+fn clean_merged(t: &Path, a: &Path, branch: &str, tip: &str) -> impl Fn(&Path, &[&str]) -> String {
+    let gh_path = t.join("gh");
+    write_script(
+        &gh_path,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*isCrossRepository*) echo '[]' ;;\n\
+             *owner/a*) echo '[{}]' ;;\n*) echo '[]' ;;\nesac\n",
+            pr(branch, "MERGED", tip, 1)
+        ),
+    );
+    let config = t.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let repos = format!("[repos]\n\"owner/a\" = \"{}\"\n", a.display());
+    std::fs::write(config.join("fleet.toml"), repos).unwrap();
+    let url = "git@github.com:owner/a.git";
+    git(a, &["remote", "set-url", "origin", url]);
+    let home = t.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("token"), "t").unwrap();
+    std::fs::write(home.join("replica.db"), "").unwrap();
+    let claims = t.join("claims");
+    move |dir: &Path, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(["--hub", "http://127.0.0.1:1", "--host-name", "h"])
+            .args(args)
+            .current_dir(dir)
+            .closed_home(&home)
+            .env("AGENT_FLEET_HOME", &home)
+            .env("AGENT_FLEET_DEV_SHARED", &claims)
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env("AGENT_FLEET_GH", &gh_path)
+            .env("GIT_SSH_COMMAND", "false")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .output()
+            .unwrap();
+        ok(out, &format!("agent-fleet {args:?}"))
+    }
+}
+
+/// #2034: the hook of a finished tree runs while its dev slot is still claimed, and the slot is
+/// freed once the tree is gone.
+#[test]
+fn a_finished_trees_hook_runs_with_the_dev_slot_claimed_which_is_freed_after() {
+    let t = tempfile::tempdir().unwrap();
+    let t = &t.path().canonicalize().unwrap();
+    let a = repo(t, "a");
+    let tree = t.join("served");
+    branch(&a, "served", true, true);
+    let port = (12000 + std::process::id() as u16 % 4000..20000)
+        .rev()
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .expect("a free port below 20000");
+    std::fs::create_dir_all(tree.join(".agent-fleet")).unwrap();
+    std::fs::write(
+        tree.join(".agent-fleet/dev.toml"),
+        format!(
+            "[slots]\nmax = 3\nstep = 1\nports = {{ app = {port} }}\n\
+             [services.app]\nrun = \"exec sleep 60\"\n"
+        ),
+    )
+    .unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-q", "-m", "dev.toml"]);
+    git(&tree, &["push", "-q", "origin", "served"]);
+    let tip = git(&tree, &["rev-parse", "HEAD"]);
+    let seen = t.join("slots-seen");
+    std::fs::create_dir_all(a.join(".agent-fleet")).unwrap();
+    write_script(
+        &a.join(".agent-fleet/hook"),
+        &format!(
+            "#!/bin/sh\ncat \"$AGENT_FLEET_HOME/dev/slots.json\" > '{}'\n\
+             git worktree remove \"$2\"\n",
+            seen.display()
+        ),
+    );
+    let run = clean_merged(t, &a, "served", &tip);
+    run(&tree, &["dev", "up", "--app"]);
+    let out = run(&a, &["dev", "clean"]);
+    assert!(!tree.exists(), "{out}");
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(seen.contains(tree.to_str().unwrap()), "{seen}");
+    assert!(run(&a, &["dev", "prune"]).contains("nothing to prune"));
+    let slots = std::fs::read_to_string(t.join("home/dev/slots.json")).unwrap();
+    assert!(!slots.contains(tree.to_str().unwrap()), "{slots}");
+}
+
+/// #2034: a script that may not run is found out before anything in the tree is stopped.
+#[test]
+fn a_script_that_may_not_run_keeps_the_tree_and_what_runs_in_it() {
+    let t = tempfile::tempdir().unwrap();
+    let t = &t.path().canonicalize().unwrap();
+    let a = repo(t, "a");
+    let tree = t.join("busy");
+    let tip = branch(&a, "busy", true, true);
+    // Not the default branch's: it may not run.
+    std::fs::create_dir_all(a.join(".agent-fleet")).unwrap();
+    write_script(&a.join(".agent-fleet/retire.sh"), "#!/bin/sh\nexit 0\n");
+    let out = Command::new("sh")
+        .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+        .current_dir(&tree)
+        .output()
+        .unwrap();
+    let sleeper = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let run = clean_merged(t, &a, "busy", &tip);
+    let out = run(&a, &["dev", "clean"]);
+    assert!(tree.exists(), "{out}");
+    assert!(out.contains("keep worktree"), "{out}");
+    let alive = Command::new("kill")
+        .args(["-0", &sleeper])
+        .status()
+        .unwrap();
+    assert!(alive.success(), "{sleeper} was stopped: {out}");
+}
+
 /// Makes every time the idle rule reads in `tree` ten days old.
 fn backdate(tree: &Path) {
     let gitdir = std::path::PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]));

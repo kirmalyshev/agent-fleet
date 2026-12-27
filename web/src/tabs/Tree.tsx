@@ -52,7 +52,7 @@ function agentItem(make: Make, under: string, agent: AgentRow): TreeListItemData
   const facts = [agent.host, `for ${ago(agent.since)}`, cpu != null ? `${cpu}% · ${mb(agent.usage?.rss_kb ?? 0)}` : ''].filter(Boolean).join(' · ');
   const label = (
     <Row id={id} facts={facts}>
-      <AgentState state={agent.state} />
+      <AgentState state={agent.state} word={agent.waits} />
       <Name color="primary">{agent.name}</Name>
       {agent.stuck?.cause && <Hint color="orange" label={agent.stuck.cause} detail={agent.stuck.detail} />}
       <Flags flags={agent.flags} />

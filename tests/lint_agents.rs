@@ -165,3 +165,24 @@ fn a_new_signal_or_delete_site_belongs_to_a_proof_owner() {
         "tests clean up after themselves"
     );
 }
+
+/// #2714: a merge resolved by halves is committed with its markers, and in a file nothing
+/// compiles nothing else says so.
+#[test]
+fn an_added_conflict_marker_is_refused_in_any_text_file() {
+    // Built here, so this file holds none.
+    let (ours, theirs) = ("<".repeat(7), ">".repeat(7));
+    for marker in [format!("{ours} HEAD"), format!("{theirs} origin/main")] {
+        let text = format!("one\n{marker}\ntwo\n");
+        let (ok, said) = lint(&[("docs/a b.md", "one\n")], &[("docs/a b.md", &text)]);
+        assert!(!ok && said.contains("docs/a b.md:2"), "{marker}: {said}");
+    }
+    // Quoted on purpose, indented; and a heading's underline of seven `=`.
+    let quoted = format!("Title\n{}\n\n    {ours} HEAD\n> {theirs}\n", "=".repeat(7));
+    let (ok, said) = lint(&[], &[("docs/quoted.md", &quoted)]);
+    assert!(ok, "{said}");
+    // One already there is not this change's.
+    let old = format!("{ours} HEAD\n");
+    let (ok, said) = lint(&[("x.txt", &old)], &[("x.txt", &format!("{old}more\n"))]);
+    assert!(ok, "{said}");
+}
