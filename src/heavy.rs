@@ -59,6 +59,16 @@ pub struct Rule {
     pub max_load_per_core: f64,
     /// Bytes the machine must still have available for a job to be admitted.
     pub min_memory_free: u64,
+    /// `[heavy] update_last`: a host's self-update waits behind every job (`builds_last`).
+    pub update_last: bool,
+}
+
+impl Rule {
+    /// Whether a self-update's build goes only when no other job runs or waits, and gives way
+    /// when memory runs short: a machine of one job at a time, or one that says so.
+    pub(crate) fn builds_last(&self) -> bool {
+        self.update_last || self.max_load_per_core == 0.0
+    }
 }
 
 /// What one admission check measures of the machine: `measure` in production, a stub in tests.
@@ -292,6 +302,16 @@ pub(crate) fn take(
     prune(root, now.timestamp());
     // A pruned mark may be the one `owner` names: re-seat before anyone reads a stale holder.
     reseat(root)?;
+    // A build that goes last files no ticket: waiting, it stands in front of nobody.
+    if me.scope == BUILD_SCOPE && rule.builds_last() {
+        let quiet = running(root).is_empty()
+            && tickets(root).iter().all(Ticket::is_build)
+            && !measure().under_floor(rule);
+        if !quiet {
+            return Ok(None);
+        }
+        return seat_job(root, me, now, register).map(Some);
+    }
     let mut waiting = tickets(root);
     if !waiting.iter().any(|t| t.pid == me.pid) {
         let since = kept_place(root, me.scope, me.cwd).unwrap_or(now);
@@ -302,12 +322,20 @@ pub(crate) fn take(
     let low = m.under_floor(rule);
     // Under the floor the oldest goes, gate or not: the release after 15 minutes is its own.
     let (head, ceiling) = if low {
-        (waiting.first(), rule.max_load_per_core)
+        let jobs_wait = waiting.iter().any(|t| !t.is_build());
+        let first = waiting
+            .iter()
+            .find(|t| !(rule.builds_last() && jobs_wait && t.is_build()));
+        (first, rule.max_load_per_core)
     } else {
         next(root, rule, m.load_per_core, &waiting, now.timestamp())
     };
     let picked = head.is_some_and(|t| t.pid == me.pid);
-    let oldest = waiting.first().filter(|t| t.pid == me.pid);
+    let jobs_wait = waiting.iter().any(|t| !t.is_build());
+    let oldest = waiting
+        .iter()
+        .find(|t| !(rule.builds_last() && jobs_wait && t.is_build()))
+        .filter(|t| t.pid == me.pid);
     let Some(mine) = waiting.iter().find(|t| t.pid == me.pid) else {
         return Ok(None);
     };
@@ -327,6 +355,7 @@ pub(crate) fn take(
     // #2374: a build long due goes beside one job, ahead of its place and past the ceiling;
     // never past the memory floor, ahead of a waiting gate, or beside a second build.
     let beside = me.overdue
+        && !rule.builds_last()
         && !low
         && matches!(&run[..], [one] if !one.is_build()
             && (!one.scope.as_deref().is_some_and(is_gate)
@@ -378,43 +407,7 @@ pub(crate) fn take(
             me.scope
         );
     }
-    let hdir = dir(root);
-    std::fs::create_dir_all(hdir.join("running"))?;
-    let job = match register() {
-        Ok(p) => p,
-        Err(e) => {
-            unticket(root, me.pid);
-            return Err(e);
-        }
-    };
-    // From here a job runs — a write that fails must not leave it unrecorded and seatless:
-    // `last` ahead of the mark (a crash between them reads as an admission too recent to
-    // space, never as an old one), then the mark, then the owner. Any of them failing stops
-    // the job's group and drops the seat before the error goes up.
-    let seated = write(&hdir.join("last"), &format!("{}\n", now.timestamp()))
-        .and_then(|()| {
-            write(
-                &hdir.join("running").join(job.to_string()),
-                &mark(job, me.scope, me.cwd, now, me.token),
-            )
-        })
-        .and_then(|()| reseat(root));
-    if let Err(e) = seated {
-        stop_job(job);
-        let _ = std::fs::remove_file(hdir.join("running").join(job.to_string()));
-        let _ = reseat(root);
-        unticket(root, me.pid);
-        return Err(e);
-    }
-    unticket(root, me.pid);
-    // Beside the lock dir, which goes with its last job. Lost, the next gate goes first once more.
-    let turn = after_gate_path(root);
-    if is_gate(me.scope) {
-        let _ = std::fs::write(turn, "");
-    } else if !build {
-        let _ = std::fs::remove_file(turn);
-    }
-    Ok(Some(job))
+    seat_job(root, me, now, register).map(Some)
 }
 
 /// The scope of a host's build of itself in the queue.
@@ -451,6 +444,11 @@ impl Seat {
     }
 
     /// One look at the queue (`take`): whether the job may run now.
+    /// Whether the job that got this seat is to be ended (`gives_way`).
+    pub fn gives_way(&self, measure: &dyn Fn() -> Measure) -> Result<bool> {
+        gives_way(&self.root, &self.rule, &measure())
+    }
+
     /// `overdue`: the update is due long enough to go beside one job.
     pub fn try_take(&mut self, measure: &dyn Fn() -> Measure, overdue: bool) -> Result<bool> {
         let me = Waiter {
@@ -524,7 +522,9 @@ fn next<'a>(
     let usual = rule.max_load_per_core;
     // A second build waits for the running one, so its turn holds nobody else.
     let build_runs = running(root).iter().any(Job::is_build);
-    let turn = |t: &&Ticket| !(build_runs && t.scope.as_deref() == Some(BUILD_SCOPE));
+    // Where builds go last, a build's ticket (an older binary's) waits behind every job.
+    let yields = build_runs || (rule.builds_last() && waiting.iter().any(|t| !t.is_build()));
+    let turn = |t: &&Ticket| !(yields && t.is_build());
     let gate_runs = running(root)
         .iter()
         .any(|r| r.scope.as_deref().is_some_and(is_gate));
@@ -765,6 +765,12 @@ struct Ticket {
     at: i64,
     gate: bool,
     scope: Option<String>,
+}
+
+impl Ticket {
+    fn is_build(&self) -> bool {
+        self.scope.as_deref() == Some(BUILD_SCOPE)
+    }
 }
 
 /// The tickets as the queue reads them, oldest first: the file's `<unix>.<pid>` name gives
@@ -1046,6 +1052,7 @@ mod tests {
 
     fn rule() -> Rule {
         Rule {
+            update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 0,
         }
@@ -1113,12 +1120,44 @@ mod tests {
     }
 
     const ONE_AT_A_TIME: Rule = Rule {
+        update_last: false,
         max_load_per_core: 0.0,
         min_memory_free: 1,
     };
 
+    /// A machine where jobs overlap, so a build waits by age and may go beside one.
+    const OVERLAPPING: Rule = Rule {
+        max_load_per_core: 0.5,
+        min_memory_free: 1,
+        update_last: false,
+    };
+
+    /// One look of `scope` under `OVERLAPPING`, at second `s`.
+    fn looks_overlapping(
+        root: &Path,
+        w: &Sleeper,
+        scope: &'static str,
+        overdue: bool,
+        m: Measure,
+        s: i64,
+    ) -> bool {
+        look_under(&OVERLAPPING, root, w, scope, overdue, m, s)
+    }
+
     /// One look of `scope` under `ONE_AT_A_TIME`, at second `s`.
     fn looks(
+        root: &Path,
+        w: &Sleeper,
+        scope: &'static str,
+        overdue: bool,
+        m: Measure,
+        s: i64,
+    ) -> bool {
+        look_under(&ONE_AT_A_TIME, root, w, scope, overdue, m, s)
+    }
+
+    fn look_under(
+        rule: &Rule,
         root: &Path,
         w: &Sleeper,
         scope: &'static str,
@@ -1131,16 +1170,9 @@ mod tests {
             ..waiter(w.pid(), scope, "/w")
         };
         let pid = w.pid();
-        take(
-            root,
-            &ONE_AT_A_TIME,
-            &me,
-            &move || m,
-            &mut || Ok(pid),
-            &|| at(s),
-        )
-        .unwrap()
-        .is_some()
+        take(root, rule, &me, &move || m, &mut || Ok(pid), &|| at(s))
+            .unwrap()
+            .is_some()
     }
 
     fn short_of_memory() -> Measure {
@@ -1177,6 +1209,61 @@ mod tests {
         assert!(looks(root, &job, "a", false, calm(), 300));
     }
 
+    /// The operator's rule for a machine of one job at a time: an update's build waits behind
+    /// every job, however long it has waited, and holds no place.
+    #[test]
+    fn a_build_that_goes_last_waits_behind_every_job_and_holds_no_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (job, next, build, other) = (
+            Sleeper::new(),
+            Sleeper::new(),
+            Sleeper::new(),
+            Sleeper::new(),
+        );
+        assert!(looks(root, &job, "a", false, calm(), 100));
+        // Waited an hour, long due: still no seat and no ticket.
+        assert!(!looks(root, &build, BUILD_SCOPE, true, calm(), 3700));
+        assert!(!looks(root, &other, BUILD_SCOPE, true, calm(), 3700));
+        assert!(tickets(root).is_empty(), "no place in front of anybody");
+        // A job that comes after the builds goes first, then one build.
+        enqueue(root, next.pid(), "b", "/w", at(3800)).unwrap();
+        release(root, job.pid()).unwrap();
+        assert!(!looks(root, &build, BUILD_SCOPE, true, calm(), 3900));
+        assert!(looks(root, &next, "b", false, calm(), 3900));
+        release(root, next.pid()).unwrap();
+        assert!(looks(root, &build, BUILD_SCOPE, true, calm(), 4000));
+        assert!(!looks(root, &other, BUILD_SCOPE, true, calm(), 4100));
+    }
+
+    /// Where builds go last, the ticket of an older binary's build is passed by.
+    #[test]
+    fn a_job_goes_before_an_older_binarys_waiting_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, job) = (Sleeper::new(), Sleeper::new());
+        enqueue(root, build.pid(), BUILD_SCOPE, "/w", at(100)).unwrap();
+        assert!(looks(root, &job, "a", false, calm(), 200));
+    }
+
+    /// A build gives way only when memory is short and another job runs or waits.
+    #[test]
+    fn a_build_gives_way_to_a_job_when_memory_is_short() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, job) = (Sleeper::new(), Sleeper::new());
+        assert!(looks(root, &build, BUILD_SCOPE, false, calm(), 100));
+        let gives = |m: Measure| gives_way(root, &ONE_AT_A_TIME, &m).unwrap();
+        assert!(!gives(short_of_memory()), "no other job");
+        assert!(!looks(root, &job, "a", false, short_of_memory(), 200));
+        assert!(!gives(calm()));
+        assert!(gives(short_of_memory()));
+        assert!(!gives_way(root, &OVERLAPPING, &short_of_memory()).unwrap());
+        // Ended, the build's seat goes, and the job starts.
+        release(root, build.pid()).unwrap();
+        assert!(looks(root, &job, "a", false, calm(), 300));
+    }
+
     /// #2374: an update long due starts beside one job, ahead of ordinary waiters, under a
     /// load of 1.0 a core and over the memory floor.
     #[test]
@@ -1195,9 +1282,9 @@ mod tests {
                 Sleeper::new(),
                 Sleeper::new(),
             );
-            assert!(looks(root, &job, running, false, calm(), 100));
+            assert!(looks_overlapping(root, &job, running, false, calm(), 100));
             enqueue(root, older.pid(), "b", "/w", at(101)).unwrap();
-            let look = |overdue, m, s| looks(root, &build, BUILD_SCOPE, overdue, m, s);
+            let look = |overdue, m, s| looks_overlapping(root, &build, BUILD_SCOPE, overdue, m, s);
             if running == GATE {
                 assert!(
                     !look(true, load(0.6), 200),
@@ -1210,7 +1297,14 @@ mod tests {
             assert!(!look(true, load(1.0), 200));
             assert!(!look(true, short_of_memory(), 200));
             assert!(look(true, load(0.6), 200));
-            assert!(!looks(root, &second, BUILD_SCOPE, true, load(0.6), 300));
+            assert!(!looks_overlapping(
+                root,
+                &second,
+                BUILD_SCOPE,
+                true,
+                load(0.6),
+                300
+            ));
         }
     }
 
@@ -1219,9 +1313,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (job, gate, build) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-        assert!(looks(root, &job, "a", false, calm(), 100));
+        assert!(looks_overlapping(root, &job, "a", false, calm(), 100));
         enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(101)).unwrap();
-        assert!(!looks(root, &build, BUILD_SCOPE, true, calm(), 200));
+        assert!(!looks_overlapping(
+            root,
+            &build,
+            BUILD_SCOPE,
+            true,
+            calm(),
+            200
+        ));
     }
 
     #[test]
@@ -1612,6 +1713,7 @@ mod tests {
     #[test]
     fn the_first_job_waits_for_memory_and_one_goes_after_15_minutes() {
         let floor = Rule {
+            update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 100,
         };
@@ -1657,6 +1759,7 @@ mod tests {
     #[test]
     fn full_swap_counts_only_while_little_memory_is_available() {
         let floor = Rule {
+            update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 10,
         };
@@ -1805,6 +1908,7 @@ mod tests {
         enqueue(root, w.pid(), "a", "/w", at(400)).unwrap();
         let mut j = Sleeper::new();
         let one_at_a_time = Rule {
+            update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
         };
@@ -1887,6 +1991,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rule = Rule {
+            update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 1_000_000_000,
         };
@@ -2130,6 +2235,7 @@ mod tests {
         let root = tmp.path();
         // No load is under this ceiling: a job beyond the first is never admitted.
         let rule = &Rule {
+            update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
         };
