@@ -372,7 +372,7 @@ fn a_pushed_tag_releases_nothing_and_the_installers_carry_the_releases_number() 
 fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
     let text = workflow("homebrew");
     let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("if: startsWith(github.ref, 'refs/tags/')"));
+    assert!(homebrew.contains("if: startsWith(github.ref, 'refs/tags/') && !inputs.version"));
     // `current`, which the proof waits for: the address the formula script writes.
     assert!(homebrew.contains("/releases/download/$version/"));
     assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
