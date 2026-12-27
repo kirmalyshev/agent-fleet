@@ -965,6 +965,34 @@ where
                 false => print!("{}", card.text()),
             }
         }
+        Some(AskCmd::Retire { agent, why }) => {
+            let state = ctx.state().await?;
+            let agent = crate::cli::ctx::resolve_in(&Ok(state.clone()), agent)?;
+            let lead = match crate::retire::standing_lead(&state, &agent) {
+                true => ", a standing lead",
+                false => "",
+            };
+            let body = Known::AskRaised(AskRaised {
+                question: format!("Retire {agent}{lead}?"),
+                options: vec![crate::state::YES.into(), "no".into()],
+                context: Some(why.clone()),
+                rule: Some("closing an agent by hand".into()),
+                why: Some("no agent is retired by hand without your yes".into()),
+                cause: Some(format!("{}{agent}", crate::state::RETIRE_CARD)),
+                addressee: None,
+                passes: vec![],
+                note_options: vec![],
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                recommendation: None,
+            });
+            let id = ctx.task_event(&ctx.task_id("retire"), body).await?;
+            println!(
+                "asked: {id}; once it is answered {}: agent-fleet retire {agent} --card {id}",
+                crate::state::YES
+            );
+        }
         Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;

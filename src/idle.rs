@@ -362,7 +362,7 @@ pub fn due(
         if held.is_none() && (leads_working || (sp.is_none() && level.is_none())) {
             continue;
         }
-        // An agent stopped on its account waits on a login, not on work: never "retire?"
+        // An agent stopped on its account waits on a login, not on work: never a word on closing it
         // (#460). A declared wait still rings HELD: its stuck cause is `Held`, so no ACCOUNT.
         if held.is_none() && s.stopped_on_account(id) {
             continue;
@@ -372,7 +372,7 @@ pub fn due(
         if held.is_none() && crate::stuck::limited(s, id, now) {
             continue;
         }
-        // A standing lead idles on purpose: asked once since it came up, and never "retire?".
+        // A standing lead idles on purpose: asked once since it came up, and never a word on closing it.
         if is_lead && held.is_none() && s.idle.get(id).is_some_and(|e| e.asked_once) {
             continue;
         }
@@ -408,8 +408,16 @@ pub fn due(
                     "IDLE",
                     if is_lead {
                         format!("{name} {}: {what}", ago(now, a.since))
+                    } else if c.auto_retire && sp.is_some_and(|sp| !sp.adopted) {
+                        format!(
+                            "{name} {}: {what} — nothing to do; the cleanup takes it once its task is closed",
+                            ago(now, a.since)
+                        )
                     } else {
-                        format!("{name} {}: {what} — retire?", ago(now, a.since))
+                        format!(
+                            "{name} {}: {what} — to close it by hand, the person's yes: agent-fleet ask retire {name} '<why>'",
+                            ago(now, a.since)
+                        )
                     },
                 )
             }
@@ -741,7 +749,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
             crate::idle::Act::RetireEnded => Some(crate::state::TASK_ENDED_RULE),
             crate::idle::Act::Ring { .. } => None,
         };
-        // No "retire?" for one the fleet is about to retire itself.
+        // No word on closing one the fleet is about to retire itself.
         if matches!(act, crate::idle::Act::Ring { kind: "IDLE", .. }) && coming.contains(&agent) {
             continue;
         }
@@ -2016,7 +2024,10 @@ mod tests {
             panic!("{got:?}")
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
-        assert!(text.contains("retire?") && text.starts_with("a "), "{text}");
+        assert!(
+            text.contains("the cleanup takes it") && text.starts_with("a "),
+            "{text}"
+        );
         // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 60, Config::default()).is_empty());
@@ -2105,7 +2116,7 @@ mod tests {
         assert_eq!(acts(&s, 30, Config::default()).len(), 1, "no quota report");
     }
 
-    /// #460: an agent stopped by a login or billing problem is not finished: no "retire?"
+    /// #460: an agent stopped by a login or billing problem is not finished: no word on closing it
     /// while its `account` signal stands; once it works again it is judged as before.
     #[test]
     fn an_agent_stopped_on_its_account_gets_no_idle() {
@@ -2938,7 +2949,10 @@ mod tests {
             panic!("{got:?}")
         };
         assert_eq!(*kind, "IDLE");
-        assert!(!text.contains("retire?"), "{text}");
+        assert!(
+            !text.contains("cleanup") && !text.contains("ask retire"),
+            "{text}"
+        );
         // however long it idles, or flips state in between, never again
         s.idle.entry("agent:h/s/a".into()).or_default().asked_once = true;
         assert!(acts(&s, 5000, Config::default()).is_empty());

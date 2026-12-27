@@ -597,12 +597,33 @@ fn local_retire(case: Case) {
         &format!(r#"{{"agent":"{agent}","ok":true}}"#),
         &format!(r#""re":"{req}","#),
     );
+    // The person's yes an agent needs (#2674): the card `ask retire` raises, pressed.
+    let card = "01J0000000000000000000000Q";
+    let asked = row(
+        card,
+        "ask.raised",
+        "agent:h/s/me",
+        &format!(
+            r#"{{"question":"Retire {agent}?","options":["yes","no"],"cause":"retire:{agent}"}}"#
+        ),
+        "",
+    );
+    let pressed = "01J0000000000000000000000J";
+    let yes = row(
+        pressed,
+        "ask.answered",
+        "human:board",
+        r#"{"answer":"yes","approve":false,"msg":"01J0000000000000000000000K"}"#,
+        &format!(r#""re":"{card}","#),
+    );
     let db = h.join("hub.db");
     log(
         &db,
         &[
             (req, "spawn.requested", &spawn),
             (res, "spawn.result", &spawned),
+            (card, "ask.raised", &asked),
+            (pressed, "ask.answered", &yes),
         ],
     );
     if host_heard {
@@ -668,7 +689,18 @@ fn local_retire(case: Case) {
         all.extend(args);
         spawn_bin(&all)
     };
-    let mut cli = cli_of(&[if far { agent } else { "t-1" }]);
+    let name = if far { agent } else { "t-1" };
+    if case == Case::Local {
+        let out = cli_of(&[name]).wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("only with the person's yes"), "{err}");
+        let state = http(&addr, "GET", shared.trim(), "").1;
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let none = state["retires"].as_object().is_none_or(|r| r.is_empty());
+        assert!(none, "a refusal writes nothing: {state}");
+    }
+    let mut cli = cli_of(&[name, "--card", card]);
     if !host_heard {
         let out = cli.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
