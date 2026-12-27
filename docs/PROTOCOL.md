@@ -4600,7 +4600,16 @@ or with uncommitted changes to tracked files, fetches `origin/main` and merges i
 the commits after its own change what the binary is built from, it merges and builds the newest
 first-parent commit of `origin/main` that has a `build-<commit>` tag on the remote, the tag of the
 release CI publishes once every check is green, the macOS one too. With no such commit after its
-own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
+own it answers `failed` and says so.
+
+**Other hosts take only what CI proved** (#2696). A Linux host following `main` takes the newest
+commit ahead of its own that has the tag `linux-<commit>`, which CI sets only once every Linux
+check is green; a red, unfinished or replaced run leaves none, and the host never goes back. With
+none ahead it stays: a request is answered `failed` with "held: no commit after ...", which is no
+failed try, and `doctor` says so after an hour. To build all the same, a person copies the running
+program aside (this way keeps no `.prev`), runs `cargo install --locked --path .` in the clone and
+restarts the service: no request does it, since `agent-fleet self-update` is written as a host's.
+An `origin` with no such tag at all (a fork, a mirror) is taken at its head, and `doctor` says so.
 
 **The clone** (#2374). A host updates from the clone its program was built in. A file
 `agent-fleet.clone` beside the program may name another by an absolute path; it is believed only
@@ -4623,8 +4632,7 @@ Both name the commit as signer and source and refuse a self-hosted runner, and t
 before anything is fetched: the release's ref is a branch, so this is what makes its workflow
 `main`'s. A Mac following `main` builds.
 
-With no file the host builds; a host of `main` first waits for it 40 minutes from when there was a
-commit to take. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
+With no file the host builds. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
 so. When the check cannot be made (GitHub or its trust root does not answer, `gh` cannot write its
 copy), nothing is installed or built, the next look tries again, and after an hour `doctor` says so
 in `gh`'s words. **A refusal by `gh`** (the signature, or what the certificate claims) removes the

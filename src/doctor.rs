@@ -2753,6 +2753,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     r.error().is_some_and(|e| {
                         e.starts_with(crate::update::NO_SEAT)
                             || e.starts_with(crate::update::NOT_FETCHED)
+                            || e.starts_with(crate::update::HELD)
                     })
                 })
             };
@@ -4438,6 +4439,17 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
         assert!(f[0].detail.contains("permission denied"), "{f:#?}");
+        // So does a host with nothing proved to take.
+        let held = format!(
+            "{} abc has passed the Linux checks yet",
+            crate::update::HELD
+        );
+        let waits = |mins| up(mins, Some("mac"), vec![ans(false, Some(&held))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), waits(5));
+        assert!(findings(&s, now).is_empty(), "once");
+        s.updates.insert("old".into(), waits(65));
+        assert_eq!(kinds(&findings(&s, now)), vec![("update", "host:mac")]);
         // Behind every job by design: said only after half a day without a quiet moment.
         let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
         let waited = |mins| up(mins, Some("mac"), vec![ans(false, Some(&quiet))]);

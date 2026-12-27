@@ -9424,7 +9424,7 @@
               ]
             },
             "no_check": {
-              "description": "No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.",
+              "description": "What stands in that host's update, as it says it: nothing proved to take (#2696), or it\nbuilds where it would download (#2374).",
               "type": [
                 "string",
                 "null"

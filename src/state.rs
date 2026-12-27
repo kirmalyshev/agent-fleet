@@ -451,7 +451,8 @@ pub struct Host {
     /// (#2227): a sentence for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away: Option<String>,
-    /// No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.
+    /// What stands in that host's update, as it says it: nothing proved to take (#2696), or it
+    /// builds where it would download (#2374).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_check: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
@@ -506,7 +507,7 @@ pub struct KnownProgram {
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
 pub const MUX_SUBJECT: &str = "presence";
-/// The kind of a `HostStats.recent` entry saying no `gh` there can check a downloaded program.
+/// The kind of the `HostStats.recent` entry saying what stands in that host's update.
 pub const NO_CHECK: &str = "download";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
