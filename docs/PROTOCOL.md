@@ -4569,9 +4569,11 @@ A host runs the binary `cargo install --path <clone>` built from its own clone. 
 the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CARGO_MANIFEST_DIR`);
 `host.health` reports the commit, `agent-fleet ps` shows it, `agent-fleet --version` prints it
 after the version (#2003: `AGENT_FLEET_RELEASE`, which the update sets when it builds a release,
-else the highest release tag on the built commit, else `Cargo.toml`'s; the version is only shown,
-and a commit tagged after it was built keeps the old number until the next release, so the commit
-beside it is what counts), and `doctor` reports `build` when live hosts disagree, or agree on a
+else the highest release tag on the built commit. A build that is neither is no release and says
+so, `0.1.5+main`: the highest release tag among its commit's ancestors, or `Cargo.toml`'s number
+where none is to be seen, then `+main`. No such number is read as a release. The version is only
+shown, and a commit tagged after it was built keeps its number until it is built again, so the
+commit beside it is what counts), and `doctor` reports `build` when live hosts disagree, or agree on a
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
