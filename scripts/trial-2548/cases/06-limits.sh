@@ -9,7 +9,7 @@ q 'cfg=$(dirname "$(find ~ -name fleet.toml -path "*agent-fleet*" | head -1)"); 
 sleep 20
 pane=$(q "herdr $(herdr_s) agent list" | python3 -c 'import json,sys;print([a["pane_id"] for a in json.load(sys.stdin)["result"]["agents"] if a["cwd"].endswith("t-a1")][0])')
 as_agent() { q "herdr $(herdr_s) agent prompt $pane $(quoted "!run $1")" >/dev/null; sleep 10; q 'cat ~/.claude/projects/*t-a1/*.jsonl' | grep '"run"' | tail -1; }
-group=$(as_agent 'cut -d: -f3 /proc/self/cgroup')
+group=$(as_agent 'sed s/^0::// /proc/self/cgroup')
 row "group of a command" "$group"
 check "it is a scope of the fleet" sh -c 'echo "$1" | grep -q "afc-"' - "$group"
 before=$(same_set)

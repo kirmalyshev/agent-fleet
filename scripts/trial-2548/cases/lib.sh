@@ -35,7 +35,7 @@ new_of() { n=$("$1"); [ -n "$n" ] && [ "$n" != "$2" ]; } # new_of server <old pi
 session() { r '. /etc/rig/env; echo $SESSION'; }
 herdr_s() { s=$(session); [ "$s" = default ] && echo || echo "--session $s"; }
 sock() { s=$(session); [ "$s" = default ] && echo /home/t/.config/herdr/herdr.sock || echo "/home/t/.config/herdr/sessions/$s/herdr.sock"; }
-servers() { r "pgrep -f '^(/usr/local/bin/)?herdr (--session [^ ]+ )?server\$'" || :; }
+servers() { r "pgrep -f '^(/usr/local/bin/)?herdr (--session [^ ]+ )?server( |\$)'" || :; }
 server() { servers | head -1; }
 count() { grep -c . || :; }
 daemons() { r "pgrep -f '^(/usr/local/bin/)?agent-fleet $1( |\$)'" || :; }
