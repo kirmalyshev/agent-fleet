@@ -2399,14 +2399,14 @@ mod tests {
             },
         );
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_some());
-        s.told
+        s.lead_told
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
         assert!(crate::doctor::held(&s, "agent:h/s/a").is_none());
         // #1225: nor does its wake time delay the ring.
         let wake = Some(t0() + Duration::minutes(120));
         s.blockers.get_mut("b1").unwrap().wake_at = wake;
         assert!(!acts(&s, 30, Config::default()).is_empty());
-        s.told.remove("agent:h/s/a");
+        s.lead_told.remove("agent:h/s/a");
         assert!(
             acts(&s, 30, Config::default()).is_empty(),
             "unanswered waits"

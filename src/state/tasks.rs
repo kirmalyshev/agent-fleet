@@ -593,11 +593,12 @@ impl State {
     }
 
     /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-    /// recipient) is answered once the lead told it something since; that is no hold.
+    /// recipient) is answered once its lead chain told it something since; that is no hold. A
+    /// letter of anybody else answers nothing.
     pub(crate) fn blocker_answered(&self, id: &str, b: &Blocker) -> bool {
         b.by == id
             && b.owner.as_deref().is_some_and(|o| self.is_lead_of(o, id))
-            && self.told.get(id).is_some_and(|t| *t > b.since)
+            && self.lead_told.get(id).is_some_and(|t| *t > b.since)
     }
 
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
@@ -4163,5 +4164,41 @@ mod tests {
         }
         assert!(s.tasks.contains_key("task:app/7"));
         assert!(s.tasks.contains_key("task:default/7"));
+    }
+
+    /// #2714: only the lead chain's letter answers a question put to the lead.
+    #[test]
+    fn only_the_lead_chain_answers_a_blocked_question() {
+        let (lead, peer, a) = ("agent:h/s/lead", "agent:h/s/peer", "agent:h/s/a");
+        let mut s = State::default();
+        let mut at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let mut put = |s: &mut State, by: &str, kind: &str, data: serde_json::Value| {
+            at += chrono::Duration::minutes(1);
+            let actor = by.split(':').next().unwrap();
+            let e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": at,
+                "actor": {"kind": actor, "id": by}, "project": "p", "type": kind, "data": data});
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        for (agent, level, above) in [
+            (lead, "domain-lead", None),
+            (peer, "implementer", Some(lead)),
+            (a, "implementer", Some(lead)),
+        ] {
+            let up = serde_json::json!({"agent": agent, "host": "h", "state": "idle"});
+            put(&mut s, "host:h", "agent.up", up);
+            let role = serde_json::json!({"agent": agent, "level": level, "lead": above});
+            put(&mut s, "host:h", "agent.role", role);
+        }
+        let asked = serde_json::json!({"what": "which one?", "owner": lead});
+        put(&mut s, a, "blocker.raised", asked);
+        let held = |s: &State| {
+            let b = s.blockers.values().next().unwrap();
+            !s.blocker_answered(a, b)
+        };
+        let letter = serde_json::json!({"to": a, "kind": "FYI", "ref": "x", "text": "t"});
+        put(&mut s, peer, "msg.sent", letter.clone());
+        assert!(held(&s), "a peer's letter is no answer");
+        put(&mut s, lead, "msg.sent", letter);
+        assert!(!held(&s), "its lead's is");
     }
 }
