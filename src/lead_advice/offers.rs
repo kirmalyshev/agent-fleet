@@ -50,6 +50,8 @@ pub struct Offers {
     pub offers: Vec<Offer>,
     /// Tasks nobody holds that nobody moved for `OLD`.
     pub old: usize,
+    /// No host has room for another agent: what is offered cannot start now.
+    pub no_room: bool,
 }
 
 /// When an ownerless task last moved.
@@ -213,5 +215,6 @@ pub fn offers(
     Offers {
         offers,
         old: old.len(),
+        no_room: false,
     }
 }

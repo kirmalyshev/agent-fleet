@@ -4,7 +4,8 @@
 //! says it. What was said stands in `lead_advice.json` in the data dir.
 //!
 //! The same pass rings the coordinator about work for a free lead (`lead_advice::offers`, #2576),
-//! once per free stretch of a lead: `lead_offers.json` holds what it was told.
+//! once per free stretch of a lead: `lead_offers.json` holds what it was told. While no host has
+//! room nothing is said, and the stretch is not used up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -107,8 +108,13 @@ fn ring(
     s: &State,
     limits: &dyn Fn(Option<&str>) -> LeadLimits,
     rung: Rung,
+    room: bool,
     now: DateTime<Utc>,
 ) -> (Vec<Offer>, Rung) {
+    // Work nobody can start: nothing is said and nothing counts as said.
+    if !room {
+        return (Vec::new(), rung);
+    }
     let mut rung = still_free(rung, s, now);
     let told: BTreeSet<String> = rung.keys().cloned().collect();
     let taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
@@ -152,7 +158,9 @@ pub(crate) fn advised(s: &State, config_dir: Option<&Path>) -> Vec<Advice> {
 /// What `doctor` shows of work for free leads.
 pub(crate) fn offered(s: &State, config_dir: Option<&Path>) -> Offers {
     let (none, now) = (BTreeSet::new(), Utc::now());
-    crate::lead_advice::offers(s, &limits(config_dir), &none, &none, now)
+    let mut found = crate::lead_advice::offers(s, &limits(config_dir), &none, &none, now);
+    found.no_room = !has_room(s, now);
+    found
 }
 
 /// Replaces `file` with `value`, whole or not at all.
@@ -212,7 +220,8 @@ async fn offer(host: &Arc<Host>, s: &State, root: &str) {
         Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
     };
     let limits = limits(host.cfg.config_dir.as_deref());
-    let (say, after) = ring(s, &limits, before.clone(), Utc::now());
+    let now = Utc::now();
+    let (say, after) = ring(s, &limits, before.clone(), has_room(s, now), now);
     if (anew || after != before)
         && let Err(err) = save(&file, &after)
     {
@@ -299,6 +308,41 @@ mod tests {
             .waits
             .push(serde_json::from_value(wait).unwrap());
         assert!(still_free(told, &s, at(3)).is_empty(), "a new stretch");
+    }
+
+    #[test]
+    fn with_no_room_nothing_is_said_and_the_offer_is_kept() {
+        let start = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let mut put = |by: &str, kind: &str, task: Option<&str>, data: serde_json::Value| {
+            let actor = by.split(':').next().unwrap();
+            let mut e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": start,
+                "actor": {"kind": actor, "id": by}, "project": "r", "type": kind, "data": data});
+            if let Some(task) = task {
+                e["task"] = serde_json::json!(task);
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let up = serde_json::json!({"agent": lead, "host": "h", "state": "idle"});
+        put("host:h", "agent.up", None, up);
+        let role = serde_json::json!({"agent": lead, "level": "domain-lead"});
+        put("host:h", "agent.role", None, role);
+        let spawn = serde_json::json!({"name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "a", "profile": "claude", "brief": "b",
+            "lead": lead, "why": "w"});
+        put(lead, "spawn.requested", None, spawn);
+        let title = serde_json::json!({"title": "t"});
+        put(lead, "task.created", Some("task:r/1"), title);
+
+        let limits = |_: Option<&str>| LeadLimits::default();
+        let now = start + Duration::hours(1);
+        let (say, rung) = ring(&s, &limits, Rung::new(), false, now);
+        assert_eq!((say.len(), rung.len()), (0, 0));
+        let (say, rung) = ring(&s, &limits, rung, true, now);
+        assert_eq!(say.len(), 1, "room again");
+        let (say, _) = ring(&s, &limits, rung, true, now);
+        assert!(say.is_empty(), "said once");
     }
 
     #[test]

@@ -1271,7 +1271,13 @@ pub fn free_lead_findings(found: &crate::lead_advice::Offers) -> Vec<Finding> {
     let mut out: Vec<Finding> = found
         .offers
         .iter()
-        .map(|o| finding("free-lead", &o.lead, o.text()))
+        .map(|o| {
+            let mut text = o.text();
+            if found.no_room {
+                text += " (no host has room now: the coordinator is not asked)";
+            }
+            finding("free-lead", &o.lead, text)
+        })
         .collect();
     if found.old > 0 {
         out.push(finding(
