@@ -102,6 +102,9 @@ fn a_card_raised_in_the_turn_passes() {
     let mut s = state(Level::RootCoordinator);
     assert!(refused(&s, t));
     raise(&mut s, "2026-12-23T22:15:22Z");
+    // It asks two things: one card does not cover both (#2565).
+    assert!(refused(&s, t));
+    raise(&mut s, "2026-12-23T22:15:23Z");
     assert!(!refused(&s, t));
 }
 
@@ -208,7 +211,7 @@ fn only_a_question_of_the_message_itself_counts() {
         "> why?",
         "He asked \"why?\" and I answered.",
         "The card «Ставим три?» is answered.",
-        "Run `test -f x ?` now.",
+        "The script tests `test -f x ?` twice.",
         "[the page](https://example.com/a?b=1) is up: https://example.com/?c=2",
     ] {
         assert!(steps(no).is_empty(), "{no}");
@@ -312,6 +315,8 @@ fn steps_are_read_from_orders_commands_and_what_waits() {
         "Открой страницу и нажми «Разрешить».",
         "С тебя только вход в консоль.",
         "What waits for you:\n- the sign-in\n- the key",
+        "Waiting for you: the sign-in and the key.",
+        "От тебя нужно одно: вход в консоль.",
         "Что ждёт тебя:\n\n1. вход в консоль",
     ] {
         assert!(!steps(yes).is_empty(), "{yes}");
@@ -330,8 +335,12 @@ fn steps_are_read_from_orders_commands_and_what_waits() {
         "You can open the page at https://example.com/board.",
         "The script prints `! <command>` in its help.",
         "> Run the sign-in, please.",
-        "```\nrun the tests?\n! x != y\n```",
+        "```\nrun the tests?\nif ! grep -q x f; then\n```",
         "I told the agent to run the sweep and report back.",
+        "The page shows what waits for you and who owns it.",
+        "Теперь видно, когда координатор ждёт вас.",
+        "| Change | Time |\n|---|---|\n| Run the three checks as one job | 11 s |",
+        "It tells you the one command you need to run instead.",
     ] {
         assert!(steps(no).is_empty(), "{no}: {:?}", steps(no));
     }

@@ -85,8 +85,14 @@ fn blocks(message: &str) -> Vec<Block> {
             let (words, command) = own_words(text);
             block.command |= command || is_command(text);
             let bare = words.chars().all(|c| !c.is_alphanumeric());
-            // A command on its own, after "Paste this:", is that step and not a second one.
-            if block.command && bare && block.raw.is_empty() && !block.item {
+            // A command after "Paste this:" is that step and not a second one, also with a few
+            // words of its own behind it.
+            let introduced = || {
+                let last = blocks.last().and_then(|b| b.prose.last());
+                last.is_some_and(|l| l.trim_end_matches(['*', '_', ' ']).ends_with(':'))
+            };
+            let under = text.starts_with("`! ") && introduced();
+            if block.command && (bare || under) && block.raw.is_empty() && !block.item {
                 block = blocks.pop().unwrap_or_default();
                 block.command = true;
             }
@@ -197,22 +203,28 @@ fn find(sentence: &str, phrase: &str) -> Option<usize> {
     })
 }
 
-const WAITS: [&str; 20] = [
+/// What titles a list of what waits for the operator. In running text these words mostly
+/// describe something ("you see what waits for you"), so they count only as a title.
+const WAITS: [&str; 9] = [
     "waits for you",
     "wait for you",
     "waiting for you",
     "waiting on you",
     "needs you",
-    "need from you",
-    "needs from you",
-    "needed from you",
-    "only you can",
-    "your move",
     "ждет тебя",
     "ждут тебя",
     "ждет вас",
     "ждет от тебя",
+];
+
+/// What asks for something wherever it stands.
+const NEEDS: [&str; 11] = [
+    "need from you",
+    "needs from you",
+    "needed from you",
+    "your move",
     "от тебя нужно",
+    "от вас нужно",
     "нужно от тебя",
     "с тебя",
     "за тобой",
@@ -238,8 +250,12 @@ fn plain(words: &str) -> impl Iterator<Item = String> {
 
 /// The line says something waits for the operator, and does not say that nothing does.
 fn says_it_waits(words: &str) -> bool {
+    let titles = words.starts_with('#') || words.trim_end_matches(['*', '_', ' ']).ends_with(':');
     plain(words).any(|s| {
-        WAITS.iter().any(|w| {
+        let titled = WAITS
+            .iter()
+            .filter(|w| titles || s.starts_with(*w) || s.starts_with(&format!("what {w}")));
+        titled.chain(&NEEDS).any(|w| {
             let Some(at) = find(&s, w) else { return false };
             let after = s[at + w.len()..].trim_start_matches([':', ' ', ',', '-']);
             !NO.iter()
@@ -283,6 +299,10 @@ const RUSSIAN: [&str; 14] = [
 
 /// The line asks the operator to act.
 fn instructs(words: &str) -> bool {
+    // A table's cell that says "Run the checks" names a change, it orders nothing.
+    if words.starts_with('|') {
+        return false;
+    }
     plain(words).any(|s| {
         let first = |verb: &str| {
             let rest = s.strip_prefix(verb)?;
@@ -293,16 +313,17 @@ fn instructs(words: &str) -> bool {
                 matches!(*v, "sign in" | "log in")
                     || OBJECTS.iter().any(|o| find(rest, o) == Some(0))
             });
-            order
-                || [
-                    "please",
-                    "you need to",
-                    "you have to",
-                    "you must",
-                    "you'll need to",
-                ]
+            // "you need to …" opens the sentence; after a noun it describes ("the one command you
+            // need to run").
+            let told = ["you need to", "you have to", "you must", "you'll need to"]
                 .iter()
-                .any(|p| find(&s, &format!("{p} {v}")).is_some())
+                .any(|p| {
+                    find(&s, &format!("{p} {v}"))
+                        .is_some_and(|at| s[..at].split_whitespace().count() < 2)
+                });
+            order
+                || told
+                || find(&s, &format!("please {v}")).is_some()
                 || find(&s, v).is_some()
                     && ["when you are at", "when you're at", "when you wake"]
                         .iter()
