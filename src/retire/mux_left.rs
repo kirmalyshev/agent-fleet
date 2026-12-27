@@ -109,15 +109,14 @@ fn socket(argv: &[String], env: &[u8], uid: u32) -> Option<String> {
     Path::new(&path).is_absolute().then_some(path)
 }
 
-/// The script a shell runs, when it is `argv[1]` as it stands: an option there, a relative path
-/// or another interpreter proves nothing. `argv` is what the process says of itself, so this
-/// proves less than the kernel's program file.
-fn shell_script(argv: &[String]) -> Option<&str> {
-    let [shell, script, ..] = argv else {
-        return None;
-    };
-    let name = shell.trim_start_matches('-').rsplit('/').next()?;
-    (crate::sweep::SHELLS.contains(&name) && Path::new(script).is_absolute())
+/// The script a shell runs: the kernel says the program is a listed shell, and `argv[1]` is the
+/// script as it stands. An option there, a relative path or a deleted program proves nothing.
+/// `argv` is what the process says of itself, so the script is proved less well than the shell.
+fn shell_script(exe: Option<(String, bool)>, argv: &[String]) -> Option<&str> {
+    let (exe, deleted) = exe?;
+    let name = Path::new(&exe).file_name()?.to_str()?;
+    let script = argv.get(1)?;
+    (!deleted && crate::sweep::SHELLS.contains(&name) && Path::new(script).is_absolute())
         .then_some(script.as_str())
 }
 
@@ -206,7 +205,8 @@ fn prove(
             stoppable(pid, c, claimed, kept, look)?;
             let ours = crate::sweep::bare_shell(c)
                 || (look.exe)(pid).is_some_and(|(x, _)| inside(&x, &dir.real))
-                || shell_script(&(look.argv)(pid)).is_some_and(|s| dir.place(s).is_some());
+                || shell_script((look.exe)(pid), &(look.argv)(pid))
+                    .is_some_and(|s| dir.place(s).is_some());
             if !ours {
                 return Err(format!(
                     "pid {pid} in a pane is neither a waiting shell nor a program of the scratch"

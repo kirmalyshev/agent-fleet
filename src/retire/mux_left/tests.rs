@@ -85,7 +85,13 @@ impl Fx {
     fn judged(&self) -> Vec<(u32, String, Verdict)> {
         let argv = |pid| self.argv.get(&pid).cloned().unwrap_or_default();
         let environ = |pid| self.env.get(&pid).cloned().flatten();
-        let exe = |pid| self.exe.get(&pid).map(|x| (x.clone(), false));
+        let exe = |pid| {
+            let x: &String = self.exe.get(&pid)?;
+            Some(match x.strip_suffix(" (deleted)") {
+                Some(x) => (x.to_string(), true),
+                None => (x.clone(), false),
+            })
+        };
         let owner = |pid| self.owner.get(&pid).copied();
         let listening = |_| self.listening.clone();
         let look = Look {
@@ -120,6 +126,17 @@ fn a_retired_agents_server_goes_with_its_waiting_shell_and_stand_in() {
     assert_eq!(fx.ended(), [10, 11, 12]);
 }
 
+/// The shape seen: the stand-in is a link to the shell, named for the program it stands for.
+#[test]
+fn a_stand_in_under_another_name_is_known_by_the_kernels_file() {
+    let mut fx = Fx::new();
+    let link = format!("{}/sh/claude", fx.scratch);
+    let script = fx.argv[&12][1].clone();
+    fx.argv.insert(12, words(&[&link, &script]));
+    fx.procs.0.get_mut(&12).unwrap().args = Some(format!("{link} {script}"));
+    assert_eq!(fx.ended(), [10, 11, 12]);
+}
+
 #[test]
 fn a_program_of_the_scratch_is_nobodys() {
     let mut fx = Fx::new();
@@ -132,7 +149,7 @@ fn a_program_of_the_scratch_is_nobodys() {
 #[test]
 fn any_doubt_keeps_the_whole_server_and_names_it() {
     type Change = fn(&mut Fx);
-    let cases: [(&str, Change, &str); 17] = [
+    let cases: [(&str, Change, &str); 19] = [
         (
             // `TMUX_TMPDIR` named a folder that was not there, so tmux went to /tmp.
             "its arguments say the scratch and the kernel says /tmp",
@@ -179,6 +196,20 @@ fn any_doubt_keeps_the_whole_server_and_names_it() {
                 f.procs.0.get_mut(&11).unwrap().pgid = Some(900);
             },
             "live agent",
+        ),
+        (
+            "arguments that say bash where the kernel says python",
+            |f| {
+                f.exe.insert(12, "/usr/bin/python3".into());
+            },
+            "neither a waiting shell",
+        ),
+        (
+            "a shell whose program file is deleted",
+            |f| {
+                f.exe.insert(12, "/usr/bin/bash (deleted)".into());
+            },
+            "neither a waiting shell",
         ),
         (
             "a client is attached",
@@ -341,13 +372,18 @@ impl Servers {
         let dir = base.join("s").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
-        crate::write_script(&script, "#!/bin/sh\nread x\n");
+        crate::write_script(&script, "#!/bin/bash\nread x\n");
+        // The shape seen: a link to the shell, named for the program.
+        std::fs::create_dir_all(dir.join("sh")).unwrap();
+        let link = dir.join("sh/claude");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
         let socket = dir.join("s");
         self.0.push(socket.clone());
         Self::run(&socket, &["new-session", "-d"]);
         // Two words, so that tmux runs them as they are, under no `sh -c`.
         let script = script.to_str().unwrap();
-        Self::run(&socket, &["new-window", "-d", "/bin/sh", script]);
+        let link = link.to_str().unwrap();
+        Self::run(&socket, &["new-window", "-d", link, script]);
         let pid = Self::run(&socket, &["display-message", "-p", "#{pid}"]);
         (socket, pid.parse().unwrap())
     }

@@ -3163,9 +3163,9 @@ reparented and standing in the scratch of an agent the hub's state says a retire
 none of its name up, goes with what runs under it when all of this holds. The kernel says the
 socket it listens on lies in that scratch and nothing is connected to it, and no other `tmux`
 process is on it by its arguments and environment (those only say no). Each process under it is a
-waiting shell, a program whose file lies in that scratch, or a listed shell whose `argv[1]` is a
-script there: that last is what the process says of itself, so it proves less than the kernel's
-file. Each, the server too, is this user's, identified by pid and start, its environment read,
+waiting shell, a program whose file lies in that scratch, or a program the kernel says is a
+listed shell, not deleted, whose `argv[1]` is a script there: that argument is what the process
+says of itself, so it proves less than the kernel's file. Each, the server too, is this user's, identified by pid and start, its environment read,
 no service's, under no keep, and claimed by no live agent: job mark, pane mark, detached job
 record or live tree. Otherwise the whole server stays and the host's log names it and why. The
 hub drops a retire 24 h after its request: a server found later is named, not ended. Where the
