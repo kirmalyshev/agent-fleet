@@ -946,7 +946,9 @@ with the computer. A unit that stops after five faults in five minutes stays dow
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
 fleet's settings. On a fleet that `setup` started
 in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
-them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+them back; no agent is ended or started again (neither runs while the coordinator is on its way
+between a pane and a chat, and while such a service move is not finished `coordinator move --to
+t3code` is refused; `--to herdr` never is), and what they say is then in `journalctl --user -u
 <unit>`. Before you go back to an older version of the program, run `setup --no-service`: an older
 `setup` does not know this move, and its `--remove` leaves the services running. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
@@ -1580,7 +1582,16 @@ If the old coordinator went to Claude Code's background (`←` on an empty promp
 rotate ends that session before it starts the new one. It starts none while that session is in a
 turn, while a shell it started is younger than 10 minutes or still writing, or while another
 background session writes under the coordinator's name, and says so at once:
-look with `claude agents`, end it or let it finish, and rotate again. `[coordinator] model` in the machine's
+look with `claude agents`, end it or let it finish, and rotate again.
+
+Where a rotation or a move ends with the old session not proved ended, the fleet notes it, and no
+coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by the
+comeback after a restart or by a spawn of the root. The refusal names what runs and the command
+that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
+a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
+`agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.
+
+`[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);
 three optional keys in `[coordinator]` give some back, for those two starts only, never a spawned
@@ -1621,6 +1632,34 @@ its exit hooks there. A try that answers `agent_pane_busy` ends the tries:
 rotate waits up to two minutes for herdr to see the agent there, and if it does not, the tell says
 to look at the pane and gives no start command.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.
+
+### The coordinator in a T3 Code chat
+
+You can talk with the coordinator as a chat in the T3 Code desktop app while the other agents stay
+in herdr. In a terminal, on the coordinator's computer, with the app open:
+
+```bash
+agent-fleet coordinator move --to t3code   # asks for a yes
+agent-fleet coordinator move --to herdr    # the way back
+```
+
+**The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
+and waits for your answer, also while you are away. Right after the move, approve the commands of
+`agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator
+claim …`): it is taking its place; unanswered for 30 minutes, the coordinator goes
+back to herdr.
+To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
+["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; such a rule covers commands written
+`agent-fleet`, not with a whole path; the fleet does not write it. Such a rule holds for every
+Claude of yours, not only this chat, and lets each start agents, which ask nothing), or pick Full
+access in the chat, where it runs any command without asking. For the one launch of the chat the
+fleet may act in your T3 Code; it ends that right after.
+
+Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
+chat, which still believes it is the coordinator. While the app is closed nobody hands
+out work, and nothing starts the app after the computer restarts. The move needs the hub and every
+host on the same build. **Before you go back to an older agent-fleet, move the coordinator back
+first:** an older version does not see the chat and may start a second coordinator.
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
@@ -2531,6 +2570,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
 | `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
+| `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
