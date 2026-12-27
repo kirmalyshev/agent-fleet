@@ -128,6 +128,84 @@ fn review_post_outcome(
     ))
 }
 
+/// A reason is one line of a tell that every lead may get.
+const REASON_MAX: usize = 300;
+
+/// `dismiss-red`: what the fold would drop in silence is refused here, and GitHub is asked that
+/// the run is a failed one of that workflow, since a number typed too high would keep the
+/// workflow quiet for good.
+pub(crate) async fn dismiss_red(ctx: &Ctx) -> Result<()> {
+    let Cmd::DismissRed {
+        repo,
+        workflow,
+        run,
+        reason,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let me = ctx.me().await?;
+    let state = ctx.client()?.state().await.map_err(|e| {
+        anyhow::anyhow!("hub unreachable ({e}); a dismissal is refused, not spooled")
+    })?;
+    if !state.may_dismiss(&me.id, repo) {
+        bail!(
+            "{} may not dismiss a red of {repo}: ask its lead or the coordinator",
+            me.id
+        );
+    }
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > REASON_MAX || reason.contains(char::is_control)
+    {
+        bail!("--reason takes one line of 1 to {REASON_MAX} characters");
+    }
+    let gh = forge::program();
+    let branch = forge::default_branch(&gh, repo).await?;
+    let found = forge::run_of(&gh, repo, *run).await?;
+    dismissable(&found, workflow, &branch, *run)?;
+    let body = Known::RedDismissed(event::RedDismissed {
+        repo: repo.clone(),
+        workflow: workflow.clone(),
+        run: *run,
+        reason: reason.to_string(),
+    });
+    let id = ctx
+        .write_unspooled(&Envelope::new(me, &ctx.cli.project, body))
+        .await?;
+    println!(
+        "red.dismissed {id}: the next tick drops the notice of {workflow} up to run {run}; a newer failure is told again"
+    );
+    Ok(())
+}
+
+/// Whether `found`, GitHub's answer for `run`, is a failed run the watch reads of `workflow`.
+fn dismissable(found: &serde_json::Value, workflow: &str, branch: &str, run: u64) -> Result<()> {
+    let word = |key: &str| found[key].as_str().unwrap_or_default();
+    if word("workflowName") != workflow {
+        bail!(
+            "run {run} is of the workflow {:?}, not {workflow:?}",
+            word("workflowName")
+        );
+    }
+    // A side branch's run has a higher number than the red it would silence.
+    if word("headBranch") != branch {
+        bail!(
+            "run {run} is of the branch {:?}: the watch reads {branch:?}",
+            word("headBranch")
+        );
+    }
+    if !red_main::failed(found) {
+        bail!("run {run} has not failed ({:?})", word("conclusion"));
+    }
+    if !matches!(word("event"), "push" | "schedule") {
+        bail!(
+            "run {run} was started by {:?}: the watch reads pushes and scheduled runs",
+            word("event")
+        );
+    }
+    Ok(())
+}
+
 /// The batch's rebuild of a PR left behind. A hub that does not answer is said and no more: what
 /// has merged stays a merge that went through.
 async fn rebuild(
@@ -1056,5 +1134,33 @@ mod tests {
         assert!(e.contains("the sha moved"), "{e}");
         assert!(e.contains(&current[..8]), "{e}");
         assert!(!e.contains("not the reviewer"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod dismiss_tests {
+    use super::dismissable;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_failed_run_of_that_workflow_from_a_push_or_a_schedule_is_dismissed() {
+        let run = |workflow: &str, conclusion: &str, event: &str| json!({"workflowName": workflow, "conclusion": conclusion, "event": event, "headBranch": "main"});
+        let mut side = run("ci", "failure", "push");
+        side["headBranch"] = "topic".into();
+        for event in ["push", "schedule"] {
+            dismissable(&run("ci", "failure", event), "ci", "main", 3).unwrap();
+        }
+        for (found, says) in [
+            (run("docs", "failure", "push"), "of the workflow \"docs\""),
+            (run("ci", "success", "push"), "has not failed"),
+            (run("ci", "", "push"), "has not failed"),
+            (run("ci", "failure", "pull_request"), "started by"),
+            (side, "of the branch \"topic\""),
+        ] {
+            let e = dismissable(&found, "ci", "main", 3)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(says), "{e}");
+        }
     }
 }

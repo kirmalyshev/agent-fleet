@@ -104,10 +104,16 @@ export const answers = answerStore({
 });
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
+
+/** The place of words typed beside a goal or a note among the drafts (#2724): `draft`, and for a
+ *  goal's reword `known`, `why` and the version they were written on. */
+export const wordsPlace = (field: 'reword' | 'no' | 'missing' | 'note', ...ids: string[]) => ['words', field, ...ids].join(':');
+/** The oldest go: a proposal somebody else answered leaves its words with nothing to show them. */
+const MOST_WORDS = 20;
 
 /** A pane composer's place among the drafts; an ask's id never starts so. */
 export const paneField = (agent: string) => `pane:${agent}`;
@@ -189,6 +195,20 @@ export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {..
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
 
+/** Keeps the words of one place, or with `null` forgets them. Nothing sends them but a press. */
+export function keepWords(place: string, words: Card | null) {
+  const cards = {...kept.cards};
+  delete cards[place];
+  if (words) cards[place] = {...words, at: Date.now()};
+  const all = Object.keys(cards).filter(id => id.startsWith('words:'));
+  all.sort((a, b) => (cards[b].at ?? 0) - (cards[a].at ?? 0)).slice(MOST_WORDS).forEach(id => delete cards[id]);
+  set({...kept, cards});
+}
+/** Forgets the words the hub now has: not those typed since `sent` was read. */
+export function wordsArrived(place: string, sent: Card) {
+  if (kept.cards[place] && cardOf(place) === sent) keepWords(place, null);
+}
+
 /** What the card's field would send now. */
 export const draftOf = (ask: string) => composed(cardOf(ask).draft ?? '', cardOf(ask).files);
 
@@ -228,7 +248,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
   listed.forEach(ask => theirs.delete(ask));
-  const stays = ([ask, card]: [string, Card]) => theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  const stays = ([ask, card]: [string, Card]) => theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || ask.startsWith('words:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (cards.every(stays)) return;
   cards.filter(entry => !stays(entry)).forEach(([, card]) => card.files?.forEach(file => forgetFile(file.key)));

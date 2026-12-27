@@ -710,11 +710,7 @@ impl State {
                 due.at.format("%Y-%m-%dT%H:%MZ"),
                 t.title
             );
-            let held = self
-                .blockers
-                .values()
-                .find(|b| b.task.as_deref() == Some(tid.as_str()));
-            if let Some(b) = held {
+            if let Some((_, b)) = self.holding(tid).next() {
                 text += &format!(" (blocked: {})", b.what);
             }
             text += &format!(". Ended: agent-fleet task done {tid}");
@@ -763,11 +759,24 @@ impl State {
     }
 
     /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-    /// recipient) is answered once the lead told it something since; that is no hold.
+    /// recipient) is answered once its lead chain told it something since; that is no hold. A
+    /// letter of anybody else answers nothing.
     pub(crate) fn blocker_answered(&self, id: &str, b: &Blocker) -> bool {
         b.by == id
             && b.owner.as_deref().is_some_and(|o| self.is_lead_of(o, id))
-            && self.told.get(id).is_some_and(|t| *t > b.since)
+            && self.lead_told.get(id).is_some_and(|t| *t > b.since)
+    }
+
+    /// The open blockers that hold `task`, by their ids: not a question its lead has answered.
+    /// The one rule of "blocked by a blocker" for `doctor`, the goals, the board and the rest
+    /// (#2714); a task is also blocked while a dependency is unfinished.
+    pub(crate) fn holding<'a>(
+        &'a self,
+        task: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a Blocker)> {
+        (self.blockers.iter()).filter(move |(_, b)| {
+            b.task.as_deref() == Some(task) && !self.blocker_answered(&b.by, b)
+        })
     }
 
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
@@ -815,17 +824,14 @@ impl State {
                 }
                 let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
                     // A question addressed to an agent (#1750) is not one a person holds.
-                    a.addressee.is_none()
+                    self.asked_of(a).is_none()
                         && a.task.as_deref() == Some(id)
                         && (a.by == root || Some(a.by.as_str()) == owner)
                 });
                 let led = owner
                     .filter(|o| *o != root)
                     .is_some_and(|o| lead_up(o) || self.chain(o).into_iter().any(lead_up));
-                let blocked = self.blockers.values().any(|b| {
-                    b.task.as_deref() == Some(id)
-                        && !owner.is_some_and(|o| self.blocker_answered(o, b))
-                });
+                let blocked = self.holding(id).next().is_some();
                 let dep = t
                     .blocked_by
                     .iter()
@@ -4366,6 +4372,67 @@ mod tests {
         }
         assert!(s.tasks.contains_key("task:app/7"));
         assert!(s.tasks.contains_key("task:default/7"));
+    }
+
+    /// A lead, a peer and `a` under it, which put a question about `task:p/1` to the lead; then a
+    /// letter from `by`.
+    fn answered_by(by: &str) -> State {
+        let (lead, peer, a) = ("agent:h/s/lead", "agent:h/s/peer", "agent:h/s/a");
+        let mut s = State::default();
+        let mut at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let mut put = |s: &mut State, by: &str, kind: &str, data: serde_json::Value| {
+            at += chrono::Duration::minutes(1);
+            let actor = by.split(':').next().unwrap();
+            let e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": at,
+                "actor": {"kind": actor, "id": by}, "project": "p", "type": kind, "data": data});
+            // A letter names no task.
+            let mut e = e;
+            if kind.starts_with("task.") || kind == "blocker.raised" {
+                e["task"] = serde_json::json!("task:p/1");
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        for (agent, level, above) in [
+            (lead, "domain-lead", None),
+            (peer, "implementer", Some(lead)),
+            (a, "implementer", Some(lead)),
+        ] {
+            let up = serde_json::json!({"agent": agent, "host": "h", "state": "idle"});
+            put(&mut s, "host:h", "agent.up", up);
+            let role = serde_json::json!({"agent": agent, "level": level, "lead": above});
+            put(&mut s, "host:h", "agent.role", role);
+        }
+        let work = serde_json::json!({"agent": a});
+        put(&mut s, lead, "task.assigned", work);
+        let asked = serde_json::json!({"what": "which one?", "owner": lead});
+        put(&mut s, a, "blocker.raised", asked);
+        let letter = serde_json::json!({"to": a, "kind": "FYI", "ref": "x", "text": "t"});
+        put(&mut s, by, "msg.sent", letter);
+        s
+    }
+
+    /// #2714: only the lead chain's letter answers a question put to the lead.
+    #[test]
+    fn only_the_lead_chain_answers_a_blocked_question() {
+        let held = |by| answered_by(by).holding("task:p/1").count();
+        assert_eq!(held("agent:h/s/peer"), 1, "a peer's letter is no answer");
+        assert_eq!(held("agent:h/s/lead"), 0, "its lead's is");
+    }
+
+    /// #2714: an answered question blocks nothing anywhere: not the goals' numbers, not the board.
+    #[test]
+    fn an_answered_question_blocks_neither_the_goals_nor_the_board() {
+        for (by, blocked) in [("agent:h/s/peer", true), ("agent:h/s/lead", false)] {
+            let s = answered_by(by);
+            let row = s.task_row("task:p/1", &s.tasks["task:p/1"]);
+            assert_eq!(
+                row == Some(crate::state::TaskRow::Blocked),
+                blocked,
+                "goals: {row:?}"
+            );
+            let shown = s.board_projection(chrono::DateTime::UNIX_EPOCH, false);
+            assert_eq!(!shown.blockers.is_empty(), blocked, "board");
+        }
     }
 
     const ROOT: &str = "agent:h/s/root";
