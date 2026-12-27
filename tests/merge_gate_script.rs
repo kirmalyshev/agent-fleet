@@ -1133,6 +1133,22 @@ fn a_changed_script_runs_the_tests_that_name_it() {
 }
 
 #[test]
+fn a_changed_workflow_runs_ci_workflow_and_the_tests_that_name_it() {
+    let base = [
+        ("tests/w.rs", "const W: &str = \"workflows/release.yml\";\n"),
+        ("tests/ci_workflow.rs", ""),
+        ("tests/built_workflow.rs", "// reads a name it builds\n"),
+    ];
+    let change = [(".github/workflows/release.yml", "x\n")];
+    let (ok, out, err, args) = short_gate(&base, &change, &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    for target in ["--test ci_workflow ", "--test built_workflow ", "--test w "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+}
+
+#[test]
 fn a_change_of_the_gates_own_script_runs_the_whole_suite() {
     let (ok, out, err, args) = short_gate(&[], &[("scripts/webkit-gate.sh", "exit 0\n")], &[], &[]);
     assert!(ok, "{out}{err}");
