@@ -25,4 +25,9 @@ if ! grep -q 'android:networkSecurityConfig' "$manifest"; then
 fi
 grep -q 'android:networkSecurityConfig="@xml/network_security_config"' "$manifest"
 if grep -q 'usesCleartextTraffic' "$manifest"; then exit 1; fi
+# The shown name. `productName` stays `agent-fleet`: it names the app's files too.
+strings=$main/res/values/strings.xml
+name=$("$here/name.sh")
+sed -i -E "s#(<string name=\"(app_name|main_activity_title)\">)[^<]*#\1$name#" "$strings"
+grep -qF "<string name=\"app_name\">$name</string>" "$strings"
 "$here/icons.sh" android

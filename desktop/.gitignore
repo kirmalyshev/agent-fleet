@@ -4,3 +4,4 @@
 /binaries/
 # The workspace's own build output: the root .gitignore matches its own target/ only.
 /target/
+/generated/
