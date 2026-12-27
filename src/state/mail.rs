@@ -3397,6 +3397,7 @@ mod tests {
                 Known::AskWithdrawn(AskWithdrawn {
                     answer: None,
                     reason: "x".into(),
+                    standing: None,
                 }),
             )
             .re(&by_tell)

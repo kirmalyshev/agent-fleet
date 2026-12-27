@@ -8300,6 +8300,7 @@ console.log("ok");
         let chat = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
+            standing: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -8353,6 +8354,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8426,6 +8428,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -8539,6 +8542,7 @@ console.log("ok");
         let body = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("yes".into()),
             reason: "r".into(),
+            standing: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8553,6 +8557,7 @@ console.log("ok");
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "stale".into(),
+                standing: None,
             }),
         )
         .re(ask);
@@ -9508,6 +9513,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9753,6 +9759,7 @@ console.log("ok");
             let words = Known::AskWithdrawn(AskWithdrawn {
                 answer: Some("blue".into()),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
