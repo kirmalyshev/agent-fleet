@@ -1249,6 +1249,7 @@ impl Host {
             // unpushed go whatever the free space.
             crate::sweep::sweep_scratch_clones(
                 &crate::transcripts::scratch_root(),
+                &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
                 probe,
                 crate::sweep::real_pr_head,
                 &mut trep,
@@ -1263,12 +1264,18 @@ impl Host {
             let floor = !job.floor_short.is_empty();
             if floor {
                 let base = crate::tmpdir::base();
-                let cands = crate::sweep::floor_candidates(
-                    cache.as_deref(),
-                    base.as_deref(),
-                    &job.retired_tmp,
-                    &crate::sweep::build_caches(),
-                );
+                // It walks what is held and asks git there: off the runtime.
+                let (at, retired) = (cache.clone(), job.retired_tmp.clone());
+                let cands = tokio::task::spawn_blocking(move || {
+                    crate::sweep::floor_candidates(
+                        at.as_deref(),
+                        base.as_deref(),
+                        &retired,
+                        &crate::sweep::build_caches(),
+                    )
+                })
+                .await
+                .unwrap_or_default();
                 // A filesystem under twice the line is never short (`short_filesystems`): no
                 // sweep could lift it, so nothing on it goes.
                 let fs = |p: &Path| {
