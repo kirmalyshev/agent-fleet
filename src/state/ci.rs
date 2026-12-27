@@ -41,6 +41,8 @@ impl State {
     }
 
     /// The fold of the events only the watch of CI reads.
+    // `match`, not `if let`: the fold's own test reads an arm for each variant.
+    #[allow(clippy::single_match)]
     pub(super) fn fold_ci(&mut self, e: &Event, k: &Known) {
         match k {
             Known::RedDismissed(d) => {

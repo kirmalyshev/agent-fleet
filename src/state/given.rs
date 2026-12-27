@@ -856,6 +856,7 @@ mod tests {
             "goal.reopened",
             "task.goal",
             "task.record",
+            "red.dismissed",
             "task.looked",
             "answer.marked",
             "decision.noted",
