@@ -4643,6 +4643,22 @@ A probe that never starts opens it for another 30 min; one with no verdict lets 
 after 30 min. Any agent of the profile there reaching `working` closes it. Nothing running is
 stopped or retired. The host tells the coordinator `PROFILE-HELD` once per outage.
 
+### Quiet tells to a lead
+
+With `[tells] quiet_to_leads = true` (off unless set), an agent's tell for information to a lead
+(domain or implementation lead, not the root coordinator, which has its digest) does not ring at
+once (#2823):
+
+| Kind an agent sends | To a lead |
+|---|---|
+| `INFO`, `FYI`, `NOTE`, `ACK` | waits; all that wait ring once, 15 minutes after the oldest, or with the next tell that rings |
+| `DONE`, `MERGED`, `READY`, `REPORT`, `ANSWER`, `ASK`, `QUESTION`, `DECIDE`, `REVIEW`, `CHANGES`, `GO`, `STOP`, `HOLD`, `BLOCKED`, `HANDOFF`, `OPEN`, `FIX`, `RETIRE` | rings at once |
+
+The fleet's own kinds, a kind not known and a person's words ring as without the switch. The one
+ring stands for all that wait: `agent-fleet read` brings them. For its 15 minutes such a tell is
+not `lost` (`stats`), not `undelivered` (`doctor`) and not `unread` (the sender is not told), and
+it gives no sample to the ring times.
+
 ### fleet.toml per key
 
 Each key is taken from the first that has it: the machine's section for the repository

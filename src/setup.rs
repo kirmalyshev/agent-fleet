@@ -475,6 +475,7 @@ pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
             .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
         cpu_pct: c.heavy_cpu_pct.unwrap_or(d.cpu_pct),
         swap_used: c.swap_used_gb.map(crate::fleet_config::disk_floor_bytes),
+        quiet_tells: crate::fleet_config::tells_quiet(Some(dir)),
     })
 }
 
@@ -2403,7 +2404,7 @@ digest_sec = 0
     }
 
     #[test]
-    fn a_repos_own_fleet_toml_replaces_the_machines_rules() {
+    fn a_repos_own_fleet_toml_goes_over_the_machines_per_key() {
         let machine = tempfile::tempdir().unwrap();
         init(machine.path(), &["codex"]).unwrap();
         let co = tempfile::tempdir().unwrap();
@@ -2420,7 +2421,10 @@ digest_sec = 0
         .unwrap();
         let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, own);
-        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["p"]);
+        // Its rules route; the machine's other profiles come along (#2823).
+        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "p"]);
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].profile, ["p"]);
         // An error names the file that was read.
         std::fs::write(own.join("fleet.toml"), "nope = 1").unwrap();
         let e = format!(

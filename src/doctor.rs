@@ -30,6 +30,8 @@ pub struct HeavyLimits {
     pub cpu_pct: u32,
     /// Swap in use past which a host is a `swap` finding; off unless the machine sets it.
     pub swap_used: Option<u64>,
+    /// `[tells] quiet_to_leads`: a tell that waits on purpose is not yet `undelivered`.
+    pub quiet_tells: bool,
 }
 
 impl Default for HeavyLimits {
@@ -38,6 +40,7 @@ impl Default for HeavyLimits {
             rss_kb: HEAVY_RSS_KB,
             cpu_pct: HEAVY_CPU_PCT,
             swap_used: None,
+            quiet_tells: false,
         }
     }
 }
@@ -3455,7 +3458,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     // oldest, and what the recipient is doing. A recipient that is not up has no host to ring
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
-    for m in s.msgs().values().filter(|m| now - m.since >= UNDELIVERED) {
+    let waited = |m: &crate::state::Msg| {
+        UNDELIVERED + s.waits_for(&m.from, &m.to, &m.kind, heavy.quiet_tells)
+    };
+    for m in s.msgs().values().filter(|m| now - m.since >= waited(m)) {
         let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(r)) else {
             continue;
         };

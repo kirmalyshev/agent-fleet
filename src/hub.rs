@@ -116,6 +116,8 @@ pub struct Hub {
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
+    /// The machine's `[tells] quiet_to_leads`, read when the hub starts.
+    quiet_tells: bool,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -408,6 +410,7 @@ impl Hub {
             remote: Default::default(),
             pane_tokens: None,
             instance: None,
+            quiet_tells: false,
             pane_message_field: false,
         })
     }
@@ -2643,6 +2646,7 @@ pub async fn serve(
         Ok(table) => hub.prices = table,
         Err(e) => eprintln!("agent-fleet hub: [prices]: {e:#}; going by the repository's"),
     }
+    hub.quiet_tells = crate::fleet_config::tells_quiet(config_dir.as_deref());
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -3345,7 +3349,11 @@ fn board_json(
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
-    let mut findings = crate::doctor::findings(s, now);
+    let limits = crate::doctor::HeavyLimits {
+        quiet_tells: hub.quiet_tells,
+        ..Default::default()
+    };
+    let mut findings = crate::doctor::findings_with(s, now, limits);
     findings.extend(
         hub.runs
             .as_ref()
@@ -3936,12 +3944,12 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
 /// file-backed store, so it never sits inside the lock; a store with no file (tests) reads the
 /// live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
-    let (db, state) = {
+    let (db, state, quiet) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
-        (h.db.clone(), h.state.clone())
+        (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
-    let mut fold = stats::Window::new(chrono::Utc::now(), window);
+    let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
     let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
     match db {

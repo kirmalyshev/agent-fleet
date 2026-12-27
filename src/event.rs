@@ -992,7 +992,78 @@ pub enum TellKind {
     Other,
 }
 
+/// What a tell of one kind does to a lead, where `[tells] quiet_to_leads` is on (#2823).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TellRing {
+    /// An agent's word somebody acts on: rung at once.
+    AtOnce,
+    /// An agent's word for information: it waits and rings together with the others.
+    Waits,
+    /// The fleet's own kinds, and a kind not known: rung as with the switch off.
+    AsToday,
+}
+
 impl TellKind {
+    /// Whether a lead is rung for this kind at once. The one place that says it: a new kind
+    /// does not compile until it is placed.
+    pub fn ring(self) -> TellRing {
+        match self {
+            Self::Info | Self::Fyi | Self::Note | Self::Ack => TellRing::Waits,
+            Self::Done
+            | Self::Merged
+            | Self::Ready
+            | Self::Report
+            | Self::Answer
+            | Self::Ask
+            | Self::Question
+            | Self::Decide
+            | Self::Review
+            | Self::Changes
+            | Self::Go
+            | Self::Stop
+            | Self::Hold
+            | Self::Blocked
+            | Self::Handoff
+            | Self::Open
+            | Self::Fix
+            | Self::Retire => TellRing::AtOnce,
+            Self::Decision
+            | Self::HandoffAsk
+            | Self::Continue
+            | Self::Resume
+            | Self::Idle
+            | Self::Slow
+            | Self::Stalled
+            | Self::Hung
+            | Self::Orphan
+            | Self::Unread
+            | Self::StillWaiting
+            | Self::Unblocked
+            | Self::Deadletter
+            | Self::TellDigest
+            | Self::Tick
+            | Self::Rotate
+            | Self::Account
+            | Self::Quota
+            | Self::RateLimit
+            | Self::SpawnFailed
+            | Self::NeverStarted
+            | Self::ProfileHeld
+            | Self::Escalated
+            | Self::Update
+            | Self::Held
+            | Self::Unmanaged
+            | Self::Chain
+            | Self::Digest
+            | Self::Approved
+            | Self::OrphanPr
+            | Self::Checks
+            | Self::Card
+            | Self::HighLoad
+            | Self::Other => TellRing::AsToday,
+        }
+    }
+
     /// Every named kind and its wire spelling.
     pub const NAMED: [(TellKind, &'static str); 55] = [
         (Self::Ready, "READY"),
@@ -4073,6 +4144,21 @@ pub fn api_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #2823: every kind is placed, and only these four wait.
+    #[test]
+    fn every_tell_kind_rings_or_waits() {
+        let of = |ring: TellRing| -> Vec<&str> {
+            let named = TellKind::NAMED.iter().filter(|(k, _)| k.ring() == ring);
+            named.map(|(_, wire)| *wire).collect()
+        };
+        assert_eq!(of(TellRing::Waits), ["ACK", "INFO", "FYI", "NOTE"]);
+        for (kind, wire) in TellKind::NAMED {
+            let fleets_own = kind.ring() == TellRing::AsToday;
+            assert_eq!(kind.is_agent(), !fleets_own, "{wire}");
+        }
+        assert_eq!(TellKind::Other.ring(), TellRing::AsToday);
+    }
+
     use super::*;
 
     /// #456 point 8: every named kind reads back as itself, no spelling is listed twice, and a

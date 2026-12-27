@@ -1,7 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
-use crate::event::TellKind;
+use crate::event::{Level, TellKind, TellRing};
 use crate::program::Program;
 use chrono::Duration;
 
@@ -91,6 +91,13 @@ pub enum MailStatus {
     DeadLettered,
     Dropped,
 }
+
+/// A doorbell still undelivered after this long counts as lost (`stats`), on top of what it
+/// waits on purpose (`State::waits_for`).
+pub const LOST_AFTER_S: i64 = 600;
+
+/// How long a quiet tell to a lead waits at most for others to ring with (#2823).
+pub const QUIET_WAIT: chrono::Duration = chrono::Duration::minutes(15);
 
 /// A read doorbell is kept this long after the read, for its sender to see.
 pub const READ_KEPT: chrono::Duration = chrono::Duration::hours(24);
@@ -280,6 +287,59 @@ pub(super) fn quiet_kind(kind: &str) -> bool {
 }
 
 impl State {
+    /// Whether `m` is a tell that waits on purpose where `[tells] quiet_to_leads` is on: an
+    /// agent's word for information (`TellKind::ring`) to a lead. The coordinator has its digest.
+    fn waits_quietly(&self, from: &str, to: &str, kind: &str) -> bool {
+        from.starts_with("agent:")
+            && TellKind::parse(kind).ring() == TellRing::Waits
+            && self.recipient(to).is_some_and(|to| {
+                self.roles.get(to).is_some_and(|r| {
+                    matches!(r.level, Level::ImplementationLead | Level::DomainLead)
+                })
+            })
+    }
+
+    /// How long such a tell is left undelivered on purpose: nothing that counts it lost, stuck
+    /// or unread starts before this is over. `quiet`: the switch.
+    pub fn waits_for(&self, from: &str, to: &str, kind: &str, quiet: bool) -> chrono::Duration {
+        match quiet && self.waits_quietly(from, to, kind) {
+            true => QUIET_WAIT,
+            false => chrono::Duration::zero(),
+        }
+    }
+
+    /// Whether the undelivered quiet tell `id` is left waiting now. Where it is not, one ring
+    /// stands for all that wait: the recipient's `read` brings them.
+    pub fn held_quiet(&self, id: &str, now: DateTime<Utc>) -> bool {
+        let Some(m) = self.mail.get(id).map(|m| &m.msg) else {
+            return false;
+        };
+        if !self.waits_quietly(&m.from, &m.to, &m.kind) {
+            return false;
+        }
+        let to = self.recipient(&m.to);
+        let mut oldest = (m.since, id);
+        for (other, mail) in self.queued() {
+            let o = &mail.msg;
+            if self.recipient(&o.to) != to {
+                continue;
+            }
+            match *mail.state() {
+                // Rung since this one was sent: that ring's `read` brings it too.
+                MailState::Delivered { at, .. } if at >= m.since && now - at < QUIET_WAIT => {
+                    return true;
+                }
+                MailState::Sent if self.waits_quietly(&o.from, &o.to, &o.kind) => {
+                    oldest = oldest.min((o.since, other.as_str()));
+                }
+                // One that rings at once is on its way: this one goes with it.
+                MailState::Sent if !o.silent() && now - o.since < QUIET_WAIT => return true,
+                _ => {}
+            }
+        }
+        oldest.1 != id || now - oldest.0 < QUIET_WAIT
+    }
+
     /// A `MERGED` tell to the root coordinator about a PR whose `merge.done` the log already
     /// holds, and that carries nothing beyond the PR, a sha and "merged", says nothing new
     /// (#456): its host closes it unrung. Any other word (another `#n`, a follow-up) rings it.
@@ -764,7 +824,12 @@ impl State {
     /// the other tells. Each tell goes back once (`escalated`) and stays queued. A recipient that
     /// is mid-turn is never bounced for it. Status reports, informational tells and the fleet's own
     /// letters never go back.
-    pub fn escalations(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
+    pub fn escalations(
+        &self,
+        host: &str,
+        now: DateTime<Utc>,
+        quiet: bool,
+    ) -> Vec<(String, MsgSent)> {
         type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
         for (id, m, delivered) in self
@@ -777,7 +842,13 @@ impl State {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
                     && !quiet_kind(&m.kind)
-                    && now - m.since >= UNREAD_ESCALATE
+                    // One not rung yet may still be waiting on purpose.
+                    && now - m.since
+                        >= UNREAD_ESCALATE
+                            + match self.mail.get(*id).map(Mail::state) {
+                                Some(MailState::Sent) => self.waits_for(&m.from, &m.to, &m.kind, quiet),
+                                _ => chrono::Duration::zero(),
+                            }
                     && !m.expired(now)
                     && self.agents.contains_key(&m.from)
                     // A pane outside the fleet tree is never rung on the fleet's own
@@ -2560,7 +2631,7 @@ mod tests {
                 tell(kind),
             ];
             let s = State::fold(&events);
-            assert!(s.escalations("h", now).is_empty(), "{kind}");
+            assert!(s.escalations("h", now, false).is_empty(), "{kind}");
         }
 
         let events = [
@@ -2577,7 +2648,55 @@ mod tests {
             s.mail
                 .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
-        assert_eq!(s.escalations("h", now).len(), 1, "TASK");
+        assert_eq!(s.escalations("h", now, false).len(), 1, "TASK");
+    }
+
+    /// #2823: a lead's tells for information wait and ring once; the rest ring as before.
+    #[test]
+    fn quiet_tells_to_a_lead_wait_and_one_ring_stands_for_all() {
+        let now = Utc::now();
+        let min = chrono::Duration::minutes;
+        let (lead, imp) = ("agent:h/s/lead", "agent:h/s/imp");
+        let mut s = State::fold(&[
+            role("agent:h/s/root", Level::RootCoordinator),
+            role_led(lead, Level::DomainLead, Some("agent:h/s/root")),
+            role_led(imp, Level::Implementer, Some(lead)),
+        ]);
+        let msg = |to: &str, from: &str, kind: &str, ago: i64| Msg {
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            reference: "x".into(),
+            text: "t".into(),
+            since: now - min(ago),
+        };
+        let put = |s: &mut State, id: &str, m: Msg| {
+            s.mail.insert(id.into(), crate::tell::Mail::sent(m));
+        };
+        put(&mut s, "1", msg(lead, imp, "INFO", 5));
+        put(&mut s, "2", msg(lead, imp, "ACK", 1));
+        // Not a lead, the root, a person, a result: none of these waits.
+        put(&mut s, "3", msg(imp, lead, "INFO", 1));
+        put(&mut s, "4", msg("agent:h/s/root", lead, "INFO", 1));
+        put(&mut s, "5", msg(lead, "human:board", "NOTE", 1));
+        assert!(!s.held_quiet("3", now) && !s.held_quiet("4", now) && !s.held_quiet("5", now));
+        s.mail.remove("5");
+        assert!(s.held_quiet("1", now) && s.held_quiet("2", now));
+        assert_eq!(s.waits_for(imp, lead, "INFO", true), QUIET_WAIT);
+        assert!(s.waits_for(imp, lead, "INFO", false).is_zero());
+        // 15 minutes after the oldest: that one rings, for all.
+        let later = now + min(10);
+        assert!(!s.held_quiet("1", later));
+        assert!(s.held_quiet("2", later));
+        let rung = crate::tell::Mail::delivered(s.mail["1"].msg.clone(), later, 1);
+        s.mail.insert("1".into(), rung);
+        assert!(s.held_quiet("2", later + min(10)), "its `read` brings it");
+        assert!(!s.held_quiet("2", later + min(16)), "it was not read");
+        // One that rings at once takes it along.
+        s.mail.remove("1");
+        put(&mut s, "6", msg(lead, imp, "DONE", 0));
+        assert!(!s.held_quiet("6", now));
+        assert!(s.held_quiet("2", now + min(14)));
     }
 
     #[test]
@@ -2674,10 +2793,10 @@ mod tests {
         let now = Utc::now();
         let mut s = esc_state("working", 30, now);
         esc_tell(&mut s, "t", now);
-        assert!(s.escalations("h", now).is_empty());
+        assert!(s.escalations("h", now, false).is_empty());
         let mut s = esc_state("working", 61, now);
         esc_tell(&mut s, "t", now);
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         assert_eq!(got.len(), 1);
         assert!(
             got[0].1.text.contains("no turn boundary for 1h01m"),
@@ -2699,7 +2818,7 @@ mod tests {
         ] {
             let mut s = esc_state(state, mins, now);
             esc_tell(&mut s, "t", now);
-            let got = s.escalations("h", now);
+            let got = s.escalations("h", now, false);
             match want {
                 None => assert!(got.is_empty(), "{state} {mins}"),
                 Some(w) => assert!(got[0].1.text.contains(w), "{state}: {}", got[0].1.text),
@@ -2713,7 +2832,7 @@ mod tests {
         let now = Utc::now();
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 0);
-        assert!(s.escalations("h", now).is_empty(), "just delivered");
+        assert!(s.escalations("h", now, false).is_empty(), "just delivered");
         // A tell never delivered to an idle agent is still to be rung for the first minutes,
         // then goes back to its sender once (#1217).
         for (mins, n) in [(2, 0), (10, 1), (30, 1)] {
@@ -2721,12 +2840,12 @@ mod tests {
             esc_tell(&mut s, "t", now);
             let msg = s.mail["t"].msg.clone();
             s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-            let got = s.escalations("h", now);
+            let got = s.escalations("h", now, false);
             assert_eq!(got.len(), n, "idle {mins} min");
             if n == 1 {
                 assert!(got[0].1.text.contains("is idle (ring not delivered)"));
                 s.escalated.insert("t".into());
-                assert!(s.escalations("h", now).is_empty(), "once");
+                assert!(s.escalations("h", now, false).is_empty(), "once");
             }
         }
         // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
@@ -2736,7 +2855,7 @@ mod tests {
             esc_tell(&mut s, "t", now);
             let msg = s.mail["t"].msg.clone();
             s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
-            let got = s.escalations("h", now);
+            let got = s.escalations("h", now, false);
             assert_eq!(got.len(), n, "blocked {mins} min");
             if n == 1 {
                 assert!(got[0].1.text.contains("is blocked (ring not delivered)"));
@@ -2757,10 +2876,10 @@ mod tests {
                 since: now - chrono::Duration::minutes(30),
             }),
         );
-        assert!(s.escalations("h", now).is_empty(), "never delivered");
+        assert!(s.escalations("h", now, false).is_empty(), "never delivered");
         let mut s = esc_state("idle", 0, now);
         esc_tell_delivered(&mut s, "t", now, 10);
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         assert_eq!(got.len(), 1);
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(got[0].1.clone()))
@@ -2769,7 +2888,7 @@ mod tests {
         );
         // A later tell, delivered 10 min ago, bounces once on its own.
         esc_tell_delivered(&mut s, "u", now, 10);
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         assert_eq!(got.len(), 1);
         assert!(got[0].1.closes.is_empty() && got[0].1.text.contains("x#u"));
         s.apply(
@@ -2777,7 +2896,7 @@ mod tests {
                 .re("u")
                 .into_event(),
         );
-        assert!(s.escalations("h", now).is_empty());
+        assert!(s.escalations("h", now, false).is_empty());
     }
 
     #[test]
@@ -2791,7 +2910,7 @@ mod tests {
         s.agents
             .insert("agent:h/s/root".into(), s.agents["agent:h/s/lead"].clone());
         s.mail.insert("c".into(), other);
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         let mut to: Vec<&str> = got.iter().map(|(_, l)| l.to.as_str()).collect();
         to.sort();
         assert_eq!(to, ["agent:h/s/lead", "agent:h/s/root"]);
@@ -2829,7 +2948,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             esc_tell(&mut s, id, now);
         }
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         assert_eq!(got.len(), 1);
         let (_, l) = &got[0];
         assert_eq!(l.closes.len(), 2);
@@ -2843,7 +2962,10 @@ mod tests {
                 .re(&got[0].0)
                 .into_event(),
         );
-        assert!(s.escalations("h", now).is_empty(), "all three marked");
+        assert!(
+            s.escalations("h", now, false).is_empty(),
+            "all three marked"
+        );
     }
 
     #[test]
@@ -2921,7 +3043,7 @@ mod tests {
             s.mail
                 .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
-        let got = s.escalations("h", now);
+        let got = s.escalations("h", now, false);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["old", "rung"], "{got:?}");
         let (_, back) = &got[0];
@@ -2941,7 +3063,7 @@ mod tests {
             back.text
         );
         assert!(
-            s.escalations("k", now).is_empty(),
+            s.escalations("k", now, false).is_empty(),
             "only the recipient's host"
         );
         // #460: stopped on its account, the agent cannot read until a human logs in.
@@ -2951,7 +3073,7 @@ mod tests {
             signalled("account", None, "claude", now).unwrap(),
         );
         let ids: Vec<String> = stopped
-            .escalations("h", now)
+            .escalations("h", now, false)
             .into_iter()
             .map(|(id, _)| id)
             .collect();
@@ -2959,7 +3081,7 @@ mod tests {
         // Mid-turn, the agent cannot read: no escalation.
         up(&mut s, "agent:h/s/a", "working");
         up(&mut s, "agent:h/s/b", "working");
-        assert!(s.escalations("h", now).is_empty());
+        assert!(s.escalations("h", now, false).is_empty());
         up(&mut s, "agent:h/s/a", "blocked");
         up(&mut s, "agent:h/s/b", "blocked");
 
@@ -2970,10 +3092,13 @@ mod tests {
                 .into_event()
         };
         s.apply(&letter(ActorKind::Agent, "old"));
-        assert_eq!(s.escalations("h", now).len(), 2);
+        assert_eq!(s.escalations("h", now, false).len(), 2);
         s.apply(&letter(ActorKind::Host, "old"));
         s.apply(&letter(ActorKind::Host, "rung"));
-        assert!(s.escalations("h", now).is_empty(), "each goes back once");
+        assert!(
+            s.escalations("h", now, false).is_empty(),
+            "each goes back once"
+        );
         assert!(s.unread().contains_key("old") && s.unread().contains_key("rung"));
         // Read: the mark goes with the tell, and a letter for it (a lagging view) adds nothing.
         s.apply(
