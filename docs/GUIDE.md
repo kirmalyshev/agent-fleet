@@ -1550,6 +1550,12 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
+The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
+tested. A run with another failed job stays red and is left alone.
+When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
+merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
+them until it passes, however many mends follow.
 A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
