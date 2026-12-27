@@ -29,14 +29,14 @@ function Reached({t}: {t: AcrossRow}) {
     return (
       <VStack gap={0.5} hAlign="start">
         <Token size="sm" color="red" label="failed" />
-        <Dim>{t.from.startsWith('peer:') ? 'It never reached the agent here.' : 'It did not arrive on the other side, and no reason came with it. Send it again if it still matters.'}</Dim>
+        <Dim>{t.from.startsWith('peer:') ? 'It never reached the agent here.' : 'It did not arrive. Send it again if it still matters.'}</Dim>
       </VStack>
     );
   }
   if (!isQuestion(t) || state === 'answered') return <Plain>{state}</Plain>;
   return (
     <VStack gap={0.5}>
-      <Plain>no answer yet</Plain>
+      <Text>no answer yet</Text>
       <Dim>{state === 'read' ? `read ${ago(at)} ago` : state}</Dim>
     </VStack>
   );
@@ -75,7 +75,10 @@ export function Across({board, filter}: {board: Rest; filter: string}) {
         <Heading level={2}>Other fleets</Heading>
         <Text type="supporting" color="secondary">{acrossLine(waiting, failed)}</Text>
         {(board.peers ?? []).map(link => (
-          <Text key={link.name} type="supporting" color="secondary">{linkLine(link)}</Text>
+          <Text key={link.name} type="supporting" color="secondary">
+            {/* While it is down nothing goes out. */}
+            <span style={link.connected ? undefined : {color: 'var(--color-text-orange)'}}>{linkLine(link)}</span>
+          </Text>
         ))}
       </VStack>
       <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['Nothing new', 'Older messages are in agent-fleet sent --across.']} foot={isCut ? <Dim>more in agent-fleet sent --across</Dim> : undefined} />
