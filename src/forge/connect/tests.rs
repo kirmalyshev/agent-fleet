@@ -84,7 +84,7 @@ fn the_printed_command_writes_the_token_from_any_shell() {
 }
 
 #[tokio::test]
-async fn a_missing_token_is_said_once_a_day() {
+async fn a_missing_token_is_said_every_time() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("fleet.toml"),
@@ -94,11 +94,9 @@ async fn a_missing_token_is_said_once_a_day() {
         ),
     )
     .unwrap();
-    let said = dir.path().join("said");
-    let look = |said| crate::forge::server_findings(dir.path(), said);
-    let first = look(Some(&said)).await;
-    assert!(first.len() == 1 && first[0].0, "{first:?}");
-    assert!(first[0].2.contains("no token yet"), "{first:?}");
-    assert_eq!(look(Some(&said)).await, []);
-    assert_eq!(look(None).await.len(), 1);
+    for _ in 0..2 {
+        let found = crate::forge::server_findings(dir.path()).await;
+        assert!(found.len() == 1 && found[0].0, "{found:?}");
+        assert!(found[0].2.contains("no token yet"), "{found:?}");
+    }
 }

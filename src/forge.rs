@@ -491,30 +491,10 @@ fn missing_token(entry: &crate::fleet_config::ForgeServer, home: Option<&Path>) 
     matches!(file.try_exists(), Ok(false)).then_some(file)
 }
 
-/// Whether the missing token of `repo` is to be said now: not when it was within a day. `said`
-/// is a folder of the fleet's state; `None` says it every time.
-fn due(said: Option<&Path>, repo: &str) -> bool {
-    let Some(dir) = said else { return true };
-    let stamp = dir.join(repo.to_ascii_lowercase().replace('/', "+"));
-    let recent = std::fs::metadata(&stamp)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < DAY));
-    if !recent {
-        // A stamp that cannot be written only means it is said again.
-        let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&stamp, ""));
-    }
-    !recent
-}
-
-const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
 /// What `doctor` says of each repository of this machine whose `[forge]` entry names a server:
 /// `(broken, repository, what)`, `broken` when a person has something to put right. It asks the
-/// servers only to read; a missing token is said once a day, remembered in `said`.
-pub async fn server_findings(
-    config_dir: &Path,
-    said: Option<&Path>,
-) -> Vec<(bool, String, String)> {
+/// servers only to read.
+pub async fn server_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
     let entries = |kind| crate::fleet_config::forge_entries(config_dir, kind);
     let (onedev, gitlab) = match (entries("onedev"), entries("gitlab")) {
         (Ok(o), Ok(g)) => (o, g),
@@ -522,11 +502,9 @@ pub async fn server_findings(
             return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))];
         }
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let looked = onedev
         .into_iter()
         .chain(gitlab)
-        .filter(|(repo, entry)| missing_token(entry, home.as_deref()).is_none() || due(said, repo))
         .map(|(repo, entry)| async move { entry_findings(&repo, entry).await });
     futures_util::future::join_all(looked).await.concat()
 }
