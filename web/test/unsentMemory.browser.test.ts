@@ -4,13 +4,13 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import type {Page} from 'playwright';
 import {inbox} from './fakeHub.ts';
-import {change, CHECKOUT, goalPage, withGoals} from './goalsFixture.ts';
+import {withGoals} from './goalsFixture.ts';
 import {fakeHub} from './harness.ts';
 
 const SCRIPT = readFileSync(new URL('../unsent-memory.js', import.meta.url), 'utf8');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
 const board = {...withGoals(), inbox: inbox()};
-const hub = fakeHub(path => (path === '/board' ? board : path === '/board/goals/goal' ? {...goalPage(), change: change()} : undefined));
+const hub = fakeHub(path => (path === '/board' ? board : undefined));
 
 const inMemory = (page: Page) => page.evaluate(SCRIPT);
 const open = (run: (page: Page) => Promise<void>) =>
@@ -29,9 +29,11 @@ test('words the board keeps in storage are not in the page alone', () =>
 
 test('words the board does not keep are', () =>
   open(async page => {
-    await page.evaluate(to => void (location.hash = to), `goals/${CHECKOUT}`);
-    await page.getByRole('button', {name: 'No, keep it…'}).click();
-    await page.getByLabel('Why not?').fill('Both stores.');
-    // Falls away once the board keeps these too.
+    // A field no storage follows, as a hub of another version may have.
+    await page.evaluate(() => {
+      const field = document.createElement('textarea');
+      field.value = 'Kept nowhere';
+      document.body.append(field);
+    });
     assert.equal(await inMemory(page), true);
   }));

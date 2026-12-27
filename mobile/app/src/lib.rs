@@ -35,6 +35,11 @@ const IN_MEMORY: &str = include_str!("../../../web/unsent-memory.js");
 const SAYS: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "android", target_os = "ios"))]
 const LOSES: &str = "Unsent words on this page will be lost.";
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAY_LOSE: &str = "This page did not answer. Unsent words on it may be lost.";
+/// A press on the strip is being looked into: the next one is not heard.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long a row of the list waits for its hub.
 const ANSWERS: Duration = Duration::from_secs(3);
 /// How long the way back waits to hear that the hub is away or no longer lets the phone in.
@@ -547,16 +552,23 @@ fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
-    let name = name.and_then(|name| std::ffi::CString::new(format!("{name} ▾")).ok());
+    let name = name.and_then(|name| {
+        let shown = std::ffi::CString::new(format!("{name} ▾")).ok()?;
+        let heard = std::ffi::CString::new(format!("{name}, switch hub")).ok()?;
+        Some((shown, heard))
+    });
     // For the main thread, where `with_webview` runs.
     let _ = window.with_webview(move |_| {
-        if let (Some(name), Some(strip)) = (&name, STRIP.get()) {
+        if let (Some((shown, heard)), Some(strip)) = (&name, STRIP.get()) {
             // SAFETY: the button is live, and this is the main thread.
             unsafe {
                 let text: *mut AnyObject =
-                    msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+                    msg_send![class!(NSString), stringWithUTF8String: shown.as_ptr()];
                 // UIControlStateNormal.
                 let _: () = msg_send![strip.label, setTitle: text, forState: 0usize];
+                let text: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: heard.as_ptr()];
+                let _: () = msg_send![strip.label, setAccessibilityLabel: text];
             }
         }
         change_strip(|strip| strip.named = name.is_some());
@@ -678,35 +690,54 @@ static PRESSED: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 /// have again after it is loaded anew are asked about first, on the board.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn strip_pressed() {
+    use std::sync::atomic::Ordering;
+
     let Some(app) = PRESSED.get() else { return };
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let Some(window) = app.get_webview_window(WINDOW) else {
-            return;
-        };
-        let all = asked(&window, UNSENT).await;
-        *lock(&app.state::<App>().unsent) = all;
-        if asked(&window, IN_MEMORY).await == Some(false) {
-            go_home(&app, "hubs");
-        } else {
-            ask_before_leaving(&window);
+        if let Some(window) = app.get_webview_window(WINDOW) {
+            // Both asked at once: a page that hangs holds the press for `SAYS`, not twice that.
+            let until = tokio::time::Instant::now() + SAYS;
+            let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
+            *lock(&app.state::<App>().unsent) = answered(all, until).await;
+            match answered(memory, until).await {
+                Some(false) => go_home(&app, "hubs"),
+                Some(true) => ask_before_leaving(&window, LOSES),
+                None => ask_before_leaving(&window, MAY_LOSE),
+            }
         }
+        ASKING.store(false, Ordering::SeqCst);
     });
 }
 
-/// What the page says to `script`, if it says `true` or `false` in time.
+/// Puts `script` to the page; its answer comes later.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-async fn asked<R: Runtime>(window: &WebviewWindow<R>, script: &str) -> Option<bool> {
+fn asks<R: Runtime>(
+    window: &WebviewWindow<R>,
+    script: &str,
+) -> tokio::sync::oneshot::Receiver<String> {
     let (say, said) = tokio::sync::oneshot::channel();
     let say = Mutex::new(Some(say));
-    window
-        .eval_with_callback(script, move |answer| {
-            if let Some(say) = lock(&say).take() {
-                let _ = say.send(answer);
-            }
-        })
-        .ok()?;
-    match tokio::time::timeout(SAYS, said).await.ok()?.ok()?.as_str() {
+    // A script that could not be put leaves no sender: no answer.
+    let _ = window.eval_with_callback(script, move |answer| {
+        if let Some(say) = lock(&say).take() {
+            let _ = say.send(answer);
+        }
+    });
+    said
+}
+
+/// What the page said, if it said `true` or `false` in time.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn answered(
+    said: tokio::sync::oneshot::Receiver<String>,
+    until: tokio::time::Instant,
+) -> Option<bool> {
+    let answer = tokio::time::timeout_at(until, said).await.ok()?.ok()?;
+    match answer.as_str() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -715,11 +746,11 @@ async fn asked<R: Runtime>(window: &WebviewWindow<R>, script: &str) -> Option<bo
 
 /// The system's own question over the board, which no page answers: "Stay", or "Go".
 #[cfg(target_os = "android")]
-fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
-    let _ = window.with_webview(|webview| {
-        webview.jni_handle().exec(|env, activity, _| {
+fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>, words: &'static str) {
+    let _ = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _| {
             let asked = (|| -> jni::errors::Result<()> {
-                let words = jni::objects::JObject::from(env.new_string(LOSES)?);
+                let words = jni::objects::JObject::from(env.new_string(words)?);
                 env.call_method(
                     activity,
                     "askBeforeLeaving",
@@ -736,12 +767,12 @@ fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
 }
 
 #[cfg(target_os = "ios")]
-fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
+fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>, words: &'static str) {
     use block2::{Block, RcBlock};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
-    let words = std::ffi::CString::new(LOSES).expect("no nul in the words");
+    let words = std::ffi::CString::new(words).expect("no nul in the words");
     let _ = window.with_webview(move |webview| {
         // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; every message
         // is one of UIView, UIWindow, UIViewController, UIAlertController or UIAlertAction.
@@ -775,6 +806,11 @@ fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
             let view = webview.inner().cast::<AnyObject>();
             let shown: *mut AnyObject = msg_send![view, window];
             let root: *mut AnyObject = msg_send![shown, rootViewController];
+            // One question at a time.
+            let over: *mut AnyObject = msg_send![root, presentedViewController];
+            if !over.is_null() {
+                return;
+            }
             let _: () = msg_send![
                 root,
                 presentViewController: alert,

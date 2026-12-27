@@ -63,9 +63,12 @@ class MainActivity : TauriActivity() {
   private external fun stripPressed()
   private external fun leaveBoard()
 
-  // Before a board is left whose page alone holds typed words.
+  private var asking: AlertDialog? = null
+
+  // Before a board is left whose page alone holds typed words, or does not say.
   fun askBeforeLeaving(words: String) {
-    AlertDialog.Builder(this)
+    if (asking?.isShowing == true) return
+    asking = AlertDialog.Builder(this)
       .setMessage(words)
       .setNegativeButton("Stay", null)
       .setPositiveButton("Go") { _, _ -> leaveBoard() }
@@ -84,6 +87,7 @@ class MainActivity : TauriActivity() {
     val view = board ?: return
     val shown = hub != null && !keyboard
     label.text = hub?.let { "$it ▾" }
+    label.contentDescription = hub?.let { "$it, switch hub" }
     label.visibility = if (shown) View.VISIBLE else View.GONE
     val at = view.layoutParams as FrameLayout.LayoutParams
     at.topMargin = if (shown) dp(32) else 0
