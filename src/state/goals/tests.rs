@@ -1382,7 +1382,7 @@ fn a_move_before_an_unplaced_goal_places_those_ahead_of_it_where_they_stand() {
 }
 
 #[test]
-fn an_agent_moves_nothing_from_below_what_the_person_placed_to_above_it() {
+fn an_agent_carries_nothing_past_what_the_person_placed() {
     // The person put A before B: A* B, then C and D unplaced.
     let mut l = Log::with_four_goals();
     l.by(PERSON, ordered("goal:a", Some("goal:b")));
@@ -1406,16 +1406,16 @@ fn an_agent_moves_nothing_from_below_what_the_person_placed_to_above_it() {
 }
 
 #[test]
-fn an_agent_is_free_among_what_stands_above_the_persons_places() {
+fn an_agent_orders_freely_on_one_side_of_the_persons_places_and_not_across() {
     let mut l = Log::with_four_goals();
     l.by(ROOT, ordered("goal:a", None));
     l.by(ROOT, ordered("goal:b", None));
     l.by(PERSON, ordered("goal:c", None));
     l.by(ROOT, ordered("goal:b", Some("goal:a")));
     assert_eq!(places(&l.s.goal_order), ["goal:b", "goal:a", "goal:c*"]);
-    // And from above it to below.
-    l.by(ROOT, ordered("goal:b", None));
-    assert_eq!(places(&l.s.goal_order), ["goal:a", "goal:c*", "goal:b"]);
+    // Down past it: what the person put below another stays below.
+    l.no_move(ROOT, ordered("goal:b", None), None);
+    l.no_move(ROOT, ordered("goal:a", Some("goal:d")), None);
 }
 
 #[test]

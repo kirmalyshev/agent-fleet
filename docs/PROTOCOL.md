@@ -516,9 +516,9 @@ tasks newest first. Nothing writes `goal.ordered` or `task.ordered` yet.
 - A move takes one goal or task and puts it before another of the same order, or last of the
   placed. When nobody placed the one it names, that one and those before it get the place they
   have, then the move is made.
-- What the person placed, only the person moves. An agent's move also carries nothing from below
-  such a place to above it, by itself or by placing neighbours (the unplaced stand below). Above,
-  below and between those places the coordinator orders the rest as it likes.
+- What the person placed, only the person moves. An agent's move also carries nothing past such a
+  place, up or down, by itself or by placing neighbours (the unplaced stand below). Above, below
+  and between those places the coordinator orders the rest as it likes.
 - Refused: a goal that is proposed, ended or unknown; a task that is finished or under no goal;
   a `before` that is not another one of the same order. The order stays as it was.
 - A goal that ends, a task that finishes and a task that leaves its goal drop out. A reopened

@@ -10,7 +10,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Place {
     pub id: String,
-    /// The person put it there: only the person moves it again, or anything above it.
+    /// The person put it there: only the person moves it, or anything past it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person: bool,
 }
@@ -59,9 +59,9 @@ fn moved(
             person,
         },
     );
-    if !person && let Some((over, lifted)) = crossed(order, &out, all) {
+    if !person && let Some((mark, carried)) = crossed(order, &out, all) {
         return Err(format!(
-            "{over}: the person placed it; ask them (the move would put {lifted} above it)"
+            "{mark}: the person placed it; ask them (the move would carry {carried} past it)"
         ));
     }
     Ok(out)
@@ -74,15 +74,16 @@ fn standing<'a>(order: &'a [Place], all: &[&'a str]) -> Vec<&'a str> {
     order.iter().map(|p| p.id.as_str()).chain(rest).collect()
 }
 
-/// The first one the person placed that `new` would have something above which `old` has below
-/// it, and that something.
+/// The first one the person placed that something is on the other side of in `new`, and that
+/// something.
 fn crossed(old: &[Place], new: &[Place], all: &[&str]) -> Option<(String, String)> {
     let (was, is) = (standing(old, all), standing(new, all));
     old.iter().filter(|p| p.person).find_map(|p| {
-        let above = |order: &[&str]| order.iter().take_while(|x| **x != p.id).count();
-        let before = &was[..above(&was)];
-        let lifted = is[..above(&is)].iter().find(|x| !before.contains(x))?;
-        Some((p.id.clone(), lifted.to_string()))
+        let above = |order: &[&str]| order.iter().position(|x| *x == p.id).unwrap_or(0);
+        let (before, after) = (&was[..above(&was)], &is[..above(&is)]);
+        let carried = (after.iter().find(|x| !before.contains(x)))
+            .or_else(|| before.iter().find(|x| !after.contains(x)))?;
+        Some((p.id.clone(), carried.to_string()))
     })
 }
 
