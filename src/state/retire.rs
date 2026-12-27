@@ -151,6 +151,25 @@ impl State {
             .filter(move |r| r.request.agent == agent)
     }
 
+    /// The agents at rest whose newest rule-asked retire of this idle stretch was refused, with
+    /// why (#2437): the cleanup could not take them. `ps` shows it; nobody is rung.
+    pub(crate) fn rule_refused(&self) -> Vec<(&str, &crate::retire_state::Retire, &str)> {
+        self.agents
+            .iter()
+            .filter(|(_, a)| a.state != crate::event::AgentState::Working)
+            .filter_map(|(id, a)| {
+                let last = self
+                    .retires_of(id)
+                    .filter(|r| r.request.rule.is_some() && r.since >= a.stretch())
+                    .max_by_key(|r| r.since)?;
+                match last.closed()? {
+                    (crate::event::RetireOutcome::Refused, why) => Some((id.as_str(), last, why)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Whether a retire of `agent` is still open.
     pub(crate) fn retire_open(&self, agent: &str) -> bool {
         self.retires_of(agent).any(|r| r.open())

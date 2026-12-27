@@ -6033,6 +6033,7 @@ pub(crate) mod tests {
             .unwrap();
         let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
         git(&co, &["update-ref", "refs/remotes/origin/main", &sha]);
+        crate::sweep::made_long_ago(&wt);
         (co, wt)
     }
 
