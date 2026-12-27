@@ -4300,7 +4300,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
    the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
+   that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
+   is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
+   the last commit that touched the file. `disabled_inactivity` keeps the notice and says once that the check has
+   stopped, with the command that enables it. No answer, an error, a rate limit or a refusal keeps the notice. What
+   holds a merge does not change: the merge judges the runs, so a renamed or deleted workflow holds as before.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:

@@ -1388,6 +1388,8 @@ cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
 A scheduled run that fails there is told to the same agents and holds nothing.
+A notice whose workflow was removed or disabled by hand is taken back, once; one that GitHub disabled for inactivity
+is said, with the command that enables it. The hold on merges stays as above.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
