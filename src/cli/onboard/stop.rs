@@ -8,6 +8,7 @@ use super::made::{Made, Proven, Role};
 use super::run::Journal;
 use super::{Fleet, Hub, look_at_fleet, named};
 use crate::cli::ctx::Ctx;
+use crate::fleet_config::host_runs;
 
 /// What a stop says to do after `next`.
 #[derive(Debug)]
@@ -119,7 +120,8 @@ impl Ended {
             program.is_some_and(|p| !p.alive())
         };
         Ended {
-            host: ended(Role::Host),
+            // A host that moved into a service left its pane, and runs: its lock says so.
+            host: ended(Role::Host) && !host_runs(data_dir).unwrap_or(false),
             coordinator: ended(Role::Coordinator),
             server: made.server.is_some_and(Proven::alive),
         }
@@ -240,6 +242,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::MadePane;
     use super::*;
     use crate::cli::remote_board::in_fleet;
 
@@ -281,6 +284,29 @@ mod tests {
         let up = here(d.path(), &fleet(Hub::Up), &ended).join("\n");
         assert_eq!(up.matches("has ended").count(), 2, "{up}");
         assert!(up.contains("o/r connected"), "{up}");
+    }
+
+    #[test]
+    fn a_host_that_left_setups_pane_and_runs_is_not_said_to_have_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let ran = Proven {
+            pid: std::process::id(),
+            started: chrono::DateTime::UNIX_EPOCH,
+        };
+        let mut made = Made::default();
+        made.panes.push(MadePane {
+            role: Role::Host,
+            pane: "w1:p1".into(),
+            workspace: "w1".into(),
+            shell: None,
+            program: Some(ran),
+            typed: true,
+        });
+        made.save(d.path()).unwrap();
+        assert!(Ended::look(d.path()).host, "nothing holds the host's lock");
+        let lock = d.path().join("served-repos.lock");
+        let _held = crate::lock::try_lock(&lock).unwrap().unwrap();
+        assert!(!Ended::look(d.path()).host);
     }
 
     #[test]
