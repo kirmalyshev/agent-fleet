@@ -411,6 +411,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The placed goals, the first first: one order for the whole hub (#2576).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_order: Vec<Place>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -3018,7 +3021,9 @@ impl State {
             | Known::GoalClosed(_)
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
-            | Known::TaskLooked(_) => self.fold_goals(e, k),
+            | Known::TaskLooked(_)
+            | Known::GoalOrdered(_)
+            | Known::TaskOrdered(_) => self.fold_goals(e, k),
             // Decisions and what was said would grow the state for ever: they are read off the
             // log.
             Known::SaidKept(_)
@@ -3298,6 +3303,7 @@ impl State {
         self.follow_given(e, k);
         self.ci_told(e, k);
         self.mark_finished(k, e.ts);
+        self.tidy_orders();
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);

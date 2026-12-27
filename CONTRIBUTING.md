@@ -118,6 +118,7 @@ installers goes there.
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
 | `src/state/goals.rs` | The reducer's goals (#2130): the tables of a goal's phase, its lead and an asked change, its versions, who may change the words, `task.goal` and `task.looked`, and what other contexts tell goals (`goals_hear`). |
 | `src/state/goals/marks.rs` | What is worked out about goals: a task's place in the numbers, what waits for the person, tasks not looked at, and the marks (nobody, gone, does not move, a lead with no goal). |
+| `src/state/goals/order.rs` | The order of goals and of a goal's tasks (#2576): the moves, what the person placed, what leaves an order. |
 | `src/state/decisions.rs` | The decisions of a log (#2130), a `Book` folded beside `State` and not kept in it: answered questions and notes, their two tables, and which decision holds. |
 | `src/state/decisions/search.rs` | The word search of the book (#2509), for `decisions` and `ask`'s look-back, and when two questions are the same one. |
 | `src/state/repeats.rs` | A question asked again (#2509): a card the task had within the hour, an answer that says only "already decided", and the follow-up after one. |

@@ -200,6 +200,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
 |  | `goal.closed` | goal, outcome (`reached` `dropped`), why? | re? = the `goal.close_proposed` | agent, human |
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
+|  | `goal.ordered` | goal, before? — the goal stands before that one, or with none last of the placed goals ([Goals](#goals)). By the coordinator or the person; the hub refuses (409) anyone else and a move the order cannot take |  | agent, human |
+|  | `task.ordered` | before? — the same for the envelope's task, among the open tasks of its goal | task | agent, human |
 |  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal (`task add --no-goal`, `task off-goal`). By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
 | said | `said.kept` | speaker (`person`, `agent`), chars (of the masked text), text? — words said in the pane of the writing agent (#2509), passwords and tokens masked before they leave the machine. Before it takes its lock the hub cuts the text to twice the limit, masks it again and cuts it to the limit (8 KiB of a person's, 4 KiB of an agent's), keeps it in a table `said` of its own and stores the event without `text`, so it can be forgotten; the event stays as long as the log. Read by nothing in `State`. No writer yet | envelope `task`? | agent |
@@ -519,6 +521,22 @@ implementation lead.
 open waits, and when it was made and last moved. An ended goal keeps only what the list and a
 reopening need. A task's `goal` is what `task.goal` and `task.looked` left on it, and
 `created_by` who wrote its `task.created`.
+
+The order (#2576). `State.goal_order` is one order of goals for the whole hub, and a goal's
+`order` one of its open tasks. Both hold only what somebody placed, each with `person` when the
+person put it there; the unplaced goals stand after the placed ones, oldest first, and the unplaced
+tasks newest first. Nothing writes `goal.ordered` or `task.ordered` yet.
+
+- A move takes one goal or task and puts it before another of the same order, or last of the
+  placed. When nobody placed the one it names, that one and those before it get the place they
+  have, then the move is made.
+- What the person placed, only the person moves. An agent's move also carries nothing past such a
+  place, up or down, by itself or by placing neighbours (the unplaced stand below). Above, below
+  and between those places the coordinator orders the rest as it likes.
+- Refused: a goal that is proposed, ended or unknown; a task that is finished or under no goal;
+  a `before` that is not another one of the same order. The order stays as it was.
+- A goal that ends, a task that finishes and a task that leaves its goal drop out. A reopened
+  goal has no place.
 
 The phase. A new version keeps a goal `proposed` or `open`, and puts a `closing` one back to
 `open`, as does another lead: the proposal was about other words, or the new lead has not said it.
