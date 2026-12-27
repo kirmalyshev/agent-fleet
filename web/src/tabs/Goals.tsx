@@ -29,6 +29,7 @@ import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskG
 import {ProjectFoot} from './ProjectFoot.tsx';
 import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
+import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
 import type {Item} from '../inbox.ts';
@@ -339,6 +340,7 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
   const List_ = isByLead ? ByLead : ByProject;
   return (
     <Page title="Goals" summary={summary(goals)} filter={filter} onFilter={onFilter}>
+      <NewNotes goals={goals} token={token} />
       <HStack>
         <SegmentedControl label="Show the goals" size={isMobile ? 'lg' : 'md'} style={isMobile ? {minHeight: 44} : undefined} value={isByLead ? 'leads' : 'projects'} onChange={v => void (location.hash = v === 'leads' ? 'goals/leads' : 'goals')}>
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="projects" label="By project" />
@@ -704,6 +706,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
     );
   }
   if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
+  if (to.page === 'notes') return <NotesPage token={token} />;
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;

@@ -13,7 +13,7 @@ export type Pressing =
   | {at: 'done'; said?: 'coordinator'};
 
 export type Answered =
-  | {ok: true; said?: 'coordinator'; held?: string; until?: string}
+  | {ok: true; said?: 'coordinator'; held?: string; until?: string; strike?: string}
   /** `conflict`: the hub says no, as things stand now. */
   | {ok: false; error: string; newest?: Words; conflict?: boolean};
 
@@ -46,6 +46,6 @@ export async function postPress(token: string, body: GoalPress): Promise<Answere
     return {ok: false, error: 'The hub did not answer.'};
   }
   const said = (await reply.json().catch(() => null)) as (Partial<GoalDone> & Partial<GoalRefusal>) | null;
-  if (reply.ok) return {ok: true, said: said?.said, held: said?.held, until: said?.until};
+  if (reply.ok) return {ok: true, said: said?.said, held: said?.held, until: said?.until, strike: said?.strike};
   return {ok: false, error: said?.error ?? `The hub did not save it (${reply.status}).`, newest: said?.newest, conflict: reply.status === 409};
 }

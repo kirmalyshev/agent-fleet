@@ -1377,9 +1377,11 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+    fn clear_notes(&mut self, ids: &[String]) -> Result<(), Reject> {
         let mut cleared = self.cleared_notes();
-        if !cleared.insert(id.to_string()) {
+        let before = cleared.len();
+        cleared.extend(ids.iter().cloned());
+        if cleared.len() == before {
             return Ok(());
         }
         let internal = |e: String| Reject::Internal(e);

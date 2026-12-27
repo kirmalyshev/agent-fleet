@@ -138,15 +138,50 @@ test('the leads’ answers the hub refuses are said in its words, not waited for
     await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
 
-test('the Inbox’s lines of what was written down are struck out or cleared', () =>
-  at('inbox', COMPUTER, async (tab, sent) => {
-    board.goals!.noted = [{id: 'n1', words: 'Keep paying by invoice, but only for firms.', project: 'storefront', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead'), said: 'chat', at: new Date().toISOString()}];
-    await tab.getByText('Written down as said by you 1').waitFor();
-    await tab.getByRole('button', {name: 'Strike out'}).click();
-    await until(tab, () => sent.length === 1);
-    await tab.getByRole('button', {name: 'Clear from the list: Keep paying by invoice, but only for firms.'}).click();
-    await until(tab, () => sent.length === 2);
-    assert.deepEqual(sent.map(without), [{do: 'strike', note: 'n1'}, {do: 'clear', note: 'n1'}]);
+const note = (id: string, words: string) => ({id, words, project: 'storefront', question: 'Pay by invoice: keep it?', task: {id: 'task:acme/storefront/41', title: 'Invoice payment'}, by: agent('checkout-lead'), said: 'chat' as const, at: new Date().toISOString(), canUndo: false});
+
+test('new notes are one quiet line of the Inbox, with nothing to press there', () =>
+  at('inbox', COMPUTER, async tab => {
+    board.goals = {...board.goals!, noted: [note('n1', 'keep it'), note('n2', 'drop it')], notedAll: 5};
+    await tab.getByText('Your leads noted 2 new things you said.').waitFor();
+    assert.equal(await tab.getByRole('button', {name: 'That is wrong'}).count(), 0);
+    await tab.getByRole('link', {name: 'Check them in Goals'}).click();
+    await tab.getByRole('heading', {name: 'What you told your leads'}).waitFor();
+  }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a note is seen, said to be wrong, and what is right is told, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      board.goals = {...board.goals!, noted: ['one', 'two', 'three', 'four'].map(w => note(`n-${w}`, `words ${w}`)), notedAll: 12};
+      await tab.route('**/board/goals', route => (route.request().postDataJSON().do === 'strike' ? (sent.push(route.request().postDataJSON()), route.fulfill({json: {now: '', strike: 's1'}})) : route.fallback()));
+      await tab.getByText('words three').waitFor();
+      assert.equal(await tab.getByText('words four').count(), 0, 'three stand open');
+      await tab.getByRole('link', {name: 'All notes (12)'}).waitFor();
+      await tab.getByText('About acme/storefront#41, Invoice payment').first().waitFor();
+      await fits(tab);
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one', 'n-two', 'n-three', 'n-four']});
+      await tab.getByRole('button', {name: 'That is wrong'}).first().click();
+      await tab.getByText('Withdrawn. checkout-lead is told.').waitFor();
+      assert.equal(await tab.getByText(/was told/).count(), 0);
+      await tab.getByLabel('Tell checkout-lead what is right (if you like)').fill('only for firms');
+      await tab.getByRole('button', {name: 'Tell', exact: true}).click();
+      await tab.getByText('checkout-lead was told.').waitFor();
+      await tab.getByRole('button', {name: 'Undo'}).click();
+      await until(tab, () => sent.length === 4);
+      assert.deepEqual(sent.slice(1).map(without), [{do: 'strike', note: 'n-one'}, {do: 'tell', note: 'n-one', words: 'only for firms'}, {do: 'undo', strike: 's1'}]);
+      await fits(tab);
+    }));
+}
+
+test('all the notes are a page of their own', () =>
+  at('goals', COMPUTER, async tab => {
+    board.goals = {...board.goals!, noted: [], notedAll: 2};
+    await tab.route('**/board/goals/notes', route => route.fulfill({json: {notes: [note('n1', 'keep it'), {...note('n2', 'drop it'), struck: 's2', canUndo: true}]}}));
+    await tab.getByRole('link', {name: 'All notes (2)'}).click();
+    await tab.getByText('drop it').waitFor();
+    await tab.getByText('Withdrawn.', {exact: true}).waitFor();
+    await tab.getByRole('button', {name: 'Undo'}).waitFor();
     await fits(tab);
   }));
 
