@@ -592,17 +592,25 @@ mod tests {
     /// left-over multiplexer.
     #[tokio::test]
     async fn only_the_left_mux_stop_takes_a_process_named_like_an_agent() {
+        // A link to a shell, not a script: a Mac names a process after its `argv[0]`, which for
+        // a script is its interpreter.
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("claude");
-        crate::write_script(&script, "#!/bin/sh\nsleep 30\n");
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
         let out = std::process::Command::new("sh")
-            .args(["-c", "nohup \"$1\" >/dev/null 2>&1 & echo $!", "sh"])
-            .arg(&script)
+            .args([
+                "-c",
+                "nohup \"$1\" -c 'while :; do sleep 1; done' >/dev/null 2>&1 & echo $!",
+                "sh",
+            ])
+            .arg(&link)
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let started = Procs::read().0.get(&pid).and_then(|p| p.started);
+        let seen = Procs::read();
+        assert_eq!(seen.0[&pid].name, "claude");
+        let started = seen.0[&pid].started;
         let them = [Leftover {
             pid,
             started,
