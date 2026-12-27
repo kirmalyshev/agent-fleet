@@ -28,6 +28,7 @@ mod skill;
 mod steps;
 
 pub(crate) use steps::follow_moved;
+mod last_words;
 mod stop;
 mod units;
 
