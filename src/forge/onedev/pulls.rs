@@ -52,19 +52,9 @@ impl Server {
         format!("{}{}", self.base, self.project)
     }
 
-    /// The environment that gives git the token for this server and no other: never an argument.
-    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
-        Ok([
-            ("GIT_CONFIG_COUNT", "1".into()),
-            (
-                "GIT_CONFIG_KEY_0",
-                format!("http.{}.extraHeader", self.base),
-            ),
-            (
-                "GIT_CONFIG_VALUE_0",
-                format!("Authorization: Bearer {}", self.token()?),
-            ),
-        ])
+    /// The header that signs git in to this server: given to git's environment, never an argument.
+    pub(crate) fn git_header(&self) -> Result<String> {
+        Ok(format!("Authorization: Bearer {}", self.token()?))
     }
 
     /// The pull request the project numbers `number`, `None` when it has none. The list, not

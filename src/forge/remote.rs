@@ -100,8 +100,8 @@ impl Remote {
         either!(self, s => s.git_url())
     }
 
-    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
-        either!(self, s => s.git_auth())
+    pub(crate) fn git_header(&self) -> Result<String> {
+        either!(self, s => s.git_header())
     }
 
     pub async fn open_prs(&self, mine: bool) -> Result<Vec<OpenPr>> {

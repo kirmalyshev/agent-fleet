@@ -194,22 +194,14 @@ impl Server {
         format!("{}{}.git", self.base, self.project)
     }
 
-    /// The environment that gives git the token for this server and no other: never an argument.
+    /// The header that signs git in to this server: given to git's environment, never an argument.
     /// GitLab takes a token over git as a password, not as a bearer.
-    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
+    pub(crate) fn git_header(&self) -> Result<String> {
         let token = crate::forge::server::token(&self.token_file)?;
-        let basic = BASE64.encode(format!("oauth2:{token}"));
-        Ok([
-            ("GIT_CONFIG_COUNT", "1".into()),
-            (
-                "GIT_CONFIG_KEY_0",
-                format!("http.{}.extraHeader", self.base),
-            ),
-            (
-                "GIT_CONFIG_VALUE_0",
-                format!("Authorization: Basic {basic}"),
-            ),
-        ])
+        Ok(format!(
+            "Authorization: Basic {}",
+            BASE64.encode(format!("oauth2:{token}"))
+        ))
     }
 
     /// Why `number` is no merge request here; `None` when it is one, or nothing could be read.

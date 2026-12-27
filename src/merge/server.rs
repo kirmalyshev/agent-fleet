@@ -228,10 +228,24 @@ fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command 
     cmd
 }
 
+/// Git's environment that signs the push to `url` in with `header` and no other: the key is the
+/// whole address, the most specific there is, and the empty value first drops whatever headers
+/// the checkout or the person set there, which GitLab answers with a 400 when two arrive.
+fn signed_in(url: &str, header: String) -> [(&'static str, String); 5] {
+    let key = format!("http.{url}.extraHeader");
+    [
+        ("GIT_CONFIG_COUNT", "2".into()),
+        ("GIT_CONFIG_KEY_0", key.clone()),
+        ("GIT_CONFIG_VALUE_0", String::new()),
+        ("GIT_CONFIG_KEY_1", key),
+        ("GIT_CONFIG_VALUE_1", header),
+    ]
+}
+
 /// The one push, with the token in git's environment. An `Err` carries the server's words.
 async fn push(co: &Path, server: &Server, refspec: &str) -> Result<()> {
     let mut cmd = push_command(co, &server.git_url(), refspec);
-    cmd.envs(server.git_auth()?);
+    cmd.envs(signed_in(&server.git_url(), server.git_header()?));
     let out = crate::kill::limited(cmd, PUSH_LIMIT).await?;
     if !out.status.success() {
         let said = format!(

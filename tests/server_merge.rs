@@ -42,12 +42,14 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
         for mut c in listener.incoming().flatten() {
             let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
             let first = lines.next().and_then(Result::ok).unwrap_or_default();
-            while lines
-                .next()
-                .and_then(Result::ok)
-                .is_some_and(|l| !l.is_empty())
-            {}
-            seen.lock().unwrap().push(first.clone());
+            let headers: Vec<String> = lines
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .collect();
+            seen.lock()
+                .unwrap()
+                .push(format!("{first} | {}", headers.join(" | ")));
             let at = first.split(' ').nth(1).unwrap_or_default();
             let tip = |branch: &str| {
                 sh(
@@ -317,6 +319,20 @@ impl Fleet {
         self.run("lead", &["merge", "team/app#pr2", &self.head])
     }
 
+    /// A header in the checkout for the very address the fleet pushes to.
+    fn own_header_at_the_push_address(&self) {
+        let fleet_toml = std::fs::read_to_string(self.at().join("cfg/fleet.toml")).unwrap();
+        let url = fleet_toml
+            .lines()
+            .find_map(|l| l.strip_prefix("url = "))
+            .unwrap()
+            .trim_matches('"');
+        sh(
+            &self.at().join("app"),
+            &format!("git config 'http.{url}.extraHeader' 'Authorization: Basic cGVyc29u'"),
+        );
+    }
+
     /// Whether git came to the server to push.
     fn pushed(&self) -> bool {
         let asked = self.asked.lock().unwrap();
@@ -335,9 +351,23 @@ fn a_refused_push_is_said_and_no_credential_helper_is_asked() {
         asked.display()
     );
     sh(&fleet.at().join("app"), &helper);
+    // A header of the person's own for this server, which must not go along.
+    fleet.own_header_at_the_push_address();
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("the push was refused"), "{said}");
     assert!(fleet.pushed(), "{said}");
+    let signed: Vec<String> = fleet
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.contains("git-receive-pack"))
+        .cloned()
+        .collect();
+    for push in signed {
+        assert_eq!(push.matches(" | ").count(), 1, "{push}");
+        assert!(push.ends_with("Authorization: Bearer test"), "{push}");
+    }
     assert!(!asked.exists(), "a credential helper was asked: {said}");
 }
 
