@@ -1385,6 +1385,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         ),
                     }),
             );
+            f.extend(
+                client::stalled_replay(&ctx.paths.spool()).map(|detail| doctor::Finding {
+                    kind: "spool",
+                    subject: ctx.host_name(),
+                    detail,
+                }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             let host = ctx.host_name();
             let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);

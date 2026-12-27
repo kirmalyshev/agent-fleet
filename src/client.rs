@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
@@ -436,6 +437,80 @@ pub struct Flushed {
     pub stuck: Option<String>,
 }
 
+/// How long a replay may go without sending a line before the program that holds it is named
+/// (#2618). One line takes at most `POST_TIMEOUT`.
+const REPLAY_STILL: Duration = Duration::from_secs(60);
+
+/// The replay lock while this process replays. Its file says who holds it, and its time of
+/// change when that one last moved; it is emptied again on release, so that a holder that
+/// writes nothing there (an older binary) is not taken for this one.
+struct Replaying(crate::lock::Held);
+
+impl Replaying {
+    fn start(held: crate::lock::Held) -> Self {
+        // Naming the holder is help for a reader: a write that fails stops no replay.
+        let _ = held.note(&holder_note(std::process::id()));
+        let _ = held.touch();
+        Replaying(held)
+    }
+
+    fn moved(&self) {
+        let _ = self.0.touch();
+    }
+}
+
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        let _ = self.0.note("");
+    }
+}
+
+/// `pid`, when it started, and the command it runs, as the replay lock's file holds them.
+fn holder_note(pid: u32) -> String {
+    let started = crate::platform::started(pid).map_or(0, |t| t.timestamp());
+    let command = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    format!(
+        "{pid} {started} agent-fleet {}",
+        command.unwrap_or_default()
+    )
+}
+
+/// The process the note names, when it is the one that wrote it: a pid can be taken again.
+fn noted_holder(note: &str) -> Option<String> {
+    let mut words = note.splitn(3, ' ');
+    let pid: u32 = words.next()?.parse().ok()?;
+    let started: i64 = words.next()?.parse().ok()?;
+    let command = words.next()?.trim_end();
+    let now = crate::platform::started(pid)?.timestamp();
+    (now == started).then(|| format!("pid {pid} ({command})"))
+}
+
+/// What to say of the replay of `spool` when its holder has not moved for `REPLAY_STILL`.
+/// The caller knows that the lock is held. Nothing here ends anybody.
+fn still_replay(spool: &Path) -> Option<String> {
+    let lock = spool.with_extension("flush");
+    let moved = std::fs::metadata(&lock).ok()?.modified().ok()?;
+    if moved.elapsed().ok()? < REPLAY_STILL {
+        return None;
+    }
+    let who = std::fs::read_to_string(&lock)
+        .ok()
+        .and_then(|note| noted_holder(&note))
+        .unwrap_or_else(|| "a holder that is not known".into());
+    Some(format!(
+        "{who} holds the replay and has not moved since {}; look at that program",
+        DateTime::<Utc>::from(moved).format("%Y-%m-%dT%H:%M:%SZ")
+    ))
+}
+
+/// For `doctor`: lines wait in `spool`, and who replays it stands still.
+pub(crate) fn stalled_replay(spool: &Path) -> Option<String> {
+    let waits = std::fs::metadata(spool).is_ok_and(|m| m.len() > 0);
+    // Asked in this order: the lock is probed only when its file looks stale.
+    let said = still_replay(spool).filter(|_| waits)?;
+    crate::lock::is_held(&spool.with_extension("flush")).then_some(said)
+}
+
 /// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verdict {
@@ -751,9 +826,7 @@ impl Client {
             };
         }
         if f.left > 0 {
-            let why = f
-                .stuck
-                .unwrap_or_else(|| "another process is replaying".into());
+            let why = f.stuck.unwrap_or_else(|| self.replaying());
             return Ok(Sent::Spooled(format!(
                 "{} earlier writes still spooled: {why}",
                 f.left
@@ -806,8 +879,7 @@ impl Client {
             bail!(
                 "{} earlier writes are still spooled ({}); {} waits for them",
                 f.left,
-                f.stuck
-                    .unwrap_or_else(|| "another process is replaying".into()),
+                f.stuck.unwrap_or_else(|| self.replaying()),
                 e.body.type_name()
             );
         }
@@ -852,8 +924,7 @@ impl Client {
             bail!(
                 "{} earlier writes are still spooled ({}); {} waits for them",
                 f.left,
-                f.stuck
-                    .unwrap_or_else(|| "another process is replaying".into()),
+                f.stuck.unwrap_or_else(|| self.replaying()),
                 e.body.type_name()
             );
         }
@@ -958,6 +1029,11 @@ impl Client {
 
     /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
     /// Replay is safe to repeat: the hub ignores ids it already has.
+    /// Why a writer that found the replay taken leaves its line waiting.
+    pub(crate) fn replaying(&self) -> String {
+        still_replay(&self.spool).unwrap_or_else(|| "another process is replaying".into())
+    }
+
     pub async fn flush_spool(&self) -> Result<Flushed> {
         Ok(self.flush_spool_or_append(None, None).await?.0)
     }
@@ -980,7 +1056,7 @@ impl Client {
     ) -> Result<(Flushed, Option<Post>)> {
         let line = raw.map(serde_json::to_string).transpose()?;
         let own_id = raw.and_then(|r| r["id"].as_str());
-        let (pending, mut flusher, written) = self.locked(|| {
+        let (pending, flusher, written) = self.locked(|| {
             let pending = self.spool_lines()?.len();
             if pending == 0 {
                 return Ok((0, None, None));
@@ -999,6 +1075,8 @@ impl Client {
             }
             Ok((pending, flusher, written))
         })?;
+        // Before the sync below, which may wait for seconds under the holder's name.
+        let mut flusher = flusher.map(Replaying::start);
         if let Some(f) = written {
             f.sync_data()?;
         }
@@ -1058,6 +1136,9 @@ impl Client {
                         let post = self.post(&raw).await;
                         if own_id.is_some_and(|id| raw["id"] == id) {
                             own_post = Some(post.clone());
+                        }
+                        if let Some(replaying) = &flusher {
+                            replaying.moved();
                         }
                         match post {
                             Post::Ok { .. } => out.sent += 1,
@@ -2856,6 +2937,97 @@ mod tests {
         let (ids, most) = seen.lock().unwrap().clone();
         assert_eq!(ids, events.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
         assert!(most <= SENT_KEPT + 1, "{most} lines");
+        hub.abort();
+    }
+
+    /// Sets back when the holder of `spool`'s replay last moved.
+    fn stand_still(spool: &Path, secs: u64) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(secs);
+        let lock = spool.with_extension("flush");
+        let file = OpenOptions::new().write(true).open(lock).unwrap();
+        file.set_modified(then).unwrap();
+    }
+
+    /// #2618: a holder that stands still is named past the bound, to a writer and to
+    /// `doctor`, and not before.
+    #[tokio::test]
+    async fn a_holder_that_stands_still_is_named_past_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let c = Client::new("http://127.0.0.1:1", "tok".into(), spool.clone());
+        c.queue(&block(1)).unwrap();
+        let lock = spool.with_extension("flush");
+        let held = Replaying::start(crate::lock::try_lock(&lock).unwrap().unwrap());
+        let said = async |n| match c.write(&block(n)).await.unwrap() {
+            Sent::Spooled(why) => why,
+            sent => panic!("{sent:?}"),
+        };
+        stand_still(&spool, 30);
+        assert!(said(2).await.ends_with("another process is replaying"));
+        assert_eq!(stalled_replay(&spool), None);
+        stand_still(&spool, 90);
+        let me = format!("pid {} (agent-fleet ", std::process::id());
+        let why = said(3).await;
+        assert!(
+            why.contains(&me) && why.contains("has not moved since"),
+            "{why}"
+        );
+        assert!(stalled_replay(&spool).unwrap().contains(&me));
+        // Let go, the file names nobody, and `doctor` has nothing to say.
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "");
+        stand_still(&spool, 90);
+        assert_eq!(stalled_replay(&spool), None);
+    }
+
+    /// An older binary writes nothing: what stands in the file is from somebody before.
+    #[test]
+    fn an_old_note_of_a_dead_or_another_process_names_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        std::fs::write(&spool, "{}\n").unwrap();
+        let lock = spool.with_extension("flush");
+        let held = crate::lock::try_lock(&lock).unwrap().unwrap();
+        let reused = format!("{} 1 agent-fleet tell", std::process::id());
+        for note in ["", "4294967000 1 agent-fleet host", reused.as_str()] {
+            held.note(note).unwrap();
+            stand_still(&spool, 90);
+            let said = stalled_replay(&spool).unwrap();
+            assert!(
+                said.starts_with("a holder that is not known"),
+                "{note}: {said}"
+            );
+        }
+    }
+
+    /// A replay that is slow but moves: each line it sends marks it, so it is never named.
+    #[tokio::test]
+    async fn a_replay_that_moves_is_not_named_however_long_it_takes() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // What a `doctor` would say as each line arrives; then the clock is set back.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let (seen, spool) = (seen.clone(), spool.clone());
+                move || async move {
+                    seen.lock().unwrap().push(stalled_replay(&spool));
+                    stand_still(&spool, 90);
+                    axum::Json(serde_json::json!({}))
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = Client::new(&base, "tok".into(), spool);
+        for n in 1..=3 {
+            c.queue(&block(n)).unwrap();
+        }
+        assert_eq!(c.flush_spool().await.unwrap().sent, 3);
+        assert_eq!(*seen.lock().unwrap(), [None, None, None]);
         hub.abort();
     }
 

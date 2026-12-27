@@ -42,9 +42,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
         bail!(
             "{} earlier writes are still spooled ({}); not sweeping from a state they have not reached",
             flushed.left,
-            flushed
-                .stuck
-                .unwrap_or_else(|| "another process is replaying".into())
+            flushed.stuck.unwrap_or_else(|| client.replaying())
         );
     }
     let state = client
@@ -285,9 +283,7 @@ async fn migrate_tasks(
         bail!(
             "{} earlier writes are still spooled ({}); not migrating from a state they have not reached",
             flushed.left,
-            flushed
-                .stuck
-                .unwrap_or_else(|| "another process is replaying".into())
+            flushed.stuck.unwrap_or_else(|| client.replaying())
         );
     }
     let state = client
