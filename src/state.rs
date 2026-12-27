@@ -60,6 +60,7 @@ mod leads;
 mod load;
 mod mail;
 mod org;
+mod peers;
 pub(crate) mod pr;
 mod proofs;
 mod restarts;
@@ -73,6 +74,7 @@ pub(crate) use asks::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
 pub(crate) use org::*;
+pub(crate) use peers::*;
 pub(crate) use pr::*;
 pub(crate) use proofs::*;
 pub(crate) use retire::*;
@@ -118,6 +120,9 @@ pub struct State {
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
+    /// Tells to and from agents of another hub, by the id of their `msg.sent` (#2570).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_tells: BTreeMap<String, PeerTell>,
     /// Which session of the coordinator (`Agent::life`) each card was shown to, by ask id
     /// (#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2572,8 +2577,10 @@ impl State {
                                 },
                             );
                         }
+                        // One asked of another hub waits in `peer_tells`, not on a lead here.
                         if ["BLOCKED", "QUESTION"].contains(&d.kind.as_str())
                             && self.agents.contains_key(&e.actor.id)
+                            && crate::agent_id::peer_of(&d.to).is_none()
                         {
                             self.waiting.insert(
                                 e.actor.id.clone(),
@@ -2703,8 +2710,10 @@ impl State {
                     }
                     self.escalated.extend(queued);
                 }
-                // A tell to the board answers a task there (#1902); nobody is rung for it.
-                if d.to != crate::event::BOARD_ACTOR {
+                self.peer_sent(e, d, ts);
+                // A tell to the board answers a task there (#1902), and one to another hub is
+                // that hub's to ring (#2570); no host here rings either.
+                if d.to != crate::event::BOARD_ACTOR && crate::agent_id::peer_of(&d.to).is_none() {
                     self.mail.entry(e.id.clone()).or_insert_with(|| {
                         Mail::sent(Msg {
                             from: e.actor.id.clone(),
@@ -2719,6 +2728,7 @@ impl State {
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {
+                    self.peer_receipt(re, &e.actor, ts, d.attempts != Some(0), false);
                     // Only the recipient's host rings it: a `msg.delivered` from another host, or for
                     // an earlier holder of its role, is refused.
                     // One naming a session needs that agent up, in that session.
@@ -2805,6 +2815,9 @@ impl State {
             }
             // Only the recipient's own read counts: the agent `to` names, or holds as a role.
             Known::MsgRead(_) => {
+                if let Some(re) = &e.re {
+                    self.peer_receipt(re, &e.actor, ts, true, true);
+                }
                 if let Some(re) = &e.re
                     && let Some(m) = self.mail.get(re).map(|m| &m.msg)
                     && (m.to == e.actor.id || self.recipient(&m.to) == Some(e.actor.id.as_str()))
@@ -3297,6 +3310,7 @@ impl State {
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
+        self.prune_peer_tells(e.ts);
         self.prune_given();
         let mail = &self.mail;
         self.escalated

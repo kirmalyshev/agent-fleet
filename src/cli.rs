@@ -979,8 +979,13 @@ pub(crate) enum Cmd {
         again: bool,
     },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
-    /// read yet), `read`, `dead-lettered` or `dropped`.
-    Sent,
+    /// read yet), `read`, `dead-lettered` or `dropped`. One to an agent of another hub is
+    /// `sent`, `delivered`, `read`, `answered` or `failed`.
+    Sent {
+        /// Every agent's tells to and from other hubs, the unanswered first.
+        #[arg(long)]
+        across: bool,
+    },
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
     Digest,

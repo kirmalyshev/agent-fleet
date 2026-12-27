@@ -688,6 +688,15 @@ impl Hub {
                 "no agent {to:?}: it never came up or was asked for here"
             )));
         }
+        // No link carries it yet: logged, it would wait for ever with nobody told (#2570).
+        if let Known::MsgSent(m) = &e.body
+            && crate::agent_id::peer_of(&m.to).is_some()
+        {
+            return Err(Reject::BadRequest(format!(
+                "this hub cannot send across hubs yet: {:?} is not reached",
+                m.to
+            )));
+        }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
         // writes it.
         if let Known::MsgSent(m) = &e.body
@@ -4438,6 +4447,34 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn nothing_is_posted_to_or_as_another_hub_yet() {
+        let mut h = hub();
+        let tell = |kind, id: &str, to: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
+        };
+        let refused = h.submit(&tell(ActorKind::Agent, "agent:h/s/a", "peer:b/lead"));
+        assert!(matches!(refused, Err(Reject::BadRequest(_))), "{refused:?}");
+        for kind in [ActorKind::Hub, ActorKind::Agent, ActorKind::Human] {
+            let forged = h.submit(&tell(kind, "peer:b/lead", "coordinator"));
+            // Its id matches no kind a token posts, and `hub` writes no `msg.sent`.
+            assert!(forged.is_err(), "{kind:?}: {forged:?}");
+        }
+        assert!(h.state.peer_tells.is_empty());
     }
 
     #[test]

@@ -929,6 +929,32 @@ down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. 
 a digest does not take it. `read`, `dead-lettered` and `dropped`
 are final and kept 24 h.
 
+### Tells across hubs
+
+An address on another hub is `peer:<peer>/<name>` (#2570). This section is what readers accept;
+**nothing writes it yet**. The hub refuses a posted `msg.sent` to such an address (400). No token
+can post a `peer:` actor: a posted actor's id starts with its kind, and these are written under
+kind `hub`, which posts none of these types; the receiving hub appends them itself.
+
+- A `msg.sent` to `peer:<peer>/<name>` from an agent or a person is no mail here: no host rings,
+  digests, reroutes or dead-letters it.
+- A `msg.sent` whose actor is `{kind: hub, id: peer:<peer>/<name>}` is another hub's tell to an
+  agent here: mail like any other.
+- Both are kept in the state's `peer_tells`, by the id of the `msg.sent`, with one phase:
+
+| Phase | On | Becomes |
+|---|---|---|
+| `sent` | the far hub's `msg.delivered` or `msg.read` | `delivered`, `read`, or `failed` (`attempts` 0) |
+| `delivered` | the far hub's `msg.read`, or `msg.delivered` with `attempts` 0 | `read`, `failed` |
+| `sent`, `delivered`, `read`, `failed` | an `ACK` or `ANSWER` the other way, same ref, same agent here and same peer | `answered` |
+
+The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
+`{kind: hub, id: peer:<peer>}`; from any other actor they change nothing. For a tell that came
+from there, the phase follows the mail's own state. A `STILL-WAITING` by a hub with `re` = the send
+marks `reminded`. Finished records (answered, failed, or read when no answer is asked: every kind
+but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
+`agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them.
+
 ## Doorbells
 
 `agent-fleet tell <agent> <TYPE> <ref> <text>` writes `msg.sent`. `<agent>` is an agent that is
@@ -4332,7 +4358,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
    the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
+   that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
+   is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
+   the last commit that touched the file. `disabled_inactivity` keeps the notice and says once that the check has
+   stopped, with the command that enables it. No answer, an error, a rate limit or a refusal keeps the notice. What
+   holds a merge does not change: the merge judges the runs, so a renamed or deleted workflow holds as before.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:
