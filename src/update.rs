@@ -191,10 +191,24 @@ async fn seat_in<I: Io>(
                 .pop()
                 .unwrap_or_default();
             let min = q.wait.as_secs() / 60;
-            if q.rule.builds_last() {
-                bail!("{NO_QUIET} in {min} min: a job ran or waited, or memory was short");
+            let prefix = match q.rule.builds_last() {
+                true => NO_QUIET,
+                false => NO_SEAT,
+            };
+            let m = (q.measure)();
+            // Named, so that `doctor`'s line says memory when that is what holds the update.
+            if !q.rule.build_fits(&m) {
+                let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+                bail!(
+                    "{prefix} in {min} min: memory: {:.1} GiB available, a build needs {:.1}",
+                    gib(m.memory_free.unwrap_or(0)),
+                    gib(q.rule.build_needs(&m))
+                );
             }
-            bail!("{NO_SEAT} in {min} min: {why}");
+            if q.rule.builds_last() {
+                bail!("{prefix} in {min} min: a job ran or waited");
+            }
+            bail!("{prefix} in {min} min: {why}");
         }
         tokio::time::sleep(q.poll).await;
     }
@@ -2262,6 +2276,7 @@ chmod +x "$root/bin/agent-fleet"
         let load = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let read = load.clone();
         let measure = move || heavy::Measure {
+            cores: 16,
             load_per_core: f64::from(read.load(std::sync::atomic::Ordering::SeqCst)) / 100.0,
             memory_free: None,
             memory_total: 0,
