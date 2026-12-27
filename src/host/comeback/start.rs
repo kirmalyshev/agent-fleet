@@ -1,6 +1,7 @@
 //! The return itself (#2215): behind `[comeback] start` in the machine's fleet.toml, one agent
-//! of the list after another is started from its record. One to a crash for each: a start whose
-//! line may have been typed is never typed again. The verdict, the order and the list are the
+//! of the list after another is started from its record. One start to a crash for each, which may
+//! type its line again while no program comes up; a start cut off with its line maybe typed is
+//! never made again. The verdict, the order and the list are the
 //! parent's; nothing here closes a pane that has a program in it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -341,23 +342,33 @@ impl Host {
         };
         let mut elsewhere = None;
         let mut typed = false;
-        let about_to_type = || {
-            // Right before the line: the setup takes seconds.
+        let may_type = || {
+            // Right before each line: the setup, and a try that came to nothing, take a while.
             elsewhere = self.comeback_elsewhere(&record).or_else(second);
-            typed = elsewhere.is_none()
-                && self
+            if elsewhere.is_some() {
+                return false;
+            }
+            typed = typed
+                || self
                     .comeback_entry(agent, attempt, None, |e| e.typed = true)
                     .is_some();
             typed
         };
-        let start = self.start_recorded(&record, &pane, about_to_type);
+        let start = self.start_recorded(&record, &pane, may_type);
         let limit = (STARTING_AT_MOST - TimeDelta::seconds(10)).to_std();
         let outcome = tokio::time::timeout(limit.unwrap_or_default(), start).await;
         let again = Some(Utc::now() + AGAIN_AFTER);
         let (to, not_before) = match outcome {
             Ok(Outcome::Up) => (Return::Back, None),
             Ok(Outcome::Later) => (Return::Wanted, None),
-            Ok(Outcome::Failed(why)) => (Return::GivenUp(why), None),
+            Ok(Outcome::Failed(why)) => {
+                // Found between two tries: its line was typed, so it is not typed again.
+                let why = match elsewhere.take() {
+                    Some(hit) => format!("{hit}; its line is not typed again"),
+                    None => why,
+                };
+                (Return::GivenUp(why), None)
+            }
             Ok(Outcome::NotTyped(why)) => (Return::Held(elsewhere.unwrap_or(why)), again),
             Err(_) if typed => {
                 let why = format!("not up {} min after", STARTING_AT_MOST.num_minutes());

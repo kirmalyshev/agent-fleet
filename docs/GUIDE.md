@@ -2188,6 +2188,18 @@ the same before anything happens. By default it starts none of them. To have it 
 start = true
 ```
 
+herdr resumes sessions by itself too unless its own config says otherwise, and starts them without
+the fleet's settings. Turn that off where the switch is on; `agent-fleet doctor` says when it is
+not:
+
+```toml
+# herdr's config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+A program you started yourself, outside the fleet, then does not come back by itself either.
+
 It then resumes them one after the other, the coordinator first, then leads, then those with open
 work, in the folder and with the arguments they had. It waits while the machine is short of memory
 or too loaded, and it does not start an agent whose session may still run somewhere. Those it

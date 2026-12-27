@@ -863,6 +863,8 @@ mod tests {
         /// Started outside the pane at the first line typed into the shell, naming this.
         survivor: Option<String>,
         survived: Option<std::process::Child>,
+        /// The same, started at the first `agent.start`.
+        survivor_at_start: Option<String>,
         /// The multiplexer has no pane "w:1" any more.
         pane_gone: bool,
         /// The workspaces closed.
@@ -1053,6 +1055,11 @@ mod tests {
                 }
                 "agent.start" => {
                     self.starts.push(p.clone());
+                    if let Some(named) = self.survivor_at_start.take() {
+                        let mut sh = std::process::Command::new("sh");
+                        sh.args(["-c", "sleep 60; :", &named]);
+                        self.survived = Some(sh.spawn().unwrap());
+                    }
                     if self.start_fails {
                         return Err("no_such_program");
                     }
@@ -1204,6 +1211,7 @@ mod tests {
             returns: false,
             survivor: None,
             survived: None,
+            survivor_at_start: None,
             hub: None,
             pane_gone: false,
             closed: Vec::new(),
@@ -1925,6 +1933,25 @@ mod tests {
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_program_that_appears_between_two_tries_is_not_started_beside() {
+        let (f, _repo, session) = listed(|f| f.start_fails = true, json!({})).await;
+        f.fake.lock().unwrap().survivor_at_start = Some(session);
+        step(&f).await;
+        let child = f.fake.lock().unwrap().survived.take();
+        let mut child = child.expect("it was started by the first try");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // One try typed, and none after the program turned up.
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["state"]["name"], "given_up", "{e}");
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.contains("may run already"), "{why}");
+        assert!(why.ends_with("its line is not typed again"), "{why}");
+        assert_eq!(e["typed"], true);
     }
 
     #[tokio::test]

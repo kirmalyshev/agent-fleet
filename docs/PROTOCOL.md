@@ -1789,6 +1789,7 @@ how many worktrees may hold any of a set of resources at once.
 | `lead` | a declared standing lead (`lead.declared`) is missing for 2 min or more (with why: never up, went down, its last start failed, its handoff failed), its start or its handoff was answered ok 3 min ago and the agent never came up, its retire has had no answer for 20 min, or it is stopped (`lead.stopped`, `retire --replace-lead`) (#1265). `agent-fleet doctor` also names one the machine's fleet.toml `[leads]` holds that is not up and that no host has declared yet |
 | `role` | an agent's declared lead is down, the lead's level is not above its own, or a second root coordinator is up |
 | `quota` | a program's quota is exhausted, or a window ≥ 90% used resets in the future |
+| `comeback` | the return after a crash waits for memory or load, with what and since when (#2215); or, by `agent-fleet doctor` on a machine with `herdr`: the return is on and herdr's config (`HERDR_CONFIG_PATH`, else `herdr/config.toml` in the user's config folder) does not say `resume_agents_on_restore = false` under `[session]`, or cannot be read |
 | `stalled` | an agent idle or blocked for 15 min after it last worked |
 | `update` | a host's latest self-update that it answered `ok:false` (for 170 minutes, and for as long as the host's `host.health` still names the commit the failure reports: nothing asks it again until `origin/main` moves; the hub keeps, past its usual day, the update a host answered last if that answer failed on its current commit; a host that has not sent `host.health` for a day is gone, not failing), or that a live host (`host.health` in the last 3 min) has not answered 125 min after it was asked (the wait for another update's lock, 35 min, a seat in the heavy queue, 20, the lock again, 35, plus a build, 30, plus git). A request already older than 15 min when the host process started was ignored by it, not left unanswered. A later success clears it. Subject `host:<host>`, with who asked and the error |
 | `scan` | a live host, its multiplexer neither down nor away, whose `scanned_at` is 30 min old or more (six scan periods), or that started that long ago, lists its `programs` and has sent none: a remote handoff onto it cannot tell. Subject the host. `doctor` run on that host also names what holds the time, once it has for 30 min: each worktree whose git does not answer and that has no record (subject `<host>:<tree>`, with its repository, since when, and what ends it: a look for work still needed, a repair, else `git worktree remove`/`prune`), and each repository that cannot list its worktrees (subject `<host>:<repo>`). The host's scan keeps them in `scan-held.json` in its data dir, written when they change and removed when nothing holds; a line whose folder is gone, or since which a scan has passed, is not said, and an unreadable file says nothing |
@@ -2709,7 +2710,7 @@ agent runs again, also when a person started it. An agent lost longer ago than t
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
 them, after the list is logged: one per look, in the list's order, and the next one only after
 the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
-for is in the host log and `doctor`). Before a start, and again right before its line is typed,
+for is in the host log and `doctor`). Before a start, and again right before each time its line is typed,
 it searches every process of this user for the session's id and the agent's own
 `fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
 status line named: a hit outside the pane
@@ -2718,8 +2719,10 @@ is also held while another root coordinator is up in the folded state: on this h
 heard of lately (a silent one holds nothing and is named in the log). While this host does not
 follow the hub, that is not known, and the coordinator waits 10 minutes from the list, then
 starts. A start takes the pane the agent had if only a shell stands there, else a new workspace
-in its folder (one herdr already had open is left alone and the agent held), and resumes the record's session with the record's arguments. A line is typed at
-most once per crash: a start the host died in is typed again only if its line never was. An agent
+in its folder (one herdr already had open is left alone and the agent held), and resumes the record's session with the record's arguments. One start of an
+agent is made per crash, and it types the line up to 3 times while no program comes up in the pane;
+a hit of the search between two tries ends it, and the agent is given up. A start the host died in
+is typed again only if its line never was. An agent
 is back on the pane's own proof (the right program, that session, the fleet's settings, in its
 pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
 start that typed nothing is none of them. Once up, an agent gets its still unowned open tasks and its open blockers back (one the hub

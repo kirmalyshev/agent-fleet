@@ -438,7 +438,13 @@ impl Host {
                 continue;
             }
             match e.to(f.to, f.attempt, now) {
-                Ok(()) => e.unknown = f.unknown,
+                Ok(()) => {
+                    e.unknown = f.unknown;
+                    // As one the step gives up: found by a look, it is said here alone.
+                    if let Return::GivenUp(why) = &e.state {
+                        eprintln!("agent-fleet host: the return of {}: {why}", f.agent);
+                    }
+                }
                 Err(why) => eprintln!(
                     "agent-fleet host: the return of {}: a move not taken ({why:?})",
                     f.agent
@@ -681,6 +687,9 @@ impl Files<'_> {
             runs,
             moved: found.is_some_and(|r| self.moved_on(agent, r)),
             spot,
+            gone: matches!(record, Read::Missing)
+                .then(|| gone_folder(state, agent))
+                .flatten(),
         });
         // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
         match verdict {
@@ -697,6 +706,19 @@ impl Files<'_> {
             v => v,
         }
     }
+}
+
+/// The folder `agent` was spawned into or first worked in, when it is proved gone: not there,
+/// with the folder above it there.
+fn gone_folder(state: &State, agent: &str) -> Option<String> {
+    let spawned = crate::state::find_spawn(state, agent)
+        .and_then(|s| s.result().filter(|r| r.ok)?.worktree.clone());
+    let folder = spawned.or_else(|| state.first_cwd.get(agent).cloned())?;
+    let path = Path::new(&folder);
+    let above = path
+        .parent()
+        .is_some_and(|p| matches!(p.try_exists(), Ok(true)));
+    (above && matches!(path.try_exists(), Ok(false))).then_some(folder)
 }
 
 /// What the return after a crash waits for, if it waits. Reads only.

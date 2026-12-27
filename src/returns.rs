@@ -228,7 +228,7 @@ pub(crate) fn anew(
         if entry.state != state {
             entry.since = now;
         }
-        // What was of the last crash's list goes: a line is typed once to each crash.
+        // What was of the last crash's list goes: each crash has its one start.
         let next = Entry {
             state,
             since: entry.since,

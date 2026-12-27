@@ -304,14 +304,14 @@ impl Host {
     }
 
     /// Starts the session `record` proved, in the shell of `pane`: the shell set up as at a
-    /// spawn, the program with what the record says, and proved there. `about_to_type` is asked
-    /// right before the program's line is typed; `false` types nothing. Who may be started is
+    /// spawn, the program with what the record says, and proved there. `may_type` is asked
+    /// right before the program's line is typed, each time it is; `false` types it no more. Who may be started is
     /// the caller's to say.
     pub(in crate::host) async fn start_recorded(
         &self,
         record: &Record,
         pane: &str,
-        about_to_type: impl FnOnce() -> bool,
+        may_type: impl FnMut() -> bool + Send,
     ) -> Outcome {
         let not = |why: &str| Outcome::NotTyped(why.to_string());
         let agent = record.agent.as_str();
@@ -334,7 +334,7 @@ impl Host {
         }
         // Lets go also when the caller drops this start half-way.
         let _hold = PaneHold { host: self, pane };
-        self.start_held(agent, pane, &start, about_to_type).await
+        self.start_held(agent, pane, &start, may_type).await
     }
 
     /// The pane's shell alone in front, and standing in `folder`: `--resume` finds a session
@@ -363,7 +363,7 @@ impl Host {
         agent: &str,
         pane: &str,
         start: &Start,
-        about_to_type: impl FnOnce() -> bool,
+        mut may_type: impl FnMut() -> bool + Send,
     ) -> Outcome {
         // Nothing is typed into a program.
         if let Err(why) = self.shell_ready(pane, &start.cwd).await {
@@ -381,13 +381,13 @@ impl Host {
         if let Err(why) = self.shell_ready(pane, &start.cwd).await {
             return Outcome::NotTyped(why);
         }
-        if !about_to_type() {
+        if !may_type() {
             return Outcome::NotTyped(
                 "it could not be written down that it is about to be typed".into(),
             );
         }
         let plan = start.plan();
-        if let Err(why) = self.right_start(agent, pane, &plan).await {
+        if let Err(why) = self.right_start(agent, pane, &plan, &mut may_type).await {
             return Outcome::Failed(why);
         }
         if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.pane_proof(agent, pane, &plan).await
@@ -641,7 +641,7 @@ impl Host {
         }
         self.restart_move(id, Move::Start);
         self.right_shell(agent, pane, &start).await?;
-        self.right_start(agent, pane, &plan)
+        self.right_start(agent, pane, &plan, &mut || true)
             .await
             .map_err(Stop::Fail)?;
         self.restart_move(id, Move::Started);
@@ -699,8 +699,15 @@ impl Host {
         pane_interrupt(mux, pane, name).await.map_err(fail)
     }
 
-    /// Up to [`TRIES`] starts, each only into a shell that answers.
-    async fn right_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), String> {
+    /// Up to [`TRIES`] starts, each only into a shell that answers. `again` is asked right before
+    /// the line of each try after the first; `false` types no more.
+    async fn right_start(
+        &self,
+        agent: &str,
+        pane: &str,
+        plan: &Plan,
+        again: &mut (dyn FnMut() -> bool + Send),
+    ) -> Result<(), String> {
         let mux = &self.cfg.mux;
         let mut why = String::new();
         for n in 0..TRIES {
@@ -712,6 +719,10 @@ impl Host {
                 pane_interrupt(mux, pane, short(agent))
                     .await
                     .map_err(|e| format!("the resume did not start: {e:#}"))?;
+                // The try before took a while: what may be typed now is asked anew.
+                if !again() {
+                    return Err(format!("its line is not typed again: {why}"));
+                }
             }
             match self.restart_typed(agent, pane, plan).await {
                 Ok(()) if !program_missing(mux, pane).await => return Ok(()),
