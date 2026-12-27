@@ -1,9 +1,12 @@
 //! #1589: `agent-fleet host` hides its environment and working directory (`hostseal::adopt`), so
 //! `test_daemon` cannot read which data dir a throwaway one runs on. The kernel can: a host keeps
-//! its replica open, SQLite holds a POSIX lock on an open database, and `/proc/locks` names the
-//! holder's pid and the file, whatever the process hides. Nobody can write that for another
-//! process, a child does not inherit it, and it ends with the process. The module is Linux
-//! only: nothing hides on macOS. Every doubt refuses.
+//! its replica open, SQLite holds a POSIX lock on an open database, and the kernel names the
+//! holder's pid, whatever the process hides. Nobody can write that for another process, a child
+//! does not inherit it, and it ends with the process. The kernel is asked twice over: about the
+//! one file (`F_GETLK`, which loses nothing but names one holder of several) and for the whole
+//! table (`/proc/locks`, which names them all but can lose a line, #1636). A replica is the
+//! process's own by the first alone; a registered database refuses by either. The module is
+//! Linux only: nothing hides on macOS. Every doubt refuses.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -17,7 +20,7 @@ const REPLICA: &str = "replica.db";
 const DATABASES: [&str; 4] = [REPLICA, "replica.db-shm", "hub.db", "hub.db-shm"];
 /// Longest the grounds are searched for the database.
 const SEARCH: Duration = Duration::from_secs(10);
-/// Reads of the lock table one judgement rests on (#1636). The kernel hands the table out a page
+/// Reads of the lock table a refusal rests on (#1636). The kernel hands the table out a page
 /// at a time and resumes by position, so a lock taken or released between two pages moves the
 /// lines after it past the reader: a held lock can be missing from one read, or be in it twice.
 const READS: usize = 5;
@@ -65,26 +68,42 @@ fn parse(body: &str) -> Option<Vec<Held>> {
     Some(out)
 }
 
-/// What `READS` reads showed. A line that refuses counts from any of them (`any`); one that
-/// speaks for the process only when two reads had it (`agreed`).
-#[derive(Debug, Default)]
-struct Seen {
-    any: HashSet<Held>,
-    agreed: HashSet<Held>,
-}
-
-/// `None` when one read fails or has a line that does not read.
-fn seen(mut read: impl FnMut() -> Option<String>) -> Option<Seen> {
-    let mut out = Seen::default();
+/// Every line any of `READS` reads had: it only refuses, so one read is enough. `None` when one
+/// read fails or has a line that does not read.
+fn seen(mut read: impl FnMut() -> Option<String>) -> Option<HashSet<Held>> {
+    let mut out = HashSet::new();
     for _ in 0..READS {
-        // A set first: a line that one read has twice is not two reads agreeing.
-        for held in parse(&read()?)?.into_iter().collect::<HashSet<_>>() {
-            if !out.any.insert(held.clone()) {
-                out.agreed.insert(held);
-            }
-        }
+        out.extend(parse(&read()?)?);
     }
     Some(out)
+}
+
+/// A pid with a lock on the file opened as `at`, asked of the kernel about that file: one answer,
+/// which no other lock can push out of view. `None` when no other process has one; an error when
+/// it cannot be asked. 0 or -1 is a holder the kernel cannot name here. Only one of several
+/// holders is named.
+///
+/// The file is opened to ask and closed again, and closing drops every POSIX lock this process
+/// has on it: never to be called by a process that has the database open. `agent-fleet kill`,
+/// the one caller, has none open when it judges.
+fn holder(at: &std::os::fd::OwnedFd) -> std::io::Result<Option<i64>> {
+    // Through the descriptor: the file that was looked at, whatever the path names now.
+    let file = std::fs::File::open(format!("/proc/self/fd/{}", fd_number(at)))?;
+    // SAFETY: a zeroed `flock` is a valid one: from the start, over the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    // SAFETY: the descriptor is open and `lock` lives over the call.
+    let asked = unsafe {
+        libc::fcntl(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            libc::F_GETLK,
+            &mut lock,
+        )
+    };
+    if asked == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((lock.l_type != libc::F_UNLCK as libc::c_short).then_some(i64::from(lock.l_pid)))
 }
 
 /// Whether `p`, the process `pid`, is a scratch host of the caller's that hides its environment. `grounds` are the caller's own, resolved: its worktree, its fleet scratch and that
@@ -106,8 +125,9 @@ pub fn own_hidden_host(
                 })
         });
     host && hides(pid)
-        && seen(table(pid))
-            .is_some_and(|locks| holds_own_replica(pid, &locks, registered, grounds, others))
+        && seen(table(pid)).is_some_and(|locks| {
+            holds_own_replica(pid, &locks, holder, registered, grounds, others)
+        })
 }
 
 /// The lock table, one read a call, each [`APART`] from the one before.
@@ -162,44 +182,37 @@ pub fn hides(pid: u32) -> bool {
             .is_err_and(|e| e.kind() == PermissionDenied)
 }
 
-/// Whether the locks show `pid` on a replica in one of `grounds` and on no registered
-/// instance's database.
+/// Whether `pid` holds a replica in one of `grounds`, as `ask` says of that file, and no
+/// registered instance's database, as neither `ask` nor the `table` says.
 fn holds_own_replica(
     pid: u32,
-    locks: &Seen,
+    table: &HashSet<Held>,
+    ask: impl Fn(&std::os::fd::OwnedFd) -> std::io::Result<Option<i64>>,
     registered: &[(String, String)],
     grounds: &[String],
     others: &[String],
 ) -> bool {
     use std::io::ErrorKind::NotFound;
-    let mine: Vec<File> = locks
-        .agreed
-        .iter()
-        .filter(|l| l.pid == i64::from(pid))
-        .map(|l| l.file)
-        .collect();
-    #[cfg(test)]
-    eprintln!(
-        "why {pid}: two reads agree on inodes {:?}",
-        mine.iter().map(|f| f.inode).collect::<Vec<_>>()
-    );
-    if mine.is_empty() {
-        return false;
-    }
+    let pid = i64::from(pid);
     for (_, dir) in registered {
         for name in DATABASES {
-            let file = match open(&Path::new(dir).join(name), true) {
-                Ok((_, file, _)) => file,
+            let (fd, file, _) = match open(&Path::new(dir).join(name), true) {
+                Ok(opened) => opened,
                 Err(e) if e.kind() == NotFound => continue,
                 Err(_) => return false,
             };
             // By inode alone: some file systems show another device number in the lock table.
             #[cfg(test)]
             eprintln!("why {pid}: a registered database has inode {}", file.inode);
-            if locks
-                .any
+            // Another one's lock is no word on `pid`: the table may name it as a second holder.
+            match ask(&fd) {
+                Ok(Some(held)) if held == pid || held <= 0 => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+            if table
                 .iter()
-                .any(|l| l.file.inode == file.inode && (l.pid == i64::from(pid) || l.pid <= 0))
+                .any(|l| l.file.inode == file.inode && (l.pid == pid || l.pid <= 0))
             {
                 return false;
             }
@@ -207,19 +220,19 @@ fn holds_own_replica(
     }
     let end = Instant::now() + SEARCH;
     grounds.iter().any(|ground| {
-        replicas(Path::new(ground), &mine, end).iter().any(|path| {
+        replicas(Path::new(ground), end).iter().any(|path| {
             let Ok((fd, file, links)) = open(path, false) else {
                 return false;
             };
             // Where the opened file is, not where the search saw it.
             let at = std::fs::read_link(format!("/proc/self/fd/{}", fd_number(&fd)));
+            let held = ask(&fd).ok().flatten() == Some(pid);
+            let unnamed = table.iter().any(|l| l.file == file && l.pid <= 0);
             #[cfg(test)]
             eprintln!(
-                "why {pid}: replica inode {}: links {links}, held {}, unnamed holder {}, \
+                "why {pid}: replica inode {}: links {links}, held {held}, unnamed holder {unnamed}, \
                  still there {}, registered {}, another's {}",
                 file.inode,
-                mine.contains(&file),
-                locks.any.iter().any(|l| l.file == file && l.pid <= 0),
                 at.as_ref().is_ok_and(|at| at == path),
                 registered.iter().any(|(_, d)| path.starts_with(d)),
                 others
@@ -227,8 +240,8 @@ fn holds_own_replica(
                     .any(|o| path.starts_with(o) && Path::new(o).starts_with(ground))
             );
             links == 1
-                && mine.contains(&file)
-                && !locks.any.iter().any(|l| l.file == file && l.pid <= 0)
+                && held
+                && !unnamed
                 && at.is_ok_and(|at| at == *path)
                 && !registered.iter().any(|(_, d)| path.starts_with(d))
                 && !others
@@ -264,10 +277,9 @@ fn open(path: &Path, follow: bool) -> std::io::Result<(std::os::fd::OwnedFd, Fil
     Ok((fd, file, s.st_nlink as u64))
 }
 
-/// The files under `ground` named as a replica with the inode of one in `held`; no link is
+/// The files under `ground` named as a replica; no link is
 /// followed, what cannot be listed is passed over, and past `end` nothing more is found.
-fn replicas(ground: &Path, held: &[File], end: Instant) -> Vec<PathBuf> {
-    use std::os::unix::fs::DirEntryExt;
+fn replicas(ground: &Path, end: Instant) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut dirs = vec![ground.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -277,13 +289,7 @@ fn replicas(ground: &Path, held: &[File], end: Instant) -> Vec<PathBuf> {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             match e.file_type() {
                 Ok(t) if t.is_dir() => dirs.push(e.path()),
-                Ok(t)
-                    if t.is_file()
-                        && e.file_name() == REPLICA
-                        && held.iter().any(|f| f.inode == e.ino()) =>
-                {
-                    out.push(e.path());
-                }
+                Ok(t) if t.is_file() && e.file_name() == REPLICA => out.push(e.path()),
                 _ => {}
             }
         }
@@ -536,7 +542,7 @@ mod tests {
             let pid = i64::from(host.0.id());
             let holds = || {
                 let read = || std::fs::read_to_string("/proc/locks").ok();
-                seen(read).unwrap().any.iter().any(|l| l.pid == pid)
+                seen(read).unwrap().iter().any(|l| l.pid == pid)
             };
             assert!(holds());
             drop(host);
@@ -566,7 +572,7 @@ mod tests {
         }
 
         /// The reads one judgement makes, as `/proc/locks` bodies: each a list of lines.
-        fn reads(bodies: [&[&str]; READS]) -> Option<Seen> {
+        fn reads(bodies: [&[&str]; READS]) -> Option<HashSet<Held>> {
             let mut next = bodies.iter().map(|lines| lines.concat());
             seen(|| next.next())
         }
@@ -580,68 +586,102 @@ mod tests {
             format!("1: POSIX  ADVISORY  READ {pid} {major:02x}:{minor:02x}:{inode} 128 128\n")
         }
 
+        /// A replica in the caller's ground and a registered database: the judgement of pid 42
+        /// by what the table's reads had and what the kernel says of each of the two files.
+        struct Two {
+            _tmp: tempfile::TempDir,
+            mine: File,
+            live: File,
+            ground: [String; 1],
+            registered: [(String, String); 1],
+        }
+
+        impl Two {
+            fn new() -> Self {
+                let (tmp, b) = dirs();
+                let (mine, live) = (b.join("mine/data/replica.db"), b.join("live/hub.db"));
+                std::fs::write(&mine, "").unwrap();
+                std::fs::write(&live, "").unwrap();
+                let text = |p: PathBuf| p.to_str().unwrap().to_string();
+                Self {
+                    mine: open(&mine, false).unwrap().1,
+                    live: open(&live, false).unwrap().1,
+                    ground: [text(b.join("mine"))],
+                    registered: [("live".to_string(), text(b.join("live")))],
+                    _tmp: tmp,
+                }
+            }
+
+            /// `mine` and `live`: the holder the kernel names of each, `Err` when it cannot say.
+            fn judged(
+                &self,
+                table: Option<HashSet<Held>>,
+                mine: Result<Option<i64>, ()>,
+                live: Result<Option<i64>, ()>,
+            ) -> bool {
+                let ask = |at: &std::os::fd::OwnedFd| {
+                    let inode = rustix::fs::fstat(at)?.st_ino;
+                    let said = if inode == self.mine.inode { mine } else { live };
+                    said.map_err(|()| std::io::Error::other("cannot say"))
+                };
+                table.is_some_and(|t| {
+                    holds_own_replica(42, &t, ask, &self.registered, &self.ground, &[])
+                })
+            }
+        }
+
         #[test]
-        fn a_read_that_misses_a_line_neither_refuses_the_owner_nor_accepts_on_its_own() {
-            let (_tmp, b) = dirs();
-            let (mine, live) = (b.join("mine/data/replica.db"), b.join("live/hub.db"));
-            std::fs::write(&mine, "").unwrap();
-            std::fs::write(&live, "").unwrap();
-            let own = line(42, open(&mine, false).unwrap().1);
-            let theirs = line(42, open(&live, false).unwrap().1);
-            let (o, t) = (own.as_str(), theirs.as_str());
-            let ground = [b.join("mine").to_str().unwrap().to_string()];
-            let registered = [(
-                "live".to_string(),
-                b.join("live").to_str().unwrap().to_string(),
-            )];
-            let judged = |bodies: [&[&str]; READS]| {
-                reads(bodies).is_some_and(|l| holds_own_replica(42, &l, &registered, &ground, &[]))
-            };
-            assert!(judged([&[], &[o], &[], &[o], &[o]]), "missed by two reads");
-            assert!(!judged([&[o], &[], &[], &[], &[]]), "one read only");
-            assert!(!judged([&[o, o], &[], &[], &[], &[]]), "twice in one read");
-            // The line that refuses is in one read of five.
+        fn a_replica_is_its_own_by_what_the_kernel_says_of_the_file() {
+            let two = Two::new();
+            let none = || Some(HashSet::new());
             assert!(
-                !judged([&[o], &[o], &[o, t], &[o], &[o]]),
-                "a live database"
+                two.judged(none(), Ok(Some(42)), Ok(None)),
+                "no line in the table"
             );
-            let unnamed = own.replace(" 42 ", " -1 ");
-            assert!(!judged([&[o], &[o], &[o], &[o, &unnamed], &[o]]));
-            assert!(!judged([&[o], &[o], &[o], &[o], &["1: POSIX\n"]]));
+            assert!(
+                two.judged(none(), Ok(Some(42)), Ok(Some(7))),
+                "another's live"
+            );
+            for not in [Ok(None), Ok(Some(7)), Ok(Some(0)), Ok(Some(-1)), Err(())] {
+                assert!(!two.judged(none(), not, Ok(None)), "{not:?}");
+            }
+            let held = line(42, two.mine);
+            let table = reads([&[&held]; READS]);
+            assert!(!two.judged(table, Ok(None), Ok(None)), "the table alone");
         }
 
         #[test]
-        fn the_reads_of_the_live_table_are_apart() {
-            let started = Instant::now();
-            seen(table(std::process::id())).unwrap();
-            assert!(started.elapsed() >= APART * (READS as u32 - 1));
+        fn a_registered_database_refuses_by_the_kernel_or_by_any_one_read() {
+            let two = Two::new();
+            let none = || Some(HashSet::new());
+            for held in [Ok(Some(42)), Ok(Some(0)), Ok(Some(-1)), Err(())] {
+                assert!(!two.judged(none(), Ok(Some(42)), held), "{held:?}");
+            }
+            // A second holder the kernel does not name, in one read of five.
+            let (second, unnamed) = (line(42, two.live), line(-1, two.live));
+            for one in [second, unnamed] {
+                let table = reads([&[], &[], &[&one], &[], &[]]);
+                assert!(!two.judged(table, Ok(Some(42)), Ok(Some(7))), "{one}");
+            }
+            let unnamed = line(-1, two.mine);
+            let table = reads([&[], &[], &[], &[&unnamed], &[]]);
+            assert!(
+                !two.judged(table, Ok(Some(42)), Ok(None)),
+                "an unnamed holder"
+            );
+            let bad = reads([&[], &[], &[], &[], &["1: POSIX\n"]]);
+            assert!(!two.judged(bad, Ok(Some(42)), Ok(None)));
         }
 
         #[test]
-        fn a_lock_line_that_does_not_name_the_file_or_holder_proves_nothing() {
+        fn the_kernel_names_the_holder_of_a_file_and_no_one_after_it() {
             let (_tmp, b) = dirs();
             let db = b.join("mine/data/replica.db");
-            std::fs::write(&db, "").unwrap();
-            let (_, file, _) = open(&db, false).unwrap();
-            let ground = [b.join("mine").to_str().unwrap().to_string()];
-            let own = |locks: &[Held]| {
-                let all: HashSet<Held> = locks.iter().cloned().collect();
-                let locks = Seen {
-                    any: all.clone(),
-                    agreed: all,
-                };
-                holds_own_replica(42, &locks, &[], &ground, &[])
-            };
-            let held = |pid, file| Held { pid, file };
-            assert!(own(&[held(42, file)]));
-            assert!(!own(&[]), "no line");
-            assert!(
-                !own(&[held(0, file)]) && !own(&[held(-1, file)]),
-                "no holder"
-            );
-            assert!(!own(&[held(42, file), held(-1, file)]), "one unnamed");
-            let minor = file.minor + 1;
-            assert!(!own(&[held(42, File { minor, ..file })]), "another device");
+            let host = Host::on(&[&db], false);
+            let ask = || holder(&open(&db, false).unwrap().0).unwrap();
+            assert_eq!(ask(), Some(i64::from(host.0.id())));
+            drop(host);
+            assert_eq!(ask(), None);
         }
     }
 }

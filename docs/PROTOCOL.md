@@ -2964,15 +2964,17 @@ refuses, killing nothing, when any pid is:
   refusal says which of these failed.
   A host hides its environment on Linux, so its database proves it instead (#1589): one that
   hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
-  caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
+  caller's when it holds the lock on a `replica.db` in the caller's own
   worktree or fleet scratch dir, or that of an agent it leads. The file is compared by device and
   inode, with no link on the way, one hard link, and outside every registered data dir and every
-  tree recorded for another agent inside that ground. The kernel hands `/proc/locks` out a page
-  at a time, so one read of it can miss a held lock (#1636): `kill` reads it five times, takes the
-  lock that proves the host only when two reads have it, and refuses on a line that any one of
-  them has. A lock on a registered instance's database,
-  such a database that cannot be examined, a lock table that does not read, and a lock without a
-  named holder refuse. So does a host whose data dir is directly in `/tmp`: nothing says whose it
+  tree recorded for another agent inside that ground. `kill` asks the kernel about that one file
+  (`fcntl` `F_GETLK`), which must name the host: no other lock can push that answer out of view
+  (#1636). A registered instance's database refuses when the same question names the host, and
+  also when any one of five reads of `/proc/locks` shows the host on it, since the question
+  names only one of several holders; the table is handed out a page at a time, so one read can
+  miss a held lock. A registered database that cannot be examined or asked about, a lock table
+  that does not read, and a lock without a named holder refuse.
+  So does a host whose data dir is directly in `/tmp`: nothing says whose it
   is. A real instance that somebody put into an agent's worktree or scratch dir without
   registering it is taken for a scratch one. The question here is whose the host is, so `/tmp`
   does not count and the caller's worktree does; whether a data dir is disposable is another
