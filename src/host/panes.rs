@@ -139,7 +139,6 @@ async fn offer(host: Arc<Host>, instance: String) {
     }
 }
 
-/// Writes how the link stands for `doctor`, and says a change once in the log.
 const ANOTHER: &str = "another host of this machine shows its panes";
 
 /// The one place among the hosts of this config folder, or why this one does not have it.
@@ -151,6 +150,7 @@ fn claim(config_dir: &Path) -> Result<crate::lock::Held, String> {
     }
 }
 
+/// Writes how the link stands for `doctor`, and says a change once in the log.
 fn note(data_dir: &Path, how: &str, said: &mut String) {
     if said != how {
         let file = data_dir.join(LINK);
@@ -459,7 +459,7 @@ mod tests {
         std::fs::write(dir.path().join(remote_pane::SETTING), "remote = \"type\"\n").unwrap();
         assert_eq!(allowed(dir.path()).as_deref(), Some("abc"));
         let said = remote_pane::missing(dir.path(), data.path());
-        assert!(said[0].contains("typing is not there yet"), "{said:?}");
+        assert!(said[0].contains("a command of its own"), "{said:?}");
         remote_pane::turn(dir.path(), None).unwrap();
         assert_eq!(allowed(dir.path()), None);
     }

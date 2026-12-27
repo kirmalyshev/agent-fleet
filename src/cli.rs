@@ -486,6 +486,10 @@ pub(crate) enum Cmd {
         #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// What a lowered pane's shell asks of itself on macOS (#2481): `low`, `not low` or
+    /// `cannot read`. It reads no config and asks no hub.
+    #[command(hide = true)]
+    LowerCheck { pid: u32 },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -654,6 +658,9 @@ pub(crate) enum Cmd {
         /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
         #[arg(long, value_parser = parse_expect)]
         expect: Option<i64>,
+        /// The kind of work, as you know it; kept beside what `assess` says of the title.
+        #[arg(long, value_parser = crate::assess::KINDS)]
+        kind: Option<String>,
         /// An extra brief token, `KEY=VALUE`. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
@@ -1306,6 +1313,29 @@ pub(crate) enum PrCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
+    /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
+    /// coordinator, or a lead for its own goals and projects. It is no approval.
+    Decide {
+        /// The goal, the question where one was asked, and what the person said. `-` for the
+        /// last reads it from the standard input.
+        #[arg(required = true, num_args = 1..=3)]
+        words: Vec<String>,
+        /// It holds for the whole project, not one goal: give no goal.
+        #[arg(long)]
+        whole_project: bool,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long, requires = "whole_project")]
+        new_project: bool,
+        /// The earlier decision that no longer holds.
+        #[arg(long, value_name = "DECISION")]
+        changes: Option<String>,
+        /// Your own earlier note that this one puts right.
+        #[arg(long, value_name = "DECISION")]
+        corrects: Option<String>,
+        /// The Start new text's event id, where the words are quoted from it.
+        #[arg(long)]
+        re: Option<String>,
+    },
     /// Write down a goal: a lead, the coordinator or the person.
     ///
     /// Without --project: the project of your open work, else of this folder's repository. The
@@ -1479,6 +1509,18 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
+    /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
+    #[command(group = clap::ArgGroup::new("as").required(true))]
+    Mark {
+        ask: String,
+        /// It is only a question or a comment: it leaves the decisions.
+        #[arg(long, group = "as")]
+        comment: bool,
+        /// It is a decision.
+        #[arg(long, group = "as")]
+        decision: bool,
+    },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

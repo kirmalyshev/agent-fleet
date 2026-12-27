@@ -9,8 +9,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::event::Event;
 use crate::idle_state::Episode;
 use crate::presence::{Agents, Presence};
+use crate::state::decisions::Book;
 use crate::state::{HostUpdate, State};
 use crate::store::Store;
 
@@ -35,6 +37,51 @@ struct Saved<S> {
     key: Key,
     state: S,
     rest: Rest,
+    /// In the decision book's file only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    book: Option<Book>,
+}
+
+/// The hub's own file beside its log that holds what `restore` folds.
+#[derive(Clone, Copy)]
+enum File {
+    /// `hub.state.json`: the state alone.
+    State,
+    /// `hub.book.json`: the decision book, and the state it needs to be read on.
+    Book,
+}
+
+impl File {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::State => "state.json",
+            Self::Book => "book.json",
+        }
+    }
+}
+
+struct Folded {
+    state: State,
+    book: Option<Book>,
+    /// The last event in it.
+    last: Option<String>,
+}
+
+impl Folded {
+    fn new(file: File) -> Self {
+        Self {
+            state: State::default(),
+            book: matches!(file, File::Book).then(Book::default),
+            last: None,
+        }
+    }
+
+    fn apply(&mut self, e: &Event) {
+        self.state.apply(e);
+        if let Some(book) = &mut self.book {
+            book.apply(&self.state, e);
+        }
+    }
 }
 
 /// What `State`'s own JSON, kept in a shape older binaries read, does not say.
@@ -72,7 +119,14 @@ impl Rest {
 /// The state of the whole log in `store`: the saved one and the events after it, or a fold of
 /// every event. Says on stderr which it was and why.
 pub fn state_of(store: &Store) -> Result<State> {
-    restore(store, this_build, PAGE)
+    Ok(restore(store, File::State, this_build, PAGE)?.state)
+}
+
+/// The decision book of the whole log in `store`, read the same way, with the state at its end
+/// and the id of its last event: what the caller reads the book on with.
+pub fn book_of(store: &Store) -> Result<(State, Book, Option<String>)> {
+    let f = restore(store, File::Book, this_build, PAGE)?;
+    Ok((f.state, f.book.unwrap_or_default(), f.last))
 }
 
 /// The content of this binary's file, hashed, and its commit. The commit is compiled in, so a
@@ -85,59 +139,67 @@ fn this_build() -> Result<String> {
     Ok(format!("{commit} {:016x}", std::hash::Hasher::finish(&h)))
 }
 
-fn restore(store: &Store, build: impl Fn() -> Result<String>, page: usize) -> Result<State> {
-    let file = store.path().map(|p| p.with_extension("state.json"));
+fn restore(
+    store: &Store,
+    kind: File,
+    build: impl Fn() -> Result<String>,
+    page: usize,
+) -> Result<Folded> {
+    let file = store.path().map(|p| p.with_extension(kind.extension()));
     let loaded = file.as_ref().map(|f| load(f, store, &build));
-    let (mut state, mut last) = match loaded {
-        Some(Ok((state, id))) => {
-            eprintln!("agent-fleet hub: starts from the saved state at {id}");
-            (state, Some(id))
+    let what = kind.extension();
+    let mut f = match loaded {
+        Some(Ok(f)) if f.book.is_some() == matches!(kind, File::Book) => {
+            let id = f.last.as_deref().unwrap_or_default();
+            eprintln!("agent-fleet hub: {what}: starts from the saved one at {id}");
+            f
         }
+        Some(Ok(_)) => Folded::new(kind),
         Some(Err(e)) => {
-            eprintln!("agent-fleet hub: folds the whole log: {e:#}");
-            (State::default(), None)
+            eprintln!("agent-fleet hub: {what}: folds the whole log: {e:#}");
+            Folded::new(kind)
         }
-        None => (State::default(), None),
+        None => Folded::new(kind),
     };
-    let keep = |state: &State, id: &str, folded: usize| {
+    let keep = |f: &Folded, folded: usize| {
         let Some(file) = &file else { return };
-        match save(file, store, &build, id.to_string(), state) {
-            Ok(()) => eprintln!("agent-fleet hub: folded {folded} events and saved the state"),
-            Err(e) => eprintln!("agent-fleet hub: folded {folded} events; not saved: {e:#}"),
+        match save(file, store, &build, f) {
+            Ok(()) => eprintln!("agent-fleet hub: {what}: folded {folded} events and saved"),
+            Err(e) => {
+                eprintln!("agent-fleet hub: {what}: folded {folded} events; not saved: {e:#}")
+            }
         }
     };
     let (mut folded, mut saved) = (0, 0);
     loop {
-        let events = store.after(last.as_deref(), page)?;
+        let events = store.after(f.last.as_deref(), page)?;
         let Some(end) = events.last() else { break };
         for e in &events {
-            state.apply(e);
+            f.apply(e);
         }
         folded += events.len();
-        if folded - saved >= SAVE_EVERY * page && state.unknown == 0 {
-            keep(&state, &end.id, folded);
+        f.last = Some(end.id.clone());
+        if folded - saved >= SAVE_EVERY * page && f.state.unknown == 0 {
+            keep(&f, folded);
             saved = folded;
         }
-        last = Some(end.id.clone());
     }
     // The hub only ever appends events it validated: one it cannot fold now means the binary and
     // the log drifted apart, and a skipped `task.assigned` would let a task be granted twice.
-    if state.unknown > 0 {
+    if f.state.unknown > 0 {
         bail!(
             "the log holds {} events this hub cannot read; run the build that wrote them",
-            state.unknown
+            f.state.unknown
         );
     }
-    if let Some(id) = last
-        && folded - saved >= page
-    {
-        keep(&state, &id, folded);
+    if f.last.is_some() && folded - saved >= page {
+        keep(&f, folded);
     }
-    Ok(state)
+    Ok(f)
 }
 
-/// The saved state and the id of its last event, if this build made it from this very log.
-fn load(file: &Path, store: &Store, build: impl Fn() -> Result<String>) -> Result<(State, String)> {
+/// What the file saved, if this build made it from this very log.
+fn load(file: &Path, store: &Store, build: impl Fn() -> Result<String>) -> Result<Folded> {
     #[derive(Deserialize)]
     struct Head {
         key: Key,
@@ -154,26 +216,27 @@ fn load(file: &Path, store: &Store, build: impl Fn() -> Result<String>) -> Resul
         store.seq_of(&key.id)? == Some(key.seq),
         "the saved state is of another log"
     );
-    Ok((parse(&json)?, key.id))
+    let (state, book) = parse(&json)?;
+    Ok(Folded {
+        state,
+        book,
+        last: Some(key.id),
+    })
 }
 
-fn parse(json: &[u8]) -> Result<State> {
+fn parse(json: &[u8]) -> Result<(State, Option<Book>)> {
     let saved: Saved<State> =
         serde_json::from_slice(json).context("the saved state cannot be read")?;
     let mut state = saved.state;
     state.read_starts();
     saved.rest.put_back(&mut state);
-    Ok(state)
+    Ok((state, saved.book))
 }
 
 /// Replaces `file` in one step, and only with a file that reads back as `state`.
-fn save(
-    file: &Path,
-    store: &Store,
-    build: impl Fn() -> Result<String>,
-    id: String,
-    state: &State,
-) -> Result<()> {
+fn save(file: &Path, store: &Store, build: impl Fn() -> Result<String>, f: &Folded) -> Result<()> {
+    let id = f.last.clone().context("an empty log")?;
+    let state = &f.state;
     let saved = Saved {
         key: Key {
             build: build()?,
@@ -184,12 +247,14 @@ fn save(
         },
         state,
         rest: Rest::of(state),
+        book: f.book.clone(),
     };
     let dir = file.parent().context("no directory")?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(&serde_json::to_vec(&saved)?)?;
     tmp.as_file().sync_all()?;
-    let back = parse(&std::fs::read(tmp.path())?)?;
+    let (back, book) = parse(&std::fs::read(tmp.path())?)?;
+    ensure!(book == f.book, "the book reads back as another");
     ensure!(
         back == *state,
         "it reads back with another {}",
@@ -226,7 +291,6 @@ fn differing(a: &State, b: &State) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Event;
     use serde_json::{Value, json};
 
     fn ev(n: u64, ty: &str, data: Value) -> Event {
@@ -280,13 +344,15 @@ mod tests {
     fn a_saved_state_and_the_rest_of_the_log_fold_as_the_whole_log() {
         let dir = tempfile::tempdir().unwrap();
         let (store, late) = log(dir.path());
-        restore(&store, build("b"), 1).unwrap();
-        let (saved, _) = load(&saved_file(dir.path()), &store, build("b")).unwrap();
+        restore(&store, File::State, build("b"), 1).unwrap();
+        let saved = load(&saved_file(dir.path()), &store, build("b"))
+            .unwrap()
+            .state;
         assert_eq!(saved, whole(&store));
         // Refused only by a state that still knows which session of the agent ended.
         store.append(&late).unwrap();
         store.append(&up(6, "agent:h/s/b")).unwrap();
-        let s = restore(&store, build("b"), 100).unwrap();
+        let s = restore(&store, File::State, build("b"), 100).unwrap().state;
         assert!(!s.agents.contains_key(GONE) && s.agents.contains_key("agent:h/s/b"));
         assert_eq!(s, whole(&store));
     }
@@ -308,8 +374,13 @@ mod tests {
         assert!(state.hogs.values().any(|h| h.group.foreign));
 
         let file = saved_file(dir.path());
-        save(&file, &store, build("b"), ask.id.clone(), &state).unwrap();
-        assert_eq!(load(&file, &store, build("b")).unwrap().0, state);
+        let folded = Folded {
+            state: state.clone(),
+            book: None,
+            last: Some(ask.id.clone()),
+        };
+        save(&file, &store, build("b"), &folded).unwrap();
+        assert_eq!(load(&file, &store, build("b")).unwrap().state, state);
 
         let mut other = state.clone();
         other.idle.clear();
@@ -328,8 +399,9 @@ mod tests {
             store.append(e).unwrap();
         }
         store.append(&ev(99, "no.such", json!({}))).unwrap();
-        assert!(restore(&store, build("b"), 1).is_err());
-        let (saved, id) = load(&saved_file(dir.path()), &store, build("b")).unwrap();
+        assert!(restore(&store, File::State, build("b"), 1).is_err());
+        let f = load(&saved_file(dir.path()), &store, build("b")).unwrap();
+        let (saved, id) = (f.state, f.last.unwrap());
         assert_eq!(id, events[SAVE_EVERY - 1].id);
         assert_eq!(saved, State::fold(&events[..SAVE_EVERY]));
     }
@@ -338,9 +410,9 @@ mod tests {
     fn a_file_of_another_build_or_log_or_a_broken_one_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = log(dir.path());
-        restore(&store, build("b"), 1).unwrap();
+        restore(&store, File::State, build("b"), 1).unwrap();
         let file = saved_file(dir.path());
-        let why = |store: &Store, b| load(&file, store, build(b)).unwrap_err().to_string();
+        let why = |store: &Store, b| load(&file, store, build(b)).err().unwrap().to_string();
         assert!(why(&store, "c").contains("another build"));
 
         // The same last event at another place in the log.
@@ -360,7 +432,10 @@ mod tests {
         for bad in [&b""[..], b"{}", &json[..json.len() / 2]] {
             std::fs::write(&file, bad).unwrap();
             assert!(why(&store, "b").contains("cannot be read"));
-            assert_eq!(restore(&store, build("b"), 1).unwrap(), whole(&store));
+            assert_eq!(
+                restore(&store, File::State, build("b"), 1).unwrap().state,
+                whole(&store)
+            );
             load(&file, &store, build("b")).unwrap();
         }
     }
@@ -370,7 +445,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = log(dir.path());
         std::fs::create_dir(saved_file(dir.path())).unwrap();
-        assert_eq!(restore(&store, build("b"), 1).unwrap(), whole(&store));
+        assert_eq!(
+            restore(&store, File::State, build("b"), 1).unwrap().state,
+            whole(&store)
+        );
         // Nothing is left beside the log but the log and what was there.
         let left = std::fs::read_dir(dir.path()).unwrap().flatten();
         assert!(
@@ -383,12 +461,32 @@ mod tests {
     fn a_short_start_saves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = log(dir.path());
-        restore(&store, build("b"), 5).unwrap();
+        restore(&store, File::State, build("b"), 5).unwrap();
         assert!(!saved_file(dir.path()).exists());
     }
 
     #[test]
     fn this_build_names_the_binary_it_runs_from() {
         assert_eq!(this_build().unwrap(), this_build().unwrap());
+    }
+
+    #[test]
+    fn the_book_file_is_read_on_and_is_the_book_of_the_whole_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = log(dir.path());
+        let noted = ev(
+            90,
+            "decision.noted",
+            json!({"words": "yes", "said": "chat"}),
+        );
+        store.append(&noted).unwrap();
+        restore(&store, File::Book, build("b"), 1).unwrap();
+        let later = ev(91, "decision.noted", json!({"words": "no", "said": "chat"}));
+        store.append(&later).unwrap();
+        let read_on = restore(&store, File::Book, build("b"), 100).unwrap();
+        let all = store.after(None, 1000).unwrap();
+        assert_eq!(read_on.book, Some(Book::fold(&all).1));
+        assert_eq!(read_on.last, Some(later.id));
+        assert!(dir.path().join("hub.book.json").exists());
     }
 }

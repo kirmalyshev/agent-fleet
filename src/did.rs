@@ -116,8 +116,8 @@ impl Tally {
                     .told(&e.actor.id, &to, &m.kind, agent, waits_on, e.ts);
                 let is = |kind: &str| m.kind.eq_ignore_ascii_case(kind);
                 if is("ASK") || is("QUESTION") {
-                    // The card the hub makes of a question is counted as `ask.raised`.
-                    if !m.text.contains(crate::asklog::CARD_MARK) {
+                    // The card or lead question raised beside this tell is counted as `ask.raised`.
+                    if !crate::asklog::is_ask_tell_of_event(&m.text) {
                         self.told(e, &m.to);
                     }
                     return;
@@ -681,6 +681,14 @@ mod tests {
             ),
             ask(8, None),
             ask(9, Some(LEAD)),
+            tell(
+                10,
+                6,
+                WORKER,
+                LEAD,
+                "ASK",
+                &format!("y {}", crate::state::how_to_answer("q")),
+            ),
             renamed,
             tell(21, 8, WORKER, "agent:h/s/boss", "ASK", "later"),
         ]);

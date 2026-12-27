@@ -11,8 +11,11 @@ import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-/** `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even for a path with a default. */
-export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown, {clock = true} = {}) {
+/**
+ * `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even
+ * for a path with a default. With `now`, the page's date stays there, while its timers run.
+ */
+export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown, {clock = true, now}: {clock?: boolean; now?: number} = {}) {
   const page = boardPage();
   const csp = read('../../src/board-csp.txt');
   const asked: string[] = [];
@@ -56,6 +59,7 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
       const tab = await context.newPage();
       // Time runs as it does, and a test moves it on to what it would wait for.
       if (clock) await tab.clock.install();
+      if (now !== undefined) await tab.clock.setFixedTime(now);
       tab.on('pageerror', error => {
         // How WebKit reports a request that a reload cut off.
         if (isWebKit && /due to access control checks\.$/.test(error.message)) return;

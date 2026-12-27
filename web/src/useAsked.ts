@@ -5,7 +5,7 @@ import {useEffect, useState} from 'react';
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
 const ANSWER_MS = 120_000;
-type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; listeners: Set<() => void>};
+type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; error?: string; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
 /** The last answer for `path`, or null until the first one lands. */
@@ -25,7 +25,10 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
       mine.at = Date.now();
       try {
         const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
-        if (!reply.ok) throw new Error();
+        if (!reply.ok) {
+          mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
+          throw new Error();
+        }
         const asked = mine.at;
         mine.data = await reply.json();
         mine.readAt = asked;
@@ -53,3 +56,6 @@ export const isSettled = (path: string, token: string): boolean => kept.get(`${t
 
 /** When what `useAsked` holds was asked for. */
 export const readAt = (path: string, token: string): number => kept.get(`${token} ${path}`)?.readAt ?? 0;
+
+/** The hub's words for the last request of `path` it refused. */
+export const askError = (path: string, token: string): string | undefined => kept.get(`${token} ${path}`)?.error;

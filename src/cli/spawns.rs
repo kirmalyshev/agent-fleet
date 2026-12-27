@@ -292,6 +292,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         host,
         level,
         expect,
+        kind,
         set,
         dry_run,
         goal,
@@ -566,6 +567,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
         );
     }
+    // Shown where the decision is made (#2198); a spawn goes on without it.
+    let advice = super::assess::at_spawn(ctx, &repo, &issue.title, issue_n).await;
     // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
     let work_goal = (goal.as_deref().map(super::goals::goal_id))
         // A caller with no name has no goal to pass on; the spawn says so further down.
@@ -602,6 +605,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         println!("level     {}", d.level);
         println!("lead      {lead}");
         println!("task      {task}");
+        if let Some(a) = &advice {
+            print!("{}", crate::assess::render_spawn(a, expect.is_some()));
+        }
         if let Some((slug, pr)) = &reviews {
             println!("review    named the reviewer of {slug}#{pr}");
         }
@@ -616,6 +622,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Some(_) => Vec::new(),
         None => ctx.events().await?,
     };
+    if let Some(a) = &advice {
+        print!("{}", crate::assess::render_spawn(a, expect.is_some()));
+    }
     let expect = slow::resolve(
         &events,
         Utc::now(),
@@ -685,6 +694,22 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
+    // A kind that was given is kept also when the advice did not come in time: the kind alone.
+    let assessed = match &advice {
+        Some(a) => Some(a.kept(kind.clone())),
+        None => kind.clone().map(|kind| event::TaskAssessed {
+            kind: Some(kind),
+            ..Default::default()
+        }),
+    };
+    if let Some(assessed) = assessed {
+        let body = Known::TaskAssessed(assessed);
+        let kept = Envelope::new(me.clone(), state::task_project(&repo), body).task(&task);
+        // The spawn is asked for: a note that cannot be kept does not fail it.
+        if let Err(e) = async { ctx.client()?.write(&kept).await }.await {
+            eprintln!("warning: the advice for {task} is not kept: {e:#}");
+        }
+    }
     if let Some(note) = &handmade_review {
         eprintln!("warning: {note}");
     }
