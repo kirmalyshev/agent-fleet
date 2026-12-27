@@ -30,7 +30,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
-pub(crate) use comeback::would_come_back_now;
+pub(crate) use comeback::{waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
 mod failures;
@@ -248,6 +248,8 @@ pub(crate) struct Host {
     /// Sequences herdr reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
+    /// Whether this host has listed its panes: before that, a pane it does not know may be there.
+    inventoried: std::sync::atomic::AtomicBool,
     /// The last `agent.list` a reader of the fleet's panes took, and when it was asked (#725).
     listed: Mutex<Option<(Instant, Value)>>,
     /// Agents that left their pane since the delivery loop's last pass.
@@ -306,6 +308,10 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
+    /// Set while one look of the return is at work.
+    comeback_busy: std::sync::atomic::AtomicBool,
+    /// When the list's open entries were last looked at.
+    comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
     resolved: Mutex<HashSet<String>>,
     /// When this host started: a start of a return begun before is looked at anew.
@@ -686,6 +692,7 @@ impl Host {
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
+            inventoried: Default::default(),
             listed: Mutex::default(),
             incarnations: Default::default(),
             fs: if cfg!(test) {
@@ -738,6 +745,8 @@ impl Host {
             pane_servers: Mutex::default(),
             ran,
             comeback_file: Mutex::default(),
+            comeback_busy: Default::default(),
+            comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),
             #[cfg(test)]
@@ -907,6 +916,11 @@ impl Host {
         let coord = view.state.coordinator()?;
         let agent = view.state.agents.get(coord)?;
         (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
+    }
+
+    /// Whether this host is caught up with the hub and follows its log now.
+    pub(crate) fn following_hub(&self) -> bool {
+        self.stream.lock().unwrap().is_some()
     }
 
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
@@ -4998,7 +5012,25 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 0);
-        assert_eq!(kinds(), ["CARD", "STALLED"]);
+        // #2566: nobody stands above the coordinator, so the operator is asked, not told into
+        // the chat that is held, and the card stays while it is.
+        assert_eq!(kinds(), ["CARD"]);
+        let held = || {
+            let inbox = host.view().unwrap().state.inbox();
+            let ours = |c: &str| c.starts_with("box:");
+            inbox
+                .iter()
+                .filter(|c| c.ask.cause.as_deref().is_some_and(ours))
+                .count()
+        };
+        assert_eq!(held(), 1);
+        let view = host.view().unwrap();
+        let now = chrono::Utc::now() + chrono::Duration::hours(1);
+        let told = view.state.card_tell(now, "END").map(|m| m.text);
+        assert!(
+            !told.is_some_and(|t| t.contains("are held")),
+            "the coordinator is not told of its own held box"
+        );
 
         *status.lock().unwrap() = "completed";
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
@@ -5008,6 +5040,15 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 1, "{:?}", types(&host));
+        // The loop may still be waiting for the card's turn to start: its next pass takes it.
+        for _ in 0..100 {
+            if held() == 0 {
+                break;
+            }
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(held(), 0, "the chat takes tells again");
         let cards = kinds().iter().filter(|k| *k == "CARD").count();
         assert_eq!(cards, 1, "written once");
     }

@@ -11660,6 +11660,12 @@ profile = "p"
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
+        let db = crate::devin::tests::test_db(&crate::devin::cli_dir().unwrap());
+        db.execute(
+            "insert or replace into sessions values ('bright-cockroach', '/wt', 1, 2)",
+            [],
+        )
+        .unwrap();
         let ids = ["bright-cockroach".to_string()];
         let plan = Plan {
             devin: &ids,
@@ -11669,15 +11675,14 @@ profile = "p"
         assert_eq!(outcome, Outcome::Retired);
         // The retire does not wait for the delete.
         for _ in 0..1000 {
-            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.contains("bright-cockroach\n")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            "rm bright-cockroach\n"
-        );
+        // Other tests share this fake Devin and its log.
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.contains("rm --force bright-cockroach\n"), "{asked}");
     }
 
     #[tokio::test]

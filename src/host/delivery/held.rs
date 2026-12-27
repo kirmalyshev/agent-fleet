@@ -38,6 +38,18 @@ impl Draft {
     }
 }
 
+/// How many tells wait for `agent`: the count of its card, and the card's reason to stand.
+fn waiting(state: &State, agent: &str) -> usize {
+    // Those a digest stands for wait too; the digest is not one of them.
+    state
+        .mail
+        .values()
+        .filter(|m| m.queued() || matches!(m.state(), MailState::Digested { .. }))
+        .filter(|m| m.msg.kind != TELL_DIGEST)
+        .filter(|m| state.recipient(&m.msg.to) == Some(agent))
+        .count()
+}
+
 /// The open card with `cause`, by its `ask.raised` id.
 fn open_card<'a>(state: &'a State, cause: &str) -> Option<&'a str> {
     let mut open = state
@@ -100,14 +112,7 @@ impl Host {
         if open_card(state, &cause).is_some() {
             return true;
         }
-        // Those a digest stands for wait too; the digest is not one of them.
-        let waiting = state
-            .mail
-            .values()
-            .filter(|m| m.queued() || matches!(m.state(), MailState::Digested { .. }))
-            .filter(|m| m.msg.kind != TELL_DIGEST)
-            .filter(|m| state.recipient(&m.msg.to) == Some(to))
-            .count();
+        let waiting = waiting(state, to);
         let name = crate::host::short(to);
         eprintln!("agent-fleet host: tells to {to} are held, {why}: the operator is asked");
         self.publish(self.presence(Known::AskRaised(crate::event::AskRaised {
@@ -120,19 +125,19 @@ impl Host {
             lead: None,
             reference: None,
             question: format!(
-                "Tells to {name} wait, held {minutes}m: {why}. Waiting: {waiting}. Open its \
-                 terminal."
+                "Tells to {name} are held {minutes}m: {why}. Waiting: {waiting}. Open its \
+                 terminal or chat."
             ),
             options: Vec::new(),
-            recommendation: Some("Send or clear what stands in its terminal.".into()),
+            recommendation: Some("Answer or clear what stands in its terminal or chat.".into()),
             context: None,
             cause: Some(cause),
         })))
         .await
     }
 
-    /// Takes each card of this host about a held box out of the Inbox once the box is free or
-    /// its pane is gone, at most one look in `RETRY_AFTER`.
+    /// Takes each card of this host about a held box out of the Inbox once no tell waits, the
+    /// box is free or its pane is gone, at most one look in `RETRY_AFTER`.
     pub(super) async fn withdraw_box_cards(
         &self,
         state: &State,
@@ -162,9 +167,12 @@ impl Host {
         }
     }
 
-    /// Why nothing holds a ring at the pane of `agent` any more; `None` while something does or
-    /// that cannot be told.
+    /// Why the card of `agent` has nothing left to say: no tell waits, or nothing holds a ring
+    /// at its pane any more. `None` while it has or that cannot be told.
     async fn freed(&self, state: &State, agent: &str) -> Option<&'static str> {
+        if waiting(state, agent) == 0 {
+            return Some("no tell waits any more");
+        }
         let pane = {
             let panes = self.panes.read();
             panes
@@ -173,8 +181,17 @@ impl Host {
                 .map(|(p, _)| p.clone())
         };
         let Some(pane) = pane else {
-            return Some("no pane runs it any more");
+            let listed = self.inventoried.load(std::sync::atomic::Ordering::Acquire);
+            return listed.then_some("no pane runs it any more");
         };
+        // A chat holds by its question, which no screen shows.
+        if self.cfg.mux.question(&pane).await != Question::Clear {
+            return None;
+        }
+        if self.cfg.mux.is_chat(&pane) {
+            let readable = self.cfg.mux.chat_messages(&pane).await.is_some();
+            return readable.then_some("its chat takes tells again");
+        }
         let shown = crate::stuck::screen_of(self, &pane).await?;
         if crate::program::screen::dialog_open(&shown) {
             return None;

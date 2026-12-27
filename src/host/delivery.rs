@@ -2978,6 +2978,82 @@ mod tests {
         assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
     }
 
+    /// #2566: the card speaks of waiting tells: once they are read it leaves, whatever still
+    /// stands in the box.
+    #[tokio::test]
+    async fn the_card_of_a_held_box_leaves_when_no_tell_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) = told_with_a_box(dir.path(), true, |_| "half a thought".into()).await;
+        let inbox = || host.view().unwrap().state.inbox();
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !inbox().is_empty()).await, "no card");
+        let told: Vec<String> = host.view().unwrap().state.mail.keys().cloned().collect();
+        for id in told {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            let read = Envelope::new(by, "p", Known::MsgRead(crate::event::MsgRead {})).re(&id);
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&read.into_event())
+                .unwrap();
+        }
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| inbox().is_empty()).await, "the card stays");
+    }
+
+    /// #2566: a host just started has listed no pane yet, which proves none gone.
+    #[tokio::test]
+    async fn a_card_stays_until_the_panes_have_been_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        // To an agent no pane runs, so that only the listing decides.
+        let mut tell = tell("OK");
+        if let Known::MsgSent(m) = &mut tell.body {
+            m.to = "agent:h/s/ghost".into();
+        }
+        let card = host.presence(Known::AskRaised(crate::event::AskRaised {
+            addressee: None,
+            passes: vec![],
+            note_options: vec![],
+            not_urgent: false,
+            rule: None,
+            why: None,
+            lead: None,
+            reference: None,
+            question: "held".into(),
+            options: Vec::new(),
+            recommendation: None,
+            context: None,
+            cause: Some(format!("box:agent:h/s/ghost@{}", host.cfg.host)),
+        }));
+        for e in [tell.into_event(), card.into_event()] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let inbox = || host.view().unwrap().state.inbox();
+        assert_eq!(inbox().len(), 1, "the card of the test");
+        tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..2 {
+            host.wake.notify_one();
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        }
+        assert_eq!(inbox().len(), 1, "taken away before any list of panes");
+        host.inventory().await.unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| inbox().is_empty()).await, "the card stays");
+    }
+
     /// The styled read right before the typing fails: nothing is typed unseen.
     #[tokio::test]
     async fn a_box_that_cannot_be_read_is_not_typed_into() {
