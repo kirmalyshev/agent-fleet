@@ -2886,8 +2886,28 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(senders(), ["agent:h/fleet/coordinator"]);
 
-    // A job the chat starts is the chat's own, in the foreground and detached.
+    // Its hook reads the chat's id as `main` kept it, not from the environment.
     let program = env!("CARGO_BIN_EXE_agent-fleet");
+    let look = |pane: Option<&str>| {
+        use std::io::Write as _;
+        let mut child = command(&["hook", "look"], pane)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({"tool_name": "Bash",
+            "tool_input": {"command": format!("{program} ps")}});
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(look(None).contains(r#""permissionDecision":"allow""#));
+    assert_eq!(look(Some("%1")), "");
+
+    // A job the chat starts is the chat's own, in the foreground and detached.
     let mut run = vec!["run", "--heavy", "--", program];
     run.extend(ask);
     run[5] = "task:p/2";

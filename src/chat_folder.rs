@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(v["env"]["AGENT_FLEET_HOST"], "box");
         assert_eq!(v["env"]["AGENT_FLEET_HUB"], "http://hub:1");
         let text = v["hooks"].to_string();
-        for hook in ["signal", "unread", "bash", "answered"] {
+        for hook in ["signal", "unread", "bash", "answered", "look"] {
             assert!(
                 text.contains(&format!("'/opt/a b/agent-fleet' hook {hook}")),
                 "{hook}: {text}"

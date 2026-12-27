@@ -98,8 +98,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
          - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
          - Right after the start, open the chat `coordinator` and approve the commands of \
          agent-fleet: it is taking its place. Each stands there with the program's whole path: \
-         `{exe} coordinator claim ...`, then `role me`, `read` and `repo ls`. Its commands that only \
-         look then run unasked.\n\
+         `{exe} coordinator claim ...`, then `role me` and `repo ls`. Its commands that only look, \
+         such as `read`, then run unasked.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
          - The chat begins anew: it does not know the talk you had with the old coordinator. \
          Tasks, questions and messages stay.\n\

@@ -2610,6 +2610,16 @@ session's id is in the data dir until then, so a host that died ends it when it 
 token ends by itself 5 min after it was made. **No call of the fleet changes a chat's mode or
 answers a request for permission**, with that token or any other.
 
+**What runs without a request.** The chat's folder has a `PreToolUse` hook on `Bash`,
+`hook look`, which answers `allow` or nothing, before any request exists. It allows a command only
+when the whole of it is the fleet's program (its full path, or `agent-fleet` where `PATH` finds
+that same file first; never through a relative entry of `PATH`) followed by exactly `ps`, `read`,
+`read --again`, `sent`, `digest`, `leads`, `room`, `top`, `ask ls`, `ask show <id>` or
+`ask show <id> --json`, in letters, digits, spaces and `-_./:@` alone. `read` is the one that
+writes: `msg.read` for the chat's own tells. Nothing is allowed with the sandbox turned off, in
+another chat, or in a shell with a pane's mark. The person's deny and ask rules win over the
+hook. What a shell alias or function named `agent-fleet` does is not seen.
+
 `/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
 line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
 named only while that server answers, or the pane still carries the name; else it is left open and

@@ -450,10 +450,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             HookCmd::Look { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
-                let var = |k: &str| std::env::var(k).ok();
-                // In the seated chat alone, as every hook of its folder.
-                if let Some(paths) = &paths
-                    && seat::coordinator_chat(&paths.dir, var).is_some()
+                // In the seated chat alone, as `main` found at its start: not in a shell of
+                // that chat that carries a pane's mark.
+                if seat::noted_chat().is_some()
                     && let Ok(own) = cmdline::this_exe()
                     && let Some(out) =
                         chat_folder::look(&input, &own, std::env::var_os("PATH").as_deref())
