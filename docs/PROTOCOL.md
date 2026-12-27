@@ -133,7 +133,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`, `idle.task_ended` or `review.recorded`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
-| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell) | | agent, host |
+| | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
 | | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read | | agent, host |
 | | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
@@ -2731,6 +2731,11 @@ go on with and no unread tell; the others stand quietly. Leads get one message a
 is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
 up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it once no entry
 of that list is open, the switch is off, or another crash has made another list.
+
+An agent whose name the multiplexer would not start a program under (herdr: the pane id that names a
+pane it has no name for, #2512) is not started. It is held, with the commands that resume it by hand,
+its folder and session in them, until its session runs. `agent-fleet doctor` names such an agent
+while it is up (`agent-name`), with the rename.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

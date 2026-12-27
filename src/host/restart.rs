@@ -407,6 +407,12 @@ impl Host {
         if !self.cfg.mux.is_herdr() {
             return refuse("only herdr says how a program was started");
         }
+        // The start comes after `/exit`: a name it would refuse leaves the agent down.
+        if let Some(why) = self.cfg.mux.agent_name_problem(short(agent)) {
+            return refuse(format!(
+                "{why}. Nothing was closed. Rename it first: agent-fleet rename {agent} <new-name>"
+            ));
+        }
         let got = self.restart_agent(pane).await?;
         let kind = got["agent"].as_str().unwrap_or_default().to_string();
         if Program::of(&kind).is_none_or(|p| p.start.resume.is_none()) {
@@ -1056,6 +1062,10 @@ mod tests {
                     json!({})
                 }
                 "agent.start" => {
+                    let name = p["name"].as_str().unwrap_or_default();
+                    if crate::state::name_problem(name).is_some() {
+                        return Err("invalid_agent_name");
+                    }
                     self.starts.push(p.clone());
                     if let Some(beside) = self.at_start.take() {
                         beside();
@@ -1310,12 +1320,16 @@ mod tests {
         }
 
         fn ask_mcp(&self, mcp: &[&str]) -> String {
+            self.ask_of(AGENT, mcp)
+        }
+
+        fn ask_of(&self, agent: &str, mcp: &[&str]) -> String {
             let by = Actor {
                 kind: ActorKind::Host,
                 id: "host:h".into(),
             };
             let body = Known::RestartRequested(RestartRequested {
-                agent: AGENT.into(),
+                agent: agent.into(),
                 host: "h".into(),
                 mcp: mcp.iter().map(|n| n.to_string()).collect(),
             });
@@ -1516,6 +1530,80 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         record.folder = here.to_string_lossy().into_owned();
         (f, repo, *record)
+    }
+
+    /// The id of an agent in a pane herdr has no name for: the pane's.
+    const UNNAMED: &str = "agent:h/s/w:1";
+
+    #[tokio::test]
+    async fn a_restart_of_an_agent_herdr_would_not_start_again_closes_nothing() {
+        let f = fx(|f| f.name = String::new()).await;
+        let id = f.ask_of(UNNAMED, &[]);
+        f.host.restarts_serve().await;
+        let got = f.answer(&id).await;
+        assert_eq!(got.outcome, RestartOutcome::Refused, "{}", got.text);
+        let rename = format!("agent-fleet rename {UNNAMED} <new-name>");
+        assert!(got.text.contains(&rename), "{}", got.text);
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.running);
+        assert!(fake.prompts.is_empty() && fake.starts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_with_such_a_name_is_not_returned_and_its_lead_gets_the_way_by_hand() {
+        let (f, _repo, session) = listed(|_| {}, json!({})).await;
+        let data = &f.host.cfg.data_dir;
+        let crate::starts::Read::Found(mut record) = crate::starts::read(data, AGENT) else {
+            panic!("no record");
+        };
+        record.agent = UNNAMED.into();
+        crate::starts::save(data, &record);
+        let up = Known::AgentUp(AgentUp {
+            agent: UNNAMED.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w:1".into()),
+        });
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        f.append(Envelope::new(by, "p", up).into_event());
+        let mut list = on_list(&f);
+        let entry = list["agents"][AGENT].take();
+        list["at"] = json!(chrono::Utc::now() - chrono::Duration::hours(1));
+        list["agents"] = json!({ UNNAMED: entry });
+        std::fs::write(data.join("return.json"), list.to_string()).unwrap();
+
+        step(&f).await;
+        step(&f).await;
+
+        let e = on_list(&f)["agents"][UNNAMED].clone();
+        assert_eq!(e["state"]["name"], "held", "{e}");
+        let why = e["state"]["why"].as_str().unwrap();
+        for part in [
+            "herdr wants",
+            record.folder.as_str(),
+            "claude --resume",
+            &session,
+            "--settings",
+            "agent-fleet adopt <pane> <new-name>",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let state = f.host.view().unwrap().state.clone();
+        let mut cannot = Default::default();
+        f.host.comeback_unreturned(&state, &mut cannot).await;
+        assert!(cannot[UNNAMED].contains(why), "{cannot:?}");
+        // The same asked of a start itself, as of one that runs bare.
+        let got = f.host.start_recorded(&record, "w:1", || true).await;
+        assert!(
+            matches!(&got, super::right::Outcome::NotTyped(w) if w.contains("herdr wants")),
+            "{got:?}"
+        );
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.starts.is_empty() && fake.lines.is_empty());
     }
 
     #[tokio::test]

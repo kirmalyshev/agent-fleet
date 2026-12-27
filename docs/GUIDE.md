@@ -2248,6 +2248,11 @@ task and keeps stay. `agent-fleet restart --all` does this host's agents one at 
 the caller, lists the ones it skipped with the reason, and stops at the first that does not come
 back; that agent's lead gets the command to recover it.
 
+An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
+program under such a name. So it is not restarted (nothing is closed), a bare one is not put
+right, and it does not come back by itself after a crash: its lead gets the commands to resume it
+by hand. `agent-fleet doctor` names each one with the `agent-fleet rename` that mends it.
+
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
 key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
