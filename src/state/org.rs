@@ -510,6 +510,12 @@ impl State {
         held.is_some_and(|a| a.pane.as_deref() == Some(pane))
     }
 
+    /// Whether a host says the chat of a move under way refused its first request.
+    pub fn new_chat_refused(&self) -> bool {
+        let said = Some(crate::state::AWAY_NEW_REFUSED);
+        self.hosts.values().any(|h| h.away.as_deref() == said)
+    }
+
     /// Why no root coordinator is started on `host`: one is up, or asked for, on another host
     /// that was heard of less than `HOST_DOWN_AFTER` before `now`, or never (#2494). One on
     /// `host` itself is left to what sees its panes: there a rotation, a return after a restart

@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,6 +32,10 @@ pub(crate) struct Moving {
     home_empty: Held,
     /// A chat was just seated: the panes are read at once, not at the next slow re-read.
     pub(super) seated: tokio::sync::Notify,
+    /// Whether the log says the new chat's refusal that stands now.
+    refused: AtomicBool,
+    /// A refusal was just seen: the host reports now, not at its next minute.
+    pub(super) report_now: tokio::sync::Notify,
 }
 
 /// Counted for one move: another attempt starts from none.
@@ -147,8 +152,22 @@ impl super::Host {
         });
     }
 
+    /// Says once in the log that the new chat refused its first request, for the command that
+    /// waits on it; again when it asked anew and was refused anew.
+    fn say_refused(&self, seat: &Seat) {
+        let Mux::Joined(joined) = &self.cfg.mux else {
+            return;
+        };
+        let refused = matches!(seat.at, At::Starting { .. }) && joined.new_refused();
+        if !self.moving.refused.swap(refused, Ordering::Relaxed) && refused {
+            say(&self.cfg.data_dir, crate::state::AWAY_NEW_REFUSED);
+            self.moving.report_now.notify_one();
+        }
+    }
+
     async fn seat_step(&self, seat: &Seat) -> Result<()> {
         let data = &self.cfg.data_dir;
+        self.say_refused(seat);
         let notes = seat_move::noted(data).filter(|n| n.attempt == seat.attempt);
         let facts = self.seat_facts(seat, notes.as_ref()).await;
         match seat_move::due(&seat.at, &facts) {

@@ -165,6 +165,9 @@ async fn ack_shown(ctx: &Ctx, me: &Actor) -> Result<()> {
 fn tell_to(s: &State, agent: &str) -> Result<String> {
     if agent == COORDINATOR {
         if s.coordinator().is_none() {
+            if s.new_chat_refused() {
+                bail!("not sent: {}", crate::state::AWAY_NEW_REFUSED);
+            }
             // The coordinator's chat asks before it has taken the role (#2227).
             let asking = s.agents.values().any(|a| {
                 a.state == AgentState::Blocked && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)

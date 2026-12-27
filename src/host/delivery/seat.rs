@@ -434,6 +434,30 @@ mod tests {
             host.cfg.mux.coordinator_away(),
             Some(crate::mux::Away::NewChat)
         );
+        // Refused: at rest, nothing open, no claim.
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
+        // `go on`: it asks again.
+        let (listed, _) = idle();
+        *says.lock().unwrap() = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewChat)
+        );
+        // It claimed: at rest until the host seats it, and nothing was refused.
+        std::fs::write(
+            dir.path().join("coordinator-claim.json"),
+            r#"{"attempt":"a","thread":"mcp:chat"}"#,
+        )
+        .unwrap();
         *says.lock().unwrap() = idle();
         host.inventory().await.unwrap();
         assert_eq!(host.cfg.mux.coordinator_away(), None);
