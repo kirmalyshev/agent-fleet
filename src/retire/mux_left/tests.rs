@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use chrono::{DateTime, TimeDelta, Utc};
+
 use super::*;
 
 const AGENT: &str = "agent:h/s/t-1";
@@ -17,6 +19,8 @@ struct Fx {
     exe: HashMap<u32, String>,
     owner: HashMap<u32, u32>,
     listening: Option<Vec<Listening>>,
+    /// What the kernel says of the socket's file, when not what stands at its path.
+    bound: Option<(u64, u32)>,
 }
 
 fn words(all: &[&str]) -> Vec<String> {
@@ -48,6 +52,7 @@ impl Fx {
             exe: HashMap::new(),
             owner: HashMap::new(),
             listening: None,
+            bound: None,
         };
         let socket = format!("{scratch}/t/s.sock");
         fx.add(
@@ -59,6 +64,7 @@ impl Fx {
         fx.listening = Some(vec![Listening {
             path: socket.clone(),
             connected: 0,
+            inode: 77,
         }]);
         fx.add(11, 10, "bash", &["-bash"]);
         let script = format!("{scratch}/bin/claude");
@@ -94,7 +100,14 @@ impl Fx {
         };
         let owner = |pid| self.owner.get(&pid).copied();
         let listening = |_| self.listening.clone();
+        let bound = |_| {
+            use std::os::unix::fs::MetadataExt as _;
+            let path = &self.listening.as_ref()?.first()?.path;
+            let at = std::fs::symlink_metadata(path).ok()?;
+            self.bound.or(Some((at.dev(), at.ino() as u32)))
+        };
         let look = Look {
+            bound: &bound,
             argv: &argv,
             environ: &environ,
             exe: &exe,
@@ -343,6 +356,119 @@ fn only_a_retired_agents_reparented_server_is_looked_at() {
     }
 }
 
+/// A removal of `agent`, asked at `gone` of the life that began at `up`.
+fn removal(
+    agent: &str,
+    up: Option<DateTime<Utc>>,
+    gone: DateTime<Utc>,
+) -> crate::retire_state::Retire {
+    let request = serde_json::from_value(serde_json::json!({ "agent": agent, "host": "h" }));
+    let life = up.map(|t| ulid::Ulid::from_datetime(t.into()).to_string());
+    crate::retire_state::Retire::requested(
+        request.unwrap(),
+        "human:p".into(),
+        "p".into(),
+        gone,
+        life,
+    )
+    .answered(crate::event::RetireOutcome::Retired)
+}
+
+fn hours(n: i64) -> DateTime<Utc> {
+    Utc::now() + TimeDelta::hours(n)
+}
+
+impl Fx {
+    /// The same server standing at `/`, its socket's file there, its agent's life known.
+    fn at_root() -> Self {
+        let mut fx = Self::new();
+        std::fs::create_dir_all(fx.base.join("s/t-1/t")).unwrap();
+        let socket = fx.base.join("s/t-1/t/s.sock");
+        drop(std::os::unix::net::UnixListener::bind(socket).unwrap());
+        fx.procs.0.get_mut(&10).unwrap().cwd = Some("/".into());
+        fx.state
+            .retires
+            .insert("r1".into(), removal(AGENT, Some(hours(-1)), hours(1)));
+        fx
+    }
+}
+
+#[test]
+fn a_server_at_the_root_is_its_agents_by_its_socket() {
+    assert_eq!(Fx::at_root().ended(), [10, 11, 12]);
+}
+
+#[test]
+fn a_server_at_the_root_stays_on_any_doubt() {
+    type Change = fn(&mut Fx);
+    let cases: [(&str, Change, &str); 6] = [
+        (
+            "it started before that life",
+            |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(-2)),
+            "within that agent's life",
+        ),
+        (
+            "it started after the retire",
+            |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(2)),
+            "within that agent's life",
+        ),
+        (
+            "the agent was not up when the retire was asked",
+            |f| {
+                f.state
+                    .retires
+                    .insert("r1".into(), removal(AGENT, None, hours(1)));
+            },
+            "within that agent's life",
+        ),
+        (
+            "the path leads through a link",
+            |f| {
+                let dir = f.base.join("s/t-1");
+                std::os::unix::fs::symlink(dir.join("t"), dir.join("by")).unwrap();
+                let path = dir.join("by/s.sock").to_string_lossy().into_owned();
+                f.listening.as_mut().unwrap()[0].path = path;
+            },
+            "does not resolve to itself",
+        ),
+        (
+            "another file stands at the path",
+            |f| f.bound = Some((0, 0)),
+            "not proved the one listened on",
+        ),
+        (
+            "no file stands at the path",
+            |f| std::fs::remove_file(f.base.join("s/t-1/t/s.sock")).unwrap(),
+            "does not resolve to itself",
+        ),
+    ];
+    for (name, change, why) in cases {
+        let mut fx = Fx::at_root();
+        change(&mut fx);
+        match fx.judged().as_slice() {
+            [(10, _, Verdict::Kept(said))] => assert!(said.contains(why), "{name}: {said}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Not looked at at all: a socket elsewhere, and a server standing anywhere else.
+    let cases: [(&str, Change); 3] = [
+        ("its socket is elsewhere", |f| {
+            f.listening.as_mut().unwrap()[0].path = "/tmp/tmux-1000/default".into();
+        }),
+        ("it stands in /tmp", |f| {
+            f.procs.0.get_mut(&10).unwrap().cwd = Some("/tmp".into());
+        }),
+        ("where it stands cannot be read", |f| {
+            f.procs.0.get_mut(&10).unwrap().cwd = None;
+        }),
+    ];
+    for (name, change) in cases {
+        let mut fx = Fx::at_root();
+        change(&mut fx);
+        assert!(fx.judged().is_empty(), "{name}");
+    }
+}
+
 /// Real tmux servers on sockets of their own, ended with the test.
 struct Servers(Vec<PathBuf>);
 
@@ -355,8 +481,12 @@ impl Servers {
     }
 
     fn run(socket: &std::path::Path, args: &[&str]) -> String {
+        Self::run_in(socket.parent().unwrap(), socket, args)
+    }
+
+    fn run_in(folder: &std::path::Path, socket: &std::path::Path, args: &[&str]) -> String {
         let out = Self::tmux(socket)
-            .current_dir(socket.parent().unwrap())
+            .current_dir(folder)
             .env("SHELL", "/bin/sh")
             .args(args)
             .output()
@@ -369,6 +499,16 @@ impl Servers {
     /// A server in the scratch of `name` under `base`: a login shell, and a stand-in whose
     /// script lies there.
     fn start(&mut self, base: &std::path::Path, name: &str) -> (PathBuf, u32) {
+        self.start_in(base, name, &base.join("s").join(name))
+    }
+
+    /// `start`, the server standing in `folder`.
+    fn start_in(
+        &mut self,
+        base: &std::path::Path,
+        name: &str,
+        folder: &std::path::Path,
+    ) -> (PathBuf, u32) {
         let dir = base.join("s").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
@@ -379,7 +519,7 @@ impl Servers {
         std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
         let socket = dir.join("s");
         self.0.push(socket.clone());
-        Self::run(&socket, &["new-session", "-d"]);
+        Self::run_in(folder, &socket, &["new-session", "-d"]);
         // Two words, so that tmux runs them as they are, under no `sh -c`.
         let script = script.to_str().unwrap();
         let link = link.to_str().unwrap();
@@ -465,4 +605,66 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
     );
     drop(client.stdin.take());
     client.wait().unwrap();
+}
+
+/// A server that stands at `/` goes by its socket, which `sock_diag` proves to be the file there.
+#[tokio::test]
+async fn a_real_server_at_the_root_is_ended_and_one_whose_socket_file_was_replaced_stays() {
+    if crate::platform::listening(std::process::id()).is_none()
+        || std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+    {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none()
+                || crate::platform::listening(std::process::id()).is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
+    let mut servers = Servers(Vec::new());
+    let root = std::path::Path::new("/");
+    let mut view = crate::host::View::default();
+    for name in ["t-1", "t-2"] {
+        let agent = format!("agent:h/s/{name}");
+        let removed = removal(&agent, Some(hours(-1)), hours(1));
+        view.state.retires.insert(name.into(), removed);
+    }
+    let (_, left) = servers.start_in(&base, "t-1", root);
+    let (replaced, stays) = servers.start_in(&base, "t-2", root);
+    // Another file under the same name: the server listens on the one that is gone.
+    std::fs::remove_file(&replaced).unwrap();
+    std::fs::write(replaced.with_extension("new"), "").unwrap();
+    let other = std::os::unix::net::UnixListener::bind(replaced.with_extension("o")).unwrap();
+    std::fs::rename(replaced.with_extension("o"), &replaced).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let procs = Procs::read();
+    assert_eq!(procs.0[&left].cwd.as_deref(), Some("/"));
+    let under = procs.tree(left);
+
+    let view = Arc::new(view);
+    for _ in 0..20 {
+        stop(view.clone(), "h", "s", &base, &Procs::read()).await;
+        if !crate::scan::alive(left) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    for pid in under {
+        assert!(!crate::scan::alive(pid), "pid {pid} of the server at /");
+    }
+    assert!(
+        crate::scan::alive(stays),
+        "its socket's file is not the one it listens on"
+    );
+    drop(other);
+    // So that the drop can reach it: tmux makes its socket anew at USR1.
+    std::fs::remove_file(&replaced).unwrap();
+    // SAFETY: a signal to the server this test started.
+    unsafe { libc::kill(stays as i32, libc::SIGUSR1) };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 }

@@ -260,8 +260,13 @@ pub(crate) struct Listening {
     pub path: String,
     /// The other sockets of that path: each connection to it, taken or still waiting.
     pub connected: usize,
+    /// The kernel's number of this socket, which [`bound_file`] takes.
+    pub inode: u64,
 }
 
+/// The device and inode (its low 32 bits) of the file the unix socket `inode` was bound to;
+/// `None` where the kernel does not say.
+pub(crate) use os::bound_file;
 /// Who listens on a TCP port of this machine.
 pub(crate) use os::listener;
 /// The unix sockets `pid` listens on, as the kernel says; `None` where it does not say.
