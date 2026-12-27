@@ -557,12 +557,10 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         "mkdir \"$TMPDIR/a\" \"$TMPDIR/z\" && for i in $(seq 100); do : >\"$TMPDIR/a/$i\"; done";
     let (_, said) = run(many, fine);
     assert!(said.lines().any(|l| l.ends_with(" z")), "{said}");
-    // A leftover's line starts with its date; a line of the run of tests/ with the time alone.
-    assert_eq!(
-        said.lines().filter(|l| l.starts_with("20")).count(),
-        40,
-        "{said}"
-    );
+    // A leftover's line starts with its date and time; a line of the run of tests/ with the time
+    // alone, which also starts with "20" from 20:00 to 20:59.
+    let dated = |l: &&str| l.split(' ').next().is_some_and(|t| t.len() == 20);
+    assert_eq!(said.lines().filter(dated).count(), 40, "{said}");
     // A line of the run of tests/ says when it was written, not when it was printed.
     let two = "echo 'test a::one ... ok'; sleep 2; echo 'test a::two ... ok'";
     let (_, said) = run("sleep 3", two);
