@@ -145,7 +145,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     let v = match verdict.to_ascii_lowercase().as_str() {
@@ -156,7 +156,18 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
+    // OneDev's verdicts bind to the head it has now: a head a force push threw away is named by
+    // nothing else there.
+    if crate::forge::onedev_of(&repo).is_some() {
+        let gh = crate::forge::program();
+        let head = merge::live_head(&gh, &repo, pr)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        if !head.eq_ignore_ascii_case(sha) {
+            bail!("{sha} is not the head of {repo}#pr{pr} now: it is {head}. Read that one");
+        }
+    }
     let me = ctx.pane_pinned_me().await?;
     ctx.write_unspooled(&Envelope::new(
         me.clone(),
@@ -230,6 +241,12 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
     );
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
+    if v == event::Verdict::Ready && crate::forge::onedev_of(&repo).is_some() {
+        println!(
+            "approved. `agent-fleet merge` does not merge on OneDev: a person merges it at {}",
+            crate::forge::pr_url(&repo, pr)
+        );
+    }
     Ok(())
 }
 
@@ -252,10 +269,10 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let Cmd::Reviewer { target, agent } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
     write_naming(ctx, me, &repo, pr, reviewer).await
@@ -341,13 +358,13 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
-    crate::forge::require_github(&repo)?;
+    crate::forge::require_pulls(&repo)?;
     let me = ctx.pane_pinned_me().await?;
     ctx.write(Envelope::new(
         me.clone(),

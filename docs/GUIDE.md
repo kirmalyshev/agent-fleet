@@ -363,9 +363,9 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet looks (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds, each parameter set of a job on its own), and an agent can
-open a pull request and comment on one (below). In the machine's `fleet.toml`:
+The fleet lists its pull requests (`dev prs`, with their conflicts and builds, each parameter set
+of a job on its own), and agents open, review and judge them (below). It does not merge there. In
+the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -391,9 +391,14 @@ Two commands write there, both under the token's account:
 A write is never sent twice: where the answer is lost, the server is asked whether it arrived. On a
 GitHub repository both refuse; use `gh`.
 
-No pull request is reviewed or merged there by the fleet yet. And when it
-is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
-a review is merged by a person.
+A pull request there is written `team/app#pr3`: `team/app#3` is an issue. A spawned agent's brief
+says so. Its `READY` and its review go as on GitHub, with two differences: a `READY` and a verdict
+are taken only at the head the pull request has now, and the account of the token must be able to
+read the project's code. `agent-fleet merge` does not merge there: a person merges an approved pull
+request on the server, and the host then sees that it ended. No command reads an issue's or a pull
+request's text there, so a reviewer works from the commits. And when the fleet does merge: OneDev
+does not tell which checks are required, has no merge queue, and a branch that requires a review is
+merged by a person.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:

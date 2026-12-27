@@ -163,7 +163,62 @@ pub fn open_heads_now(
 /// How a PR that left the open list ended: `None` while it is still open. A number that is no
 /// pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
-    github::ended_pr(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(15, server.ended_pr(repo, pr)).await,
+        None => github::ended_pr(gh, repo, pr).await,
+    }
+}
+
+/// The OneDev server the settings name for `repo`, if they do. An entry that cannot be read
+/// names none.
+pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
+    sources().onedev(repo).ok().flatten()
+}
+
+/// Refuses a repository whose pull requests the fleet cannot read: one on neither GitHub nor a
+/// OneDev server the settings name.
+pub fn require_pulls(repo: &str) -> Result<()> {
+    match sources().onedev(repo)? {
+        Some(_) => Ok(()),
+        None => require_github(repo),
+    }
+}
+
+/// The page of the pull request `<repo>#<n>`.
+pub fn pr_url(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(server) => server.pr_url(n),
+        None => format!("https://github.com/{repo}/pull/{n}"),
+    }
+}
+
+/// The ref a fetch of the head of the pull request `n` of `repo` asks for.
+pub fn pr_ref(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("refs/pulls/{n}/head"),
+        None => format!("pull/{n}/head"),
+    }
+}
+
+/// How a tell writes the pull request `n` of `repo`: `#pr<n>` where `#<n>` is an issue.
+pub fn pr_name(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("{repo}#pr{n}"),
+        None => format!("{repo}#{n}"),
+    }
+}
+
+/// Of `repos`, those that number issues and pull requests apart; `None` when the settings
+/// cannot be read, so nothing is said of any.
+pub fn numbered_apart(repos: &[String]) -> Option<Vec<String>> {
+    let s = sources();
+    let mut apart = Vec::new();
+    for repo in repos {
+        if s.onedev(repo).ok()?.is_some() {
+            apart.push(repo.clone());
+        }
+    }
+    Some(apart)
 }
 
 /// What a forge says of an issue. A caller that needs one field leaves the others.
@@ -369,7 +424,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests and `pr open` makes one; the fleet reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open and review them; `agent-fleet merge` does not merge there yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }

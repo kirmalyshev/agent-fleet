@@ -837,12 +837,10 @@ async fn run_spawn(
                     .unwrap_or_default();
                 fetch_remote(origin.trim(), slug)
             };
-            git(
-                &checkout,
-                &["fetch", "-q", &remote, &format!("pull/{pr}/head")],
-            )
-            .await
-            .with_context(|| format!("fetching pull/{pr}/head of {slug}"))?;
+            let head = crate::forge::pr_ref(slug, *pr);
+            git(&checkout, &["fetch", "-q", &remote, &head])
+                .await
+                .with_context(|| format!("fetching {head} of {slug}"))?;
         }
         if git(&checkout, &["rev-parse", "--verify", "-q", &object])
             .await

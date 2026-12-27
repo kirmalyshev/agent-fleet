@@ -1257,8 +1257,7 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
     /// Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an
-    /// issue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it
-    /// yet (wire rule, step 1, #2141).
+    /// issue there and a pull request `#pr<n>`. Absent says nothing of any (#2141).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numbers_apart: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

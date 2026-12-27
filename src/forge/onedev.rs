@@ -93,6 +93,11 @@ impl Server {
         })
     }
 
+    /// The page of the pull request `number`.
+    pub fn pr_url(&self, number: u64) -> String {
+        format!("{}{}/~pulls/{number}", self.base, self.project)
+    }
+
     pub fn token_file(&self) -> &Path {
         &self.token_file
     }
@@ -257,7 +262,7 @@ impl Server {
             title: text(&pull["title"]),
             branch: text(&pull["sourceBranch"]),
             draft: pull["workInProgress"].as_bool() == Some(true),
-            url: format!("{}{}/~pulls/{number}", self.base, self.project),
+            url: self.pr_url(number),
             mergeable: mergeable.into(),
             checks,
             head: text(&preview["headCommitHash"]),
