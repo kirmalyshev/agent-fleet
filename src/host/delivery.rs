@@ -4,6 +4,7 @@
 use super::*;
 use crate::mux::Question;
 use crate::state::Msg;
+use crate::stuck::InBox;
 
 mod held;
 mod seat;
@@ -491,7 +492,12 @@ impl Host {
                             continue;
                         };
                         let shown = crate::stuck::screen_of(&self, pane).await;
-                        if shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key) {
+                        let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
+                        // A row of the list of sessions may name the tell: no proof it was read.
+                        if shown.as_deref().is_some_and(|t| {
+                            has_id(t, id) && !crate::program::screen::session_list(kind, t)
+                        }) && self.still(&key)
+                        {
                             self.ack_seen(ring, id, key, cycle, &msg.to).await;
                         }
                         continue;
@@ -706,8 +712,11 @@ impl Host {
                 let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
                 let why = match kind {
                     Some(kind) => {
-                        match crate::stuck::box_text(&self.cfg.mux, &pane, kind).await {
-                            Ok(Some(t)) if !our_ring(&view.state, &t) => {
+                        match crate::stuck::in_box(&self.cfg.mux, &pane, kind).await {
+                            Ok(Some(InBox::SessionList)) => {
+                                Some("its pane shows the program's list of sessions")
+                            }
+                            Ok(Some(InBox::Text(t))) if !our_ring(&view.state, &t) => {
                                 Some("its input box holds unsent text")
                             }
                             Ok(_) => None,
@@ -3053,6 +3062,36 @@ mod tests {
             host.wake.notify_one();
         }
         assert!(until(|| inbox().is_empty()).await, "the card stays");
+    }
+
+    /// #2617: a line typed into the list of sessions starts another session.
+    #[tokio::test]
+    async fn a_tell_waits_while_the_pane_shows_the_list_of_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_with_a_box(dir.path(), false, |_| String::new()).await;
+        // The list is up before the loop first runs.
+        let rule = "─".repeat(20);
+        *fake.screen.lock().unwrap() = format!(
+            "  Needs input\n\n  Working\n\n  Completed\n\n{rule}\n❯ \x1b[2mdescribe a task\x1b[0m\n{rule}\n"
+        );
+        for _ in 0..4 {
+            host.wake.notify_one();
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        }
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into the list"
+        );
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("list of sessions"), "{}", told[0]);
+
+        *fake.screen.lock().unwrap() = box_holding("");
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
     }
 
     /// The styled read right before the typing fails: nothing is typed unseen.

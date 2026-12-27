@@ -1150,6 +1150,12 @@ the screen, a read with no style in it (Orca, T3 Code) and a T3 Code chat are ty
 before. The nudge's `continue` looks the same way, and so does the `/exit` of a coordinator's
 rotation, which first sends a doorbell left unsent and waits out its turn.
 
+**Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
+pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
+above them; the program's own reader in `src/program/claude.rs`), no tell is typed, held as a box
+with text is; the nudge, the rotation's `/exit` and `restart`'s leave the pane alone. No key is
+pressed to leave the list. A list whose headings are off the screen is not recognised.
+
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
 answer's command in the tell reads the person's words from a here-document whose end mark is new
