@@ -1499,7 +1499,9 @@ agent-fleet coordinator move --to herdr    # the way back
 and waits for your answer, also while you are away. Right after the move, approve the commands of
 `agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator
 claim …`): it is taking its place; unanswered for 30 minutes, the coordinator goes
-back to herdr.
+back to herdr. Commands of `agent-fleet` that only look (`ps`, `read`, `sent`, `digest`, `leads`,
+`room`, `top`, `ask ls`, `ask show`) then run without asking, each on its own; `read` marks the
+chat's own tells as read. Your deny and ask rules still hold over them.
 To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
 ["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; such a rule covers commands written
 `agent-fleet`, not with a whole path; the fleet does not write it. Such a rule holds for every
