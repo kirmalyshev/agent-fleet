@@ -675,6 +675,17 @@ impl super::Host {
         let At::OldEnded(place) = &seat.at else {
             bail!("a chat starts only after the old coordinator ended");
         };
+        // Since `old_ended` there may have been a restart and any wait: asked once more
+        // (#2409). What runs now began after the move ended the old one, so it is left alone.
+        let runs = |held| crate::ended::ask(held, true) != crate::ended::Answer::Ended;
+        if notes.old.as_ref().is_some_and(runs) {
+            let why = format!(
+                "the old coordinator's conversation runs again, or whether it does is not \
+                 known. To go on: {}",
+                seat_move::LOOK_FIRST
+            );
+            return self.no_successor(seat, &why).await;
+        }
         let Mux::Joined(joined) = &self.cfg.mux else {
             bail!("this host has no joined port");
         };
@@ -1253,6 +1264,68 @@ mod tests {
         assert_eq!(now.at, At::OldEnded(place()));
     }
 
+    /// The old coordinator's identity, its pane's process gone; with `runs_on`, its
+    /// conversation is in a turn in the background, under a process that runs: this test's own.
+    fn old_session(dir: &Path, runs_on: bool) -> crate::ended::Held {
+        let folder = dir.join("claude");
+        let write = |at: &str, value: Value| {
+            let file = folder.join(at);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, value.to_string()).unwrap();
+        };
+        let (old, moved) = (
+            "09b7b907-ad5f-48ee-b608-fda335ae8dca",
+            "b7dcd047-df20-4cf6-ac95-e3e0b2fccd70",
+        );
+        if runs_on {
+            let (pid, now) = (std::process::id(), chrono::Utc::now().timestamp_millis());
+            write(
+                &format!("sessions/{pid}.json"),
+                json!({ "pid": pid, "sessionId": moved, "startedAt": now, "kind": "bg",
+                    "status": "busy", "jobId": "b7dcd047" }),
+            );
+            write(
+                "jobs/b7dcd047/state.json",
+                json!({ "sessionId": moved, "movedFromSessionId": old }),
+            );
+        }
+        crate::ended::Held {
+            kind: "claude".into(),
+            // No such process.
+            pid: u32::MAX - 1,
+            started: chrono::Utc::now(),
+            session: old.into(),
+            folder: folder.clone(),
+            folder_set: None,
+            program: folder.join("claude"),
+            sees_shells: true,
+            marks: Default::default(),
+        }
+    }
+
+    /// #2409: a session that begins after `old_ended` starts no chat.
+    #[tokio::test]
+    async fn the_old_session_is_asked_after_once_more_before_the_chat_starts() {
+        for runs_on in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _, mut notes) = pretend(dir.path()).await;
+            let seat = seat_at(dir.path(), At::OldEnded(place()));
+            notes.old = Some(old_session(dir.path(), runs_on));
+            let done = host.start_chat(&seat, &notes).await;
+            let log = seat_move::said(dir.path());
+            match runs_on {
+                true => {
+                    done.unwrap();
+                    assert_eq!(seat::read(dir.path()), Read::Missing, "given up");
+                    assert!(log.contains("runs again"), "{log}");
+                    assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
+                }
+                // The start goes on, as far as this pretend host has what it takes.
+                false => assert!(!log.contains("runs again"), "{log}"),
+            }
+        }
+    }
+
     /// #2409: the pane at its shell, the session alive in the background: no chat starts.
     #[tokio::test]
     async fn no_chat_starts_while_the_old_session_runs_behind_an_empty_pane() {
@@ -1260,42 +1333,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (host, fake, mut notes) = pretend(dir.path()).await;
             let seat = seat_at(dir.path(), At::Agreed(place()));
-            let folder = dir.path().join("claude");
-            let write = |at: &str, value: Value| {
-                let file = folder.join(at);
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, value.to_string()).unwrap();
-            };
-            let (old, moved) = (
-                "09b7b907-ad5f-48ee-b608-fda335ae8dca",
-                "b7dcd047-df20-4cf6-ac95-e3e0b2fccd70",
-            );
-            if runs_on {
-                // In a turn, under a process that runs: this test's own.
-                let (pid, now) = (std::process::id(), chrono::Utc::now().timestamp_millis());
-                write(
-                    &format!("sessions/{pid}.json"),
-                    json!({ "pid": pid, "sessionId": moved, "startedAt": now, "kind": "bg",
-                        "status": "busy", "jobId": "b7dcd047" }),
-                );
-                write(
-                    "jobs/b7dcd047/state.json",
-                    json!({ "sessionId": moved, "movedFromSessionId": old }),
-                );
-            }
             notes.asked = true;
-            notes.old = Some(crate::ended::Held {
-                kind: "claude".into(),
-                // No such process: the pane's own has left.
-                pid: u32::MAX - 1,
-                started: chrono::Utc::now(),
-                session: old.into(),
-                folder: folder.clone(),
-                folder_set: None,
-                program: folder.join("claude"),
-                sees_shells: true,
-                marks: Default::default(),
-            });
+            notes.old = Some(old_session(dir.path(), runs_on));
             seat_move::note(dir.path(), &notes).unwrap();
             *fake.left.lock().unwrap() = true;
             host.seat_step(&seat).await.unwrap();
