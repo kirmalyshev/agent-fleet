@@ -423,6 +423,52 @@ pub struct Flushed {
     pub stuck: Option<String>,
 }
 
+/// What a spool may leave in a data folder: its two locks, and the files that hold lines.
+const SPOOL_LOCKS: [&str; 2] = ["spool.lock", "spool.flush"];
+const SPOOL_LINES: [&str; 4] = [
+    "spool.jsonl",
+    "spool.tmp",
+    "spool.rejected.jsonl",
+    "spool.verdicts.jsonl",
+];
+
+/// Whether `dir` holds nothing but a spool with no line in it: what a CLI leaves in the folder of
+/// an instance that never was one, or is over (#2623). A line that waits, or was refused, means
+/// somebody wrote there for real; so does anything else, or a folder that cannot be listed.
+pub(crate) fn only_a_drained_spool(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        let name = e.file_name();
+        let is = |names: &[&str]| names.iter().any(|n| name == *n);
+        is(&SPOOL_LOCKS)
+            || is(&SPOOL_LINES) && e.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+    })
+}
+
+/// Removes `dir` if [`only_a_drained_spool`] holds it: under the spool's lock, and not while a
+/// replay runs. Whether it is gone.
+pub(crate) fn remove_drained_spool(dir: &Path) -> bool {
+    // Asked first: the locks are not made in a folder that stays.
+    if !only_a_drained_spool(dir) {
+        return false;
+    }
+    let held = crate::lock::lock_blocking(&dir.join(SPOOL_LOCKS[0]));
+    let flusher = crate::lock::try_lock(&dir.join(SPOOL_LOCKS[1]));
+    let (Ok(_held), Ok(Some(_flusher))) = (held, flusher) else {
+        return false;
+    };
+    if !only_a_drained_spool(dir) {
+        return false;
+    }
+    for name in SPOOL_LINES.iter().chain(&SPOOL_LOCKS) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    std::fs::remove_dir(dir).is_ok()
+}
+
 /// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Verdict {
