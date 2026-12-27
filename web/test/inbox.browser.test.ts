@@ -538,17 +538,17 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           const sent = page.locator('[data-given]');
           // The window goes once the hub has the task, and says so.
           await dialog(page).waitFor({state: 'detached'});
-          await page.getByText('Sent to the coordinator. The Inbox follows it.').first().waitFor();
+          await page.getByText('Sent to the coordinator. You find it at the bottom of the Inbox.').first().waitFor();
           await page.goto(`${hub.url}#inbox`);
-          await sent.getByText(/^Sent/).first().waitFor();
+          await sent.getByText(/^sent ·/).first().waitFor();
           assert.deepEqual(hub.tasks.map(t => t.text), ['1\nand the second line']);
-          for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'Delivered']] as const) {
+          for (const [state, line] of [['late', 'longer than a doorbell takes'], ['delivered', 'delivered ·']] as const) {
             hub.given(g => void (g.sent[0].state = state));
             await soon(page, sent.getByText(new RegExp(line)).waitFor());
           }
           await page.getByRole('heading', {name: 'Sent to the coordinator'}).waitFor();
           hub.given(g => void (g.sent[0].state = 'read'));
-          await soon(page, sent.getByText(/^Read by the coordinator ·/).waitFor());
+          await soon(page, sent.getByText(/^read by the coordinator ·/).waitFor());
           assert.equal(await field(page).count(), 0);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         },
@@ -622,7 +622,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       open(
         async (page, hub) => {
           hub.given(g => void g.sent.push({id: 't1', press: 'p1', text: 'Fix the cart', since: new Date().toISOString(), state: 'read', outcome: 'unlinked', agents: []}));
-          const clear = page.getByRole('button', {name: 'Clear from the list: Fix the cart'});
+          const clear = page.getByRole('button', {name: 'Clear from the list, the task goes on: Fix the cart'});
           await soon(page, clear.waitFor());
           const box = (await clear.boundingBox())!;
           if (width < 600) assert.ok(box.height >= 44 && box.width >= 44, `a finger's button: ${box.width}x${box.height}`);
@@ -641,7 +641,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         async (page, hub) => {
           const task = (n: number) => ({id: `t${n}`, press: `p${n}`, text: `Task ${n}`, since: new Date().toISOString(), state: 'read' as const, outcome: 'unlinked' as const, agents: []});
           hub.given(g => void g.sent.push(task(1), task(2), task(3)));
-          const clear = (n: number) => page.getByRole('button', {name: `Clear from the list: Task ${n}`});
+          const clear = (n: number) => page.getByRole('button', {name: `Clear from the list, the task goes on: Task ${n}`});
           await soon(page, clear(3).waitFor());
           await clear(1).dblclick();
           await clear(1).waitFor({state: 'detached'});
@@ -663,28 +663,133 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         {width},
       ));
 
+    test(`#2192: one list from both doors, what hides behind 'more', and 'This was not me' at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+          const chat = (id: string, min: number, outcome: 'working' | 'failed') => ({id, words: `chat task ${id}`, repo: 'acme/shop', since: ago(min), state: 'read' as const, outcome, report: null, agents: []});
+          hub.given(g => {
+            g.sent.push({id: 't1', press: 'p1', text: 'board task', since: ago(2), state: 'read', outcome: 'working', agents: []});
+            g.chats = {tasks: [chat('a', 1, 'working'), chat('b', 3, 'working'), chat('c', 4, 'failed')], answered: [{ask: 'x', question: 'Blue or green?', answer: 'green', chat: 'abc', again: false}]};
+          });
+          const rows = page.locator('[data-given]');
+          await soon(page, rows.first().waitFor());
+          const words = async () => (await rows.allTextContents()).map(t => /chat task .|board task/.exec(t)![0]);
+          assert.deepEqual(await words(), ['chat task a', 'board task', 'chat task b'], 'newest first');
+          await page.getByRole('button', {name: '1 more, 1 failed'}).click();
+          assert.equal((await words()).length, 4);
+          await page.getByText('Answered from a chat: green.').waitFor();
+          await page.getByRole('button', {name: 'This was not me'}).click();
+          await soon(page, page.waitForFunction(() => !document.body.textContent!.includes('This was not me')));
+          assert.deepEqual(hub.retaken, ['x']);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        },
+        {width},
+      ));
+
+    test(`#2192: 'Sent to the coordinator' is last on the Inbox, with a question and with none, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.given(g => {
+            g.sent.push({id: 't1', press: 'p1', text: 'board task', since: new Date().toISOString(), state: 'read', outcome: 'working', agents: []});
+            g.chats = {tasks: [], answered: [{ask: 'x', question: 'Blue or green?', answer: 'green', chat: 'abc', again: false}]};
+          });
+          const heading = page.getByRole('heading', {name: 'Sent to the coordinator'});
+          // Whether nothing the Inbox shows comes after the list, in the page's order and on screen.
+          const isLast = () =>
+            page.evaluate(() => {
+              const rows = [...document.querySelectorAll('[data-given]')];
+              const before = [...document.querySelectorAll('[data-card], a[href^="#inbox/"], h1, h2, h3, h4, h5')].filter(e => e.textContent !== 'Sent to the coordinator');
+              return rows.length > 0 && before.length > 0 && before.every(e => Boolean(e.compareDocumentPosition(rows[0]) & Node.DOCUMENT_POSITION_FOLLOWING) && e.getBoundingClientRect().top < rows[0].getBoundingClientRect().top);
+            });
+          await soon(page, heading.waitFor());
+          await soon(page, page.getByText('Answered from a chat: green.').waitFor());
+          assert.ok(await page.locator('[data-card], a[href^="#inbox/"]').count(), 'a question waits');
+          assert.ok(await isLast(), 'with a question');
+          hub.change(() => []);
+          await soon(page, page.waitForFunction(() => !document.querySelector('[data-card], a[href^="#inbox/"]')));
+          assert.ok(await isLast(), 'with none');
+        },
+        {width},
+      ));
+
+    test(`#2192: a send from the page's own field says where the task went, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          await page.getByText('Sent to the coordinator. You find it at the bottom of the Inbox.').first().waitFor();
+          await soon(page, page.locator('[data-given]').getByText('tidy the release notes').waitFor());
+          assert.equal(await page.evaluate(() => scrollY), 0, 'the page does not jump');
+        },
+        {width},
+      ));
+
+    test(`#2192: a send that did not go through stays at the field, not in the list, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          hub.unreachable = true;
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          const why = page.getByText('Not sent: The hub is unreachable.');
+          await why.waitFor();
+          assert.equal(await field(page).inputValue(), 'tidy the release notes');
+          assert.ok((await why.boundingBox())!.y > (await field(page).boundingBox())!.y);
+          assert.equal(await page.locator('[data-given]').count(), 0);
+          hub.unreachable = false;
+          await sendTask(page).click();
+          await soon(page, page.locator('[data-given]').getByText('tidy the release notes').waitFor());
+          assert.equal(await why.count(), 0);
+        },
+        {width},
+      ));
+
+    test(`#2192: a refused 'This was not me' says so on its row, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.refuseRetake();
+          hub.given(g => void (g.chats = {tasks: [], answered: [{ask: 'x', question: 'Blue or green?', answer: 'green', chat: 'abc', again: false}]}));
+          const press = page.getByRole('button', {name: 'This was not me'});
+          await soon(page, press.waitFor());
+          await press.click();
+          await page.getByText('Not taken back: neither the asker, its lead nor a coordinator is up to ask again').waitFor();
+          assert.equal(await press.isDisabled(), false, 'it can be pressed again');
+          assert.deepEqual(hub.retaken, []);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        },
+        {width},
+      ));
+
     test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
       open(
         async (page, hub) => {
           const started = (id: string, by: string, state: string | null, ...tasks: string[]) => ({id: `agent:studio/acme/${id}`, by: `agent:studio/acme/${by}`, host: 'studio', state, tasks: tasks.map(state => ({id: 'task:acme/shop#1', title: 'Cart', state}))});
           hub.given(g => void g.sent.push({id: 't1', press: 'p1', text: 'Fix the cart', since: new Date().toISOString(), state: 'read', outcome: 'working', agents: [started('export', 'cart-lead', 'working', 'working'), started('cart-lead', 'coordinator', 'idle')]}));
           const rows = page.locator('[data-started]');
-          await soon(page, rows.first().waitFor());
+          // The row names the last agent of the tree; '+1' opens the others (#2192).
+          await soon(page, page.locator('[data-given]').getByRole('link', {name: 'export'}).waitFor());
+          assert.equal(await rows.count(), 0);
+          await page.locator('[data-given]').getByRole('link', {name: '+1'}).click();
+          await rows.first().waitFor();
           assert.deepEqual(await rows.evaluateAll(all => all.map(r => r.getAttribute('data-started')!.split('/').pop())), ['cart-lead', 'export']);
           await rows.nth(1).getByText('studio · working').waitFor();
           const name = async (i: number) => (await rows.nth(i).getByRole('link').boundingBox())!.x;
           assert.ok((await name(1)) > (await name(0)), 'under the lead');
-          await page.locator('[data-given]').getByText(/^Working ·/).waitFor();
+          await page.locator('[data-given]').getByText(/^working ·/).waitFor();
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
           hub.given(g => {
             g.sent[0].outcome = 'done';
             g.sent[0].agents![0] = started('export', 'cart-lead', null, 'completed');
           });
-          await soon(page, page.locator('[data-given]').getByText(/^Done ·/).waitFor());
+          await soon(page, page.locator('[data-given]').getByText(/^done ·/).waitFor());
           // #1902: the coordinator's words on a task that needed no work, as plain text.
           hub.given(g => void Object.assign(g.sent[0], {outcome: 'answered', answer: 'Already `there`.'}));
           await soon(page, page.locator('[data-given]').getByText('Already `there`.').waitFor());
-          assert.equal(await page.locator('[data-given]').getByText(/^Answered ·/).count(), 1);
+          assert.equal(await page.locator('[data-given]').getByText(/^answered ·/).count(), 1);
           assert.equal(await rows.nth(1).getByRole('link').count(), 0, 'one that is not up is not on the Tree');
           await rows.nth(0).getByRole('link', {name: 'cart-lead'}).click();
           await page.getByRole('heading', {level: 1, name: 'Tree'}).waitFor();

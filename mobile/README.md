@@ -71,5 +71,6 @@ tauri ios init && tauri ios build --target aarch64-sim --debug
 
 CI (`.github/workflows/mobile.yml`) tests `core/` on Linux, lints it for Android and iOS, and
 builds both apps and drives them on an emulator and a simulator against scratch hubs
-(`app/e2e/`). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
+(`app/e2e/`). It runs for a change to the app or the hub's phone code, and once a day on `main`'s
+head if that commit has not passed yet (#2254). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
 a restore.

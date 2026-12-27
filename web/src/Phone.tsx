@@ -7,9 +7,13 @@ import {HStack, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Tab as BarTab, TabList} from '@astryxdesign/core/TabList';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {Bot, ChevronRight, Ellipsis, Inbox, LogOut, SquareTerminal, type LucideIcon} from 'lucide-react';
-import type {ReactNode} from 'react';
+import {Bot, ChevronRight, Ellipsis, Inbox, LogOut, MessagesSquare, SquareTerminal, Target, type LucideIcon} from 'lucide-react';
+import {useEffect, type ReactNode} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import type {Tab} from './address.ts';
+import type {Board} from './board.ts';
+import {usePanes} from './OpenPane.tsx';
+import {load, save} from './storage.ts';
 import {tabAddress} from './taskView.ts';
 
 const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
@@ -19,24 +23,52 @@ const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
   {id: 'more', label: 'More', icon: Ellipsis},
 ];
 
+/** With goals (#2166): they and the coordinator have their places, and Agents is in More. */
+const GOALS_BAR: {id: Tab | 'coordinator'; label: string; icon: LucideIcon}[] = [
+  BAR[0],
+  {id: 'goals', label: 'Goals', icon: Target},
+  {id: 'coordinator', label: 'Coordinator', icon: MessagesSquare},
+  BAR[1],
+  BAR[3],
+];
+
+/** Whether the hub sent goals the last time: the bar is then drawn right before this load's answer. */
+const KEPT = 'agent-fleet-goals';
+
+export type GoalsBar = {/** The coordinator's pane, or the Panes tab while there is none to name. */ href: string; isThere: boolean} | null;
+
+/** The bar of a hub with goals, or `null` for the other one. */
+export function useGoalsBar(board: Board | null, token: string, card: string | null, tab: Tab): GoalsBar {
+  const {isMobile} = useAppShellMobile();
+  const has = board ? !!board.goals : load(KEPT) === '1';
+  useEffect(() => {
+    if (board) save(KEPT, board.goals ? '1' : null);
+  }, [board]);
+  const coordinator = board?.given?.coordinator;
+  const pane = usePanes(token, isMobile && has && !!coordinator)(coordinator ?? '');
+  if (!has) return null;
+  return {href: pane ?? '#panes', isThere: tab === 'panes' && pane !== null && decodeURIComponent(pane) === `#panes/${card}`};
+}
+
 const GROUPS: {title: string; tabs: Tab[]}[] = [
-  {title: 'Work', tabs: ['kanban', 'tasks', 'tree', 'worktrees']},
+  {title: 'Work', tabs: ['goals', 'agents', 'kanban', 'tasks', 'tree', 'worktrees']},
   {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'stats', 'flow', 'doorbells']},
 ];
 
 /** Below the content, never over it, so it covers no terminal's input line. */
-export function TabBar({tab, waiting}: {tab: Tab; waiting: number}) {
+export function TabBar({tab, waiting, goals}: {tab: Tab; waiting: number; goals: GoalsBar}) {
+  const bar = goals ? GOALS_BAR : BAR;
   // A tab without a place of its own in the bar is one of More's.
-  const selected = BAR.some(t => t.id === tab) ? tab : 'more';
+  const selected = goals?.isThere ? 'coordinator' : bar.some(t => t.id === tab) ? tab : 'more';
   return (
     <LayoutFooter padding={0} hasDivider>
       {/* Every tab is a link, so the address changes and the choice follows it. */}
       <TabList aria-label="Views" value={selected} onChange={() => {}} layout="fill">
-        {BAR.map(({id, label, icon}) => (
+        {bar.map(({id, label, icon}) => (
           <BarTab
             key={id}
             value={id}
-            href={`#${tabAddress(id)}`}
+            href={id === 'coordinator' ? goals!.href : `#${tabAddress(id)}`}
             label={label}
             // The count is drawn on the icon; said, it follows the word.
             aria-label={id === 'inbox' && waiting > 0 ? `${label}: ${waiting} waiting` : undefined}
@@ -63,11 +95,13 @@ export function More({
   counts,
   status,
   onSignOut,
+  goals,
 }: {
   views: Record<Tab, {label: string; icon: LucideIcon}>;
   counts: Partial<Record<Tab, number>>;
   status: ReactNode;
   onSignOut: () => void;
+  goals: GoalsBar;
 }) {
   return (
     <VStack gap={5}>
@@ -79,7 +113,8 @@ export function More({
           </Heading>
           <Card padding={0}>
             <List hasDividers density="spacious">
-              {group.tabs.map(id => (
+              {/* What the bar holds is not repeated here. */}
+              {group.tabs.filter(id => (goals ? id !== 'goals' : id !== 'agents' && (id !== 'goals' || counts.goals !== undefined))).map(id => (
                 <ListItem
                   key={id}
                   href={`#${tabAddress(id)}`}

@@ -15,10 +15,10 @@
           // the token. main.tsx draws once that is over; a code that fails leaves an old sign-in as it is.
           history.replaceState(null, '', location.pathname + location.search);
           window.signingIn = fetch('/ui/sign-in', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code}), cache: 'no-store', signal: AbortSignal.timeout(30000)})
-            // What it resolves to is what the sign-in page says: nothing, a 403, a 410 (a dead link), or no answer.
+            // What it resolves to is what the sign-in page says: nothing, a 403, a 409 (another user's link), a 410 (a dead link), or no answer.
             .then(async reply => {
               const answer = reply.ok ? await reply.json() : null;
-              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : 'unanswered';
+              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : reply.status === 409 ? 'other-user' : 'unanswered';
               localStorage.setItem('agent-fleet-token', answer.token);
             })
             .catch(() => 'unanswered');
@@ -32,6 +32,14 @@
       } catch {
         // No storage: the script below asks as usual.
       }
+      // The page's script is a file: a hub updated between this page and it no longer has it. Nothing
+      // is typed yet, so load again. Only a first load does: a reload, or a browser that does not say
+      // which this is, says so instead, so it never loops.
+      addEventListener('error', event => {
+        if (!event.target.src?.includes('/board/app/')) return;
+        if (performance.getEntriesByType('navigation')[0]?.type === 'navigate') return location.reload();
+        document.getElementById('root').textContent = 'The board did not load. Reload the page.';
+      }, true);
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>agent-fleet board</title>

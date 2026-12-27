@@ -1,0 +1,47 @@
+name: Mac tests
+
+# The Mac tests of a commit that `main`'s run did not get through (#2003): a release runs them
+# before it publishes, in no group a newer push could throw it out of. The steps and limits are
+# `build-macos` of rust.yml's; tests/release_workflow.rs compares them.
+on:
+  workflow_call:
+    outputs:
+      started:
+        description: "`true` once a machine took the job"
+        value: ${{ jobs.test.outputs.started }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26-intel
+    timeout-minutes: 52
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      # As `build-macos` builds, so that its cache fits.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 3
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ./.github/actions/rust-cache
+      with:
+        of: build-macos
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Run tests
+      timeout-minutes: 40
+      run: cargo test --verbose
+    - name: Host install refuses off Linux
+      timeout-minutes: 3
+      run: scripts/host-install-e2e.sh target/debug/agent-fleet

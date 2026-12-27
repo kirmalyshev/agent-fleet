@@ -371,7 +371,7 @@ async fn migrate_tasks(
     let mut closed: Vec<(String, TaskState)> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
-        match chores::record_states(gh, &repo, &recs).await {
+        match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
                     match got.get(&rec.n) {
@@ -529,7 +529,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     migrate_tasks(
         ctx,
         &gh,
@@ -553,6 +553,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             lead,
             queued,
             after,
+            goal,
         } => {
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
@@ -567,7 +568,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     "hub unreachable ({err}); task add is exclusive, so it is refused, not spooled"
                 )
             })?;
-            if !known.tasks.contains_key(&task) {
+            let new = !known.tasks.contains_key(&task);
+            // Asked for: refused before anything is written. Inherited: only for new work.
+            let goal = match goal {
+                Some(g) => Some(cli::goals::goal_id(g)),
+                None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
+            };
+            if let Some(g) = &goal {
+                cli::goals::open_goal(&known, g)?;
+            }
+            if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
                 let created = Envelope::new(
                     me.clone(),
@@ -592,12 +602,18 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     );
                 }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 println!("{task} queued, no owner");
                 return Ok(());
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 return Ok(());
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
@@ -605,6 +621,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             client.write_exclusive(&assigned).await?;
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+            if let Some(g) = &goal {
+                cli::goals::hang(ctx, &me, &task, g).await?;
+            }
         }
         TaskCmd::Rm { orphaned: true, .. } => {
             sweep_orphaned_tasks(ctx).await?;
@@ -1248,7 +1267,7 @@ fn refuse_hidden(command: &str) -> Result<()> {
 
 /// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
 /// several links run together. `None` for text the board can draw as it stands.
-fn wall_of_text(context: &str) -> Option<String> {
+pub(crate) fn wall_of_text(context: &str) -> Option<String> {
     let why = context.lines().enumerate().find_map(|(at, line)| {
         // A command has its own limit, and is no list of links.
         if crate::state::parse_command_line(line).is_some() {
@@ -1550,6 +1569,27 @@ async fn probe_link_timed(client: &reqwest::Client, url: &str) -> LinkOutcome {
     }
 }
 
+/// Looks names up on a thread of its own: the runtime waits for its blocking threads when it is
+/// dropped, so a resolver that does not answer would hold `ask` far past the check's limit.
+struct DetachedDns;
+
+impl reqwest::dns::Resolve for DetachedDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            // Nobody listens any more when the check has given up.
+            let _ = tx.send(std::net::ToSocketAddrs::to_socket_addrs(&(
+                name.as_str(),
+                0,
+            )));
+        });
+        Box::pin(async move {
+            let addrs: reqwest::dns::Addrs = Box::new(rx.await??);
+            Ok(addrs)
+        })
+    }
+}
+
 async fn check_links(
     question: &str,
     context: Option<&str>,
@@ -1561,6 +1601,7 @@ async fn check_links(
     }
     let client = reqwest::Client::builder()
         .user_agent(concat!("agent-fleet/", env!("CARGO_PKG_VERSION")))
+        .dns_resolver(std::sync::Arc::new(DetachedDns))
         .connect_timeout(LINK_REQUEST_TIMEOUT)
         .timeout(LINK_REQUEST_TIMEOUT)
         .build()
@@ -1968,6 +2009,20 @@ mod tests {
     /// #2351: when the asking host is offline (no route, macOS offline DNS failure, or every
     /// remote link timing out), the card is still raised with a note; an online bad domain, a
     /// timeout beside an answered remote link, or a dead link still refuses.
+    #[tokio::test]
+    async fn a_name_is_looked_up_and_the_probe_keeps_its_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .dns_resolver(std::sync::Arc::new(super::DetachedDns))
+            .build()
+            .unwrap();
+        let got = client.get(format!("http://localhost:{port}/")).send().await;
+        assert!(got.unwrap().status().is_success());
+    }
+
     #[tokio::test]
     async fn ask_with_no_network_raises_card_with_unchecked_note() {
         let dir = tempfile::tempdir().unwrap();
@@ -2723,6 +2778,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -2850,6 +2906,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
