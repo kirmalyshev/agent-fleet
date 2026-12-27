@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{
-    Blocking, BlockingLines, Phrases, ProgramScreen, StatePhrases, StateReader, USUAL,
+    Blocking, BlockingLines, EmptyProof, Phrases, ProgramScreen, StatePhrases, StateReader, USUAL,
     prompt_glyph_shows,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
@@ -84,6 +84,7 @@ const CAREFUL: Program = Program {
         state: StateReader::Unread,
         input_box: prompt_glyph_shows,
         typed: None,
+        empty: EmptyProof::Never,
         box_closed: false,
         lines: &USUAL,
     },
@@ -441,7 +442,9 @@ mod tests {
             typed,
             box_closed,
             lines,
+            empty,
         } = screen;
+        assert!(empty == EmptyProof::Never);
         assert!(blocking.is_none() && typed.is_none() && !box_closed);
         assert!(matches!(state, StateReader::Unread));
         for shown in ["› ", "❯ go", "$ ", ""] {

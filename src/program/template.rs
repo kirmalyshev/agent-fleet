@@ -4,7 +4,7 @@
 //! program shows better. Compiled in tests only: no build of the fleet holds it.
 
 use super::account::{Account, Gate, Quota, Sessions};
-use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{EmptyProof, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
@@ -41,6 +41,7 @@ pub(super) const PROGRAM: Program = Program {
         input_box: prompt_glyph_shows,
         // Tells a person's unsent draft from an empty box: a restart needs it.
         typed: None,
+        empty: EmptyProof::Never,
         // `true` when a rule closes the box and a status line ticks under it.
         box_closed: false,
         // Its own words for a rate limit, no quota, a full context, an error.
@@ -142,7 +143,9 @@ fn the_template_answers_as_an_unknown_program_does() {
         typed,
         box_closed,
         lines,
+        empty,
     } = screen;
+    assert!(empty == EmptyProof::Never);
     assert!(blocking.is_none() && typed.is_none() && !box_closed);
     assert!(matches!(state, StateReader::Unread));
     for shown in ["› ", "❯ go", "$ ", ""] {

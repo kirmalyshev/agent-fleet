@@ -4,7 +4,9 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use chrono::{DateTime, Utc};
 
-use super::screen::{Blocking, ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{
+    Blocking, EmptyProof, ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows,
+};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentState, StuckCause};
@@ -30,6 +32,7 @@ pub(super) const PROGRAM: Program = Program {
         state: StateReader::LimitOnly(limit),
         input_box: prompt_glyph_shows,
         typed: None,
+        empty: EmptyProof::Never,
         box_closed: false,
         lines: &USUAL,
     },

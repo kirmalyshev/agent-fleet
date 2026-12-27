@@ -11,6 +11,17 @@ pub(crate) use super::claude::CLAUDE_TRUST_CAUSE;
 pub(crate) use super::codex::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE, limit_reset};
 pub(crate) use super::devin::{queued_text, reset_at};
 
+/// What on a plain screen proves an empty prompt, for a multiplexer that knows no more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyProof {
+    /// Nothing does: such a program is never typed to on its screen's word.
+    Never,
+    /// `state` calls a screen idle only over an empty box or the program's own placeholder.
+    Idle,
+    /// An idle screen whose box `typed` reads as holding nothing.
+    Box,
+}
+
 /// How the fleet reads one program's screen.
 pub(crate) struct ProgramScreen {
     /// The cause of a startup screen that holds the agent before its brief, off the screen's
@@ -18,6 +29,8 @@ pub(crate) struct ProgramScreen {
     /// operator: the fleet never types into it. `None`: no such screen of it is known.
     pub blocking: Option<Blocking>,
     pub state: StateReader,
+    /// Whether, and how, a plain screen proves the program waits at an empty prompt.
+    pub empty: EmptyProof,
     /// Whether the composer shows: the only place a brief can land.
     pub input_box: fn(&str) -> bool,
     /// Whether the input box on an ANSI screen holds typed, unsent text; it answers `None` when
@@ -243,14 +256,13 @@ pub(crate) fn word_on_screen(kind: &str, screen: &str) -> &'static str {
     }
 }
 
-/// Whether some plain screen of a `kind` program can prove an empty waiting prompt
-/// ([`waits_empty`]): its state is read, and its box is either read or named by the reader.
+fn empty_proof(kind: &str) -> EmptyProof {
+    Program::of(kind).map_or(EmptyProof::Never, |p| p.screen.empty)
+}
+
+/// Whether some plain screen of a `kind` program can prove an empty waiting prompt.
 pub(crate) fn can_wait_empty(kind: &str) -> bool {
-    Program::of(kind).is_some_and(|p| match p.screen.state {
-        StateReader::Unread | StateReader::LimitOnly(_) => false,
-        StateReader::Notice(_) => true,
-        _ => p.screen.typed.is_some(),
-    })
+    empty_proof(kind) != EmptyProof::Never
 }
 
 /// The programs [`can_wait_empty`] says yes to.
@@ -263,14 +275,12 @@ pub(crate) fn provable() -> impl Iterator<Item = &'static str> {
 /// multiplexer that knows no more of the agent may type on. Plain text shows no faintness, so
 /// a placeholder a program does not name itself counts as typed text, and is refused.
 pub(crate) fn waits_empty(kind: &str, screen: &str) -> bool {
-    if state_on_screen(kind, screen) != Some(AgentState::Idle) {
-        return false;
-    }
-    match Program::of(kind).map(|p| p.screen.state) {
-        // These call a screen idle only over an empty box or their own placeholder.
-        Some(StateReader::Notice(_)) => true,
-        _ => typed(kind, screen) == Some(false),
-    }
+    state_on_screen(kind, screen) == Some(AgentState::Idle)
+        && match empty_proof(kind) {
+            EmptyProof::Never => false,
+            EmptyProof::Idle => true,
+            EmptyProof::Box => typed(kind, screen) == Some(false),
+        }
 }
 
 /// Whether all the fleet has of a `kind` program's screen is the words of a file.

@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::account::{Account, Gate, Quota, QuotaFile, Run, Sessions};
 use super::screen::{
-    Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said, notice_text,
-    plain, retry_in,
+    EmptyProof, Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said,
+    notice_text, plain, retry_in,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
@@ -31,6 +31,7 @@ pub(super) const DEVIN: Program = Program {
         state: StateReader::Notice(read),
         input_box,
         typed: Some(typed),
+        empty: EmptyProof::Idle,
         box_closed: true,
         lines: &LINES,
     },

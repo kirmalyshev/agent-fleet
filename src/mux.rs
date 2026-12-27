@@ -250,8 +250,8 @@ impl Mux {
             return None;
         }
         Some(format!(
-            "on Herdr App the fleet cannot prove an empty {kind} prompt, so its brief could never \
-             be typed; use {} here, or run {kind} on a herdr machine",
+            "{kind} cannot be told its brief in Herdr App, as the fleet cannot prove its prompt \
+             empty; use herdr, or one of {} here",
             provable().collect::<Vec<_>>().join(", ")
         ))
     }
@@ -726,7 +726,10 @@ pub(crate) mod tests {
         }
         for kind in ["cursor", "grok", "omp", "opencode"] {
             let why = app.cannot_brief(kind).unwrap();
-            assert!(why.contains("herdr machine"), "{why}");
+            assert!(
+                why.contains("cannot be told its brief in Herdr App"),
+                "{why}"
+            );
         }
         assert_eq!(Mux::herdr("/s").cannot_brief("opencode"), None);
     }

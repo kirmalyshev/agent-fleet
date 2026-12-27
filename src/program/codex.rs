@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use super::account::{Account, Endpoint, Gate, Quota, QuotaFile, Sessions, ts};
 use super::screen::{
-    Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows,
+    Blocking, EmptyProof, Lines, ProgramScreen, Screen, StateReader, USUAL, draft,
+    prompt_glyph_shows,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
@@ -33,6 +34,7 @@ pub(super) const CODEX: Program = Program {
         state: StateReader::Notice(codex_screen),
         input_box: prompt_glyph_shows,
         typed: Some(typed),
+        empty: EmptyProof::Idle,
         box_closed: false,
         lines: &LINES,
     },

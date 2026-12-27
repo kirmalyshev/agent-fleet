@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::account::{Account, Gate, Quota, Sessions};
-use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
+use super::screen::{Blocking, EmptyProof, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
@@ -29,6 +29,7 @@ pub(super) const PROGRAM: Program = Program {
         state: StateReader::Unread,
         input_box: prompt_glyph_shows,
         typed: None,
+        empty: EmptyProof::Never,
         box_closed: false,
         lines: &USUAL,
     },
