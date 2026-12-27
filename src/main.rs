@@ -402,6 +402,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                             format!("{out}\n").as_bytes(),
                         );
                     } else {
+                        if let Some(out) =
+                            signal::card_reminder(paths, hub, token, &host, &input, var).await
+                        {
+                            let _ = std::io::Write::write_all(
+                                &mut std::io::stdout().lock(),
+                                format!("{out}\n").as_bytes(),
+                            );
+                        }
                         signal::hook(paths, hub, token, &cli.project, &host, &input).await;
                     }
                 }
@@ -1717,6 +1725,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,

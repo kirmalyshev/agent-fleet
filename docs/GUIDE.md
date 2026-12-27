@@ -1755,6 +1755,11 @@ someone else than the asker writes it, the hub tells the asker those words in th
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
 deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
 settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
+agent before it raises a question: a repeated question, or a second card within an hour on an
+issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
+you answer only "already decided", the agent's lead is told to find the decision, so it does not
+come back to you.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -2417,7 +2422,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
 | `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
-| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
+| `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
+| `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
