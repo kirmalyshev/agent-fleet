@@ -112,6 +112,15 @@ fn setup(t: &Path) -> (PathBuf, String) {
         .unwrap()
         .success();
     assert!(ok);
+    // The toolchain the kept program of the replay is noted with.
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\n[ \"${FAKE_RUSTC-}\" = none ] || echo \"rustc ${FAKE_RUSTC:-1}\"\n")
+        .arg(bin.join("rustc"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
     std::fs::write(t.join("list"), guards("guard_tests").join("\n") + "\n").unwrap();
     (work, head)
 }
@@ -1549,4 +1558,98 @@ fn both_programs_of_the_replay_are_built_first_when_the_memory_holds_the_fold() 
         !ok && err.contains("cargo build failed on the merge result"),
         "{err}"
     );
+}
+
+/// The merged program of a gate that passed is the next one's base program where its base is that
+/// very tree, built by the same toolchain in the same environment, and the file is the one noted.
+/// Anything else builds the base tip and says why; a red gate keeps nothing.
+#[test]
+fn the_kept_program_stands_for_the_base_only_where_everything_matches() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let program = t.path().join("merge-gate.program");
+    let key = t.path().join("merge-gate.program.key");
+    let run = |base: &str, head: &str, more: &[(&str, &str)]| {
+        let mut env = vec![
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ];
+        env.extend_from_slice(more);
+        gate_output(t.path(), &work, head, base, &env)
+    };
+
+    // A red gate keeps nothing, nor does a build from a tree that was changed.
+    let differs = [("FAKE_REPLAY_EXIT", "1"), ("FAKE_REPLAY_SAYS", "no")];
+    let (ok, out, err) = run(&tip, &head, &differs);
+    assert!(!ok && !key.exists(), "{out}{err}");
+    let dirt = [("FAKE_BASE", "echo y >>../merge-gate.result/src/state.rs")];
+    let (ok, out, err) = run(&tip, &head, &dirt);
+    assert!(ok && !key.exists(), "{out}{err}");
+    assert!(out.contains("this program is not kept"), "{out}");
+
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && program.exists() && key.exists(), "{out}{err}");
+    assert!(out.contains("no program is kept: building"), "{out}");
+
+    // Main takes the PR: its tree is the one that was built. The next PR is on it.
+    git(&work, &["merge", "-q", "--no-ff", "--no-edit", "red"]);
+    let next_base = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "red2"]);
+    let next = commit(&work, "src/state.rs", "z");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red2:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let noted = (
+        std::fs::read(&program).unwrap(),
+        std::fs::read(&key).unwrap(),
+    );
+    let restore = || {
+        std::fs::write(&program, &noted.0).unwrap();
+        std::fs::write(&key, &noted.1).unwrap();
+    };
+
+    // Taken: the base tip is not built, which would fail here.
+    let (ok, out, err) = run(&next_base, &next, &[("FAKE_BASE", "exit 1")]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("the base program is the kept one"), "{out}");
+
+    for (env, why) in [
+        (("FAKE_RUSTC", "2"), "differs in its toolchain"),
+        (("FAKE_RUSTC", "none"), "the toolchain cannot be read"),
+        (("RUSTFLAGS", "-Cdebuginfo=0"), "differs in its env"),
+    ] {
+        restore();
+        let (ok, out, err) = run(&next_base, &next, &[env]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains(why) && out.contains("building the base tip took"),
+            "{out}"
+        );
+    }
+    restore();
+    let other_command = String::from_utf8_lossy(&noted.1).replace("cargo build", "cargo b");
+    std::fs::write(&key, other_command).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(ok && out.contains("differs in its command"), "{out}{err}");
+    restore();
+    let mut other = noted.0.clone();
+    other.extend_from_slice(b"# touched\n");
+    std::fs::write(&program, other).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(
+        ok && out.contains("not the one that was noted"),
+        "{out}{err}"
+    );
+    // Another tree: the note is of the merge result, not of the tip before it.
+    restore();
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && out.contains("differs in its tree"), "{out}{err}");
 }
