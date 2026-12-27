@@ -2,6 +2,7 @@
 
 pub(crate) use crate::agent_id::agent_host;
 use crate::idle_state::{Episode, RingEvent, WakeEvent};
+use crate::short_cmd::ShortCmd;
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -2247,7 +2248,7 @@ impl State {
                     host: d.host.clone(),
                     pane: d.pane.clone(),
                     agent: d.agent.clone(),
-                    command: d.command.clone(),
+                    command: d.command.to_string(),
                     ts,
                 });
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
@@ -3088,7 +3089,7 @@ impl State {
                                 host: d.host.clone(),
                                 pid: d.pid,
                                 agent: d.agent.clone(),
-                                cmd: d.cmd.clone(),
+                                cmd: d.cmd.as_ref().map(ShortCmd::to_string),
                                 started,
                                 since: ts,
                                 confirmed,

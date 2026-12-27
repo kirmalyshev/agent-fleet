@@ -1023,7 +1023,8 @@ impl<H: Hub> Runner<'_, H> {
         if let [_, .., old, new] = &self.commits[..] {
             let of = (old.as_str(), new.as_str());
             let (gh, repo) = (self.s.gh, self.s.repo);
-            super::old_runs::end(gh, repo, of, &self.ends, self.s.tick, self.say).await;
+            let mac = self.s.ci.mac_red();
+            super::old_runs::end(gh, repo, of, &self.ends, mac, self.s.tick, self.say).await;
         }
         let tip = fetch(&self.co, &self.base, &[]).await?;
         if tree_of(&self.co, &tip).await? != after {

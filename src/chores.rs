@@ -811,8 +811,10 @@ async fn typed_step(
     method: &str,
     mut params: serde_json::Value,
 ) -> Step {
-    let _typing = host.typing_lock().await;
-    if host.restart_holds(pane) {
+    let Some(_typing) = host.typing_lock().await else {
+        return Step::Held;
+    };
+    if host.restart_holds(pane) || host.being_briefed(pane) {
         return Step::Held;
     }
     let look = crate::stuck::in_box(&host.cfg.mux, pane, kind);
@@ -840,6 +842,7 @@ async fn keys(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, ks: &[&st
 }
 
 async fn prompt(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, text: &str) -> Step {
+    crate::typed::note(&host.cfg.data_dir, text);
     let params = json!({ "text": text });
     typed_step(host, pane, kind, expect, "agent.prompt", params).await
 }

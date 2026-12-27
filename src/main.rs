@@ -71,6 +71,7 @@ mod pane;
 mod pane_input;
 mod pane_setup;
 mod pane_shell;
+mod peers;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -107,6 +108,7 @@ mod seat_move;
 mod service_unit;
 mod setup;
 mod shipped;
+mod short_cmd;
 mod shown;
 mod signal;
 mod slow;
@@ -130,6 +132,7 @@ mod transcripts;
 mod tree;
 mod treelock;
 mod tui;
+mod typed;
 mod ui;
 mod update;
 mod update_restart;
@@ -357,12 +360,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 if let Some((w, agent, pane)) = kill::herdr_hook(&input).await {
                     eprintln!("{}", kill::pane_refusal(&w, &agent, &pane));
                     if let Some(paths) = &paths {
-                        let body = Known::PaneRefused(PaneRefused {
-                            host: host_name(&cli),
-                            pane,
-                            agent,
-                            command: w.cmd.chars().take(300).collect(),
-                        });
+                        let record = kill::pane_refused(host_name(&cli), pane, agent, &w);
+                        let body = Known::PaneRefused(record);
                         signal::log(
                             paths,
                             cli.hub.as_deref(),
@@ -709,13 +708,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             .await?;
         }
         Cmd::Panes { cmd } => return cli::panes::run(&ctx, cmd),
+        Cmd::Peer { .. } => return cli::peers::peer(&ctx).await,
         Cmd::MintToken { scope, out } => {
+            if scope.starts_with("peer:") {
+                cli::peers::operator_only(&ctx).await?;
+            }
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
             // The hub reads pane tokens at each connection, the others when it starts.
             let next = match scope.strip_prefix("panes:") {
                 Some(host) => {
                     format!("copy it to {host} and run `agent-fleet panes on <the copy>` there")
                 }
+                None if scope.starts_with("peer:") => "copy it to the other hub's machine and run \
+                     `agent-fleet peer add <name> <url of this hub> --token-file <the copy>` there"
+                    .into(),
                 None => "restart the hub to accept it".into(),
             };
             eprintln!("wrote a {scope} token to {}; {next}", out.display());
@@ -989,6 +995,19 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         agent,
                         since: p.started,
                     });
+                }
+            }
+            // The log keeps a detached job's command cut (#2663): on its own machine the live
+            // process says the whole line and where it runs, for this display alone.
+            {
+                let procs = scan::Procs::read();
+                for d in s.detached.values_mut().filter(|d| d.host == host) {
+                    let live = (procs.0.get(&d.pid)).filter(|p| p.started == Some(d.started));
+                    if let Some(p) = live {
+                        let line = p.args.as_deref().unwrap_or(&p.name);
+                        let folder = scan::cwd_of(d.pid).map(|c| format!(" in {c}"));
+                        d.cmd = Some(format!("{line}{}", folder.unwrap_or_default()));
+                    }
                 }
             }
             print!("{}", ui::ps_in(&s, now, &checkouts, &roots))
@@ -1525,6 +1544,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 ));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::session_record_findings(&|k| std::env::var(k).ok()));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
                 program::local(),
@@ -1958,16 +1978,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 bail!("the detached job's start time could not be read; it was stopped");
             };
             limits::note_job(&ctx.paths.dir, pid, started, &actor.id);
-            let body = Known::ProcessDetached(ProcessDetached {
-                host: ctx.host_name(),
-                pid,
-                agent: actor.id.clone(),
-                cmd: Some(cmd.join(" ")),
-                started: Some(started),
-                // Its own session, which outlives the leader (#470); only when it is one.
-                sid: leader.and_then(|p| p.sid).filter(|&s| s == pid),
-                confirmed: false,
-            });
+            // Its own session, which outlives the leader (#470); only when it is one.
+            let sid = leader.and_then(|p| p.sid).filter(|&s| s == pid);
+            let record = detached_record(ctx.host_name(), pid, &actor.id, cmd, started, sid);
+            let body = Known::ProcessDetached(record);
             if let Err(e) = ctx
                 .write(Envelope::new(actor, &ctx.cli.project, body))
                 .await
@@ -2248,9 +2262,38 @@ fn a_live_process_is_not_gone_and_a_killed_one_is_before_it_is_reaped() {
     assert!(gone(pid));
 }
 
+/// The `proc.detached` record of a `run --detach`: its command line cut for the log (#2663).
+fn detached_record(
+    host: String,
+    pid: u32,
+    agent: &str,
+    cmd: &[String],
+    started: DateTime<Utc>,
+    sid: Option<u32>,
+) -> ProcessDetached {
+    ProcessDetached {
+        host,
+        pid,
+        agent: agent.into(),
+        cmd: Some(short_cmd::ShortCmd::of(&cmd.join(" "))),
+        started: Some(started),
+        sid,
+        confirmed: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_detached_job_is_recorded_without_its_arguments() {
+        let cmd = ["bun", "run", "dev", "--token=s3cret"].map(String::from);
+        let record = detached_record("h".into(), 7, "agent:h/s/a", &cmd, Utc::now(), None);
+        let written = serde_json::to_string(&Known::ProcessDetached(record)).unwrap();
+        assert!(written.contains(r#""cmd":"bun run dev""#), "{written}");
+        assert!(!written.contains("s3cret"), "{written}");
+    }
 
     #[test]
     fn host_takes_the_default_session_only_inside_herdr() {

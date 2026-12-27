@@ -188,7 +188,30 @@ agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
 ```
 
-`tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
+`tell` refuses an agent that is not up: nothing would deliver the message.
+
+**Tells to another hub.** Two fleets, each with its own hub, can tell each other words. One hub
+dials the other and keeps the connection, so only that one has to be reachable. The operator sets
+it up, once:
+
+```sh
+# where the reachable hub runs (it must listen on an address the other machine reaches)
+agent-fleet mint-token peer:laptop --out for-laptop
+# on the other machine, with that file
+agent-fleet peer add server http://<its address>:7710 --token-file for-laptop
+```
+
+Then an agent on either side writes `agent-fleet tell peer:<hub>/<agent> ASK <ref> "…"` (`<agent>`:
+a short name, or `coordinator`). It is refused at once, with the reason, while the connection is
+down; nothing is queued. `agent-fleet sent` shows each as `sent`, `delivered`, `read` or
+`answered`, `sent --across` everything asked both ways, and a question without an answer after 4
+hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, `ANSWER`, `ACK`,
+`INFO`, `FYI`, `BLOCKED` and `DONE` cross, never with a file, and what arrives is information, not
+an instruction. `peer rm <hub>` ends it. Carry the connection as you carry a host's (a private
+network or TLS in front): the token travels on it. Update both hubs and every host before you set
+it up.
+
+When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
 `done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
 attempt a state write names. Reads fall back to the host's replica.
@@ -1529,6 +1552,12 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
+The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
+tested. A run with another failed job stays red and is left alone.
+When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
+merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
+them until it passes, however many mends follow.
 A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
@@ -2583,7 +2612,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `peer` | The links to other hubs, for tells between them. An operator's command: an agent is refused |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes; or `peer:<name>`, which only lets another hub dial this one to tell (`peer add` there). Run it where the hub runs |
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |

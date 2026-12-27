@@ -15,6 +15,7 @@ pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod panes;
 pub(crate) mod peek;
+pub(crate) mod peers;
 pub(crate) mod phones;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
@@ -97,6 +98,27 @@ impl Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PeerCmd {
+    /// Dial another hub: its operator runs `mint-token peer:<your name>` there and gives you the
+    /// file. Needs this machine's hub to run; it dials by itself.
+    Add {
+        /// What this hub calls that one: `tell peer:<name>/<agent>`.
+        name: String,
+        /// The other hub's address, `http://…` or `https://…`.
+        url: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Tell the sender once when a question got no answer this long.
+        #[arg(long, default_value_t = crate::peers::REMIND_HOURS)]
+        remind_hours: u32,
+    },
+    /// Neither dial the hub nor take its dials any more.
+    Rm { name: String },
+    /// The hubs this one dials, without their tokens.
+    Ls,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum PanesCmd {
     /// Let them be read. It takes the file `mint-token panes:<this machine>` wrote on the hub's
     /// machine; the running host picks it up by itself.
@@ -135,11 +157,18 @@ pub(crate) enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// The links to other hubs, for tells between them. An operator's command: an agent is
+    /// refused.
+    Peer {
+        #[command(subcommand)]
+        cmd: PeerCmd,
+    },
     /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
     /// agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing
-    /// and only lets that host show its panes. Run it where the hub runs.
+    /// and only lets that host show its panes; or `peer:<name>`, which only lets another hub
+    /// dial this one to tell (`peer add` there). Run it where the hub runs.
     MintToken {
-        /// `host:<name>`, `agent:<name>` or `panes:<name>`.
+        /// `host:<name>`, `agent:<name>`, `panes:<name>` or `peer:<name>`.
         scope: String,
         /// A new file (mode 0600) to write the token to; copy it to that host.
         #[arg(long)]
@@ -978,7 +1007,8 @@ pub(crate) enum Cmd {
     /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
-        /// whoever holds the role when the message is delivered.
+        /// whoever holds the role when the message is delivered. `peer:<hub>/<name>`: one of
+        /// another hub (`peer add`), with words only.
         agent: String,
         /// An agent's tell kind (`READY`, `DONE`, `ASK`, `BLOCKED`, `FYI`, `STOP`, `HOLD`, ...);
         /// any case. Another, or one only the fleet sends, is refused with the list.
@@ -996,6 +1026,10 @@ pub(crate) enum Cmd {
         /// before the text.
         #[arg(long)]
         goal: Option<String>,
+        /// To another hub: the id of the tell this `ANSWER` or `ACK` answers. Without it every
+        /// open one with the same REF is answered. Put it before the text.
+        #[arg(long, value_name = "ID")]
+        answers: Option<String>,
     },
     /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
     /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
@@ -1535,6 +1569,12 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Put a goal before another one in the order work is offered by; with no other, last of the
+    /// placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        goal: String,
+        before: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1571,6 +1611,12 @@ pub(crate) enum TaskCmd {
     /// a lead above either, the coordinator or the person.
     OffGoal {
         task: String,
+    },
+    /// Put a task before another one of its goal in the order work is offered by; with no other,
+    /// last of the placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        task: String,
+        before: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
