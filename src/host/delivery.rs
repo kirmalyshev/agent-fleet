@@ -506,7 +506,7 @@ impl Host {
                 }
                 if let Some(file) = mailbox {
                     let text = doorbell(
-                        &msg.from,
+                        &view.state.sender(&msg.from, now),
                         &msg.to,
                         &msg.kind,
                         &msg.reference,
@@ -568,6 +568,7 @@ impl Host {
                     for_chat.entry(pane).or_default().push(seat::Due {
                         id: id.to_string(),
                         msg: msg.clone(),
+                        from: view.state.sender(&msg.from, now),
                         text,
                         cycle,
                         key,
@@ -649,7 +650,7 @@ impl Host {
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
                 let text = doorbell(
-                    &msg.from,
+                    &view.state.sender(&msg.from, now),
                     &msg.to,
                     &msg.kind,
                     &msg.reference,
@@ -1375,7 +1376,7 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
 
 /// The text typed into the agent. The `[fleet …]` prefix marks it as machine-sent, never a human
 /// turn. `again`: it rang before and was not read, so it says how to acknowledge, for an agent
-/// that never saw a brief.
+/// that never saw a brief. `from`: the sender as `State::sender` names it.
 pub fn doorbell(
     from: &str,
     to: &str,
@@ -1387,8 +1388,7 @@ pub fn doorbell(
 ) -> String {
     let how = if again { "; run agent-fleet read" } else { "" };
     format!(
-        "[fleet {}→{}] {kind} {reference}: {text} (ack {id}{how})",
-        short(from),
+        "[fleet {from}→{}] {kind} {reference}: {text} (ack {id}{how})",
         short(to)
     )
 }
@@ -1407,7 +1407,7 @@ mod tests {
     #[test]
     fn doorbell_is_prefixed() {
         let d = doorbell(
-            "agent:h/s/lead",
+            "lead",
             "agent:h/s/impl",
             "REVIEW",
             "task:p/7",

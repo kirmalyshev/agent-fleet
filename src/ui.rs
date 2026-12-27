@@ -1202,7 +1202,7 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
+            crate::tell::mail_line("01A", "lead", &m("agent:h/s/a", 3)),
             "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();

@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct Due {
     pub id: String,
     pub msg: Msg,
+    /// Its sender as the line names it.
+    pub from: String,
     /// Its text with its files here.
     pub text: String,
     pub cycle: Option<u32>,
@@ -22,7 +24,7 @@ fn line(due: &[Due], program: &str, hooked: bool) -> String {
     if let [one] = due {
         let m = &one.msg;
         let bell = doorbell(
-            &m.from,
+            &one.from,
             &m.to,
             &m.kind,
             &m.reference,
