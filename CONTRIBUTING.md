@@ -207,6 +207,7 @@ installers goes there.
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
 | `src/forge/gitlab.rs` | A GitLab server over its REST API: the list, one merge request (`gitlab/pulls.rs`) and in `gitlab/writes.rs` a merge request and a comment; the token from its file, to that server alone. |
+| `src/merge/server.rs` | The merge on a server of the settings: the preview commit, its checks, the one push. |
 | `src/forge/remote.rs` | The server a repository's entry names, of either kind: what a caller asks of either. |
 | `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
