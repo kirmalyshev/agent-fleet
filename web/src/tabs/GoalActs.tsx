@@ -18,7 +18,7 @@ import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
-import {answered, postPress, pressed, type PressBody, type Pressing} from '../goalsPress.ts';
+import {answered, postPress, pressed, type Answered, type PressBody, type Pressing} from '../goalsPress.ts';
 import {ago, dayTime, plural, short} from '../goalsView.ts';
 import {Dim, Shape, TALL, Words} from './goalParts.tsx';
 
@@ -31,18 +31,19 @@ export function usePress(token: string) {
     held.current = next;
     setState(next);
   };
-  const send = async (body: PressBody, onDone?: () => void) => {
+  const send = async (body: PressBody, onDone?: (reply: Extract<Answered, {ok: true}>) => void) => {
     const sending = pressed(held.current, body, pressId);
     if (!sending) return;
     put(sending);
-    const after = answered(held.current, sending.press, await postPress(token, {...body, press: sending.press} as GoalPress));
+    const reply = await postPress(token, {...body, press: sending.press} as GoalPress);
+    const after = answered(held.current, sending.press, reply);
     if (after === held.current) return;
     put(after);
     if (after.at !== 'done') return;
     // Said here, as the window that asked is gone with the press.
     // With no lead named, a give asks the coordinator for one (`goals.ts`); else it is told.
     if (after.said === 'coordinator') toast({body: body.do === 'give' ? 'The coordinator was asked' : 'The coordinator was told'});
-    onDone?.();
+    onDone?.(reply as Extract<Answered, {ok: true}>);
   };
   return {
     state,

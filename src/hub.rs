@@ -1403,9 +1403,11 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+    fn clear_notes(&mut self, ids: &[String]) -> Result<(), Reject> {
         let mut cleared = self.cleared_notes();
-        if !cleared.insert(id.to_string()) {
+        let before = cleared.len();
+        cleared.extend(ids.iter().cloned());
+        if cleared.len() == before {
             return Ok(());
         }
         let internal = |e: String| Reject::Internal(e);
@@ -2756,6 +2758,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
             get(goals::decisions::get_decisions),

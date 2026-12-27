@@ -95,8 +95,11 @@ fn the_page_groups_what_holds_and_what_is_struck() {
     assert_eq!(rest[1]["id"], third.as_str());
     assert_eq!(rest[1]["was"], "thre");
 
-    let noted: Vec<_> = (noted(&l.s, &l.book).into_iter()).map(|n| n.id).collect();
-    assert_eq!(noted, [third, second]);
+    // A struck one is in "All notes", marked; the board's new ones are without it.
+    let noted: Vec<_> = (noted(&l.s, &l.book).into_iter())
+        .map(|n| (n.is_struck(), n.id))
+        .collect();
+    assert_eq!(noted, [(true, out), (false, third), (false, second)]);
     assert_eq!(made(&l.s, &l.book)["p"], 2);
 }
 

@@ -443,8 +443,8 @@ pub(super) mod tests {
         let bed = bed();
         bed.closed.store(true, Ordering::SeqCst);
         let mut hub = bed.hub.lock().unwrap();
-        hub.clear_note("one").unwrap();
-        hub.clear_note("two").unwrap();
+        hub.clear_notes(&["one".into()]).unwrap();
+        hub.clear_notes(&["two".into()]).unwrap();
         assert_eq!(hub.cleared_notes().len(), 2);
         // A board press twice, with a coordinator to take it.
         let actor = Actor {
@@ -542,7 +542,7 @@ pub(super) mod tests {
             let mut hub = bed.hub.lock().unwrap();
             hub.drain();
             assert_eq!(hub.progress.borrow().failed, 1, "one read of the state");
-            assert!(hub.clear_note("x").is_err());
+            assert!(hub.clear_notes(&["x".into()]).is_err());
             assert!(hub.stats_hub().unwrap()["cannot_write_since"].is_string());
         }
         bed.fail.store(false, Ordering::SeqCst);
