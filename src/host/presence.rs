@@ -3024,7 +3024,7 @@ mod tests {
             pass.await;
         }
         let enter = ("w:5".to_string(), json!(["enter"]));
-        assert_eq!(*fake.keys.lock().unwrap(), [enter.clone()]);
+        assert_eq!(*fake.keys.lock().unwrap(), std::slice::from_ref(&enter));
 
         // Someone's half-written line, styled as a box holds it.
         let rule = "─".repeat(20);
@@ -3067,10 +3067,23 @@ mod tests {
         crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(17)).await;
         let escape = ("w:5".to_string(), json!(["escape"]));
         assert_eq!(*fake.keys.lock().unwrap(), [escape.clone(), escape]);
-        assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "no line over an unread box"
-        );
+        assert!(nudged(&fake).is_empty(), "no line over an unread box");
+    }
+
+    /// The lines a nudge typed: the host's own rings are prompts too.
+    fn nudged(fake: &FakeHerdr) -> Vec<String> {
+        let mine = |p: &&String| {
+            p.starts_with("Continue where you stopped")
+                || p.starts_with("Your last step hung")
+                || *p == "fix the bug"
+        };
+        fake.prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(mine)
+            .cloned()
+            .collect()
     }
 
     /// #2714: a typing given up on may still land, so it is not typed again.
@@ -3094,7 +3107,7 @@ mod tests {
             let now = t0 + chrono::Duration::seconds(s);
             crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, now).await;
         }
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert_eq!(nudged(&fake).len(), 1, "{:?}", fake.prompts.lock().unwrap());
     }
 
     /// #2714: a program with no box reader gets its Enter as before, and one whose reader
@@ -3156,7 +3169,7 @@ mod tests {
             for pass in 0..4 {
                 crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(pass)).await;
             }
-            assert!(fake.prompts.lock().unwrap().is_empty());
+            assert!(nudged(&fake).is_empty(), "{:?}", nudged(&fake));
             assert_eq!(fake.keys.lock().unwrap().len(), 3);
             if freed {
                 *fake.screen.lock().unwrap() = free.clone();
@@ -3181,10 +3194,10 @@ mod tests {
                 })
                 .collect();
             if freed {
-                assert_eq!(*fake.prompts.lock().unwrap(), ["fix the bug"]);
+                assert_eq!(nudged(&fake), ["fix the bug"]);
                 assert!(lost.is_empty(), "{lost:?}");
             } else {
-                assert!(fake.prompts.lock().unwrap().is_empty());
+                assert!(nudged(&fake).is_empty(), "{:?}", nudged(&fake));
                 assert_eq!(lost.len(), 1, "{lost:?}");
                 assert!(!lost[0].contains("fix the bug"), "{lost:?}");
             }
