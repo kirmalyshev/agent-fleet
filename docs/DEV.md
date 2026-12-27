@@ -210,7 +210,8 @@ agent-fleet ps
 
 `./dev env` sets `AGENT_FLEET_HUB`, `AGENT_FLEET_TOKEN_FILE` and `AGENT_FLEET_INSTANCE=dev-<id>`;
 the instance keeps the shell's spool and replica in `<data dir>/instances/dev-<id>`, away from
-your real fleet's. `down` stops both; `agent-fleet kill` may refuse them.
+your real fleet's. `down --release` removes that folder when it holds nothing but a drained spool;
+one that holds more stays and is named. `down` stops both; `agent-fleet kill` may refuse them.
 
 An agent starts a test hub or host this way and no other, in its worktree or in a clone: `down`
 knows what it started, by pid and start time, and `kill` would have to guess.
