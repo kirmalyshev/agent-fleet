@@ -3,7 +3,6 @@
 # these is our own stands at its place.
 Attach.tsx control 2
 PaneField.tsx control 1
-tabs/DidCard.tsx control 2
-tabs/DiskCard.tsx control 3
+tabs/FieldCard.tsx control 5
 tabs/chart.tsx colour 1
 tabs/marks.tsx control 1

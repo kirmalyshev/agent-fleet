@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {diskOf, fieldOf, TODAY} from './fieldFixture.ts';
+import {BOARD} from './fixture.ts';
+import {fakeHub, overflow} from './harness.ts';
+
+const hub = fakeHub(path => ({'/board': BOARD, '/did/field': fieldOf(), '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+// A disk measured from the fifth day on.
+const measuredFrom = (day: string) => {
+  const told = diskOf();
+  return {...told, measured: {...told.measured!, since: `${day}T09:00:00Z`, cuts: told.measured!.cuts!.filter(c => c.day >= day)}};
+};
+const late = fakeHub(path => ({'/board': BOARD, '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
+// A hub from before the route.
+const older = fakeHub(path => ({'/board': BOARD, '/disk': diskOf()})[path]);
+
+for (const width of [390, 1440]) {
+  test(`Stats: every view and tile fits, at ${width} px`, () =>
+    hub.open('#tab=stats&token=good', {viewport: {width, height: 900}}, async tab => {
+      for (const view of [/^Work/, width < 640 ? 'Asked' : 'Questions', 'Tokens', 'Disk']) {
+        await tab.getByRole('radio', {name: view}).click();
+        await tab.locator('[data-square]').first().waitFor();
+        assert.deepEqual(await overflow(tab), []);
+      }
+      for (const tile of [/^Your attention/, /^Time/, /^Tokens/]) {
+        await tab.getByRole('button', {name: tile}).click();
+        await tab.getByRole('list', {name: /examples$/}).waitFor();
+        assert.deepEqual(await overflow(tab), []);
+      }
+    }));
+}
+
+test('Stats: the squares are one tab stop, the arrows go between them, and none is kept', () =>
+  hub.open('#tab=stats&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    const squares = tab.locator('[data-square]');
+    await squares.first().waitFor();
+    assert.equal(await tab.locator('[data-square][tabindex="0"]').count(), 1);
+    await squares.first().focus();
+    await tab.keyboard.press('ArrowRight');
+    assert.equal(await squares.nth(1).evaluate(node => node === document.activeElement), true);
+    assert.match((await squares.nth(1).getAttribute('aria-label'))!, /recipes-.+ #\d+/);
+    assert.equal(await tab.locator('[data-square][tabindex="0"]').count(), 1);
+    await tab.getByRole('group', {name: /^16 Mar: app-lead \d+/}).waitFor();
+    const stored = await tab.evaluate(() => Object.entries(localStorage).map(([key, value]) => `${key} ${value}`).join('\n'));
+    assert.doesNotMatch(stored, /did\/field|Scale the servings|grocery list|Offline recipes/);
+  }));
+
+test('Stats: a day before the disk was measured is not shown as nothing cleared', () =>
+  late.open('#tab=stats&token=good', {viewport: {width: 1440, height: 900}}, async tab => {
+    await tab.getByRole('radio', {name: 'Disk'}).click();
+    await tab.getByText(/cleared from the disk since 20 Mar$/).waitFor();
+    assert.equal(await tab.getByRole('group', {name: /^(today|\d+ Mar): /}).count(), 3);
+    assert.equal(await tab.getByText('0 GB').count(), 0);
+  }));
+
+test('Stats: a tap on a phone says what the square is, with a link', () =>
+  hub.open('#tab=stats&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
+    await tab.locator('[data-square]').first().tap();
+    const panel = tab.getByRole('dialog', {name: 'The square'});
+    await panel.getByRole('link', {name: 'Open'}).waitFor();
+    await panel.getByRole('button', {name: 'Close'}).tap();
+    assert.equal(await panel.count(), 0);
+  }));
+
+test('Stats: a hub with no /did/field is said so', () =>
+  older.open('#tab=stats&token=good', {}, async tab => {
+    await tab.getByText('This hub does not say what the fleet did.').waitFor();
+  }, /status of 404/));

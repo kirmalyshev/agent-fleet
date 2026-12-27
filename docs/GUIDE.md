@@ -708,9 +708,16 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
-The Stats tab of the board starts with the card **What the fleet did**, with the same filter by
-time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
-hours with no reason in the log as one line.
+The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
+views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
+team is named after the agent that leads it, and what the log does not say is "not recorded". A
+change is named by its title, else by the task its author held, else by its number. A question's
+text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
+changes sent back before the merge, each task's time to its first change, and the share of tokens
+from a cheaper model. The page stores none of the rows in the browser.
+
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -751,13 +758,12 @@ machine back.
 
 The board shows the same counts, once there are any: on each task, its output and all input over
 the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
-days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
-days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
-counted, never 0.
+days; and on the Stats tab the view **Tokens**, over the last 7 days. `unknown` stands where nothing
+could be counted, never 0.
 
 Once anything has a price, the board shows it in the same three places, with a line that says the
-day of the list prices and that it is not a bill; the tokens not at list price are said on the card
-and in the task's details. A change of `[prices]` takes a restart of the hub.
+day of the list prices and that it is not a bill; the tokens not at list price are said in the task's
+details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed
 
@@ -775,31 +781,12 @@ remove_leftover_scratch`, off by default) stays at any age with a file named `ke
 in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
 its last write.
 
-The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
-for both. `agent-fleet stats --disk` prints
-the total, the days and the averages in a terminal.
+`agent-fleet stats --disk` prints the total, the days and the averages in a terminal, for the last 7
+days, the last 30 and all time, in UTC days (#1995). The Stats tab shows the last 7 days, by project.
 
-Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
-picked in the browser; the command prints the three side by side.
-
-Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
+Only measured sizes are counted (#2102): the disk blocks that came free. A Mac's sizes cannot be
 measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
-measured this way were not measured exactly. One line says how many cleanups there were in all,
-how many of them have a measured size, how many were on a Mac and how many were not measured
-exactly. Only the first are counted.
-
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
-
-The card splits the period three ways:
-
-- **Repository:** whose data it was.
-- **Kind of data:** worktree files, build output, packages, caches, temporary folders or
-  transcripts. A removed worktree with no record of its kinds is listed whole, as "Removed
-  worktrees".
-- **Machine:** the host that cleared it.
-
-Past seven names, the smallest are one row, "Other". The columns are UTC days, and past 60 days
-weeks from Monday. Pointing at, focusing or tapping a row or a day shows its details.
+measured this way were not measured exactly.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
 notice of one disk sweep on one machine. "Per cleanup" is the exact space by its cleanups; "per day" is
