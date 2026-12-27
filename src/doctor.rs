@@ -2567,13 +2567,6 @@ pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Find
 
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
-    for (id, _, why) in s.rule_refused() {
-        out.push(finding(
-            "cleanup",
-            id,
-            format!("the cleanup could not retire it: {why}"),
-        ));
-    }
     out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {

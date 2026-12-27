@@ -1197,14 +1197,17 @@ mod tests {
         assert!(retires(&s, now), "a refused retire by hand stops nothing");
         ask(&mut s, rule, None);
         assert!(!retires(&s, now), "refused: not at once again");
-        let shown = crate::doctor::findings(&s, now);
-        assert!(
-            shown
-                .iter()
-                .any(|f| f.kind == "cleanup" && f.detail.contains("unsent draft")),
-            "doctor says why"
-        );
-        assert!(crate::ui::ps(&s, now, &Default::default()).contains("NOT CLEANED UP"));
+        let shown = |s: &State| {
+            let out = crate::ui::ps(s, now, &Default::default());
+            out.contains("NOT CLEANED UP") && out.contains("unsent draft")
+        };
+        assert!(shown(&s), "ps says why");
+        let mut busy = s.clone();
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert!(!shown(&busy), "it works again");
+        busy.agents.get_mut(&reviewer).unwrap().state = AgentState::Idle;
+        busy.agents.get_mut(&reviewer).unwrap().worked = Some(now + Duration::minutes(61));
+        assert!(!shown(&busy), "it worked since that refusal");
         let open = s.clone();
         let merged = Known::MergeDone(crate::event::MergeDone {
             repo: "o/r".into(),

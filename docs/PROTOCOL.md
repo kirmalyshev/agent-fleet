@@ -2179,7 +2179,7 @@ per idle stretch, and a `retire` by hand that was refused does not stop it; a pe
 does. For a reviewer in its author's tree whose pull request is merged or closed it also asks when
 every task of the reviewer has ended without a recorded review, and it asks again an hour after its
 own last ask while nothing above keeps the agent (#2437). A rule's refused retire rings nobody for
-it: `ps` lists it under `NOT CLEANED UP` and `doctor` has a `cleanup` finding with the reason. A handoff of a
+it: `ps` lists it under `NOT CLEANED UP` with the reason while it rests since that refusal. A handoff of a
 worn-out implementer or of a lead past its context size waits for a running background job.
 A background job or a kept process may never end. Once every task of the agent has ended and it
 has idled 8 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
