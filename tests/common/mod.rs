@@ -1,11 +1,28 @@
 //! What the tests that run the built binary share.
 
+use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command};
 
 mod watch;
 #[allow(unused_imports)] // Not every test binary names it.
 pub use watch::Watch;
+
+/// `home` as the command's whole home: neither XDG folder is taken over from whoever runs the
+/// tests. `AGENT_FLEET_HOME` does not do this alone: the instances of a machine are listed from
+/// its platform data folder, so without it a test reads the real ones (#2622).
+#[allow(dead_code)] // Not every test binary runs the program this way.
+pub trait ClosedHome {
+    fn closed_home(&mut self, home: impl AsRef<OsStr>) -> &mut Self;
+}
+
+impl ClosedHome for Command {
+    fn closed_home(&mut self, home: impl AsRef<OsStr>) -> &mut Self {
+        self.env("HOME", home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+    }
+}
 
 /// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
 /// hands its own to its successor (#789). A port chosen and released before the hub binds it can
