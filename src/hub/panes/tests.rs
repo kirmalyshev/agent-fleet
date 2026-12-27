@@ -162,6 +162,7 @@ esac
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
     hub.local = Local {
+        core_socket: None,
         host: "h".into(),
         herdr: herdr.display().to_string(),
         orca: dir.path().join("orca").display().to_string(),

@@ -2042,6 +2042,10 @@ in its fresh prompt cannot be told from typed text on a plain screen, so it cann
 brief. The host asks the `claude` on its own `PATH` and refuses the spawn; if the terminal's
 `PATH` leads to another, older one, the spawn fails at the brief instead.
 
+The board's Panes tab shows these agents' screens and only reads them: plain text, read about once
+a second, with no colors, history or resize, and nothing typed there reaches the agent. Type in the
+app. A tell to an agent is not affected.
+
 Spawn, presence and `ps`, tells, screen reads, retire and the sweep's worktree labels work on
 Herdr App. Still herdr only, as on Orca and tmux: `hook` commands, `adopt`, `coordinator rotate`
 and `tui` focus; Core carries no agent session ids, so an agent is never resumed.

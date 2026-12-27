@@ -101,6 +101,7 @@ impl Fleet {
 
         let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
         hub.local = Local {
+            core_socket: None,
             host: "h".into(),
             herdr: "/nonexistent/herdr".into(),
             ping: Duration::from_secs(600),

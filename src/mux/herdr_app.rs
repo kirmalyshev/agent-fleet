@@ -13,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+pub(super) mod view;
+
 use super::{CALL_TIMEOUT, HERDR_PROTOCOL, NotTaken, WAIT_POLL, Want, acted, wants_of};
 
 /// How often the screen of an agent that reports nothing is read.
@@ -500,6 +502,18 @@ impl HerdrApp {
             trees_file,
             trees: Mutex::new(trees),
         })
+    }
+
+    /// Core at `socket`, to look at `instance`'s terminals only: no worktree map is read.
+    fn reader(socket: impl Into<PathBuf>, instance: &str) -> Self {
+        HerdrApp {
+            socket: socket.into(),
+            instance: instance.to_string(),
+            session: String::new(),
+            app: PathBuf::new(),
+            trees_file: PathBuf::new(),
+            trees: Mutex::default(),
+        }
     }
 
     #[cfg(test)]
@@ -3028,5 +3042,34 @@ mod tests {
             requests(&core, "terminal.kill")[1]["terminal"],
             next.as_str()
         );
+    }
+
+    #[tokio::test]
+    async fn a_pane_is_read_only_as_this_fleets_agent_of_that_name() {
+        use crate::mux::view::{Output, View};
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        silent(&core, "codex", "a line\n› \n");
+        let find = |instance, name| View::herdr_app(&core.socket, instance, "t1", name);
+        assert!(find("other", "w-1").await.is_err());
+        assert!(find("inst", "w-2").await.is_err());
+        let view = find("inst", "w-1").await.unwrap();
+        assert!(view.only_reads() && !view.takes_typing());
+        for said in [
+            view.text("x").await,
+            view.paste("x").await,
+            view.key("up").await,
+        ] {
+            assert!(said.unwrap_err().contains("only read"));
+        }
+        assert!(requests(&core, "terminal.send").is_empty());
+
+        let mut stream = view.stream((80, 24)).await.unwrap();
+        let Output::Frame(frame) = stream.next().await else {
+            panic!("no frame");
+        };
+        assert!(frame.contains("terminal.frame"), "{frame}");
+        core.state.lock().unwrap().terminals.clear();
+        assert!(view.size(|_| None).await.is_err());
     }
 }

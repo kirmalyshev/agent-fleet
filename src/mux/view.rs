@@ -1,6 +1,7 @@
 //! One agent's pane as the board's Panes tab shows and types into it (#1397, #1500): find it,
 //! check its occupant, read its size, stream its output, type, read its history, hold it at a
-//! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`, Orca's `orca/view.rs`.
+//! size. herdr's half is `herdr/view.rs`, tmux's `tmux/view.rs`, Orca's `orca/view.rs`, Herdr
+//! App's, which only reads, `herdr_app/view.rs`.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -9,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::herdr::view as herdr;
+use super::herdr_app::view as herdr_app;
 use super::orca::view as orca;
 use super::tmux::view as tmux;
 pub(crate) use herdr::sessions;
@@ -88,6 +90,7 @@ pub(crate) enum View {
     Herdr(herdr::View),
     Tmux(tmux::View),
     Orca(orca::View),
+    HerdrApp(herdr_app::View),
 }
 
 /// The pane's output at one size; a new size takes a new one.
@@ -95,6 +98,7 @@ pub(crate) enum Stream {
     Herdr(herdr::Stream),
     Tmux(tmux::Stream),
     Orca(orca::Stream),
+    HerdrApp(herdr_app::Stream),
 }
 
 impl Stream {
@@ -104,6 +108,7 @@ impl Stream {
             Stream::Herdr(s) => s.next().await,
             Stream::Tmux(s) => s.next().await,
             Stream::Orca(s) => s.next().await,
+            Stream::HerdrApp(s) => s.next().await,
         }
     }
 }
@@ -137,9 +142,27 @@ impl View {
         orca::View::find(bin, panes, handle, name).map(View::Orca)
     }
 
+    /// The terminal `address` of Herdr App's Core at `socket`, when it is `instance`'s and
+    /// carries the name `name`.
+    pub(crate) async fn herdr_app(
+        socket: &Path,
+        instance: &str,
+        address: &str,
+        name: &str,
+    ) -> Result<View, String> {
+        herdr_app::View::find(socket, instance, address, name)
+            .await
+            .map(View::HerdrApp)
+    }
+
     /// Whether the multiplexer only reads this pane's screen: no history, and no held size.
     pub(crate) fn only_reads(&self) -> bool {
-        matches!(self, View::Orca(_))
+        matches!(self, View::Orca(_) | View::HerdrApp(_))
+    }
+
+    /// Whether anything can be typed into this pane from here.
+    pub(crate) fn takes_typing(&self) -> bool {
+        !matches!(self, View::HerdrApp(_))
     }
 
     /// Refused unless the pane still holds the agent `name`: text must never reach a shell or a
@@ -149,6 +172,7 @@ impl View {
             View::Herdr(v) => v.occupied(name).await,
             View::Tmux(v) => v.occupied().await,
             View::Orca(v) => v.occupied().await,
+            View::HerdrApp(v) => v.occupied().await,
         }
     }
 
@@ -162,6 +186,8 @@ impl View {
             View::Tmux(v) => v.size().await,
             // Orca names no size: each frame carries the one it drew.
             View::Orca(_) => Ok(orca::SIZE),
+            // Asked now and then by the view, which this ends once the terminal is gone.
+            View::HerdrApp(v) => v.occupied().await.map(|()| herdr_app::SIZE),
         }
     }
 
@@ -170,6 +196,7 @@ impl View {
             View::Herdr(v) => v.stream(size).await.map(Stream::Herdr),
             View::Tmux(v) => v.stream().await.map(Stream::Tmux),
             View::Orca(v) => v.stream().await.map(Stream::Orca),
+            View::HerdrApp(v) => Some(Stream::HerdrApp(v.stream())),
         }
     }
 
@@ -179,6 +206,7 @@ impl View {
             View::Herdr(v) => v.text(text).await,
             View::Tmux(v) => v.text(text).await,
             View::Orca(v) => v.text(text).await,
+            View::HerdrApp(v) => v.typed(),
         }
     }
 
@@ -188,6 +216,7 @@ impl View {
             View::Herdr(v) => v.paste(text).await,
             View::Tmux(v) => v.paste(text).await,
             View::Orca(v) => v.paste(text).await,
+            View::HerdrApp(v) => v.typed(),
         }
     }
 
@@ -197,6 +226,7 @@ impl View {
             View::Herdr(v) => v.key(key).await,
             View::Tmux(v) => v.key(key).await,
             View::Orca(v) => v.key(key).await,
+            View::HerdrApp(v) => v.typed(),
         }
     }
 
@@ -207,6 +237,7 @@ impl View {
             View::Herdr(v) => v.history(lines).await,
             View::Tmux(v) => v.history(lines).await,
             View::Orca(_) => Err("Orca gives no readable history".into()),
+            View::HerdrApp(_) => Err("Herdr App's screen is only read here: no history".into()),
         }
     }
 
@@ -215,9 +246,44 @@ impl View {
         match self {
             View::Herdr(v) => v.fit(size).await,
             View::Tmux(v) => v.fit(size).await,
-            View::Orca(_) => None,
+            View::Orca(_) | View::HerdrApp(_) => None,
         }
     }
+}
+
+/// A whole screen of plain text as one frame, at the largest size seen so far, so the page's
+/// terminal is not resized with every read. `None`: it is what `shown` already has.
+pub(super) fn plain_frame(
+    lines: &[String],
+    size: &mut (u16, u16),
+    shown: &mut Vec<u8>,
+) -> Option<String> {
+    let widest = lines.iter().map(|l| width(l)).max().unwrap_or(0);
+    let fits = |n: usize| u16::try_from(n).unwrap_or(u16::MAX).min(500);
+    let grown = (size.0.max(fits(widest)), size.1.max(fits(lines.len())));
+    // Cursor off: where it is, the read does not say.
+    let bytes = format!("\u{1b}[?25l\u{1b}[H\u{1b}[2J{}", lines.join("\r\n")).into_bytes();
+    if bytes == *shown && grown == *size {
+        return None;
+    }
+    *size = grown;
+    let frame = serde_json::json!({
+        "type": "terminal.frame", "width": grown.0, "height": grown.1,
+        "bytes": base64(&bytes),
+    });
+    *shown = bytes;
+    Some(frame.to_string())
+}
+
+/// Columns a line takes, erring wide: too wide a screen only has room to spare.
+fn width(line: &str) -> usize {
+    line.chars()
+        .map(|c| match u32::from(c) {
+            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF => 2,
+            0xFF00..=0xFF60 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD => 2,
+            _ => 1,
+        })
+        .sum()
 }
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
