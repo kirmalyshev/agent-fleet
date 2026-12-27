@@ -8058,10 +8058,8 @@ console.log("ok");
         .task("task:p/2");
         let gid = ghost.id.clone();
         h.submit(&serde_json::to_value(ghost).unwrap()).unwrap();
-        assert!(matches!(
-            h.answer(&gid, "a", false, None),
-            Err(Reject::Forbidden(_))
-        ));
+        // No coordinator is up: its question is the person's, and they may answer it (#2714).
+        h.answer(&gid, "a", false, None).unwrap();
     }
 
     #[test]
@@ -9388,6 +9386,10 @@ console.log("ok");
         let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        for asker in [lead] {
+            let role = declares(asker, Level::DomainLead, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
         presence(&mut h, root, Some(AgentState::Idle));
         let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
             let body = Known::MsgSent(event::MsgSent {
@@ -9613,6 +9615,10 @@ console.log("ok");
         let (root, lead, chat) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/chat/abc");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        for asker in [lead, "agent:h/s/gone"] {
+            let role = declares(asker, Level::DomainLead, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
         presence(&mut h, root, Some(AgentState::Idle));
         let now = chrono::Utc::now();
         assert!(h.given(now).get("chats").is_none(), "nothing of a chat");

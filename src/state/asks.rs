@@ -735,13 +735,17 @@ impl State {
     }
 
     /// Whom `ask` is for: its addressee. An agent with no declared role has no lead to go to, so
-    /// its question is the root coordinator's (#2714). `None`: the operator's.
+    /// its question is the root coordinator's while one is up (#2714). `None`: the operator's.
     pub(crate) fn asked_of<'a>(&self, ask: &'a Ask) -> Option<&'a str> {
         ask.addressee.as_deref().or_else(|| {
             let roleless = crate::event::is_agent_id(&ask.by)
                 && !self.roles.contains_key(&ask.by)
                 && !self.roles.contains_key(&self.running_now(&ask.by));
-            (roleless && ask.cause.is_none() && ask.passes.is_empty()).then_some(COORDINATOR)
+            (roleless
+                && ask.cause.is_none()
+                && ask.passes.is_empty()
+                && self.coordinator().is_some())
+            .then_some(COORDINATOR)
         })
     }
 

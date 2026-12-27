@@ -227,6 +227,7 @@ mod tests {
             s.apply(&up_ev(a));
         }
         s.apply(&role(ROOT, Level::RootCoordinator));
+        s.apply(&role(DEV, Level::ImplementationLead));
         (s, Utc::now() + chrono::Duration::minutes(1))
     }
 
