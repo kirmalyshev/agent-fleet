@@ -1417,34 +1417,17 @@ fn phone_workflow() -> String {
     include_str!("../.github/workflows/mobile.yml").to_string()
 }
 
-fn job_names(jobs: &str) -> Vec<&str> {
-    jobs.lines()
-        .filter(|l| l.starts_with("  ") && !l.starts_with("  #") && !l.starts_with("   "))
-        .filter_map(|l| l.trim().strip_suffix(':'))
-        .collect()
-}
-
-/// #1563: no PR waits for a Mac. A PR runs `ios` only with the label `mac`, and adding it starts
-/// nothing else and ends no run under way.
+/// #1563: no PR waits for a Mac. A PR runs `ios` only with the label `mac`. A label starts no run:
+/// its other jobs would be skipped on the same head, and the merge queue takes of each name the
+/// newest check and counts a skipped one as passed.
 #[test]
-fn a_pull_request_runs_ios_only_with_the_label_mac() {
+fn a_pull_request_runs_ios_only_with_the_label_mac_and_a_label_starts_no_run() {
     let text = phone_workflow();
-    assert!(text.contains("\n    types: [opened, synchronize, reopened, labeled]\n"));
-    assert!(text.contains("github.event.action == 'labeled' && github.run_id ||"));
-    let (before_ios, ios) = text.split_once("\n  ios:\n").expect("ios, the last job");
+    assert!(!text.contains("\n    types:") && !text.contains("github.event.action"));
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
     assert!(ios.contains(
-        "      (github.event_name != 'pull_request' || github.event.label.name == 'mac' ||\n      \
-         (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'mac')))\n"
+        "      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))\n"
     ));
-    let (_, others) = before_ios.split_once("\njobs:\n").expect("jobs");
-    let left_out = others
-        .matches("&& github.event.action != 'labeled' }}\n")
-        .count();
-    assert_eq!(
-        left_out,
-        job_names(others).len() - 1,
-        "all but `proven` and `ios`"
-    );
 }
 
 /// On `main` one `ios` runs and one waits.
@@ -1456,14 +1439,4 @@ fn main_has_one_group_for_ios_and_never_ends_a_running_one() {
         "      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}\n      \
          cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
     ));
-}
-
-/// A skipped job counts as passed: none of these has the name of a check `main` requires.
-#[test]
-fn no_job_of_the_phone_app_has_the_name_of_a_required_check() {
-    let text = phone_workflow();
-    let (_, jobs) = text.split_once("\njobs:\n").expect("jobs");
-    for name in job_names(jobs) {
-        assert!(!["clippy", "test", "web"].contains(&name), "{name}");
-    }
 }

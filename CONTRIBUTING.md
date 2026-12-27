@@ -476,7 +476,8 @@ for that job: it is not a required check, and this repository sets no `[merge] l
 
 The phone app's `ios` job (`.github/workflows/mobile.yml`) follows the same rule: on a PR only with
 the label `mac`; on each push to `main` that can change the app, one running and one waiting, a
-newer push replacing the waiting one; by night and by hand. So a commit of `main` may have no `ios`
+newer push replacing the waiting one; by night and by hand. For `ios` on a PR, set the label before
+the push, or start the Phone app workflow by hand on the branch. So a commit of `main` may have no `ios`
 run of its own. Nothing releases the phone app today. Whatever does one day needs `ios` green on the
 very commit it releases: it starts a run there and waits for it, never taking a neighbour's.
 

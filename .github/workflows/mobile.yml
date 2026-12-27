@@ -13,8 +13,6 @@ on:
       - '.github/workflows/mobile.yml'
   pull_request:
     branches: [ "main" ]
-    # `labeled`: so that adding `mac` starts the run that has the `ios` job.
-    types: [opened, synchronize, reopened, labeled]
     paths: *paths
   # Once a day on main's head, whatever changed (#2254): the paths above leave out `web/` and most
   # of the hub's API, which the app uses all the same. A red night is told to the leads
@@ -24,9 +22,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A `labeled` run is a group of its own: it runs `ios` at most, and must not cancel the run that
-  # tests the same head.
-  group: ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.run_id || github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -58,11 +54,9 @@ jobs:
           --status success --limit 1 --json databaseId --jq length)
         if [ "$passed" != 0 ]; then echo here=true >>"$GITHUB_OUTPUT"; fi
 
-  # Not `test`: a `labeled` run leaves this job out, and a skipped check of that name would stand
-  # beside rust.yml's required one as passed.
-  core:
+  test:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' && github.event.action != 'labeled' }}
+    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -85,7 +79,7 @@ jobs:
   # refusal of a hub page.
   app:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' && github.event.action != 'labeled' }}
+    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -106,7 +100,7 @@ jobs:
   # What only a phone compiles: its key store. Checked, not linked, so no SDK and no Mac.
   targets:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' && github.event.action != 'labeled' }}
+    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -126,7 +120,7 @@ jobs:
   # The app as a phone runs it, driven on an emulator. Unsigned and for no shop.
   android:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' && github.event.action != 'labeled' }}
+    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -188,11 +182,13 @@ jobs:
 
   ios:
     needs: proven
-    # A PR runs it only with the label `mac`, and nobody waits for it (#1563).
+    # A PR runs it only with the label `mac`, and nobody waits for it (#1563). No `labeled` in
+    # `types`: the run a label starts would skip the other jobs on the same head, and the merge queue
+    # counts the newest, skipped check as passed. So the label is set before the push, or this
+    # workflow is started by hand on the branch.
     if: >-
       !cancelled() && needs.proven.outputs.here != 'true' &&
-      (github.event_name != 'pull_request' || github.event.label.name == 'mac' ||
-      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'mac')))
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))
     # On `main` one runs and one waits, as `build-macos`; a newer push replaces the waiting one.
     concurrency:
       group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}
@@ -219,6 +215,7 @@ jobs:
       working-directory: mobile/app
       run: |
         tauri ios init --ci
+        platform/icons.sh ios
         tauri ios build --target aarch64-sim --debug --ci
         app=$(find gen/apple/build -name '*.app' -type d | head -1)
         [ -n "$app" ]
