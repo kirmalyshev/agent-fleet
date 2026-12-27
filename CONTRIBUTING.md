@@ -99,6 +99,7 @@ installers goes there.
 | `src/cli/onboard/last_words.rs` | `setup` (#2773): the hub or the host it typed into a pane stopped as it started; its last words from that pane, and for a taken port what to run. |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
+| `src/cli/handover.rs` | `hand-over`: sends the folder to this computer's host and prints its answer (#2473). |
 | `src/cli/leads.rs` | `leads`: print `lead_advice`'s reading of the hub's state; `--for` reads an issue through `gh`. |
 | `src/cli/assess.rs` | `assess`: an issue's title through `gh`, the records from the hub or a log file, and the answer. |
 | `src/cli/merges.rs` | `reviewer`, `review-posted`, `verdict` and `merge`: `reviewer` names a PR's reviewer, the next two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
@@ -178,6 +179,7 @@ installers goes there.
 | `src/host/delivery.rs` | The host's tell delivery: the delivery loop and each tell's ring, the rings kept across a restart (`unseen-rings.json`), the pane mailbox and `hook mail`, retransmits (`MAX_RINGS`, `retransmit_after`), dead-letter ids, the doorbell text. |
 | `src/host/disk.rs` | The host's disk breakdown: the roots it measures (worktrees and declared caches, never the rest of home, never a root on another mount than home), `dust` over them within one budget (`DUST_TIMEOUT`), the order roots are measured in, and the split of cache use into each agent's own dirs; and the disk sweep: `sweep_once` (attribution; a sweep when asked, daily, or short on disk), the job it runs off the scan loop (`run_sweep`, `SweepJob`, `SweepDone`), a repo's own `[sweep] clean` (`run_repo_cleans`), and what it keeps between scans (`Sweeps`). |
 | `src/host/failures.rs` | What stands behind the host's three failure counts: the one function that counts a failed ring, herdr call or write and lists it in `HostStats.recent` (the last 10, one for each kind and subject), and the recovery of an entry. |
+| `src/host/handover.rs` | The socket `hand-over` asks on: who asks, by the connection's process and the pane it runs under. |
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`) from where its own file says (`Account::quota`: the newest file it writes, renewed by a run of it (devin), or a probe run off the loop (agy), keeping a killed probe's partial output); the balance of each key; each profile's Claude account, `claude_account_sources`; each published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
 | `src/host/ran.rs` | The multiplexer server each agent was last seen running under (`ran-under.json`): a pane back at its shell under another server is a lost agent (#2215). |
@@ -253,6 +255,7 @@ installers goes there.
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/fetch_left.rs` | The files a cut-off fetch leaves in a connected repository's `objects/pack` (#2650): removed by name once old and open in no process. |
+| `src/sweep/handover.rs` | The proofs for a folder a living agent hands over (#2473), and its removal. |
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
 | `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |
 | `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
@@ -284,6 +287,7 @@ installers goes there.
 | `src/platform.rs` | What the fleet asks the operating system: the process table, a process's start, argv, folder, environment and program, the service manager's units, memory, mounts, the data folder, and what is so on the platform (`FACTS`). One file per platform in `src/platform/`, one of them compiled in, all with the same functions; `other.rs` is the one to copy. `platform/procfs.rs` and `platform/tools.rs` read what `/proc` and the BSD tools say, tested everywhere. |
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
 | `src/leftovers.rs` | Worktrees nobody owns (#1830): the host asks the likely maker, then their lead, and keeps one card a host for the rest. |
+| `src/leftovers/card.rs` | #2797: a person's yes on a card to one scratch folder of a gone agent, checked and carried out by the host. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
@@ -455,6 +459,10 @@ halves in one.
    waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
    in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
+   To release a commit that was checked, while merges go on, give it as the run's input `commit`
+   (`--commit`, 40 hex): it must be on `main` after the last release, with every Linux job and
+   `build-macos` passed and `main`'s workflow files, else the run ends red and says what is
+   missing. A merge that changes `.github/workflows` still has to wait.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no

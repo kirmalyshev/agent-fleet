@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod handover;
 pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
@@ -3583,6 +3584,7 @@ where
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
+        r = tokio::spawn(host.clone().handover_loop()) => bail!("hand-overs stopped: {r:?}"),
         r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
         r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
@@ -6040,6 +6042,7 @@ pub(crate) mod tests {
             .unwrap();
         let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
         git(&co, &["update-ref", "refs/remotes/origin/main", &sha]);
+        crate::sweep::made_long_ago(&wt);
         (co, wt)
     }
 

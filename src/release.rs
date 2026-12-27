@@ -33,9 +33,14 @@ pub(crate) struct Release {
     pub notes: String,
 }
 
-/// The release to make from `dir`, a whole clone with `origin/main` and the tags; `Err` of the
-/// inner result says why there is none.
-pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Release, String>> {
+/// The release to make from `dir`, a whole clone with `origin/main` and the tags: of the commit
+/// `named` (#2785), else of the newest that will do. `Err` of the inner result says why there is
+/// none.
+pub(crate) async fn plan(
+    dir: &Path,
+    gh: &str,
+    named: Option<&str>,
+) -> Result<std::result::Result<Release, String>> {
     let tags: Vec<(Number, String)> = git::text(dir, &["tag", "--list"])
         .await?
         .lines()
@@ -47,43 +52,49 @@ pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Rel
         None => "origin/main".into(),
     };
     let newest_first = git::text(dir, &["rev-list", "--first-parent", &range]).await?;
-    let rust = runs(gh, "rust.yml").await?;
-    let desktop = runs(gh, "desktop.yml").await?;
-    let mut chosen = None;
-    for c in newest_first.lines() {
-        let ran: Vec<&str> = rust
-            .iter()
-            .filter(|r| r.commit == c)
-            .map(|r| &*r.id)
-            .collect();
-        if ran.is_empty() || desktop.iter().any(|r| r.commit == c && !r.passed) {
-            continue;
+    let asked = Asked {
+        dir,
+        gh,
+        tag: last.map(|(_, tag)| &**tag),
+        rust: runs(gh, "rust.yml").await?,
+        desktop: runs(gh, "desktop.yml").await?,
+    };
+    let commit = match named {
+        Some(name) => {
+            let c = name.to_ascii_lowercase();
+            if c.len() != 40 || !c.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(Err(format!("{name} is not a commit of 40 hex characters")));
+            }
+            let main = git::text(dir, &["rev-list", "--first-parent", "origin/main"]).await?;
+            let why = if !main.lines().any(|x| x == c) {
+                Some("it is not a commit of main".into())
+            } else if !newest_first.lines().any(|x| x == c) {
+                Some("it is not after the last release".into())
+            } else {
+                asked.why_not(&c, true).await?
+            };
+            if let Some(why) = why {
+                return Ok(Err(format!("{c} is not released: {why}")));
+            }
+            c
         }
-        if let Some((_, tag)) = last
-            && !holds(dir, &["merge-base", "--is-ancestor", tag, c]).await
-        {
-            continue;
+        None => {
+            let mut chosen = None;
+            for c in newest_first.lines() {
+                if asked.why_not(c, false).await?.is_none() {
+                    chosen = Some(c.to_string());
+                    break;
+                }
+            }
+            let Some(chosen) = chosen else {
+                return Ok(Err(
+                    "no commit of main after the last release has its Linux checks passed, no \
+                     Mac check failed and main's workflow files"
+                        .into(),
+                ));
+            };
+            chosen
         }
-        // GitHub lets the workflow's token tag no commit whose workflows differ from `main`'s.
-        let same = [
-            "diff",
-            "--quiet",
-            c,
-            "origin/main",
-            "--",
-            ".github/workflows",
-        ];
-        if holds(dir, &same).await && releasable(gh, &ran).await? {
-            chosen = Some(c.to_string());
-            break;
-        }
-    }
-    let Some(commit) = chosen else {
-        return Ok(Err(
-            "no commit of main after the last release has its Linux checks passed, no Mac check \
-             failed and main's workflow files"
-                .into(),
-        ));
     };
     if let Some((_, tag)) = last {
         let diff = git::text(dir, &["diff", "--name-only", "-z", tag, &commit]).await?;
@@ -160,28 +171,88 @@ async fn runs(gh: &str, workflow: &str) -> Result<Vec<Run>> {
         .collect()
 }
 
-/// Whether the jobs of the `rust.yml` runs `ids` let their commit be released: every Linux job
-/// passed, and no Mac job failed. A Mac job that was cancelled, waits or runs says nothing: the
-/// release tests the Mac itself (`release-build.yml`).
-async fn releasable(gh: &str, ids: &[&str]) -> Result<bool> {
+/// What the answer about one commit is read from.
+struct Asked<'a> {
+    dir: &'a Path,
+    gh: &'a str,
+    /// The last release.
+    tag: Option<&'a str>,
+    rust: Vec<Run>,
+    desktop: Vec<Run>,
+}
+
+impl Asked<'_> {
+    /// Why `c` cannot be released; with `mac`, its Mac jobs must have passed too.
+    async fn why_not(&self, c: &str, mac: bool) -> Result<Option<String>> {
+        let ran: Vec<&str> = (self.rust.iter())
+            .filter(|r| r.commit == c)
+            .map(|r| &*r.id)
+            .collect();
+        if ran.is_empty() {
+            return Ok(Some(format!(
+                "no run of rust.yml for it is among the last {SEEN} pushes of main"
+            )));
+        }
+        if self.desktop.iter().any(|r| r.commit == c && !r.passed) {
+            return Ok(Some("its desktop run has not passed".into()));
+        }
+        if let Some(tag) = self.tag
+            && !holds(self.dir, &["merge-base", "--is-ancestor", tag, c]).await
+        {
+            return Ok(Some(format!("it does not hold the last release {tag}")));
+        }
+        // GitHub lets the workflow's token tag no commit whose workflows differ from `main`'s.
+        let same = [
+            "diff",
+            "--quiet",
+            c,
+            "origin/main",
+            "--",
+            ".github/workflows",
+        ];
+        if !holds(self.dir, &same).await {
+            return Ok(Some(
+                "its .github/workflows differ from main's, and GitHub lets the workflow's token \
+                 tag no such commit: the merge that changed them has to wait for this release"
+                    .into(),
+            ));
+        }
+        let lacking = lacking(self.gh, &ran, mac).await?;
+        Ok(
+            (!lacking.is_empty())
+                .then(|| format!("not passed in rust.yml: {}", lacking.join(", "))),
+        )
+    }
+}
+
+/// The jobs of the `rust.yml` runs `ids` that keep their commit from a release: a Linux job that
+/// did not pass, and a Mac job that failed. A Mac job that was cancelled, waits or runs says
+/// nothing, for the release tests the Mac itself (`release-build.yml`), but with `mac` it must
+/// have passed.
+async fn lacking(gh: &str, ids: &[&str], mac: bool) -> Result<Vec<&'static str>> {
+    let mut out = Vec::new();
     for id in ids {
         let run: serde_json::Value = json(gh, &["run", "view", id, "--json", "jobs"]).await?;
         let Some(jobs) = run["jobs"].as_array() else {
             bail!("gh run view {id}: no jobs")
         };
-        let linux = LINUX.iter().all(|name| {
+        let passed = |name: &str| {
             let ended = ended(jobs, name);
             !ended.is_empty() && ended.iter().all(|c| *c == "success")
-        });
-        let mac_failed = MAC
-            .iter()
-            .flat_map(|name| ended(jobs, name))
-            .any(|c| c == "failure" || c == "timed_out");
-        if !linux || mac_failed {
-            return Ok(false);
-        }
+        };
+        let mac_failed = |name: &str| {
+            let ended = ended(jobs, name);
+            ended.iter().any(|c| *c == "failure" || *c == "timed_out")
+        };
+        out.extend(LINUX.iter().filter(|name| !passed(name)));
+        out.extend(
+            MAC.iter()
+                .filter(|name| if mac { !passed(name) } else { mac_failed(name) }),
+        );
     }
-    Ok(true)
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// How the jobs `name` of a run ended; a job of a matrix is `name (value)`.

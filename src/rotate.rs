@@ -2104,12 +2104,13 @@ fn lead_asked(state: &State, events: &[crate::event::Event], now: DateTime<Utc>)
         })
 }
 
-/// #458, #2506: the domain-lead on `host` (agent ids under `prefix`) to ask now, if any: at its
-/// `limit` in context tokens, or worn out by compactions. It is asked, never handed over by the
-/// host. One lead at a time over the whole hub (`lead_asked`), the one asked longest ago first;
-/// the same session is asked again after `RENUDGE`. A lead whose handoff is open, replaced or
-/// failed within `RENUDGE`, that was handed over within `LEAD_PAUSE`, or that a rate limit holds
-/// is left alone.
+/// #458, #2506: the domain-leads on `host` (agent ids under `prefix`) that may be asked now, the
+/// first to ask first: the host asks the first whose handover the fleet would take (#2791). A
+/// lead is due at its `limit` in context tokens, or worn out by compactions. It is asked, never
+/// handed over by the host. One lead at a time over the whole hub (`lead_asked`), the one asked
+/// longest ago first; the same session is asked again after `RENUDGE`. A lead whose handoff is
+/// open, replaced or failed within `RENUDGE`, that was handed over within `LEAD_PAUSE`, or that
+/// a rate limit holds is left alone.
 pub fn lead_rotations(
     state: &State,
     events: &[crate::event::Event],
@@ -2118,11 +2119,24 @@ pub fn lead_rotations(
     prefix: &str,
     limit: &dyn Fn(&str) -> u64,
     now: DateTime<Utc>,
-) -> Option<LeadAsk> {
-    use crate::handoff::{Handoff, Why};
+) -> Vec<LeadAsk> {
     if lead_asked(state, events, now) {
-        return None;
+        return Vec::new();
     }
+    leads_due(state, events, sizes, host, prefix, limit, now)
+}
+
+/// [`lead_rotations`] without the rule of one ask at a time.
+fn leads_due(
+    state: &State,
+    events: &[crate::event::Event],
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    prefix: &str,
+    limit: &dyn Fn(&str) -> u64,
+    now: DateTime<Utc>,
+) -> Vec<LeadAsk> {
+    use crate::handoff::{Handoff, Why};
     let due = |id: &str, a: &crate::state::Agent| {
         if a.host != host
             || !id.starts_with(prefix)
@@ -2132,10 +2146,12 @@ pub fn lead_rotations(
         {
             return None;
         }
-        let sp = state.spawn_of(id)?;
-        if !crate::handoff::may_request(&sp.handoff, Why::Worn)
-            || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
-            || (sp.request.replaces.is_some() && now - sp.since < LEAD_PAUSE)
+        // One without a spawn record is due too: no ring can name a command for it, and
+        // `doctor` says so (`Here::own_handover_refusal`).
+        if let Some(sp) = state.spawn_of(id)
+            && (!crate::handoff::may_request(&sp.handoff, Why::Worn)
+                || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+                || (sp.request.replaces.is_some() && now - sp.since < LEAD_PAUSE))
         {
             return None;
         }
@@ -2165,16 +2181,59 @@ pub fn lead_rotations(
             session,
         })
     };
-    state
+    let mut asks: Vec<LeadAsk> = state
         .agents
         .iter()
         .filter_map(|(id, a)| due(id, a))
-        .min_by_key(|ask| {
-            (
-                last_ask(events, &ask.agent).map(|(at, _)| at),
-                ask.agent.clone(),
-            )
+        .collect();
+    asks.sort_by_key(|ask| {
+        (
+            last_ask(events, &ask.agent).map(|(at, _)| at),
+            ask.agent.clone(),
+        )
+    });
+    asks
+}
+
+/// #2791: the leads of `host` that are due and are not asked, because the handover would be
+/// refused, each with why. `doctor` says them; the host asks the same builder before it rings.
+pub(crate) fn refused_rotations(
+    state: &State,
+    host: &str,
+    data_dir: &Path,
+    machine_dir: &Path,
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    let Ok(machine) = crate::fleet_config::lead_rotate_at_tokens(machine_dir) else {
+        return Vec::new();
+    };
+    // As the host has them: `[repos]` under its `--repo` flags.
+    let Ok(checkouts) = crate::fleet_config::served(data_dir, Some(machine_dir)) else {
+        return Vec::new();
+    };
+    let due = leads_due(
+        state,
+        &[],
+        &context_sizes(state, host, data_dir, now),
+        host,
+        &format!("agent:{host}/"),
+        &|id| lead_limit(state, id, machine, &checkouts),
+        now,
+    );
+    due.into_iter()
+        .filter_map(|ask| {
+            let here = crate::handoff::Here {
+                host,
+                session: state
+                    .spawn_of(&ask.agent)
+                    .map_or("", |sp| sp.request.session.as_str()),
+                checkouts: &checkouts,
+                config_dir: Some(machine_dir),
+            };
+            let why = here.own_handover_refusal(state, &ask.agent)?;
+            Some((ask.agent, why))
         })
+        .collect()
 }
 
 /// A rotation the host should nudge: which coordinator, and why.
@@ -4676,6 +4735,8 @@ mod tests {
                 &|_| 250_000,
                 t0 + chrono::Duration::minutes(mins),
             )
+            .into_iter()
+            .next()
         };
         let idle = up(AgentState::Idle, Level::DomainLead);
         assert_eq!(run(&idle, &[], 249_999, 1), None, "under the limit");
@@ -4739,6 +4800,8 @@ mod tests {
                 &|_| 250_000,
                 t0 + chrono::Duration::minutes(mins),
             )
+            .into_iter()
+            .next()
         };
         assert_eq!(both(30), None, "held for an hour");
         assert_eq!(

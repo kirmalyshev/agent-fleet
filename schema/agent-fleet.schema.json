@@ -9197,6 +9197,13 @@
             "by_kind": {
               "$ref": "#/$defs/ActorKind"
             },
+            "card": {
+              "description": "The card with a person's yes, the request's `re`: asks for one scratch folder (#2797).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "request": {
               "$ref": "#/$defs/GiveupRequested"
             },
