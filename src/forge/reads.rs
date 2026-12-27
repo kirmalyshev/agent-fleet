@@ -84,7 +84,10 @@ pub async fn base_branch(via: Via<'_>, repo: &str, pr: u64) -> Result<String> {
 
 /// The commit the head of `<repo>#<pr>` is, as answered: empty when the forge names none.
 pub async fn head_sha(via: Via<'_>, repo: &str, pr: u64) -> Result<String> {
-    github::head_sha(via, repo, pr).await
+    match super::onedev_head(repo, pr).await? {
+        Some(head) => Ok(head),
+        None => github::head_sha(via, repo, pr).await,
+    }
 }
 
 /// The branch the head of `<repo>#<pr>` is on.

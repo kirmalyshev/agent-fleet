@@ -301,19 +301,22 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
     }));
 
   test('line 7: an Undo after the hub sent it is refused and says so', () =>
-    open(async (page, hub) => {
-      await option(page, 'first', 'Yearly first').click();
-      const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
-      await undo.waitFor();
-      // The hub's deadline passes before the page hears of it: its polls wait until Undo is
-      // pressed, or one could come first and take the button away.
-      const isPoll = (url: URL) => url.pathname === '/board';
-      await page.route(isPoll, () => {});
-      hub.send('first');
-      await undo.click();
-      await page.unroute(isPoll);
-      await card(page, 'first').getByText(/Undo came too late/).waitFor();
-    }));
+    open(
+      async (page, hub) => {
+        await option(page, 'first', 'Yearly first').click();
+        const undo = card(page, 'first').getByRole('button', {name: 'Undo'});
+        await undo.waitFor();
+        // The hub sends before the page hears of it: no poll, one already open included, is answered
+        // until Undo is pressed, or it could bring the sent answer and take the button away.
+        const release = hub.holdBoard();
+        hub.send('first');
+        await undo.click();
+        release();
+        await card(page, 'first').getByText(/Undo came too late/).waitFor();
+      },
+      // The page's own countdown is not what takes Undo away here.
+      {holdMs: 600_000},
+    ));
 
   test('line 7: two devices: the first wins and the second sees its answer', () =>
     open(async (page, hub) => {

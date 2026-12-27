@@ -2108,9 +2108,15 @@ branch, so a PR cannot change the rules that route it).
    it with `agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, which logs the
    `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. The host
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
-   (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
-   is an ordinary implementer, and its review and verdict do not count until it is named. `agent-fleet spawn
-   <owner/repo> --reviews <owner/repo>#<pr>` starts a reviewer and names it in one step. Without the event,
+   (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
+   and `merge` owes it no review: a lead or the root decides. Any other reviewer started by hand
+   with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
+   until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
+   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   and not named, may give the verdict and nothing more, and only at the commit its task title
+   names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
+   count: where the worker's profile has `review`, `merge` still waits for that reviewer.
+   Without the event,
    or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds

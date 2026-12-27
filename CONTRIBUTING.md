@@ -35,9 +35,6 @@ A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
-On a PR it also asks for the label `mac` when `src/platform/macos.rs` changes: without the label
-nothing of that file runs on a Mac before it is on `main`. A test elsewhere that behaves
-differently on a Mac (an empty folder's size, say) is not caught.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
@@ -471,11 +468,22 @@ which also downloads the pinned toolchain meanwhile); a pull request restores it
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
 builds clean. The `test` job alone optimises the dependencies (`.github/cargo-test.toml`, part of its
-cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
-host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
-compiles, or a change to how processes are found, stopped or files deleted there) gets the label
-`mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
-merge for it where `[merge] label_checks` names the label (#1563).
+cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job.
+
+**No PR waits for a Mac before its merge** (#1563). `main` is checked on a Mac after each merge or
+lot of merges: a push to `main` always runs `build-macos`, a macOS host takes only a commit that it
+passed on, and a release needs it green on its very commit. The label `mac` is a tool, not a gate:
+an author sets it to see a Mac run before the merge, for code no Mac has run (code only macOS
+compiles, or a change to how processes are found, stopped or files deleted there). Nobody waits
+for that job: it is not a required check, and this repository sets no `[merge] label_checks`.
+
+The phone app's `ios` job (`.github/workflows/mobile.yml`) follows the same rule: on a PR only with
+the label `mac`; on each push to `main` that can change the app, one running and one waiting, a
+newer push replacing the waiting one; by night and by hand. For `ios` on a PR, set the label before
+the push, or start the Phone app workflow by hand on the branch. So a commit of `main` may have no `ios`
+run of its own. Nothing releases the phone app today. Whatever does one day needs `ios` green on the
+very commit it releases: it starts a run there and waits for it, never taking a neighbour's.
+
 On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
