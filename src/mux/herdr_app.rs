@@ -50,10 +50,29 @@ impl std::fmt::Debug for HerdrApp {
 
 /// `t` is one of this fleet's live local terminals. A mirrored terminal (`machine/t7`) is
 /// never this host's to close, rename or count.
-fn owned(t: &Value, instance: &str) -> bool {
+fn scoped(t: &Value, instance: &str) -> bool {
     t["address"].as_str().is_some_and(|a| !a.contains('/'))
         && t["state"].as_str() == Some("live")
         && t["labels"]["fleet.instance"].as_str() == Some(instance)
+}
+
+/// A kept terminal whose holder was lost is live in Core's words, but this fleet's pane ended
+/// with that program. `spawn_pending` has no pid yet.
+fn lost(t: &Value) -> bool {
+    t["pid"].is_null() && t["reason"].as_str().is_some_and(|r| r != "spawn_pending")
+}
+
+/// `scoped`, and its program still there: what counts as a pane. A lost one is only closed.
+fn owned(t: &Value, instance: &str) -> bool {
+    scoped(t, instance) && !lost(t)
+}
+
+/// The terminal list of an answer or a snapshot. An answer without one says nothing, and is
+/// never read as an empty list.
+fn terminals<'a>(method: &str, v: &'a Value) -> Result<&'a Vec<Value>> {
+    v["terminals"]
+        .as_array()
+        .with_context(|| format!("core {method}: unreadable answer: no terminal list"))
 }
 
 /// Core's effective status: its root 7501 record, else a blocked child record (a startup
@@ -114,8 +133,9 @@ fn error_text(method: &str, err: &Value) -> String {
 
 fn refusal(method: &str, err: &Value) -> anyhow::Error {
     match err["data"]["kind"].as_str() {
-        // These can mean Core acted and then lost the answer. Everything else is its explicit
-        // refusal before acting, the `NotTaken` the host may retry.
+        // Only Core's named refusals, and JSON-RPC's own for a request it could not read, prove
+        // nothing was done: the `NotTaken` the host may retry. `internal`, `cancelled`,
+        // `unavailable` and a kind this build does not know may follow an action.
         Some("unavailable")
             if method == "terminal.send"
                 && err["data"]["hint"]
@@ -124,8 +144,14 @@ fn refusal(method: &str, err: &Value) -> anyhow::Error {
         {
             NotTaken(error_text(method, err)).into()
         }
-        Some("internal" | "cancelled" | "unavailable") => anyhow::anyhow!(error_text(method, err)),
-        _ => NotTaken(error_text(method, err)).into(),
+        Some(
+            "not_found" | "machine_unknown" | "finished" | "blocked" | "status_mismatch"
+            | "invalid_params" | "config" | "denied",
+        ) => NotTaken(error_text(method, err)).into(),
+        None if matches!(err["code"].as_i64(), Some(-32700 | -32602..=-32600)) => {
+            NotTaken(error_text(method, err)).into()
+        }
+        _ => anyhow::anyhow!(error_text(method, err)),
     }
 }
 
@@ -138,6 +164,20 @@ fn core_terminal_address(pane: &str) -> bool {
                 .bytes()
                 .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
     })
+}
+
+/// The address of the terminal `terminal.run` answered with.
+fn address_of(t: &Value) -> Result<String> {
+    t["address"]
+        .as_str()
+        .map(str::to_string)
+        .context("core terminal.run: unreadable answer: no address")
+}
+
+fn read_text(read: &Value) -> Result<&str> {
+    read["text"]
+        .as_str()
+        .context("core terminal.read: unreadable answer: no text")
 }
 
 /// Apply one Core terminal event to a whole terminal record, as Core's own mirror does.
@@ -294,10 +334,14 @@ impl CoreFeed {
         }
     }
 
-    fn missed(&mut self, params: &Value) {
+    /// `false`: the resync could not be read, so the feed ends and the host subscribes anew.
+    fn missed(&mut self, params: &Value) -> bool {
+        let Ok(listed) = terminals("missed", params) else {
+            return false;
+        };
         self.floor = params["seq"].as_u64().unwrap_or(self.floor);
         let mut fresh = BTreeMap::new();
-        for t in params["terminals"].as_array().into_iter().flatten() {
+        for t in listed {
             if owned(t, &self.instance)
                 && let Some(a) = t["address"].as_str()
             {
@@ -315,6 +359,7 @@ impl CoreFeed {
         for key in keys {
             self.update(&key, fresh.get(&key).cloned());
         }
+        true
     }
 
     /// The next herdr event line; `None` when Core hung up, or once a per-pane watch's pane is
@@ -333,7 +378,11 @@ impl CoreFeed {
             };
             match ev["method"].as_str() {
                 Some("event") => self.event(&ev["params"]),
-                Some("missed") => self.missed(&ev["params"]),
+                Some("missed") => {
+                    if !self.missed(&ev["params"]) {
+                        return None;
+                    }
+                }
                 _ => continue,
             }
             self.ended = self
@@ -446,7 +495,11 @@ impl HerdrApp {
         if let Some(err) = res.get("error") {
             return Err(refusal(method, err));
         }
-        Ok((res["result"].take(), lines, wr))
+        let result = res
+            .get_mut("result")
+            .with_context(|| format!("core {method}: unreadable answer: no result"))?
+            .take();
+        Ok((result, lines, wr))
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
@@ -471,24 +524,34 @@ impl HerdrApp {
             .any(|t| t["address"].as_str() == Some(pane)))
     }
 
-    async fn inventory(&self) -> Result<Vec<Value>> {
+    /// This fleet's terminals, lost ones included: what a close may name.
+    async fn kept(&self) -> Result<Vec<Value>> {
         let labels = json!({ "fleet.instance": self.instance });
         let list = self
             .rpc("terminal.list", json!({ "labels": labels }))
             .await?;
-        Ok(list["terminals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| owned(t, &self.instance))
+        Ok(terminals("terminal.list", &list)?
+            .iter()
+            .filter(|t| scoped(t, &self.instance))
             .cloned()
             .collect())
     }
 
-    async fn terminal(&self, target: &str) -> Result<Value> {
-        let found: Vec<Value> = self
-            .inventory()
+    async fn inventory(&self) -> Result<Vec<Value>> {
+        Ok(self
+            .kept()
             .await?
+            .into_iter()
+            .filter(|t| !lost(t))
+            .collect())
+    }
+
+    async fn terminal(&self, target: &str) -> Result<Value> {
+        Self::one(self.inventory().await?, target)
+    }
+
+    fn one(terms: Vec<Value>, target: &str) -> Result<Value> {
+        let found: Vec<Value> = terms
             .into_iter()
             .filter(|t| {
                 t["address"].as_str() == Some(target)
@@ -557,8 +620,8 @@ impl HerdrApp {
             ))
             .into());
         }
-        let v: Value =
-            serde_json::from_slice(&out.stdout).context("herdr-app ls: unreadable answer")?;
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| NotTaken(format!("herdr-app ls: unreadable answer: {e}")))?;
         v["spaces"]
             .as_array()
             .into_iter()
@@ -615,7 +678,7 @@ impl HerdrApp {
     /// `<checkout>/.worktree/<branch>` by plain git, never a Core or app worktree feature. The
     /// checkout must be the main one and `.worktree/` must already be ignored; this backend does
     /// not edit the repository's ignore policy for the user.
-    async fn new_tree(&self, repo: &str, branch: &str, base: &str) -> Result<String> {
+    async fn new_tree(&self, repo: &str, branch: &str, base: &str) -> Result<(String, String)> {
         let checkout = Path::new(repo);
         let root = crate::git::text(checkout, &["rev-parse", "--show-toplevel"])
             .await?
@@ -672,18 +735,50 @@ impl HerdrApp {
         std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
         let tree = tree_path.to_string_lossy().into_owned();
         crate::git::text(checkout, &["worktree", "add", "-b", branch, &tree, &sha]).await?;
-        Ok(crate::scan::real(&tree))
+        Ok((crate::scan::real(&tree), sha))
     }
 
-    async fn unmake_tree(&self, repo: &str, tree: &str, branch: &str) {
-        for args in [
-            &["worktree", "remove", "--force", tree][..],
-            &["branch", "-D", branch][..],
-        ] {
-            if let Err(e) = crate::git::text(Path::new(repo), args).await {
-                eprintln!("agent-fleet host: herdr-app: undo worktree {tree}: {e:#}");
-            }
+    /// Removes `tree` only while it is what the record says: a worktree of `repo` on `branch`,
+    /// with nothing in it that is not committed (`sweep::remove_tree`, #902). `Err` says why it
+    /// stays.
+    async fn remove_proven(&self, repo: &str, tree: &str, branch: &str) -> Result<()> {
+        let path = Path::new(tree);
+        // A linked worktree of this very repository, not a checkout that took its path.
+        let common = crate::git::text(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+        let ours = Path::new(repo).join(".git");
+        if !crate::sweep::is_linked(path)
+            || crate::scan::real(common.trim()) != crate::scan::real(&ours.to_string_lossy())
+        {
+            bail!("worktree_kept: {tree} is no linked worktree of {repo}");
         }
+        let on = crate::git::text(path, &["branch", "--show-current"]).await?;
+        if on.trim() != branch {
+            bail!(
+                "worktree_kept: worktree_changed_branch: {tree} is on {:?}, not {branch:?}",
+                on.trim()
+            );
+        }
+        let head = crate::git::text(path, &["rev-parse", "HEAD"]).await?;
+        crate::sweep::remove_tree(path, head.trim())
+            .await
+            .map_err(|why| anyhow::anyhow!("worktree_kept: {tree} stays: {why}"))
+    }
+
+    /// Takes back a tree `new_tree` just made, and its branch while that is still at `sha`.
+    /// `Some`: what stays, and why.
+    async fn unmake_tree(&self, repo: &str, tree: &str, branch: &str, sha: &str) -> Option<String> {
+        if let Err(e) = self.remove_proven(repo, tree, branch).await {
+            return Some(format!("{e:#}"));
+        }
+        let name = format!("refs/heads/{branch}");
+        let dropped = crate::git::text(Path::new(repo), &["update-ref", "-d", &name, sha]).await;
+        dropped
+            .err()
+            .map(|e| format!("branch {branch} stays: {e:#}"))
     }
 
     async fn wait_terminal(
@@ -705,22 +800,18 @@ impl HerdrApp {
         let (snapshot, mut lines, _wr) = self
             .rpc_stream("events.subscribe", json!({ "terminal": pane }))
             .await?;
-        let mut term = snapshot["terminals"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let mut term = terminals("events.subscribe", &snapshot)?
+            .iter()
             .find(|t| t["address"].as_str() == Some(pane))
             .cloned();
-        let floor = snapshot["seq"].as_u64().unwrap_or(0);
+        let mut floor = snapshot["seq"].as_u64().unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         loop {
             if let Some(t) = &term {
                 // A finished terminal still sits in Core's snapshots until its `rm` removal;
                 // waiting on it would only time out. A kept terminal whose holder was lost is
                 // live in Core's vocabulary, but this fleet's pane ended with that program.
-                let lost = t["pid"].is_null()
-                    && t["reason"].as_str().is_some_and(|r| r != "spawn_pending");
-                if t["state"].as_str() != Some("live") || lost {
+                if t["state"].as_str() != Some("live") || lost(t) {
                     bail!("pane_not_found: {pane} ended while waiting");
                 }
                 let state = status_word(t);
@@ -768,10 +859,9 @@ impl HerdrApp {
                     }
                 }
                 Some("missed") => {
-                    term = ev["params"]["terminals"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    floor = ev["params"]["seq"].as_u64().unwrap_or(floor);
+                    term = terminals("missed", &ev["params"])?
+                        .iter()
                         .find(|t| t["address"].as_str() == Some(pane))
                         .cloned();
                 }
@@ -781,7 +871,7 @@ impl HerdrApp {
     }
 
     async fn close_terminal(&self, key: &str, workspace: bool) -> Result<Value> {
-        match self.terminal(key).await {
+        match self.kept().await.and_then(|terms| Self::one(terms, key)) {
             Ok(t) => {
                 let address = t["address"].as_str().unwrap_or_default();
                 match self
@@ -849,6 +939,7 @@ impl HerdrApp {
             }
             "workspace.create" => {
                 let t = self.launch(&s("cwd"), &[("fleet.shell", "setup")]).await?;
+                address_of(&t)?;
                 Ok(json!({
                     "root_pane": { "pane_id": t["address"] },
                     "workspace": { "workspace_id": t["address"], "worktree": { "checkout_path": s("cwd") } },
@@ -856,7 +947,7 @@ impl HerdrApp {
             }
             "worktree.create" => {
                 let (repo, branch, base, label) = (s("cwd"), s("branch"), s("base"), s("label"));
-                let tree = self.new_tree(&repo, &branch, &base).await?;
+                let (tree, sha) = self.new_tree(&repo, &branch, &base).await?;
                 let made = match self
                     .launch(
                         &tree,
@@ -868,32 +959,41 @@ impl HerdrApp {
                     Err(e) => {
                         // Core's explicit refusal proves no terminal survived; a lost answer does
                         // not. Only the first may drop the tree the shell may already be using.
-                        if e.downcast_ref::<NotTaken>().is_some() {
-                            self.unmake_tree(&repo, &tree, &branch).await;
+                        if e.downcast_ref::<NotTaken>().is_some()
+                            && let Some(kept) = self.unmake_tree(&repo, &tree, &branch, &sha).await
+                        {
+                            return Err(e.context(kept));
                         }
                         return Err(e);
                     }
                 };
-                let pane = made["address"].as_str().unwrap_or_default().to_string();
-                self.trees.lock().unwrap().insert(
-                    pane.clone(),
-                    Tree {
-                        repo: repo.clone(),
-                        path: tree.clone(),
-                        branch: branch.clone(),
-                        label,
-                    },
-                );
+                let pane = address_of(&made).map_err(acted)?;
+                {
+                    let mut trees = self.trees.lock().unwrap();
+                    // One record a tree, and none for a tree that is gone: an old entry must
+                    // never name this one.
+                    trees.retain(|_, t| t.path != tree && Path::new(&t.path).exists());
+                    trees.insert(
+                        pane.clone(),
+                        Tree {
+                            repo: repo.clone(),
+                            path: tree.clone(),
+                            branch: branch.clone(),
+                            label,
+                        },
+                    );
+                }
                 if let Err(e) = self.save_trees() {
                     // The shell is already running. The rollback tree may be dropped only when
                     // Core proves it is gone; an uncertain kill leaves both behind, attributed in
                     // memory, rather than a live agent suddenly losing its cwd.
-                    match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
-                        Ok(_) => self.unmake_tree(&repo, &tree, &branch).await,
-                        Err(kill) if format!("{kill:#}").contains("pane_not_found") => {
-                            self.unmake_tree(&repo, &tree, &branch).await
-                        }
-                        Err(_) => {}
+                    let gone = match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
+                        Ok(_) => true,
+                        Err(kill) => format!("{kill:#}").contains("pane_not_found"),
+                    };
+                    if gone && let Some(kept) = self.unmake_tree(&repo, &tree, &branch, &sha).await
+                    {
+                        return Err(acted(e.context(kept)));
                     }
                     return Err(acted(e));
                 }
@@ -938,40 +1038,34 @@ impl HerdrApp {
                         ))
                     })?;
                 // The pane is normally already closed. If it is not, it is part of the workspace
-                // being removed; a missing one is already the goal. Every other answer stops the
-                // removal: an inventory or kill failure proves neither that the terminal is gone
-                // nor that it is still live, and the tree must not drop out from under it.
+                // being removed, but only while it says it holds this branch: after a restart
+                // Core may have handed the address to another terminal. Every unsure answer
+                // stops the removal.
                 let missing = |e: &anyhow::Error| format!("{e:#}").contains("pane_not_found");
-                match self.terminal(&pane).await {
-                    Ok(_) => match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
-                        Ok(_) => {}
-                        Err(e) if missing(&e) => {}
-                        Err(e) => return Err(e),
-                    },
+                match self.kept().await.and_then(|terms| Self::one(terms, &pane)) {
+                    Ok(t) => {
+                        if t["labels"]["fleet.branch"].as_str() != Some(tree.branch.as_str()) {
+                            return Err(NotTaken(format!(
+                                "worktree_kept: the terminal at {pane} does not hold {}",
+                                tree.path
+                            ))
+                            .into());
+                        }
+                        match self.rpc("terminal.kill", json!({ "terminal": pane })).await {
+                            Ok(_) => {}
+                            Err(e) if missing(&e) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                     Err(e) if missing(&e) => {}
                     Err(e) => return Err(e),
                 }
-                let current =
-                    crate::git::text(Path::new(&tree.path), &["branch", "--show-current"])
+                // `force` is not passed on: what `--force` would delete is what the proof keeps.
+                if Path::new(&tree.path).exists() {
+                    self.remove_proven(&tree.repo, &tree.path, &tree.branch)
                         .await
-                        .map_err(acted)?
-                        .trim()
-                        .to_string();
-                if current != tree.branch {
-                    bail!(
-                        "worktree_changed_branch: {} is on {current}, not {}",
-                        tree.path,
-                        tree.branch
-                    );
+                        .map_err(acted)?;
                 }
-                let mut args = vec!["worktree", "remove"];
-                if p["force"] == json!(true) {
-                    args.push("--force");
-                }
-                args.push(&tree.path);
-                crate::git::text(Path::new(&tree.repo), &args)
-                    .await
-                    .map_err(acted)?;
                 self.trees.lock().unwrap().remove(&pane);
                 self.save_trees().map_err(acted)?;
                 Ok(json!({ "removed": tree.path }))
@@ -992,6 +1086,7 @@ impl HerdrApp {
                         json!({ "terminal": address, "lines": p["lines"].as_u64().unwrap_or(0) }),
                     )
                     .await?;
+                read_text(&read)?;
                 Ok(json!({ "read": read }))
             }
             "pane.wait_for_output" => {
@@ -1008,7 +1103,7 @@ impl HerdrApp {
                             json!({ "terminal": address, "lines": lines }),
                         )
                         .await?;
-                    if read["text"].as_str().unwrap_or_default().contains(&marker) {
+                    if read_text(&read)?.contains(&marker) {
                         return Ok(json!({}));
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -1173,6 +1268,7 @@ impl HerdrApp {
         let (snapshot, lines, wr) = self
             .rpc_stream("events.subscribe", json!({ "labels": labels }))
             .await?;
+        terminals("events.subscribe", &snapshot)?;
         Ok(CoreFeed::new(
             lines,
             wr,
@@ -1204,6 +1300,8 @@ mod tests {
         send_error: Option<String>,
         kill_error: Option<String>,
         drop_run_response: bool,
+        /// (method, the whole answer line) instead of the fake's own.
+        raw_answer: Option<(String, Value)>,
     }
 
     struct FakeCore {
@@ -1294,6 +1392,13 @@ mod tests {
             .unwrap()
             .requests
             .push((method.clone(), params.clone()));
+        let raw = state.lock().unwrap().raw_answer.clone();
+        if let Some((m, answer)) = raw
+            && m == method
+        {
+            write_json(&mut wr, answer).await;
+            return;
+        }
         if method == "events.subscribe" {
             let (result, rx) = {
                 let mut st = state.lock().unwrap();
@@ -1908,7 +2013,11 @@ mod tests {
         let core = fake_core(d.path()).await;
         put_terminal(
             &core,
-            terminal("t1", "/tree", fleet_labels(&[("fleet.shell", "setup")])),
+            terminal(
+                "t1",
+                "/tree",
+                fleet_labels(&[("fleet.shell", "setup"), ("fleet.branch", "w-1")]),
+            ),
         );
         let app = backend(&core, d.path());
         app.trees.lock().unwrap().insert(
@@ -2086,7 +2195,9 @@ mod tests {
             .unwrap();
         let tree = repo.join(".worktree/w-1");
         assert!(tree.join(".git").is_file());
-        assert_eq!(made["worktree"]["path"], json!(tree.to_string_lossy()));
+        // git's own path, which on a Mac has `/private` before the temp dir.
+        let real = tree.canonicalize().unwrap();
+        assert_eq!(made["worktree"]["path"], json!(real.to_string_lossy()));
         drop(app);
 
         let restarted =
@@ -2232,5 +2343,283 @@ mod tests {
             .unwrap();
         assert!(ev.contains(&pane), "{ev}");
         assert!(!Path::new(&tree).exists());
+    }
+
+    /// A main checkout that ignores `.worktree/`, with one commit.
+    fn repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init"]);
+        std::fs::write(repo.join(".gitignore"), ".worktree/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-m", "init"]);
+        repo
+    }
+
+    fn git(at: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(at)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    async fn make_tree(app: &Arc<HerdrApp>, repo: &Path) -> (String, PathBuf) {
+        let made = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1"}),
+            )
+            .await
+            .unwrap();
+        (
+            made["workspace"]["workspace_id"].as_str().unwrap().into(),
+            made["worktree"]["path"].as_str().unwrap().into(),
+        )
+    }
+
+    async fn remove(app: &Arc<HerdrApp>, pane: &str) -> Result<Value> {
+        app.call("worktree.remove", json!({"workspace_id":pane,"force":true}))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_forced_remove_keeps_uncommitted_work() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let (pane, tree) = make_tree(&app, &repo).await;
+        std::fs::write(tree.join("work"), "not committed").unwrap();
+        let err = remove(&app, &pane).await.unwrap_err();
+        assert!(format!("{err:#}").contains("worktree_kept"), "{err:#}");
+        assert!(tree.join("work").exists());
+        assert!(app.trees.lock().unwrap().contains_key(&pane));
+    }
+
+    #[tokio::test]
+    async fn a_tree_on_another_branch_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let (pane, tree) = make_tree(&app, &repo).await;
+        git(&tree, &["checkout", "-b", "other"]);
+        let err = remove(&app, &pane).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("worktree_changed_branch"),
+            "{err:#}"
+        );
+        assert!(tree.exists());
+    }
+
+    #[tokio::test]
+    async fn an_old_record_never_takes_a_later_terminal_or_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let (pane, tree) = make_tree(&app, &repo).await;
+        // Core restarted and gave the address to another terminal.
+        put_terminal(
+            &core,
+            terminal(
+                &pane,
+                "/elsewhere",
+                fleet_labels(&[("fleet.branch", "w-2")]),
+            ),
+        );
+        let err = remove(&app, &pane).await.unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        assert!(requests(&core, "terminal.kill").is_empty());
+        assert!(tree.exists());
+
+        // The same branch made again: the old record for that path goes.
+        git(&repo, &["worktree", "remove", &tree.to_string_lossy()]);
+        git(&repo, &["branch", "-d", "w-1"]);
+        core.state.lock().unwrap().terminals.clear();
+        let (again, _) = make_tree(&app, &repo).await;
+        let held: Vec<String> = app.trees.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, [again]);
+    }
+
+    #[tokio::test]
+    async fn a_record_of_a_tree_already_gone_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let (pane, tree) = make_tree(&app, &repo).await;
+        git(&repo, &["worktree", "remove", &tree.to_string_lossy()]);
+        remove(&app, &pane).await.unwrap();
+        assert!(app.trees.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_app_answer_leaves_no_tree_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let bin = d.path().join("app");
+        crate::write_script(&bin, "#!/bin/sh\necho not json\n");
+        let app = HerdrApp::for_test(&core.socket, "inst", "sess", d.path().join("t.json"), bin);
+        let err = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        assert!(!repo.join(".worktree/w-1").exists(), "{err:#}");
+        // The branch went with it, so the same spawn can be tried again.
+        git(&repo, &["branch", "w-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_terminal_is_not_listed_and_is_still_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut t = terminal("t1", "/tree", fleet_labels(&[("fleet.name", "w-1")]));
+        t["pid"] = Value::Null;
+        t["reason"] = json!("holder_gone");
+        put_terminal(&core, t);
+        let app = backend(&core, d.path());
+        let list = app.call("agent.list", json!({})).await.unwrap();
+        assert_eq!(list["agents"], json!([]));
+        assert!(!app.lists("t1").await.unwrap());
+        app.call("pane.close", json!({"pane_id":"t1"}))
+            .await
+            .unwrap();
+        assert_eq!(requests(&core, "terminal.kill").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_neither_empty_nor_done() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        for answer in [
+            json!({"jsonrpc":"2.0","id":"fleet"}),
+            json!({"jsonrpc":"2.0","id":"fleet","result":{}}),
+        ] {
+            core.state.lock().unwrap().raw_answer = Some(("terminal.list".into(), answer));
+            for (method, params) in [
+                ("agent.list", json!({})),
+                ("pane.close", json!({"pane_id":"t1"})),
+                ("workspace.close", json!({"workspace_id":"t1"})),
+            ] {
+                let err = app.call(method, params).await.unwrap_err();
+                assert!(format!("{err:#}").contains("unreadable"), "{err:#}");
+                assert!(err.downcast_ref::<NotTaken>().is_none(), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_named_refusal_says_nothing_was_done() {
+        for (err, refused) in [
+            (json!({"data":{"kind":"denied"}}), true),
+            (json!({"code":-32601,"message":"no such method"}), true),
+            (json!({"data":{"kind":"something_new"}}), false),
+            (json!({"code":-32603,"message":"internal"}), false),
+        ] {
+            let e = refusal("terminal.send", &err);
+            assert_eq!(e.downcast_ref::<NotTaken>().is_some(), refused, "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_from_before_a_resync_proves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let t = terminal("t1", "/tree", fleet_labels(&[("fleet.name", "w-1")]));
+        put_terminal(&core, t.clone());
+        let app = backend(&core, d.path());
+        let waiting = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.call(
+                    "agent.wait",
+                    json!({"target":"w-1","until":["idle"],"timeout_ms":300}),
+                )
+                .await
+            })
+        };
+        let events = loop {
+            let tx = core.state.lock().unwrap().events.clone();
+            if let Some(tx) = tx.filter(|t| t.receiver_count() > 0) {
+                break tx;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        events
+            .send(json!({"method":"missed","params":{"seq":100,"terminals":[t]}}).to_string())
+            .unwrap();
+        events
+            .send(
+                json!({"method":"event","params":{"seq":50,"type":"status","terminal":"t1",
+                    "data":{"status":{"state":"idle","app":"claude"}}}})
+                .to_string(),
+            )
+            .unwrap();
+        let err = waiting.await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn agent_start_takes_only_a_setup_shell_with_no_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        put_terminal(&core, terminal("t1", "/tree", fleet_labels(&[])));
+        let mut busy = terminal("t2", "/tree", fleet_labels(&[("fleet.shell", "setup")]));
+        busy["status"] = json!({"state":"idle","app":"claude"});
+        put_terminal(&core, busy);
+        let app = backend(&core, d.path());
+        for pane in ["t1", "t2"] {
+            let err = app
+                .call(
+                    "agent.start",
+                    json!({"pane_id":pane,"name":"w-1","kind":"claude","args":[]}),
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("agent_pane_busy"), "{err:#}");
+        }
+        assert!(requests(&core, "terminal.send").is_empty());
+        assert!(requests(&core, "terminal.label").is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_types_nothing_into_an_agent_not_waiting_for_it() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        for status in [
+            Value::Null,
+            json!({"state":"blocked","app":"claude"}),
+            json!({"state":"error","app":"claude"}),
+        ] {
+            let mut t = terminal("t1", "/tree", fleet_labels(&[("fleet.name", "w-1")]));
+            t["status"] = status;
+            put_terminal(&core, t);
+            let err = app
+                .call("agent.prompt", json!({"target":"w-1","text":"brief"}))
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        }
+        assert!(requests(&core, "terminal.send").is_empty());
     }
 }

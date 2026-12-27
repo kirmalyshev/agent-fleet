@@ -1351,6 +1351,22 @@ async fn undo_cutoff(
     }
 }
 
+/// Removes the tree a failed spawn made while it is still on `branch` with nothing uncommitted
+/// (`sweep::remove_tree`, #902). A tree already gone is done.
+async fn remove_made(tree: &Path, branch: &str) -> Result<()> {
+    if !tree.exists() {
+        return Ok(());
+    }
+    let on = crate::git::text(tree, &["branch", "--show-current"]).await?;
+    if !branch.is_empty() && on.trim() != branch {
+        bail!("{} is not on {branch}", tree.display());
+    }
+    let head = crate::git::text(tree, &["rev-parse", "HEAD"]).await?;
+    crate::sweep::remove_tree(tree, head.trim())
+        .await
+        .map_err(|why| anyhow::anyhow!("{why}"))
+}
+
 async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
@@ -1393,8 +1409,15 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .is_ok(),
             None => false,
         };
-        if !removed && let Some(wt) = &made.worktree {
-            let _ = git(&checkout, &["worktree", "remove", "--force", wt]).await;
+        // A multiplexer that refused may be keeping work: git removes the tree only on proof.
+        if !removed
+            && let Some(wt) = &made.worktree
+            && let Err(why) = remove_made(Path::new(wt), &made.branch).await
+        {
+            drop(_lock);
+            host.retire_refused(&r.agent, &r.repo, r.issue, wt, &why)
+                .await;
+            return;
         }
         let _ = git(&checkout, &["worktree", "prune"]).await;
         if !made.branch.is_empty() {
@@ -4455,6 +4478,39 @@ profile = "devin"
             work,
             "local dv-7 starts at origin's"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawns_tree_goes_only_while_it_is_as_it_was_made() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("repo");
+        std::fs::create_dir(&co).unwrap();
+        let run = |at: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        run(&co, &["init"]);
+        run(&co, &["commit", "--allow-empty", "-m", "init"]);
+        let tree = d.path().join("tree");
+        run(
+            &co,
+            &["worktree", "add", "-b", "w-1", tree.to_str().unwrap()],
+        );
+
+        std::fs::write(tree.join("work"), "not committed").unwrap();
+        assert!(remove_made(&tree, "w-1").await.is_err());
+        std::fs::remove_file(tree.join("work")).unwrap();
+        assert!(remove_made(&tree, "w-2").await.is_err());
+        assert!(tree.exists());
+        remove_made(&tree, "w-1").await.unwrap();
+        assert!(!tree.exists());
+        remove_made(&tree, "w-1").await.unwrap();
     }
 
     /// #779, seen live: herdr answered a fresh handoff's `worktree.create` with the replaced

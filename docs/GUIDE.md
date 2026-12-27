@@ -1991,6 +1991,12 @@ mirrored `machine/tN`. A new worktree is `<main-checkout>/.worktree/<branch>`; `
 already be ignored there. The host keeps its small worktree inventory in its data directory, so
 `worktree.list` and `worktree.remove` survive a host restart. Core reads agent status from the
 program's OSC 7501 reports and pushes terminal events, so presence is push rather than polling.
+**An agent whose program sends no OSC 7501 report cannot be spawned or told here**: Core knows
+no state for it, and nothing is typed on a guess. A tree is removed only while it is still on
+the branch it was made with and holds nothing uncommitted, forced or not. The programs see the
+environment Core itself was started with (when an app or a command starts Core: your login
+shell's), not the host's, so a `PATH` set only for the host does not reach them. A host's
+`AGENT_FLEET_CONFIG_DIR` is typed into the pane with the instance.
 A spawned pane keeps Herdr-shaped attribution markers (`HERDR_SESSION`, `HERDR_PANE_ID`) but no
 Core socket variable; as on Orca and tmux it is told `AGENT_FLEET_AGENT` and
 `AGENT_FLEET_INSTANCE` explicitly.
