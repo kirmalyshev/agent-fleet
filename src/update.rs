@@ -984,6 +984,8 @@ trait Io {
     fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
+    /// The new binary is in place: from here to the restart no new merge gate starts.
+    async fn installed(&self);
     /// The merge or gate running on this host now: a restart waits for it.
     async fn gate_running(&self) -> Option<String>;
     /// The machine's heavy queue, when it has one.
@@ -1016,6 +1018,13 @@ impl Io for HostIo {
             return;
         }
         self.0.order(event).await;
+    }
+
+    /// Also where builds go last, whose `order` held nothing while this one waited and built
+    /// (#2651). A hold that runs already is left as it is.
+    async fn installed(&self) {
+        let at = tokio::time::Instant::now();
+        self.0.order(OrderEvent::Due { at }).await;
     }
 
     /// Read each time, as `run --heavy` does; its place on disk is the one the host took at
@@ -1323,6 +1332,7 @@ async fn let_work_end<I: Io>(
     answer: Option<(&str, &UpdateResult)>,
     mut written: bool,
 ) -> bool {
+    io.installed().await;
     // A running gate is waited out while the host still serves, up to a bound in hours
     // (#1285); only then does the drain start.
     let bound = tokio::time::Instant::now() + c.gate_drain_max;
@@ -2857,6 +2867,9 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 OrderEvent::Expire { .. } => "expire",
             });
         }
+        async fn installed(&self) {
+            self.order.borrow_mut().push("installed");
+        }
         async fn gate_running(&self) -> Option<String> {
             self.gate.borrow().clone()
         }
@@ -3494,6 +3507,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         tick(&fake, &c, &mut HostUpdates::default()).await;
         assert_eq!(fake.log.borrow().last().unwrap(), "exit 75");
         assert!(!fake.order.borrow().contains(&"clear"), "held to the exit");
+        assert_eq!(fake.order.borrow().last(), Some(&"installed"));
         // The bound passes: let go. The same once the host is gone.
         tokio::time::pause();
         tokio::time::advance(HOLD_MAX).await;
@@ -3511,6 +3525,27 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         drop(io);
         drop(host);
         assert!(!taken(&next).await);
+    }
+
+    /// #2651: once the new binary is in place new gates wait, whatever `order` let through before.
+    #[tokio::test]
+    async fn an_installed_update_holds_new_gates_where_builds_go_last() {
+        let (_t, _origin, clone, _exe) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false);
+        cfg.checkouts = BTreeMap::from([("o/r".to_string(), clone.clone())]);
+        let host = Arc::new(Host::new(
+            cfg,
+            crate::client::Client::new(
+                "http://127.0.0.1:9",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let io = HostIo(host.clone());
+        io.installed().await;
+        assert!(host.holds_merges());
     }
 
     /// #1468: an overloaded host asks for no update, so it holds no merge gate.
