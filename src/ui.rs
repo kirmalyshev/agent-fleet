@@ -6,6 +6,7 @@ use std::fmt::Write;
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
+use crate::batch::{Batch, BatchPhase, MemberState, Next};
 use crate::broadcast::agent_at;
 use crate::event::AgentState;
 use crate::state::{Hold, State};
@@ -580,6 +581,7 @@ HOSTS
             );
         }
     }
+    out.push_str(&batches(s, now));
     across_section(&mut out, s, now);
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
@@ -601,6 +603,96 @@ HOSTS
         }
     }
     out
+}
+
+/// A line for each open batch merge (#2006), and for a repository with none its last one.
+fn batches(s: &State, now: DateTime<Utc>) -> String {
+    let mut repos: BTreeMap<String, Vec<&Batch>> = BTreeMap::new();
+    for b in s.batches.values() {
+        repos.entry(b.repo.to_lowercase()).or_default().push(b);
+    }
+    let mut out = String::new();
+    for of in repos.values() {
+        let mut shown: Vec<&Batch> = of.iter().copied().filter(|b| !b.ended()).collect();
+        if shown.is_empty() {
+            shown.extend(of.iter().copied().max_by_key(|b| b.last));
+        }
+        for b in shown {
+            let _ = writeln!(
+                out,
+                "\nbatch {} {}: {}, {} ago",
+                b.repo,
+                numbers(b.members.iter().map(|m| m.pr)),
+                batch_step(b),
+                ago(now, b.last)
+            );
+        }
+    }
+    out
+}
+
+fn numbers(prs: impl IntoIterator<Item = u64>) -> String {
+    let prs: Vec<String> = prs.into_iter().map(|n| format!("#{n}")).collect();
+    prs.join(" ")
+}
+
+/// Where `b` is, or how it ended.
+fn batch_step(b: &Batch) -> String {
+    let queued = b.queued();
+    // `red` is how long a stack of the queued PRs was red twice; it is then halved.
+    let halving = |prs: usize| match b.red {
+        Some(red) => format!("halving, the first {prs} of {red} red: "),
+        None => String::new(),
+    };
+    let of = |want: fn(&MemberState) -> bool| {
+        numbers(b.members.iter().filter(|m| want(&m.state)).map(|m| m.pr))
+    };
+    let outcome = || {
+        let mut said = String::new();
+        for (word, prs) in [
+            ("merged", of(|s| matches!(s, MemberState::Merged { .. }))),
+            ("broke", of(|s| matches!(s, MemberState::Broke { .. }))),
+            ("left out", of(|s| matches!(s, MemberState::LeftOut { .. }))),
+        ] {
+            if !prs.is_empty() {
+                let _ = write!(said, "; {word} {prs}");
+            }
+        }
+        said
+    };
+    match &b.phase {
+        BatchPhase::Done => format!("done{}", outcome()),
+        BatchPhase::Stopped { why } => {
+            let why: String = why.lines().next().unwrap_or("").chars().take(120).collect();
+            format!("stopped: {why}{}", outcome())
+        }
+        BatchPhase::Checking { prs, again, .. } => format!(
+            "{}checking round {}{}: {}",
+            halving(prs.len()),
+            b.round,
+            if *again { ", a second time" } else { "" },
+            numbers(prs.iter().copied())
+        ),
+        BatchPhase::Red { prs, .. } => format!(
+            "round {} red once, to be checked again: {}",
+            b.round,
+            numbers(prs.iter().copied())
+        ),
+        BatchPhase::Open => match b.next() {
+            Some(Next::Merge(pr)) => {
+                let merged = b.members.iter();
+                let merged = merged.filter(|m| matches!(m.state, MemberState::Merged { .. }));
+                let merged = merged.count();
+                format!("merging #{pr}, {} of {}", merged + 1, merged + queued.len())
+            }
+            Some(Next::Check(n)) => {
+                let next = numbers(queued.iter().copied().take(n));
+                format!("{}next check: {next}", halving(n))
+            }
+            Some(Next::Blame(pr)) => format!("#{pr} breaks the check"),
+            Some(Next::Done) | None => "ending".into(),
+        },
+    }
 }
 
 /// `agent-fleet role <agent>` and the TUI's agent detail: the level and domain, the chain of
@@ -1757,6 +1849,95 @@ mod tests {
         assert!(
             !row("agent:h/s/spare").contains("impl"),
             "no role, empty cells"
+        );
+    }
+
+    /// #2006: the batch, its check and the halving, folded from its events.
+    #[test]
+    fn ps_says_where_a_batch_is_and_how_the_last_one_ended() {
+        use crate::event::{Actor, ActorKind, BatchMember, BatchStep, Envelope, Known};
+        let by = |step| {
+            let me = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            Envelope::new(me, "p", Known::MergeBatch(step))
+        };
+        let mut s = State::default();
+        let start = |s: &mut State, prs: &[u64]| {
+            let members = prs
+                .iter()
+                .map(|&pr| BatchMember {
+                    pr,
+                    sha: "a".repeat(40),
+                })
+                .collect();
+            let repo = "o/r".into();
+            let step = BatchStep::Started { repo, members };
+            let e = by(step).into_event();
+            s.apply(&e);
+            e.id
+        };
+        let take = |s: &mut State, id: &str, step: BatchStep| {
+            s.apply(&by(step).re(id).into_event());
+            let out = ps(s, Utc::now(), &Default::default());
+            let mut lines = out.lines().filter(|l| l.starts_with("batch o/r "));
+            let line = lines.next().unwrap_or_else(|| panic!("{out}")).to_string();
+            assert_eq!(lines.next(), None, "{out}");
+            line
+        };
+        let check = |round, prs: &[u64]| BatchStep::Checking {
+            round,
+            prs: prs.to_vec(),
+            tree: format!("tree{}", prs.len()),
+        };
+        let checked = |round, ok| BatchStep::Checked { round, ok };
+        let merged = |pr| BatchStep::Merged { pr, commit: None };
+        let says = |line: String, want: &str| {
+            let head = format!("batch o/r #7 #8 #9: {want}, ");
+            assert!(line.starts_with(&head), "{line}\nwants {head}");
+        };
+        let id = start(&mut s, &[7, 8, 9]);
+        let mut to = |step| take(&mut s, &id, step);
+        says(to(check(1, &[7, 8, 9])), "checking round 1: #7 #8 #9");
+        says(
+            to(checked(1, false)),
+            "round 1 red once, to be checked again: #7 #8 #9",
+        );
+        says(
+            to(check(2, &[7, 8, 9])),
+            "checking round 2, a second time: #7 #8 #9",
+        );
+        says(
+            to(checked(2, false)),
+            "halving, the first 1 of 3 red: next check: #7",
+        );
+        says(
+            to(check(3, &[7])),
+            "halving, the first 1 of 3 red: checking round 3: #7",
+        );
+        says(to(checked(3, true)), "merging #7, 1 of 3");
+        says(
+            to(merged(7)),
+            "halving, the first 1 of 2 red: next check: #8",
+        );
+        to(check(4, &[8]));
+        says(to(checked(4, true)), "merging #8, 2 of 3");
+        says(to(merged(8)), "#9 breaks the check");
+        let broke = BatchStep::Broke {
+            pr: 9,
+            report: "red".into(),
+        };
+        says(to(broke), "ending");
+        says(to(BatchStep::Done {}), "done; merged #7 #8; broke #9");
+
+        // A newer one stands for the repository; one line, open or ended.
+        let id = start(&mut s, &[10, 11]);
+        let why = "main moved\nand more".to_string();
+        let line = take(&mut s, &id, BatchStep::Stopped { why });
+        assert!(
+            line.starts_with("batch o/r #10 #11: stopped: main moved, "),
+            "{line}"
         );
     }
 
