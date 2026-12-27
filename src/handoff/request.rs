@@ -199,10 +199,25 @@ pub(crate) fn name_pending_tell(
     }
 }
 
-/// The HANDOFF paragraph a takeover brief opens with.
-pub fn handoff_note(old: &str, extra: &str) -> String {
+/// The profile a handoff goes to: `--to`, else the fallback of the agent's own, else, for a
+/// domain lead (the `ROTATE` it gets names none it must), its own again.
+pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) -> Option<String> {
+    to.map(str::to_string)
+        .or_else(|| cfg.profiles.get(own).and_then(|p| p.fallback.clone()))
+        .or_else(|| lead.then(|| own.to_string()))
+}
+
+/// The HANDOFF paragraph a takeover brief opens with. `checkout`: the successor's tree, when it
+/// is the repository's main checkout and no worktree of its own.
+pub fn handoff_note(old: &str, extra: &str, checkout: Option<&str>) -> String {
+    let held = match checkout {
+        None => "this worktree already holds its work".to_string(),
+        Some(path) => format!(
+            "you run where it did, in `{path}`: the repository's main checkout, not a fresh worktree on a branch of your own, whatever the brief says of one. Others use this checkout too; its work is there"
+        ),
+    };
     let mut s = format!(
-        "HANDOFF from {old}: it stopped with the issue unfinished and this worktree already holds its work — `git status`, `git log` and any open PR show where it stands. Continue it; do not restart.\n"
+        "HANDOFF from {old}: it stopped with the issue unfinished and {held} — `git status`, `git log` and any open PR show where it stands. Continue it; do not restart.\n"
     );
     if !extra.is_empty() {
         s.push_str(&format!("\n{extra}\n"));
@@ -345,6 +360,11 @@ pub fn handoff_request(
         .and_then(|r| r.worktree.clone())
         .or_else(|| old.worktree.clone())
         .context("the agent has no worktree to hand over")?;
+    // A linked worktree has a `.git` file; a main checkout has the folder.
+    let checkout = std::path::Path::new(&worktree)
+        .join(".git")
+        .is_dir()
+        .then_some(worktree.as_str());
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
     // REF and TASK as `spawn` gives them (#743), unless `[vars]` or `handoff --set` does.
@@ -385,7 +405,7 @@ pub fn handoff_request(
                 .as_deref()
                 .map_or(String::new(), |l| lead_name(state, l)),
         ),
-        ("HANDOFF", &handoff_note(&old.name, &note)),
+        ("HANDOFF", &handoff_note(&old.name, &note, checkout)),
     ] {
         vals.insert(k.into(), v.to_string());
     }
@@ -395,7 +415,7 @@ pub fn handoff_request(
         // A replacement coordinator is briefed as one: the handoff note, then the coordinator prompt.
         brief = format!(
             "{}\n\n{}",
-            handoff_note(&old.name, &note),
+            handoff_note(&old.name, &note, checkout),
             crate::setup::coordinator_prompt(m)?
         );
     }
@@ -1723,6 +1743,46 @@ mod tests {
         assert!(out.in_place, "a default in-place lead stays in place");
         assert_eq!(out.worktree.as_deref(), Some("/main"));
         assert_eq!(out.level, Some(Level::DomainLead));
+    }
+
+    /// #2506: a lead that runs in the main checkout has no worktree of its own, and is told so.
+    #[test]
+    fn a_lead_without_a_worktree_is_told_it_runs_in_the_main_checkout() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@HANDOFF@@").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let brief = || {
+            let path = tree.path().to_str().unwrap().to_string();
+            let sp = spawn_of(req(Some(path)));
+            let state = State::default();
+            handoff_request(&state, &c, dir.path(), &sp, "sonnet", "", "", None)
+                .unwrap()
+                .brief
+        };
+        // A linked worktree has a file of that name.
+        std::fs::write(tree.path().join(".git"), "gitdir: x").unwrap();
+        assert!(brief().contains("this worktree already holds its work"));
+        std::fs::remove_file(tree.path().join(".git")).unwrap();
+        std::fs::create_dir(tree.path().join(".git")).unwrap();
+        let told = brief();
+        let main = format!(
+            "`{}`: the repository's main checkout",
+            tree.path().display()
+        );
+        assert!(told.contains(&main), "{told}");
+        assert!(!told.contains("this worktree already holds"), "{told}");
+    }
+
+    /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.
+    #[test]
+    fn a_leads_handoff_without_to_keeps_its_profile_where_it_has_no_fallback() {
+        let c = cfg(CFG).unwrap();
+        let own = "sonnet";
+        assert!(c.profiles[own].fallback.is_none());
+        assert_eq!(handoff_to(&c, own, None, true).as_deref(), Some(own));
+        assert_eq!(handoff_to(&c, own, None, false), None);
+        assert_eq!(handoff_to(&c, own, Some("x"), true).as_deref(), Some("x"));
     }
 
     #[test]

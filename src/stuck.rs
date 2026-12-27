@@ -1832,15 +1832,16 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
 /// #458: the tell that asks domain lead `agent` to hand itself over.
 fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
     let agent = ask.agent.as_str();
-    let name = s
-        .spawn_of(agent)
-        .map_or(agent, |sp| sp.request.name.as_str());
+    let spawn = s.spawn_of(agent);
+    let name = spawn.map_or(agent, |sp| sp.request.name.as_str());
+    // Its own profile, named: a rotation changes the session, not what runs it.
+    let to = spawn.map_or_else(String::new, |sp| format!(" --to {}", sp.request.profile));
     MsgSent {
         to: agent.to_string(),
         kind: "ROTATE".into(),
         reference: crate::rotate::lead_rotate_ref(&ask.session),
         text: format!(
-            "{}. At your next turn boundary write your handover (open work and who waits on you, what you promised in words, what you decided and why, what you were about to do) and run `agent-fleet handoff {name} --note '<handover>'`",
+            "{}. At your next turn boundary write your handover (open work and who waits on you, what you promised in words, what you decided and why, what you were about to do) and run `agent-fleet handoff {name}{to} --note '<handover>'`",
             ask.why
         ),
         closes: Vec::new(),
@@ -4631,7 +4632,7 @@ profile = "work"
         for part in [
             "compacted 3 times",
             "promised in words",
-            "agent-fleet handoff cl-a",
+            "agent-fleet handoff cl-a --to ",
         ] {
             assert!(m.text.contains(part), "{}", m.text);
         }

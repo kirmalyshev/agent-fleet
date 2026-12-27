@@ -3617,6 +3617,15 @@ mod tests {
             ps.contains("CONTEXT") && ps.contains("160000") && ps.contains("cs1"),
             "{ps}"
         );
+        // Only the coordinator and leads are named.
+        let role = Role {
+            level: crate::event::Level::DomainLead,
+            lead: None,
+            domain: None,
+            by: a.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(a.into(), role);
         let f = crate::doctor::context_findings(&s, &|_| 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(crate::doctor::context_findings(&s, &|_| 200_000).is_empty());

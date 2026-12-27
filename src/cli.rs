@@ -744,7 +744,7 @@ pub(crate) enum Cmd {
         id: String,
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
-    /// (default: its profile's fallback), then close the replaced agent's pane and workspace.
+    /// (default: its profile's fallback; a domain lead whose profile has none keeps its profile), then close the replaced agent's pane and workspace.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
