@@ -51,6 +51,10 @@ pub fn note(data: &Path, text: &str) {
     }
 }
 
+/// The `promptSource`s of a prompt a person gave: typed, one that waited and then started a turn,
+/// and the offered line they took. Another one is not read.
+const PERSONS: [&str; 3] = ["typed", "queued", "suggestion_accepted"];
+
 /// What an entry of the transcript says a person typed: a prompt, or a line queued behind a
 /// running turn. `None` for everything the harness or a headless caller wrote.
 fn typed_in(e: &Value) -> Option<String> {
@@ -58,7 +62,10 @@ fn typed_in(e: &Value) -> Option<String> {
         return None;
     }
     let content = match e["type"].as_str()? {
-        "user" if e["promptSource"] == "typed" && e["origin"]["kind"] == "human" => {
+        "user"
+            if e["origin"]["kind"] == "human"
+                && PERSONS.iter().any(|s| e["promptSource"] == *s) =>
+        {
             if e["entrypoint"].as_str().is_some_and(|p| p != "cli") {
                 return None;
             }

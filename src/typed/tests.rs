@@ -90,3 +90,24 @@ fn the_cursor_is_one_transcripts() {
     assert_eq!(read_up_to(&cursor, &a), Some(7));
     assert_eq!(read_up_to(&cursor, &b), None);
 }
+
+#[test]
+fn a_line_that_waited_and_a_taken_suggestion_are_a_persons_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.jsonl");
+    let from = |text: &str, source: &str| with(&prompt(text), "promptSource", json!(source));
+    let ring = "\n\n<pasted_content id=\"9f\">\n[fleet a→b] GO r#1: do it (ack 01A)\n</pasted_content id=\"9f\">";
+    let text = [
+        from("typed at rest", "typed"),
+        from("yes, merge it", "queued"),
+        from("yes, delete it", "suggestion_accepted"),
+        from("a source of a later version", "something_new"),
+        from(ring, "queued"),
+    ]
+    .concat();
+    std::fs::write(&file, text).unwrap();
+    assert_eq!(
+        since(dir.path(), &file, Some(0)).unwrap().0,
+        ["typed at rest", "yes, merge it", "yes, delete it"]
+    );
+}
