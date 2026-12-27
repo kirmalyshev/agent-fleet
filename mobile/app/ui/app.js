@@ -96,6 +96,8 @@ async function home() {
   list();
 }
 
+const AWAY = 'The hub could not be reached. Trying again.';
+
 /** The waiting screen for `hub`, with the other hubs to go to. */
 function waitFor(hub) {
   if ($('wait').hidden) show('wait');
@@ -131,7 +133,7 @@ async function open(hub, delay = 1000) {
     const went = await invoke('back', {id: hub.id}).catch(() => 'no');
     if (went === 'went' || waiting?.id !== hub.id) return;
     // Away: the board stays kept, and is gone back to when the hub answers.
-    if (went === 'away') return failing(`${name} is not answering`, 'hub not reachable. Trying again.');
+    if (went === 'away') return failing(`${name} is not answering`, AWAY);
     hub.open = false;
   }
   if (another || $('wait').hidden) waitFor(hub);
@@ -142,7 +144,7 @@ async function open(hub, delay = 1000) {
     if (waiting?.id !== hub.id || trouble?.kind === 'stale') return;
     if (trouble?.kind === 'damaged') return show('damaged');
     if (trouble?.kind === 'refused') failing(name, `${trouble.message}. If it was removed there, forget it here and pair again.`);
-    else failing(`${name} is not answering`, `${trouble?.message ?? trouble}. Trying again.`);
+    else failing(`${name} is not answering`, trouble?.kind === 'unreachable' ? AWAY : `${trouble?.message ?? trouble}. Trying again.`);
   }
 }
 
