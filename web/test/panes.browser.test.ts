@@ -1143,7 +1143,7 @@ test('on a phone a wide pane of another computer is scrolled sideways by a finge
   }).finally(() => (panes = [seat])));
 
 /** Panes on the pane of another computer. `isTyping` says for each socket, from 1, whether that computer takes typing. */
-async function typesInto(page: Page, isTyping: (n: number) => boolean) {
+async function typesInto(page: Page, isTyping: (n: number) => boolean, isDrawn: (n: number) => boolean = () => true) {
   panes = [far];
   const pane = {said: [] as {type: string; n?: number}[], sockets: 0, say: (_: object) => {}, close: () => {}};
   await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
@@ -1161,7 +1161,7 @@ async function typesInto(page: Page, isTyping: (n: number) => boolean) {
       pane.say({type: 'machine', host: 'attic', typing: true});
       pane.say({type: 'composes'});
     }
-    socket.send(frame(80, 24));
+    if (isDrawn(n)) socket.send(frame(80, 24));
   });
   await page.reload();
   await page.evaluate(() => void (location.hash = 'panes/coordinator'));
@@ -1230,4 +1230,50 @@ test('typing turned off on the other computer shuts the pane at the next socket,
     await page.waitForTimeout(500);
     assert.equal(pane.said.length, said, 'nothing typed, and nothing sent again');
     assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+  }).finally(() => (panes = [seat])));
+
+test('a view told typing is no more shuts at once, and still reads (#2500)', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    const pane = await typesInto(page, () => true);
+    await page.getByRole('button', {name: 'Esc', exact: true}).waitFor();
+    pane.say({type: 'machine', host: 'attic', typing: false, why: 'Typing was turned off there.'});
+    await page.getByText('On attic, another computer. Read only. Typing was turned off there.').waitFor();
+    assert.equal(await page.getByRole('button', {name: 'Esc', exact: true}).count(), 0);
+    assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+    await page.locator('[data-pane] .xterm-screen').click();
+    await page.keyboard.type('rm');
+    pane.say(JSON.parse(frame(90, 24)));
+    await rows(page).filter({hasText: 'row 24 of 90x24'}).waitFor();
+    assert.deepEqual(pane.said, []);
+  }).finally(() => (panes = [seat])));
+
+test('a cut line shuts the pane until a socket says it takes typing again, with its keys and draft left in place (#2500)', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    const pane = await typesInto(page, () => true, n => n === 1);
+    const esc = page.getByRole('button', {name: 'Esc', exact: true});
+    const field = page.getByRole('textbox', {name: 'Message to the agent'});
+    const send = page.getByRole('button', {name: 'Send', exact: true});
+    await field.fill('half a message');
+    const shut = async () => {
+      assert.ok(await esc.isDisabled(), 'Esc');
+      assert.ok(await send.isDisabled(), 'Send');
+      assert.equal(await field.inputValue(), 'half a message');
+      await page.locator('[data-pane] .xterm-screen').click();
+      await page.keyboard.type('rm');
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator('[data-unsent]').count(), 0);
+      assert.deepEqual(pane.said, []);
+    };
+    pane.say({type: 'gone', reason: 'the connection to host attic was lost'});
+    pane.close();
+    await page.getByText('Reconnecting.').waitFor();
+    await shut();
+    // A new socket that has said it, and not drawn yet.
+    await until(page, () => pane.sockets === 2, 'the next socket');
+    await shut();
+    pane.say(JSON.parse(frame(90, 24)));
+    await rows(page).filter({hasText: 'row 24 of 90x24'}).waitFor();
+    await esc.click();
+    await until(page, () => pane.said.length === 1, 'Esc');
+    assert.equal(await field.inputValue(), 'half a message');
   }).finally(() => (panes = [seat])));

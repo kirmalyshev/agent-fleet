@@ -441,10 +441,15 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         else if (message.type === 'fit') setFitted(message.on);
         else if (message.type === 'machine') {
           setNotTyped(message.why);
-          if (!message.isTyping) return;
-          saidTypes = true;
-          setTypesThere(true);
-          shutTo(false);
+          // A socket's first word is that nothing is typed, and waits for its first frame; one that
+          // takes it back shuts at once.
+          if (!message.isTyping && !saidTypes) return;
+          saidTypes = message.isTyping;
+          setTypesThere(saidTypes);
+          shutTo(!saidTypes);
+          if (saidTypes) return;
+          setComposes((saidComposes = false));
+          newline.current = null;
         }
         else if (message.type === 'refused') setRefused(message.why);
       },
@@ -452,6 +457,9 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     });
     send.current = (input, name, settle) => {
       if (shut.current) return false;
+      // Another computer's pane takes nothing from the moment its line is cut until a new socket has
+      // said that it takes typing, and drawn: nothing typed in between is kept or sent.
+      if (isRemote && linkNow.current !== 'live') return false;
       const isSent = socket.send(input, name, settle);
       if (isSent) setRefused(null);
       return isSent;
