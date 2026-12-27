@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Did} from '../src/did.ts';
 import {didOfDays} from './didFixture.ts';
-import {DISK, FLOW, rest, STATS} from './fleetFixture.ts';
+import {DISK, FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
 import {size} from '../src/freed.ts';
@@ -10,7 +10,7 @@ import {size} from '../src/freed.ts';
 let data = rest();
 // `undefined`: a hub from before, with no `/did`.
 let did: Did | undefined = didOfDays();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK, '/did': did})[path]);
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK, '/did': did})[path], {now: NOW});
 beforeEach(() => {
   data = rest();
   asked.length = 0;
@@ -276,13 +276,13 @@ test('on a phone the switch has its short names, whole in a wider font too', () 
 
 test('the filter by time goes for the whole card and is kept, and only measured sizes are on it', async () => {
   const kept = {...DISK};
-  const day = new Date(Date.now() - 99 * 86_400_000).toISOString().slice(0, 10);
+  const day = new Date(NOW - 99 * 86_400_000).toISOString().slice(0, 10);
   const old = {day, host: 'studio', repo: 'storefront', swept: false, bytes: 500e9, cleanups: 1, largest: 500e9};
   const measured = {...kept.measured, since: `${day}T09:00:00Z`, cuts: [...kept.measured.cuts!, old]};
   const total = measured.cuts.reduce((n, c) => n + c.bytes, 0);
   Object.assign(DISK, {
-    since: new Date(Date.now() - 120 * 86_400_000).toISOString(), cleanups: 999, measured,
-    mac_cleanups: {[day]: 4, [new Date().toISOString().slice(0, 10)]: 1},
+    since: new Date(NOW - 120 * 86_400_000).toISOString(), cleanups: 999, measured,
+    mac_cleanups: {[day]: 4, [new Date(NOW).toISOString().slice(0, 10)]: 1},
   });
   try {
     await open('#tab=stats&token=good', {}, async tab => {
