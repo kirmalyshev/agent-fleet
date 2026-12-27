@@ -31,6 +31,8 @@ impl Deferred {
     }
 
     /// Pushes `items` as one unit: a batch takes all of them or none.
+    /// Rows that stand or fall together go in one unit, a variant of [`Held`] for each kind:
+    /// the batch is one transaction.
     fn push(&self, items: impl IntoIterator<Item = Held>) {
         let mut list = self.lock();
         for item in items {
