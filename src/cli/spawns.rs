@@ -193,7 +193,7 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
 
 /// The PR `--reviews` names.
 fn reviewed_pr(target: &str) -> Result<(String, u64)> {
-    match spawn::parse_target(target)? {
+    match spawn::parse_pr_target(target)? {
         (slug, Some(pr)) => Ok((slug, pr)),
         _ => bail!("--reviews takes <owner/repo>#<pr>, not {target}"),
     }
@@ -330,7 +330,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
     if let Some((slug, _)) = &reviews {
-        crate::forge::require_github(slug)?;
+        crate::forge::require_pulls(slug)?;
     }
     let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
@@ -552,6 +552,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let brief = match crate::forge::to_ask(&repo) {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {
             format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
+        }
+        _ if crate::forge::onedev_of(&repo).is_some() => {
+            format!("{brief}\n\n{}", crate::brief::onedev(&repo))
         }
         _ => brief,
     };

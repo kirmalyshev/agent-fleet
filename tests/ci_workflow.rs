@@ -359,7 +359,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-csp.txt ../src/board-app/main.js ../src/board-app/tabs.js ../src/board-app/term.js ../src/board-app/lazy.js ../src/board-app/rolldown-runtime.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-csp.txt ../src/board-app/main.js ../src/board-app/tabs.js ../src/board-app/term.js ../src/board-app/rolldown-runtime.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -873,7 +873,7 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
     let step = minutes(install);
     assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
-    assert!(minutes(webkit) >= step + 3 + 2);
+    assert!(minutes(webkit) >= step + 6 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit

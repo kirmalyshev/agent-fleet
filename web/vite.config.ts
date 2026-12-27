@@ -37,7 +37,9 @@ function used(css: string, script: string) {
 }
 
 /** The scripts the build may give. The hub embeds each by name (src/hub.rs), so another name fails here. */
-const CHUNKS = ['main.js', 'tabs.js', 'term.js', 'lazy.js', 'rolldown-runtime.js'];
+const CHUNKS = ['main.js', 'tabs.js', 'term.js', 'rolldown-runtime.js'];
+/** What a file fetched later may name in an `import` of its own: what the page already has. */
+const ALREADY_THERE = ['board-app/main.js', 'board-app/rolldown-runtime.js'];
 
 /**
  * The page is HTML with its styles and its one inline script; its modules are files beside it, under
@@ -78,6 +80,12 @@ function page(name: string): Plugin {
         const chunks = Object.values(bundle).filter(out => out.type === 'chunk');
         const names = chunks.map(chunk => chunk.fileName.replace('board-app/', '')).sort();
         if (names.join() !== [...CHUNKS].sort().join()) throw new Error(`the build gives ${names.join(', ')}; the hub embeds ${CHUNKS.join(', ')}`);
+        // One fetched file that needs another fails with it, and WebKit does not ask again: the retry
+        // would never end.
+        for (const chunk of chunks) {
+          const needs = chunk.imports.filter(file => !ALREADY_THERE.includes(file));
+          if (needs.length) throw new Error(`${chunk.fileName} imports ${needs.join(', ')}`);
+        }
         // The bundler's helper is imported by `main.js`: named here, it is not asked for a round trip later.
         replace(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, '<link rel="modulepreload" href="/board/app/__BOARD_APP__/rolldown-runtime.js">\n    <script type="module" src="/board/app/__BOARD_APP__/main.js"></script>');
         const script = chunks.map(chunk => chunk.code).join('\n');
@@ -110,9 +118,10 @@ function page(name: string): Plugin {
 
 /**
  * The bundler splits at every `import()`, Astryx's own included: some fifty files. They are folded
- * into four. A first build says which of its files each module lands in and what each file imports:
- * what the entry imports is `main`, what `late.ts` adds is `tabs`, what `term.ts` adds is `term`, and
- * the rest, loaded when first needed, is `lazy`.
+ * into three. A first build says which of its files each module lands in and what each file imports:
+ * what the entry imports is `main`, what `term.ts` adds is `term`, and
+ * the rest is `tabs`: what `late.ts` adds, and what Astryx loads when first needed. A file for the
+ * last alone would need modules of `tabs`, and be needed by none.
  */
 async function grouping() {
   const built = await build({
@@ -137,9 +146,8 @@ async function grouping() {
     }
   };
   take('main', chunk => chunk.isEntry);
-  take('tabs', chunk => chunk.facadeModuleId?.endsWith('/src/late.ts') ?? false);
   take('term', chunk => chunk.facadeModuleId?.endsWith('/src/term.ts') ?? false);
-  return (id: string) => group.get(id) ?? (id.startsWith('\0') ? 'main' : 'lazy');
+  return (id: string) => group.get(id) ?? (id.startsWith('\0') ? 'main' : 'tabs');
 }
 
 // Of a list, the first: the proxy takes one address.

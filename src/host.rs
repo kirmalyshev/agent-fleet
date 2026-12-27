@@ -1420,7 +1420,15 @@ impl Host {
             let scanned_at = *self.scanned_at.lock().unwrap();
             let checkouts = self.cfg.checkouts_now().ok();
             *self.health_step.lock().unwrap() = "writing host.health";
-            let repos = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
+            let repos: Vec<String> = checkouts.iter().flat_map(|c| c.keys().cloned()).collect();
+            // Said where one is apart, or was and no longer is: a hub that knows nothing of
+            // the field never gets it from a machine with no such repository (#2141).
+            let numbers_apart = crate::forge::numbered_apart(&repos).filter(|apart| {
+                !apart.is_empty()
+                    || self
+                        .view()
+                        .is_ok_and(|v| repos.iter().any(|r| v.state.numbers_apart(r)))
+            });
             // Unread repositories prove nothing either way: the field stays absent (#489).
             let claude_untrusted = checkouts.as_ref().and_then(|checkouts| {
                 directories::BaseDirs::new().map(|b| {
@@ -1453,7 +1461,7 @@ impl Host {
                         .unwrap_or_default(),
                 }),
                 repos,
-                numbers_apart: None,
+                numbers_apart,
                 claude_untrusted,
                 stats: Some(self.stats()),
                 commit: crate::cmdline::COMMIT.map(str::to_string),
