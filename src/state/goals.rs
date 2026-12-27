@@ -12,8 +12,10 @@ use crate::event::{
 };
 
 mod marks;
+mod order;
 #[allow(unused_imports)] // for the commands and the board (#2130)
 pub use marks::*;
+pub use order::Place;
 
 /// A goal. Once ended it keeps only what reopening it and the list of goals need: its project,
 /// words, phase and dates.
@@ -44,6 +46,9 @@ pub struct Goal {
     /// The Start new text it was written from (the `re` of its `goal.created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// The placed ones of its open tasks, the first first (#2576).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<Place>,
 }
 
 /// What a version of a goal's words keeps once a newer one stands.
@@ -837,6 +842,7 @@ impl State {
                     accepted: false,
                 }],
                 start: e.re.clone(),
+                order: Vec::new(),
             },
         );
     }
@@ -1005,6 +1011,7 @@ impl State {
             }
             Known::TaskGoalSet(d) => self.set_task_goal(e, d.goal.as_deref()),
             Known::TaskLooked(d) => self.task_looked(e, d),
+            Known::GoalOrdered(_) | Known::TaskOrdered(_) => self.set_order(e, k),
             _ => {}
         }
     }

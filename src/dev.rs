@@ -100,10 +100,12 @@ pub enum Cmd {
         repo: Option<String>,
     },
     /// Retire the finished worktrees and delete their branches: stop the leftover processes
-    /// (TERM, then KILL after 5 s), retire each worktree (`.agent-fleet/hook retire`, else
-    /// `git worktree remove`) and delete the branches. A branch is finished when its tip is the head of one of
+    /// (TERM, then KILL after 5 s), remove each worktree (by the repository's retire script, the
+    /// one `agent-fleet retire` runs; else `.agent-fleet/hook retire`; else `git worktree
+    /// remove`) and delete the branches. A tree nobody owns and idle for 3 days goes the same
+    /// way. A script that fails, or runs past 5 minutes, keeps its tree. A branch is finished when its tip is the head of one of
     /// your merged or closed PRs, is in the default branch, or is in `origin/<branch>`; one with
-    /// an open PR or local-only commits never is. Only a finished PR retires a worktree, and
+    /// an open PR or local-only commits never is. Else only a finished PR retires a worktree, and
     /// never the main checkout, a locked one, the one you are in, one an agent works in, or one
     /// with uncommitted files. The processes left in a worktree it retires are stopped first;
     /// a herdr pane, an agent's processes and your own keep the worktree.

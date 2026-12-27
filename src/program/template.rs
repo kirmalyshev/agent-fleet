@@ -44,6 +44,7 @@ pub(super) const PROGRAM: Program = Program {
         typed: None,
         // `true` when a rule closes the box and a status line ticks under it.
         box_closed: false,
+        box_hints: false,
         // Its own words for a rate limit, no quota, a full context, an error.
         lines: &USUAL,
     },
@@ -146,9 +147,10 @@ fn the_template_answers_as_an_unknown_program_does() {
         input_box,
         typed,
         box_closed,
+        box_hints,
         lines,
     } = screen;
-    assert!(blocking.is_none() && typed.is_none() && !box_closed);
+    assert!(blocking.is_none() && typed.is_none() && !box_closed && !box_hints);
     assert!(matches!(state, StateReader::Unread));
     for shown in ["› ", "❯ go", "$ ", ""] {
         assert_eq!(input_box(shown), input_box_shows(none, shown), "{shown:?}");

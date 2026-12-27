@@ -171,6 +171,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     )
 }
 
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // The age since boot, both sides in the kernel's own units, taken from the clock of now.
+    let up: f64 = text("/proc/uptime")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = up - start_ticks(pid)? as f64 / clock_tick() as f64;
+    Some(Utc::now() - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
+}
+
 pub fn memory_pressed() -> bool {
     false
 }
@@ -216,6 +227,47 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
 /// When that terminal was last read from, which is when something was last typed into it.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The user `pid` runs as, `None` when it cannot be told.
+pub fn owner(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid())
+}
+
+pub(crate) fn listening(pid: u32) -> Option<Vec<super::Listening>> {
+    let held: HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .filter_map(|fd| {
+            let to = std::fs::read_link(fd.ok()?.path()).ok()?;
+            let inode = to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(inode.to_string())
+        })
+        .collect();
+    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    Some(listening_in(&table, &held))
+}
+
+/// `listening` of `/proc/net/unix` as `table`, for a process holding the sockets `held`.
+fn listening_in(table: &str, held: &HashSet<String>) -> Vec<super::Listening> {
+    // `Num RefCount Protocol Flags Type St Inode Path`; flags `00010000` listen.
+    let rows: Vec<(bool, &str, String)> = table
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 8).then(|| (f[3] == "00010000", f[6], f[7..].join(" ")))
+        })
+        .collect();
+    let mine = |r: &&(bool, &str, String)| r.0 && held.contains(r.1);
+    rows.iter()
+        .filter(mine)
+        .map(|(_, _, path)| super::Listening {
+            path: path.clone(),
+            connected: rows.iter().filter(|r| r.2 == *path && !mine(r)).count(),
+        })
+        .collect()
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
@@ -802,5 +854,38 @@ mod power_tests {
         std::fs::write(dir.path().join("AC/online"), "0\n").unwrap();
         std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
         assert!(!power_in(dir.path()).unwrap().on_battery);
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    #[test]
+    fn a_listening_socket_is_told_with_its_connections_also_after_its_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("s.sock");
+        let path = at.to_str().unwrap().to_string();
+        let server = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let seen = || {
+            let all = super::listening(std::process::id()).unwrap();
+            all.into_iter()
+                .find(|l| l.path == path)
+                .map(|l| l.connected)
+        };
+        assert_eq!(seen(), Some(0));
+        let client = std::os::unix::net::UnixStream::connect(&at).unwrap();
+        assert_eq!(seen(), Some(1), "a connection still waiting to be taken");
+        let taken = server.accept().unwrap();
+        assert_eq!(seen(), Some(1));
+        std::fs::remove_file(&at).unwrap();
+        assert_eq!(seen(), Some(1));
+        drop((client, taken));
+        // A child another test has just forked holds a copy until it execs.
+        for _ in 0..100 {
+            if seen() == Some(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(seen(), Some(0));
     }
 }

@@ -86,6 +86,7 @@ const CAREFUL: Program = Program {
         input_box: prompt_glyph_shows,
         typed: None,
         box_closed: false,
+        box_hints: false,
         lines: &USUAL,
     },
     start: Start {
@@ -444,9 +445,10 @@ mod tests {
             input_box,
             typed,
             box_closed,
+            box_hints,
             lines,
         } = screen;
-        assert!(blocking.is_none() && typed.is_none() && !box_closed);
+        assert!(blocking.is_none() && typed.is_none() && !box_closed && !box_hints);
         assert!(matches!(state, StateReader::Unread));
         for shown in ["› ", "❯ go", "$ ", ""] {
             assert_eq!(input_box(shown), prompt_glyph_shows(shown), "{shown:?}");
