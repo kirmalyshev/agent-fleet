@@ -11,32 +11,61 @@ const titled = hub => (hub.name ? `${hub.name} (${hub.address})` : hub.address);
 /** The hub being opened, until another screen is chosen. */
 let waiting = null;
 let retry;
+/** The list of hubs, as last read. */
+let known = [];
+/** Whether the list offers to forget. */
+let editing = false;
 
 function failed(trouble) {
   if (trouble?.kind === 'damaged') return show('damaged');
   say(trouble?.message ?? String(trouble));
 }
 
-async function home() {
-  waiting = null;
-  clearTimeout(retry);
-  await invoke('cancel').catch(() => {});
-  show('home');
-  let hubs = [];
-  try {
-    hubs = await invoke('hubs');
-  } catch (trouble) {
-    return failed(trouble);
+const element = (tag, text, className) => {
+  const made = document.createElement(tag);
+  made.textContent = text;
+  if (className) made.className = className;
+  return made;
+};
+
+/** A hub's row: its name and address, then `notes`. The address stays: two hubs may have one name. */
+function row(hub, ...notes) {
+  const go = element('button', '', 'row');
+  const lines = [element('span', hub.name ?? hub.address, 'name'), element('span', hub.name ? hub.address : 'no name', 'dim'), ...notes];
+  // With spaces between, for whoever reads the row as one text.
+  go.append(...lines.flatMap(line => [line, ' ']));
+  go.onclick = () => open(hub);
+  return go;
+}
+
+const STATE = {away: 'Not answering', refused: 'Does not let this phone in'};
+
+/** Asks a hub once whether it answers, and writes it on its row. Only for a row on the screen. */
+async function check(id, note) {
+  const answer = await invoke('check', {id}).catch(() => 'away');
+  note.textContent = STATE[answer] ?? '';
+  note.className = STATE[answer] ? 'warn' : '';
+}
+
+function list() {
+  const kept = known.find(hub => hub.open);
+  $('back').hidden = !kept;
+  if (kept) {
+    $('back').textContent = `‹ Back to ${kept.name ?? kept.address}`;
+    $('back').onclick = () => open(kept);
   }
+  $('edit').hidden = !known.length;
+  $('edit').textContent = editing ? 'Done' : 'Edit';
+  $('add').hidden = !known.length || editing;
   $('list').replaceChildren(
-    ...hubs.map(hub => {
+    ...known.map(hub => {
       const item = document.createElement('li');
-      const go = document.createElement('button');
-      go.textContent = titled(hub);
-      go.onclick = () => open(hub.id, titled(hub));
-      const remove = document.createElement('button');
-      remove.textContent = 'Forget';
-      remove.className = 'quiet';
+      const note = element('span', hub.open ? '' : 'Checking…', 'dim');
+      const go = row(hub, ...(hub.open ? [element('span', '✓ Open now', 'now')] : []), note);
+      if (hub.open) item.className = 'open';
+      else check(hub.id, note);
+      const remove = element('button', 'Forget', 'forget');
+      remove.hidden = !editing;
       remove.onclick = async () => {
         if (remove.textContent === 'Forget') return void (remove.textContent = 'Forget: sure?');
         await invoke('forget', {id: hub.id}).then(home, failed);
@@ -47,27 +76,63 @@ async function home() {
   );
 }
 
-/** Opens the board; a hub that is away is tried again, less and less often. */
-async function open(id, title, delay = 1000) {
-  waiting = {id, title};
+async function home() {
+  waiting = null;
   clearTimeout(retry);
-  if ($('wait').hidden) show('wait');
-  $('wait-title').textContent = `Connecting to ${title}`;
+  await invoke('cancel').catch(() => {});
+  show('home');
   try {
-    await invoke('open', {id});
+    known = await invoke('hubs');
+  } catch (trouble) {
+    return failed(trouble);
+  }
+  editing = false;
+  // With no hub yet, pairing is all there is to do.
+  $('form').hidden = known.length > 0;
+  list();
+}
+
+/** Opens the board; a hub that is away is tried again, less and less often. */
+async function open(hub, delay = 1000) {
+  const name = hub.name ?? hub.address;
+  const another = waiting?.id !== hub.id;
+  waiting = hub;
+  clearTimeout(retry);
+  // The board behind the list is gone back to as it was; else it is opened as any other.
+  if (hub.open && (await invoke('back', {id: hub.id}).catch(() => false))) return;
+  if (waiting?.id !== hub.id) return;
+  if ($('wait').hidden) show('wait');
+  // A retry keeps the words of the failure before it on the screen.
+  if (another) {
+    $('wait-why').textContent = '';
+    $('wait-title').textContent = `Connecting to ${name}`;
+    $('wait-address').textContent = hub.name ? hub.address : '';
+    const others = known.filter(other => other.id !== hub.id);
+    $('others-box').hidden = !others.length;
+    $('others').replaceChildren(
+      ...others.map(other => {
+        const item = document.createElement('li');
+        item.append(row(other));
+        return item;
+      }),
+    );
+  }
+  try {
+    await invoke('open', {id: hub.id});
   } catch (trouble) {
     // Stale: a later call is under way, and a retry here would take over from it.
-    if (waiting?.id !== id || trouble?.kind === 'stale') return;
+    if (waiting?.id !== hub.id || trouble?.kind === 'stale') return;
     if (trouble?.kind === 'damaged') return show('damaged');
-    $('wait-title').textContent = title;
-    say(trouble?.kind === 'refused' ? `${trouble.message}. If it was removed there, forget it here and pair again.` : (trouble?.message ?? String(trouble)));
-    retry = setTimeout(() => open(id, title, Math.min(delay * 2, 15000)), delay);
+    const refused = trouble?.kind === 'refused';
+    $('wait-title').textContent = refused ? name : `${name} is not answering`;
+    $('wait-why').textContent = (refused ? `${trouble.message}. If it was removed there, forget it here and pair again.` : `${trouble?.message ?? trouble}. Trying again.`);
+    retry = setTimeout(() => open(hub, Math.min(delay * 2, 15000)), delay);
   }
 }
 
 // Back to the app, or a network again: try at once.
 const again = () => {
-  if (waiting && document.visibilityState === 'visible') open(waiting.id, waiting.title);
+  if (waiting && document.visibilityState === 'visible') open(waiting);
 };
 document.addEventListener('visibilitychange', again);
 addEventListener('online', again);
@@ -90,7 +155,8 @@ async function confirm(link) {
     try {
       const paired = await invoke('pair', {link, device: $('device').value});
       $('link').value = '';
-      await open(paired.id, titled(paired));
+      known = await invoke('hubs');
+      await open(paired);
     } catch (trouble) {
       // Left by "Cancel": the list, if it is what is shown, may have the hub by now.
       left = trouble?.kind === 'stale';
@@ -129,6 +195,15 @@ $('cancel-scan').onclick = () => {
 $('read').onclick = () => confirm($('link').value);
 $('cancel-pair').onclick = home;
 $('cancel-wait').onclick = home;
+$('edit').onclick = () => {
+  editing = !editing;
+  list();
+};
+$('add').onclick = () => {
+  $('form').hidden = false;
+  $('add').hidden = true;
+  $('form').scrollIntoView();
+};
 $('start-over').onclick = () =>
   invoke('start_over').then(home, trouble => say(`${trouble?.message ?? trouble}. Clear the app's data in the system's settings, then pair again.`));
 $('device').value = /Android/.test(navigator.userAgent) ? 'Android phone' : 'iPhone';
@@ -137,13 +212,11 @@ $('device').value = /Android/.test(navigator.userAgent) ? 'Android phone' : 'iPh
 async function start() {
   const then = location.hash.slice(1);
   await home();
-  const items = [...document.querySelectorAll('#list li button:first-child')];
   if (then.startsWith('open=')) {
-    const hubs = await invoke('hubs').catch(() => []);
-    const hub = hubs.find(h => h.id === then.slice(5));
-    if (hub) await open(hub.id, titled(hub));
-  } else if (!then && items.length === 1) {
-    items[0].click();
+    const hub = known.find(h => h.id === then.slice(5));
+    if (hub) await open(hub);
+  } else if (!then && known.length === 1) {
+    await open(known[0]);
   }
 }
 addEventListener('hashchange', start);

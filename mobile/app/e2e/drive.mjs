@@ -31,7 +31,7 @@ const page = script => driver.execute(script);
 const until = (script, what, timeout = 60000) => driver.waitUntil(() => page(script).catch(() => false), {timeout, interval: 500, timeoutMsg: what});
 const onScreen = id => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`);
 const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
-const said = text => until(`return document.getElementById('said')?.textContent.includes(${JSON.stringify(text)})`, `never said: ${text}`);
+const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
 const toHubs = async () => {
   await click('button[aria-label="Hubs"]');
@@ -45,6 +45,8 @@ const awaited = script => driver.execute(`return (async () => { ${script} })().c
 async function pair(which) {
   // The hub may name itself already: one name, ours.
   const link = `${hubs('link', which).replace(/&name=[^&]*/, '')}&name=demo-${which}`;
+  // With a hub paired already, the form is behind its button.
+  await click('#add');
   await (await driver.$('#link')).setValue(link);
   await click('#read');
   await onScreen('confirm');
@@ -148,10 +150,39 @@ await step('05-both-are-there-after-a-restart', async () => {
   const names = await listed();
   assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
 });
+// From the press to the board drawn with what it kept: an upper bound, by the time one look takes.
+const drawn = async (press, words) => {
+  const from = await page(`const at = Date.now(); ${press}; return at`);
+  const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && document.querySelector('textarea')?.value === ${JSON.stringify(words)}`;
+  return Number(await driver.waitUntil(() => page(`return ${seen} ? Date.now() : 0`).catch(() => 0), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'})) - from;
+};
+// The element of the page that scrolls.
+const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
+await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
+  const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`, '');
+  const words = 'A made-up task';
+  await (await driver.$('textarea')).setValue(words);
+  await page(`const input = document.querySelector('input[type=file]'); const files = new DataTransfer(); files.items.add(new File(['made up'], 'made-up.txt', {type: 'text/plain'})); input.files = files.files; input.dispatchEvent(new Event('change', {bubbles: true}))`);
+  await until(`return document.body.innerText.includes('made-up.txt') && !document.querySelector('[data-attached="uploading"]')`, 'the file was not attached');
+  await page(`document.activeElement.blur(); ${SCROLLER}.scrollTop = 150`);
+  await sleep(1000);
+  const place = await page(`return ${SCROLLER}.scrollTop`);
+  const took = [];
+  for (let go = 0; go < 5; go++) {
+    await toHubs();
+    took.push(await drawn(`document.getElementById('back').click()`, words));
+    await sleep(1000);
+    assert.ok(await page(`return document.body.innerText.includes('made-up.txt')`), 'the file is gone');
+    assert.equal(await page(`return ${SCROLLER}.scrollTop`), place, 'the place is lost');
+  }
+  const sorted = [...took].sort((a, b) => a - b);
+  console.log(`back: ${took.join(' ')} ms, first load ${first} ms`);
+  return `back: middle ${sorted[2]} ms, worst ${sorted[4]} ms of ${took.join(' ')}; first load ${first} ms; place ${place}`;
+});
 await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
   hubs('stop', 'a');
   await openHub('demo-a');
-  await said('hub not reachable');
+  await said('Trying again');
   hubs('start', 'a');
   await onBoard('it did not come back', 90000);
 });
@@ -192,6 +223,7 @@ await step('10-forget-drops-the-connection-and-the-cookie', async () => {
   const cookies = () => awaited(`return await window.__TAURI_INTERNALS__.invoke('launch_cookies');`);
   // The count sees the cookie of the board just left, or a count of none would say nothing.
   assert.ok((await cookies()) >= 1, 'no launch cookie is seen');
+  await click('#edit');
   await page(`const row = [...document.querySelectorAll('#list li')].find(li => li.textContent.startsWith('demo-b')); row.lastChild.click(); row.lastChild.click();`);
   await driver.waitUntil(async () => (await listed()).length === 1, {timeout: 30000, timeoutMsg: 'still listed'});
   await driver.waitUntil(async () => (await cookies()) === 0, {timeout: 30000, timeoutMsg: 'the cookie is still there'});

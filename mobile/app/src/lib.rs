@@ -24,6 +24,10 @@ use way::{Way, lock, switch, unless_left};
 
 const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
+/// How long a row of the list waits for its hub.
+const ANSWERS: Duration = Duration::from_secs(3);
+/// How long the way back waits to hear that the hub no longer lets the phone in.
+const REFUSES: Duration = Duration::from_millis(500);
 /// The clearing of the web view's data is not waited for by the system's own call: this long at
 /// least, and then until no launch cookie is left.
 const CLEARING: Duration = Duration::from_millis(700);
@@ -37,6 +41,8 @@ struct App {
     /// port is never another's while its page may still be loaded.
     open: tokio::sync::Mutex<Option<Open>>,
     way: Mutex<Way>,
+    /// The hub whose board was last shown, for the list to mark.
+    shown: Mutex<Option<String>>,
     /// The app's page as the web view first had it.
     home: Mutex<Option<Url>>,
 }
@@ -88,6 +94,8 @@ struct HubView {
     id: String,
     address: String,
     name: Option<String>,
+    /// Its board is kept behind the list: the way back to it loads nothing anew.
+    open: bool,
 }
 
 impl From<agent_fleet_phone::Hub> for HubView {
@@ -96,6 +104,7 @@ impl From<agent_fleet_phone::Hub> for HubView {
             id: hub.id,
             address: hub.address,
             name: hub.name,
+            open: false,
         }
     }
 }
@@ -118,7 +127,15 @@ fn read(link: &str) -> Result<PairLink, Trouble> {
 #[tauri::command]
 fn hubs(app: State<'_, App>) -> Result<Vec<HubView>, Trouble> {
     let list = hubs_of(&app)?.list()?;
-    Ok(list.into_iter().map(HubView::from).collect())
+    let shown = lock(&app.way)
+        .kept()
+        .then(|| lock(&app.shown).clone())
+        .flatten();
+    let marked = list.into_iter().map(HubView::from).map(|mut hub| {
+        hub.open = shown.as_ref() == Some(&hub.id);
+        hub
+    });
+    Ok(marked.collect())
 }
 
 /// What a link would pair with, for the person to see first. Nothing is sent.
@@ -129,6 +146,7 @@ fn read_link(link: String) -> Result<HubView, Trouble> {
         id: String::new(),
         address: link.address().to_owned(),
         name: link.name().map(str::to_owned),
+        open: false,
     })
 }
 
@@ -147,6 +165,55 @@ async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubVi
     })
 }
 
+/// Whether the hub `id` answers, for its row in the list: `ok`, `refused`, or `away` when it has
+/// not answered in three seconds. The app's own connection: no web view, cookie or forwarder.
+#[tauri::command]
+async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble> {
+    let hubs = hubs_of(&app)?;
+    Ok(match tokio::time::timeout(ANSWERS, hubs.probe(&id)).await {
+        Ok(Ok(Some(Ok(())))) => "ok",
+        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => "refused",
+        _ => "away",
+    })
+}
+
+/// Goes back to the kept board of the hub `id`, over the same forwarder: nothing is cleared and
+/// no new secret made, so what its page kept is there. `false`: there is no such way, and the
+/// board is opened as usual.
+#[tauri::command]
+async fn back<R: Runtime>(
+    window: WebviewWindow<R>,
+    app: State<'_, App>,
+    id: String,
+) -> Result<bool, Trouble> {
+    let turn = lock(&app.way).ask();
+    let open = app.open.lock().await;
+    let Some(open) = open.as_ref().filter(|open| open.id == id) else {
+        return Ok(false);
+    };
+    if !open.forwarder.alive().await {
+        return Ok(false);
+    }
+    // A phone removed on the hub is told so by `open`. A hub that is slow or away is not waited
+    // for: its board says so itself.
+    let hubs = hubs_of(&app)?;
+    if let Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) =
+        tokio::time::timeout(REFUSES, hubs.probe(&id)).await
+    {
+        return Ok(false);
+    }
+    let Some(at) = lock(&app.way).back(turn) else {
+        return Ok(false);
+    };
+    let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
+    if !matches!(gone, Some(Ok(()))) {
+        let mut way = lock(&app.way);
+        way.leave(None);
+        return Err(Trouble::new("other", "the board did not open"));
+    }
+    Ok(true)
+}
+
 /// The person went elsewhere: a board still being opened does not appear.
 #[tauri::command]
 fn cancel(app: State<'_, App>) {
@@ -163,7 +230,12 @@ async fn disconnect<R: Runtime>(
     lock(&app.way).cancel();
     let mut open = app.open.lock().await;
     if id.is_none_or(|id| open.as_ref().is_some_and(|o| o.id == id)) {
+        lock(&app.way).release();
         *open = None;
+    }
+    // Another hub's board is kept: the web view holds only what is its own.
+    if open.is_some() {
+        return Ok(());
     }
     clear(window).await
 }
@@ -304,10 +376,13 @@ async fn open<R: Runtime>(
         let id = id.clone();
         Ok((Open { id, forwarder }, origin))
     };
+    let shown = &app.shown;
     let go = |open: &Open| {
         let failed = || Trouble::new("other", "the board did not open");
         let launch = Url::parse(&open.forwarder.launch_url()).map_err(|_| failed())?;
-        window.navigate(launch).map_err(|_| failed())
+        window.navigate(launch).map_err(|_| failed())?;
+        *lock(shown) = Some(open.id.clone());
+        Ok(())
     };
     let stale = Trouble::new("stale", "another call took over");
     switch(&app.way, &app.open, probe, make, go, stale).await
@@ -396,7 +471,9 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
         return;
     };
     let state = app.state::<App>();
-    lock(&state.way).leave();
+    // Where the board is, for the way back; asked before the lock, which the answer may need.
+    let at = window.url().ok().map(String::from);
+    lock(&state.way).leave(at);
     let home = lock(&state.home).clone();
     if let Some(mut home) = home {
         home.set_fragment(Some(then));
@@ -467,6 +544,8 @@ pub fn run() {
             forget,
             start_over,
             open,
+            check,
+            back,
             cancel,
             launch_cookies
         ])
@@ -484,7 +563,7 @@ pub fn run() {
                             && nav::is_app_page(load.url())
                             && lock(&state.way).board().is_some()
                         {
-                            lock(&state.way).leave();
+                            lock(&state.way).leave(None);
                         }
                     })
                     .build()?;

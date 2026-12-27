@@ -8,14 +8,18 @@
 </head>
 <body>
 <main id="home" hidden>
+  <p class="bar"><button id="back" hidden></button><button id="edit" hidden>Edit</button></p>
   <h1>Hubs</h1>
-  <ul id="list"></ul>
-  <h2>Pair a hub</h2>
-  <p>On the computer of the hub, run <code>agent-fleet pair</code>.</p>
-  <button id="scan">Scan the QR code</button>
-  <label for="link">Or paste the link</label>
-  <input id="link" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
-  <button id="read">Continue</button>
+  <ul id="list" class="rows"></ul>
+  <button id="add" class="main">Pair a hub</button>
+  <section id="form" hidden>
+    <h2>Pair a hub</h2>
+    <p>On the computer of the hub, run <code>agent-fleet pair</code>.</p>
+    <button id="scan" class="main">Scan the QR code</button>
+    <label for="link">Or paste the link</label>
+    <input id="link" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+    <button id="read">Continue</button>
+  </section>
 </main>
 <main id="confirm" hidden>
   <h1>Pair with this hub?</h1>
@@ -28,7 +32,13 @@
 </main>
 <main id="wait" hidden>
   <h1 id="wait-title"></h1>
-  <button id="cancel-wait" class="quiet">Hubs</button>
+  <p id="wait-address" class="dim"></p>
+  <p id="wait-why"></p>
+  <section id="others-box" hidden>
+    <h2>Another hub</h2>
+    <ul id="others" class="rows"></ul>
+  </section>
+  <button id="cancel-wait" class="main">All hubs</button>
 </main>
 <main id="damaged" hidden>
   <h1>The paired hubs cannot be read</h1>
