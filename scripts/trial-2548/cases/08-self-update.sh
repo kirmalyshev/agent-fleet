@@ -7,7 +7,7 @@ check "the move" adopt
 h=$(hub_pid); o=$(daemons host)
 r 'cp /usr/local/bin/agent-fleet /usr/local/bin/.new && echo >>/usr/local/bin/.new && mv /usr/local/bin/.new /usr/local/bin/agent-fleet'
 # The hub starts the new file in place (same pid): what it runs is then the file at its path.
-runs_new() { [ "$(r "stat -L -c %i /proc/$h/exe")" = "$(r 'stat -c %i /usr/local/bin/agent-fleet')" ]; }
+runs_new() { q "test /proc/$h/exe -ef /usr/local/bin/agent-fleet"; } # as t: root here may not look
 check "the hub runs the new program within 90 s" within 90 runs_new
 row "hub pid" "$([ "$(hub_pid)" = "$h" ] && echo "same, restarted in place" || echo new)"
 row "the hub says" "$(unit_log agent-fleet-hub | grep -E 'replaced|not follow|cannot' | tail -2 | tr '\n' ' ')"
