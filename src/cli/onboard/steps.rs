@@ -34,7 +34,7 @@ use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::program::start::claude_setup;
 use crate::state::{Spawn, State};
-use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -1481,6 +1481,36 @@ async fn served(ctx: &Ctx, slug: &str) {
     }
 }
 
+/// Says before anything is handed out that it will only wait, where this computer's disk has no
+/// room for an agent's tree. A notice: `setup` goes on.
+async fn say_if_too_full(ctx: &Ctx, dir: &Path, slug: &str) {
+    let Ok(repos) = fleet_config::registered(dir) else {
+        return;
+    };
+    let Some(Ok((fleet, _))) = repos
+        .get(slug)
+        .map(|checkout| fleet_config::load(checkout, &ctx.cli.instance))
+    else {
+        return;
+    };
+    let now = state(ctx).await;
+    if let Some(line) = now.and_then(|s| too_full_line(&fleet, &s, &ctx.host_name())) {
+        say(note(line));
+    }
+}
+
+fn too_full_line(fleet: &FleetConfig, state: &State, host: &str) -> Option<String> {
+    let (free, needed) = spawn::too_full(fleet, state, host)?;
+    Some(format!(
+        "This computer is too full for a first agent: {:.1} GB of disk are free, {:.1} GB are \
+         needed. What you ask for waits up to {} hours, and starts by itself if there is room \
+         by then.",
+        free as f64 / 1e9,
+        needed as f64 / 1e9,
+        queued::MAX_WAIT.num_hours()
+    ))
+}
+
 async fn coordinator(
     ctx: &Ctx,
     dir: &Path,
@@ -1960,6 +1990,7 @@ async fn steps(
     journal.reached(Step::HostUp)?;
     journal.doing = Step::Connected;
     served(ctx, &slug).await;
+    say_if_too_full(ctx, dir, &slug).await;
     journal.reached(Step::Connected)?;
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person).await?;
@@ -2418,6 +2449,25 @@ mod tests {
 
     /// A window's name and an asker's id come from other programs: neither may draw over the
     /// question that follows.
+    #[test]
+    fn a_full_disk_is_said_and_one_with_room_is_not() {
+        let fleet = FleetConfig::parse(&crate::setup::fleet_toml(&["claude"])).unwrap();
+        let with = |free: u64| {
+            let mut s = State::default();
+            let host = serde_json::from_value(json!({"agents": 0, "disk_free": free,
+                "disk_total": 100_000_000_000u64, "ts": Utc::now()}));
+            s.hosts.insert("h".into(), host.unwrap());
+            too_full_line(&fleet, &s, "h")
+        };
+        let line = with(9_000_000_000).unwrap();
+        assert!(
+            line.contains("9.0 GB of disk are free, 10.0 GB are needed"),
+            "{line}"
+        );
+        assert!(line.contains("up to 2 hours"), "{line}");
+        assert_eq!(with(10_000_000_000), None);
+    }
+
     #[test]
     fn which_coordinator_shows_what_would_draw_on_the_terminal() {
         use crate::event::{Actor, ActorKind, Envelope, Known};
