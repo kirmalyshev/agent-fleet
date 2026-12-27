@@ -120,26 +120,42 @@ if (isIos)
 await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
   await driver.switchContext('NATIVE_APP');
   try {
+    // The whole screen: a picture taken in the page's context has no strip in it.
+    await driver.saveScreenshot(`${out}/01c-strip-native.png`);
+    const rect = async el => ({...(await el.getLocation()), ...(await el.getSize())});
     const strip = await driver.$(isIos ? '~demo-a' : 'android=new UiSelector().text("demo-a")');
-    const view = await driver.$(isIos ? '-ios class chain:**/XCUIElementTypeWebView' : 'android.webkit.WebView');
-    const top = await strip.getLocation('y');
-    const high = await strip.getSize('height');
+    // A web view is in the tree twice: the view, and inside it the page. Ours is the outer one, the
+    // one the app lays out, so the larger; in a tie the first in the tree, which holds the other.
+    let rects = [];
+    const view = async () => {
+      rects = [];
+      for (const el of await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeWebView' : 'android.webkit.WebView')) rects.push(await rect(el));
+      assert.ok(rects.length, 'no web view');
+      return rects.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+    };
+    const seen = async () => `strip ${JSON.stringify(await rect(strip).catch(() => 'gone'))}, web views ${JSON.stringify(rects)}`;
+    const {y: top, height: high} = await rect(strip);
     // iOS counts in points; Android in pixels, `density / 160` of them to one.
     const point = isIos ? 1 : Number(execFileSync('adb', ['shell', 'wm', 'density'], {encoding: 'utf8'}).match(/\d+(?=\s*$)/)[0]) / 160;
-    assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high`);
-    const page = await view.getLocation('y');
-    assert.ok(Math.abs(page - (top + high)) <= 1, `the page begins at ${page}, the strip ends at ${top + high}`);
+    const at = (await view()).y;
+    const said = await seen();
+    console.log(said);
+    assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high: ${said}`);
+    assert.ok(Math.abs(at - (top + high)) <= 1, `the page begins at ${at}, the strip ends at ${top + high}: ${said}`);
     // While one types: no strip, and the page where the strip was.
-    const field = await driver.$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    const [field] = await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    assert.ok(field, `no field: ${said}`);
     await field.click();
     await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
-    await driver.waitUntil(async () => !(await strip.isDisplayed().catch(() => false)) && Math.abs((await view.getLocation('y')) - top) <= 1, {timeout: 10000, timeoutMsg: 'the strip stayed with the keyboard up'});
+    const gone = async () => !(await strip.isDisplayed().catch(() => false)) && Math.abs((await view()).y - top) <= 1;
+    await driver.waitUntil(gone, {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${await seen()}`));
     await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
     await inWeb();
     await page('document.activeElement.blur()');
     await driver.switchContext('NATIVE_APP');
-    await driver.waitUntil(async () => (await strip.isDisplayed().catch(() => false)) && Math.abs((await view.getLocation('y')) - (top + high)) <= 1, {timeout: 10000, timeoutMsg: 'the strip did not come back'});
-    return `strip ${top}+${high}, page at ${page}`;
+    const back = async () => (await strip.isDisplayed().catch(() => false)) && Math.abs((await view()).y - (top + high)) <= 1;
+    await driver.waitUntil(back, {timeout: 10000}).catch(async () => assert.fail(`the strip did not come back: ${await seen()}`));
+    return said;
   } finally {
     await inWeb();
   }
