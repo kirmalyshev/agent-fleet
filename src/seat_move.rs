@@ -92,6 +92,9 @@ pub(crate) const REST_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long the new chat may take to claim the role.
 pub(crate) const CLAIM_LIMIT: Duration = Duration::from_secs(30 * 60);
 
+const NOT_CLAIMED: &str = "the new chat did not claim the role within 30 minutes, so the \
+    coordinator goes back to herdr";
+
 /// What became of the `/exit` the old coordinator was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Leaving {
@@ -169,11 +172,7 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
         },
         At::Starting { .. } => match &facts.claimed {
             Some(thread) => Step::Seated(thread.clone()),
-            None if facts.age > CLAIM_LIMIT => Step::Return(
-                "the new chat did not claim the role within 30 minutes, so the coordinator \
-                     goes back to herdr"
-                    .into(),
-            ),
+            None if facts.age > CLAIM_LIMIT => Step::Return(NOT_CLAIMED.into()),
             None => Step::Wait,
         },
         At::Seated { .. } => Step::Wait,
@@ -296,7 +295,7 @@ mod tests {
             (
                 starting,
                 with(|f| f.age = CLAIM_LIMIT + Duration::from_secs(1)),
-                Step::Return("the new chat did not claim the role in time".into()),
+                Step::Return(NOT_CLAIMED.into()),
             ),
             (seated, down(), Step::Wait),
             (returning.clone(), facts(), Step::StartHome),
