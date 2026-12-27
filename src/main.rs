@@ -133,6 +133,7 @@ mod update_restart;
 mod version;
 mod wakes;
 mod watch;
+mod whose;
 mod worktree;
 
 use std::collections::BTreeMap;

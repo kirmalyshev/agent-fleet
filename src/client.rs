@@ -921,6 +921,12 @@ impl Client {
         if let Err(r) = crate::event::parse_strict(&raw) {
             bail!("invalid event, not sent: {r:?}");
         }
+        // A background session that is no agent's inherited its name (#2619).
+        if e.actor.kind == crate::event::ActorKind::Agent
+            && let Some(why) = crate::whose::refusal()
+        {
+            bail!(why);
+        }
         Ok(raw)
     }
 
