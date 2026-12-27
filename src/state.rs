@@ -2541,6 +2541,13 @@ impl State {
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Hub
+                    && d.kind == STILL_WAITING
+                    && e.re.is_none()
+                    && let Some(task) = &e.task
+                {
+                    self.note_due_ring(task, &d.to, ts);
+                }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                 }

@@ -2088,13 +2088,10 @@ async fn ring_due_forever(hub: Shared) {
 }
 
 impl Hub {
-    /// Writes each ring a due task asks for that the log does not hold (#2656). The hub is the
-    /// one writer, so an owner on any host hears it once; the id is the same after a restart.
+    /// Writes each ring a due task asks for (#2656). The hub is the one writer, so an owner on
+    /// any host hears it once; the fold reads back from the log who has.
     fn ring_due(&mut self, now: chrono::DateTime<chrono::Utc>) {
         for ring in self.state.due_rings(now) {
-            let at = u64::try_from(ring.day.timestamp_millis()).unwrap_or(0);
-            let hash = fnv1a(FNV_START, ring.seed.as_bytes());
-            let id = ulid::Ulid::from_parts(at, hash.into()).to_string();
             let actor = event::Actor {
                 kind: ActorKind::Hub,
                 id: "hub".into(),
@@ -2109,14 +2106,8 @@ impl Hub {
                 group: None,
             });
             let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
-            e.id = id;
             e.ts = now;
-            let written = match self.store.contains(&e.id) {
-                Ok(true) => Ok(()),
-                Ok(false) => self.append(e.into_event()).map(drop),
-                Err(err) => Err(Reject::Internal(err.to_string())),
-            };
-            if let Err(why) = written {
+            if let Err(why) = self.append(e.into_event()) {
                 self.complain(format_args!("cannot ring a due task: {why:?}"));
             }
         }
@@ -10977,10 +10968,14 @@ console.log("ok");
         post(&mut h, lead, task, line);
         assert!(h.state.asks == before.asks && h.state.msgs() == before.msgs());
         assert!(h.state.tasks == before.tasks);
-        let due = json!({"type": "task.due", "data": {"due": "2026-03-02T03:00:00Z"}});
-        post(&mut h, root, task, due);
-
-        let now: chrono::DateTime<chrono::Utc> = "2026-03-02T04:00:00Z".parse().unwrap();
+        let now = chrono::Utc::now();
+        let ago = (now - chrono::Duration::days(3)).to_rfc3339();
+        post(
+            &mut h,
+            root,
+            task,
+            json!({"type": "task.due", "data": {"due": ago}}),
+        );
         let asks = h.state.asks.clone();
         let events = h.events;
         h.ring_due(now);
