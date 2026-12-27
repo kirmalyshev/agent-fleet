@@ -180,6 +180,31 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
     Ok(agent.into())
 }
 
+/// `tell peer:<hub>/<name>`: this hub sends it over its link and says whether the other one
+/// took it. Never spooled: with no link it is refused.
+async fn tell_peer(
+    ctx: &Ctx,
+    to: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    answers: Option<&str>,
+) -> Result<()> {
+    let body = serde_json::json!({
+        "actor": ctx.me().await?,
+        "project": ctx.cli.project,
+        "to": to,
+        "kind": kind,
+        "ref": reference,
+        "text": text,
+        "answers": answers,
+    });
+    let sent = ctx.client()?.post_json("/peer/tell", &body).await?;
+    let id = sent["id"].as_str().unwrap_or_default();
+    println!("msg.sent {id}: {to} has it on its hub; `agent-fleet sent` shows how far it gets");
+    Ok(())
+}
+
 /// `tell human:board DONE press:<press>`: the answer to a board task that needs no work (#1902).
 /// The hub says who may, and for which task.
 async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Result<()> {
@@ -490,6 +515,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         text,
         force,
         goal,
+        answers,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -506,6 +532,15 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     }
     // `-`: from the standard input, for words that must not pass through a shell (#2192).
     let text = crate::cli::chat::words_or_stdin(text.join(" "))?;
+    if crate::agent_id::peer_of(agent).is_some() {
+        if goal.is_some() || *force {
+            bail!("--goal and --force do not go to another hub");
+        }
+        return tell_peer(ctx, agent, kind, reference, &text, answers.as_deref()).await;
+    }
+    if answers.is_some() {
+        bail!("--answers goes with a tell to another hub");
+    }
     if agent == event::BOARD_ACTOR {
         return answer_board(ctx, kind, reference, &text).await;
     }

@@ -1,0 +1,660 @@
+//! The link between two hubs (#2570; `crate::peers` has its files and frames). One hub dials and
+//! keeps one WebSocket; tells and receipts cross it both ways, each frame answered. A peer token
+//! opens this route and nothing else, and over it there are only the two frames: the far hub
+//! sends words, never an event, and this hub writes its own.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection};
+use axum::extract::{Extension, State as AxState};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+
+use super::{Accepted, Hub, Reject, Scope, Shared, Tokens, canonical, error, reject, same};
+use crate::agent_id::{peer_of, short};
+use crate::event::{
+    Actor, ActorKind, AgentState, COORDINATOR, Envelope, Known, MsgDelivered, MsgRead, MsgSent,
+    TellKind,
+};
+use crate::peers::{self, Carried, Dialed, Frame, Receipt};
+use crate::state::{PeerPhase, STILL_WAITING};
+
+/// How often the hub looks for reminders, receipts and links to dial.
+const TICK: Duration = Duration::from_secs(1);
+const PING: Duration = Duration::from_secs(15);
+/// A link that said nothing this long is down.
+const SILENT: Duration = Duration::from_secs(45);
+/// How long one frame waits for its reply.
+const REPLY: Duration = Duration::from_secs(10);
+const REDIAL: Duration = Duration::from_secs(5);
+/// Unread tells of one peer this hub holds before it takes no more.
+const MAX_WAITING: usize = 200;
+/// The project of the events this hub writes for a peer.
+const PROJECT: &str = "peer";
+
+type Pending = Arc<Mutex<BTreeMap<u64, oneshot::Sender<Option<String>>>>>;
+
+/// A link that is up.
+#[derive(Clone)]
+pub(super) struct Link {
+    out: mpsc::UnboundedSender<String>,
+    pending: Pending,
+    next: Arc<std::sync::atomic::AtomicU64>,
+}
+
+enum Failed {
+    /// The far hub said no.
+    Refused(String),
+    /// No reply: the frame may or may not have arrived.
+    Lost,
+}
+
+impl Link {
+    async fn call(&self, frame: impl FnOnce(u64) -> Frame) -> Result<(), Failed> {
+        let req = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(req, tx);
+        let sent = serde_json::to_string(&frame(req))
+            .ok()
+            .is_some_and(|text| self.out.send(text).is_ok());
+        let reply = match sent {
+            true => tokio::time::timeout(REPLY, rx).await.ok(),
+            false => None,
+        };
+        self.pending.lock().unwrap().remove(&req);
+        match reply {
+            Some(Ok(None)) => Ok(()),
+            Some(Ok(Some(why))) => Err(Failed::Refused(why)),
+            Some(Err(_)) | None => Err(Failed::Lost),
+        }
+    }
+}
+
+/// The hub's side of its links.
+#[derive(Default)]
+pub(super) struct Peers {
+    links: BTreeMap<String, Link>,
+    /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
+    /// the far hub's table ignores a repeat.
+    receipted: BTreeMap<String, Receipt>,
+}
+
+/// Takes a link's place in the hub and gives it up however the link ends.
+struct Seat {
+    hub: Shared,
+    peer: String,
+    link: Link,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut hub = self.hub.lock().unwrap_or_else(|e| e.into_inner());
+        // A newer link of the same peer stays.
+        if hub
+            .peers
+            .links
+            .get(&self.peer)
+            .is_some_and(|l| l.out.same_channel(&self.link.out))
+        {
+            hub.peers.links.remove(&self.peer);
+            eprintln!("agent-fleet hub: the link to hub {} is down", self.peer);
+        }
+        self.link.pending.lock().unwrap().clear();
+    }
+}
+
+/// One link, from the socket up to its end. `keep` says whether it is still wanted.
+async fn carry<S, M, E>(
+    hub: Shared,
+    peer: String,
+    mut socket: S,
+    text: fn(String) -> M,
+    ping: fn() -> M,
+    read: fn(M) -> Option<String>,
+    keep: impl Fn() -> bool,
+) where
+    S: Stream<Item = Result<M, E>> + Sink<M> + Unpin,
+{
+    let (out, mut outbox) = mpsc::unbounded_channel();
+    let link = Link {
+        out,
+        pending: Pending::default(),
+        next: Arc::default(),
+    };
+    hub.lock()
+        .unwrap()
+        .peers
+        .links
+        .insert(peer.clone(), link.clone());
+    eprintln!("agent-fleet hub: the link to hub {peer} is up");
+    let seat = Seat { hub, peer, link };
+    let mut tick = tokio::time::interval(PING);
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let send = tokio::select! {
+            said = socket.next() => {
+                let Some(Ok(said)) = said else { break };
+                heard = tokio::time::Instant::now();
+                if let Some(said) = read(said) {
+                    seat.hear(&said);
+                }
+                continue;
+            }
+            Some(frame) = outbox.recv() => text(frame),
+            _ = tick.tick() => {
+                if heard.elapsed() > SILENT || !keep() {
+                    break;
+                }
+                ping()
+            }
+        };
+        if !matches!(
+            tokio::time::timeout(REPLY, socket.send(send)).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+}
+
+impl Seat {
+    /// One frame from the far hub. A frame of a later version this one cannot read is passed by:
+    /// its sender hears no reply and says so.
+    fn hear(&self, said: &str) {
+        let Ok(frame) = serde_json::from_str::<Frame>(said) else {
+            return;
+        };
+        let (req, done) = match frame {
+            Frame::Reply { req, refused } => {
+                if let Some(waits) = self.link.pending.lock().unwrap().remove(&req) {
+                    let _ = waits.send(refused);
+                }
+                return;
+            }
+            Frame::Tell { req, tell } => {
+                (req, self.hub.lock().unwrap().peer_take(&self.peer, tell))
+            }
+            Frame::Receipt { req, id, what } => {
+                let mut hub = self.hub.lock().unwrap();
+                (req, hub.peer_heard(&self.peer, &id, what))
+            }
+        };
+        let reply = Frame::Reply {
+            req,
+            refused: done.err(),
+        };
+        if let Ok(reply) = serde_json::to_string(&reply) {
+            let _ = self.link.out.send(reply);
+        }
+    }
+}
+
+fn why(r: Reject) -> String {
+    match r {
+        Reject::BadRequest(m) | Reject::Forbidden(m) | Reject::Conflict(m) => m,
+        Reject::Internal(m) => format!("the hub failed: {m}"),
+    }
+}
+
+/// A short name as it crosses: one word, no path.
+fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && !name.contains(|c: char| c == '/' || c.is_whitespace())
+}
+
+impl Hub {
+    fn peer_event(&mut self, id: &str, body: Known, re: Option<&str>) -> Result<(), String> {
+        let actor = Actor {
+            kind: ActorKind::Hub,
+            id: id.into(),
+        };
+        let mut e = Envelope::new(actor, PROJECT, body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        self.append(e.into_event()).map(drop).map_err(why)
+    }
+
+    /// A tell the hub `peer` sends to an agent here: checked, and written as this hub's own
+    /// `msg.sent`.
+    fn peer_take(&mut self, peer: &str, tell: Carried) -> Result<(), String> {
+        if !canonical(&tell.id) {
+            return Err("the tell's id is not a ULID".into());
+        }
+        // Sent again after a lost reply.
+        if self.store.contains(&tell.id).map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        if !peers::crosses(&tell.kind) {
+            return Err(format!(
+                "a {} does not cross hubs; {} do",
+                tell.kind,
+                peers::CROSSING
+            ));
+        }
+        if !is_name(&tell.from) || !is_name(&tell.to) {
+            return Err("a name is one word".into());
+        }
+        if tell.text.len() > peers::MAX_TEXT
+            || tell.reference.len() > 200
+            || tell.reference.contains(['\n', '\r'])
+        {
+            return Err("the text or the ref is too long".into());
+        }
+        if !crate::files::found(&tell.text).is_empty() {
+            return Err("a file does not cross hubs".into());
+        }
+        let prefix = format!("peer:{peer}/");
+        let held = self
+            .state
+            .queued()
+            .filter(|(_, m)| m.msg.from.starts_with(&prefix))
+            .count();
+        if held >= MAX_WAITING {
+            return Err(format!(
+                "{MAX_WAITING} tells of yours are still unread here"
+            ));
+        }
+        let to = match tell.to.as_str() {
+            COORDINATOR if self.state.coordinator().is_some() => COORDINATOR.to_string(),
+            COORDINATOR => return Err("nobody holds the coordinator role there".into()),
+            name => match self.state.agents_named(name).as_slice() {
+                [one] => (*one).clone(),
+                [] => return Err(format!("no agent named {name} is up there")),
+                _ => return Err(format!("{name} is more than one agent there")),
+            },
+        };
+        let body = Known::MsgSent(MsgSent {
+            to,
+            kind: TellKind::parse(&tell.kind).wire().into(),
+            reference: tell.reference,
+            text: tell.text,
+            closes: Vec::new(),
+            group: None,
+        });
+        let actor = Actor {
+            kind: ActorKind::Hub,
+            id: format!("{prefix}{}", tell.from),
+        };
+        let mut e = Envelope::new(actor, PROJECT, body);
+        e.id = tell.id;
+        if let Some(re) = tell.answers.filter(|a| canonical(a)) {
+            e = e.re(&re);
+        }
+        self.append(e.into_event()).map(drop).map_err(why)
+    }
+
+    /// The far hub's receipt for a tell sent to it.
+    fn peer_heard(&mut self, peer: &str, id: &str, what: Receipt) -> Result<(), String> {
+        let Some(p) = self
+            .state
+            .peer_tells
+            .get(id)
+            .filter(|p| p.outgoing() && p.peer() == peer)
+        else {
+            return Err("no such tell was sent to you".into());
+        };
+        let at = Utc::now();
+        let phase = match what {
+            Receipt::Delivered => PeerPhase::Delivered { at },
+            Receipt::Read => PeerPhase::Read { at },
+            Receipt::Failed => PeerPhase::Failed { at },
+        };
+        if p.phase.next(phase).is_none() {
+            return Ok(());
+        }
+        let body = match what {
+            Receipt::Read => Known::MsgRead(MsgRead {}),
+            Receipt::Delivered | Receipt::Failed => Known::MsgDelivered(MsgDelivered {
+                to: p.to.clone(),
+                observed: AgentState::Unknown,
+                rung: None,
+                attempts: Some(u32::from(what == Receipt::Delivered)),
+                ack: true,
+                session: None,
+                taken: false,
+            }),
+        };
+        self.peer_event(&format!("peer:{peer}"), body, Some(id))
+    }
+
+    /// The receipts owed over the links that are up.
+    fn peer_owed(&mut self) -> Vec<(Link, String, Receipt)> {
+        let tells = &self.state.peer_tells;
+        self.peers.receipted.retain(|id, _| tells.contains_key(id));
+        tells
+            .iter()
+            .filter(|(_, p)| !p.outgoing())
+            .filter_map(|(id, p)| {
+                let what = match p.phase {
+                    PeerPhase::Delivered { .. } => Receipt::Delivered,
+                    PeerPhase::Read { .. } => Receipt::Read,
+                    PeerPhase::Failed { .. } => Receipt::Failed,
+                    PeerPhase::Sent | PeerPhase::Answered { .. } => return None,
+                };
+                let link = self.peers.links.get(p.peer())?;
+                (self.peers.receipted.get(id) != Some(&what))
+                    .then(|| (link.clone(), id.clone(), what))
+            })
+            .collect()
+    }
+
+    /// Tells each sender, once, of a question to another hub that nobody answered in time.
+    fn peer_remind(&mut self, dialed: &[Dialed], now: DateTime<Utc>) {
+        let due: Vec<_> = self
+            .state
+            .peer_tells
+            .iter()
+            .filter(|(_, p)| p.outgoing() && p.unanswered() && !p.reminded)
+            .filter(|(_, p)| {
+                let hours = dialed
+                    .iter()
+                    .find(|d| d.name == p.peer())
+                    .map_or(peers::REMIND_HOURS, |d| d.remind_hours);
+                now - p.since >= chrono::Duration::hours(hours.into())
+            })
+            .map(|(id, p)| {
+                let text = format!(
+                    "no answer from {} after {}h to your {} (it is {})",
+                    p.to,
+                    (now - p.since).num_hours(),
+                    p.kind,
+                    p.phase.word()
+                );
+                let tell = MsgSent {
+                    to: self.state.current(&p.from).to_string(),
+                    kind: STILL_WAITING.into(),
+                    reference: p.reference.clone(),
+                    text,
+                    closes: Vec::new(),
+                    group: None,
+                };
+                (id.clone(), tell)
+            })
+            .collect();
+        for (id, tell) in due {
+            if let Err(e) = self.peer_event("hub", Known::MsgSent(tell), Some(&id)) {
+                eprintln!("agent-fleet hub: cannot tell the sender of {id}: {e}");
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct TellBody {
+    actor: Actor,
+    project: String,
+    /// `peer:<peer>/<name>`.
+    to: String,
+    kind: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    text: String,
+    #[serde(default)]
+    answers: Option<String>,
+}
+
+/// `POST /peer/tell`, for this hub's own agents: sent only when the far hub has taken it, and
+/// logged here only then. Nothing is queued.
+pub(super) async fn post_tell(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<TellBody>,
+) -> Response {
+    match send(&hub, &scope, b).await {
+        Ok(a) => Json(json!({ "id": a.id })).into_response(),
+        Err(r) => reject(r),
+    }
+}
+
+async fn send(hub: &Shared, scope: &Scope, b: TellBody) -> Result<Accepted, Reject> {
+    if b.actor.kind != ActorKind::Agent || !scope.may_post(&b.actor) {
+        return Err(Reject::Forbidden(format!(
+            "this token may not tell as {}",
+            b.actor.id
+        )));
+    }
+    let Some((peer, name)) = peer_of(&b.to).zip(b.to.split_once('/').map(|x| x.1)) else {
+        return Err(Reject::BadRequest(format!(
+            "{:?} is not peer:<hub>/<agent>",
+            b.to
+        )));
+    };
+    if !peers::crosses(&b.kind) {
+        return Err(Reject::BadRequest(format!(
+            "a {} does not cross hubs; {} do",
+            b.kind,
+            peers::CROSSING
+        )));
+    }
+    if b.text.len() > peers::MAX_TEXT {
+        return Err(Reject::BadRequest(format!(
+            "the text is over {} bytes",
+            peers::MAX_TEXT
+        )));
+    }
+    if !crate::files::found(&b.text).is_empty() {
+        return Err(Reject::BadRequest(
+            "a file does not cross hubs: say where it can be read".into(),
+        ));
+    }
+    let id = ulid::Ulid::new().to_string();
+    let carried = Carried {
+        id: id.clone(),
+        from: short(&b.actor.id).into(),
+        to: name.into(),
+        kind: b.kind.clone(),
+        reference: b.reference.clone(),
+        text: b.text.clone(),
+        answers: b.answers.clone(),
+    };
+    // Once more after a lost reply, under the same id: the far hub takes it once.
+    for again in [false, true] {
+        let link = hub.lock().unwrap().peers.links.get(peer).cloned();
+        let Some(link) = link else {
+            let why = match again {
+                false => format!(
+                    "no link to hub {peer}: it is not set up, or the connection is down; nothing was sent"
+                ),
+                true => format!("the link to hub {peer} dropped: the tell may have arrived there"),
+            };
+            return Err(Reject::Conflict(why));
+        };
+        let tell = carried.clone();
+        match link.call(|req| Frame::Tell { req, tell }).await {
+            Ok(()) => break,
+            Err(Failed::Refused(why)) => {
+                return Err(Reject::Conflict(format!("hub {peer} refused it: {why}")));
+            }
+            Err(Failed::Lost) if !again => {}
+            Err(Failed::Lost) => {
+                return Err(Reject::Conflict(format!(
+                    "hub {peer} did not reply: the tell may have arrived there"
+                )));
+            }
+        }
+    }
+    let body = Known::MsgSent(MsgSent {
+        to: b.to,
+        kind: b.kind,
+        reference: b.reference,
+        text: b.text,
+        closes: Vec::new(),
+        group: None,
+    });
+    let mut e = Envelope::new(b.actor, &b.project, body);
+    e.id = id;
+    if let Some(re) = b.answers.filter(|a| canonical(a)) {
+        e = e.re(&re);
+    }
+    let mut hub = hub.lock().unwrap();
+    hub.state.canonical(&mut e);
+    hub.append(e.into_event())
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// `GET /peer/link`: the other hub dials in. Only a peer token opens it, read at each dial.
+pub(super) async fn accept(
+    AxState(hub): AxState<Shared>,
+    Extension(tokens): Extension<Arc<Tokens>>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let known = tokens.peers_dir.as_deref().and_then(|dir| {
+        let file = dir.join(peers::TOKENS);
+        let token = bearer(&headers)?.to_string();
+        let peer = peers::accepted(&file, &token, same)?;
+        Some((file, token, peer))
+    });
+    let Some((file, token, peer)) = known else {
+        return error(StatusCode::UNAUTHORIZED, "missing or wrong peer token");
+    };
+    match ws {
+        Ok(ws) => ws
+            .max_message_size(peers::MAX_FRAME)
+            .on_upgrade(move |socket: WebSocket| {
+                let name = peer.clone();
+                let keep = move || peers::accepted(&file, &token, same).as_ref() == Some(&name);
+                carry(
+                    hub,
+                    peer,
+                    socket,
+                    |t| Message::Text(t.into()),
+                    || Message::Ping(Default::default()),
+                    |m| match m {
+                        Message::Text(t) => Some(t.as_str().to_string()),
+                        _ => None,
+                    },
+                    keep,
+                )
+            }),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Dials `to` and carries the link until it ends.
+async fn dial(hub: &Shared, to: &Dialed) -> anyhow::Result<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+    use tokio_tungstenite::tungstenite::{Message, http};
+    let url = format!(
+        "{}/peer/link",
+        to.url.trim_end_matches('/').replacen("http", "ws", 1)
+    );
+    let mut request = url.into_client_request()?;
+    let bearer = http::HeaderValue::from_str(&format!("Bearer {}", to.token))?;
+    request
+        .headers_mut()
+        .insert(http::header::AUTHORIZATION, bearer);
+    let config = WebSocketConfig::default().max_message_size(Some(peers::MAX_FRAME));
+    let dialing = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
+    let (socket, _) = tokio::time::timeout(REPLY, dialing).await??;
+    carry(
+        hub.clone(),
+        to.name.clone(),
+        socket,
+        |t| Message::Text(t.into()),
+        || Message::Ping(Default::default()),
+        |m| match m {
+            Message::Text(t) => Some(t.as_str().to_string()),
+            _ => None,
+        },
+        || true,
+    )
+    .await;
+    Ok(())
+}
+
+/// The hub's work for its peers: dials those its `peers` file names, sends the receipts it owes
+/// and the reminders that are due. The file is read each time, so `peer add` and `peer rm` take
+/// effect without a restart.
+pub(super) fn start(hub: &Shared, dir: PathBuf) {
+    tokio::spawn(run(Arc::downgrade(hub), dir));
+}
+
+async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
+    // The dropped set aborts the dials with the hub.
+    let mut dials = tokio::task::JoinSet::new();
+    let mut up: BTreeMap<String, (Dialed, tokio::task::AbortHandle)> = BTreeMap::new();
+    let mut unread = String::new();
+    while let Some(hub) = hub.upgrade() {
+        let dialed = read_dialed(&dir, &mut unread);
+        while dials.try_join_next().is_some() {}
+        up.retain(|name, (entry, task)| {
+            let wanted = dialed.iter().any(|d| d.name == *name && d == entry);
+            if !wanted {
+                task.abort();
+            }
+            wanted && !task.is_finished()
+        });
+        for to in &dialed {
+            if !up.contains_key(&to.name) {
+                let (hub, entry) = (hub.clone(), to.clone());
+                let task = dials.spawn(async move {
+                    if let Err(e) = dial(&hub, &entry).await {
+                        eprintln!("agent-fleet hub: cannot dial hub {}: {e:#}", entry.name);
+                    }
+                    tokio::time::sleep(REDIAL).await;
+                });
+                up.insert(to.name.clone(), (to.clone(), task));
+            }
+        }
+        let owed = {
+            let mut hub = hub.lock().unwrap();
+            hub.peer_remind(&dialed, Utc::now());
+            hub.peer_owed()
+        };
+        for (link, id, what) in owed {
+            let receipt = id.clone();
+            let taken = link
+                .call(|req| Frame::Receipt {
+                    req,
+                    id: receipt,
+                    what,
+                })
+                .await;
+            // Refused or lost: it goes again.
+            if taken.is_ok() {
+                hub.lock().unwrap().peers.receipted.insert(id, what);
+            }
+        }
+        drop(hub);
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// The `peers` file; a broken one dials nobody and is said once.
+fn read_dialed(dir: &Path, said: &mut String) -> Vec<Dialed> {
+    match peers::dialed(&dir.join(peers::DIALED)) {
+        Ok(d) => {
+            said.clear();
+            d
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            if *said != e {
+                eprintln!("agent-fleet hub: {e}");
+                *said = e;
+            }
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
