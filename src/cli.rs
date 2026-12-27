@@ -762,8 +762,8 @@ pub(crate) enum Cmd {
         fresh: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
-    /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
+    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
