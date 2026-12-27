@@ -399,7 +399,7 @@ The command waits for the host's answer, up to 10 minutes. `agent-fleet ps` must
 An answer that starts `queued` says that this machine is too busy for one more agent now, and why.
 The host starts it by itself, for up to 2 h: wait until `agent-fleet ps` shows it. To drop it instead:
 `agent-fleet unqueue <id> --as agent:NAME/SESSION/me`. Then remove it, in a terminal of your own
-(an agent needs your yes for this: `agent-fleet ask retire`):
+(an agent needs your yes for this):
 
 ```sh
 agent-fleet retire check-second --as agent:NAME/SESSION/me

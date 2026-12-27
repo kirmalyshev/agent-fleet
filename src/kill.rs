@@ -572,14 +572,16 @@ pub fn is_agent_program(t: &Table, pid: u32) -> bool {
 }
 
 /// Whether the process `me` is a person's own command (#2674): at a terminal, with its parents
-/// readable up to init and no agent program among them. The environment is not asked, so
+/// readable up to the first one (init, or in a container the one `docker exec` started) and no
+/// agent program among them. The environment is not asked, so
 /// unsetting it changes nothing. A rule of good faith, not a lock. `Err` says which failed.
 pub(crate) fn person(t: &Table, me: u32, terminal: bool) -> Result<(), &'static str> {
     if !terminal {
         return Err("standard input is not a terminal");
     }
     let above = ancestors(t, me);
-    if above.last() != Some(&1) || !t.contains_key(&1) {
+    let top = above.last().copied().unwrap_or(me);
+    if t.get(&top).is_none_or(|p| p.ppid != 0) {
         return Err("this command's parent processes cannot be read up to the first one");
     }
     if above.iter().any(|&p| is_agent_program(t, p)) {
@@ -3243,6 +3245,9 @@ mod person_tests {
             (4, 3, "agent-fleet"),
         ];
         assert_eq!(person(&table(&own), 4, true), Ok(()));
+        // A shell `docker exec` started has no parent in its container.
+        let exec = [(7, 0, "bash"), (4, 7, "agent-fleet")];
+        assert_eq!(person(&table(&exec), 4, true), Ok(()));
         let why =
             |rows: &[(u32, u32, &str)], terminal| person(&table(rows), 4, terminal).unwrap_err();
         assert!(why(&own, false).contains("terminal"));

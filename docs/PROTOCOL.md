@@ -3314,7 +3314,7 @@ life began, answered `yes` by a press, and named by no retire that is open or re
 that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). Even
 then `--decide delete` is refused, and a standing lead still needs `--replace-lead`. `retire
 --worktree` of the tree an agent is up or away in is refused too. A person's command is one whose
-standard input is a terminal and whose parents can be read up to the first process with no agent
+standard input is a terminal and whose parents can be read up to the first one with no agent
 program among them; whatever cannot be read counts as an agent, so a person in a pane whose
 multiplexer server an agent started is refused. It is a rule of good faith, not a lock: the check
 is the command's, and an older command or a write by hand passes it. `--pane-only`, `--give-up`,
