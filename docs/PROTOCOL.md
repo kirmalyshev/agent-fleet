@@ -4998,19 +4998,19 @@ still in its pane, and, without `anyway`, not at a prompt; whatever the hub or t
 counts for nothing.
 
 So that nothing is typed late, a host sends `{"type":"beat","at":<ms of its wall clock>}` each
-second on a view that types, the hub passes its number on and nothing else, and the page puts `"beat":<the newest
-`at` it had when the key was pressed>` on each `text`, `paste`, `key` and `send`. At each write,
-the paste and the Enter of a message each, the host refuses (`it came too late`) an input whose
-beat is missing, later than its clock, or more than 5 s behind it: a stalled line or a sleeping
-machine on either side hands over old keys. The hub refuses at once, `the line to that computer is
-stalled`, while its newest beat is more than 5 s old. A change of the word ends the view without `final`, and what still waited to
-be typed is dropped. The host logs once a view that it is typed into. `scrolled` is said to a view
-that only reads too; only a write scrolls the pane. `gone` with `"final": true`
-is not tried again; without it the page retries. At most 4 views a host; a host has 10 s to answer;
-the hub holds one message of at most 4 MiB a view, and ends one whose browser takes nothing for
-30 s. Nothing shown is logged or kept. Once reading of a machine is on, whoever holds the hub's
-shared token or a paired phone sees the screens of its coordinator and leads, with whatever stands
-on them, secrets included. Every agent on the hub's machine could too.
+second on a view that types, the hub passes its number on and nothing else, and the page puts
+`"beat":<the newest `at` it had when the key was pressed>` on each `text`, `paste`, `key` and
+`send`. At each write, the paste and the Enter of a message each, the host refuses (`it came too
+late`) an input whose beat is missing, later than its clock, or more than 5 s behind it: a stalled
+line or a sleeping machine on either side hands over old keys. The hub refuses at once, `the line
+to that computer is stalled`, while its newest beat is more than 5 s old. A change of the word ends
+the view without `final`, and what still waited to be typed is dropped. The host logs once a view
+that it is typed into. `scrolled` is said to a view that only reads too; only a write scrolls the
+pane. `gone` with `"final": true` is not tried again; without it the page retries. At most 4 views
+a host; a host has 10 s to answer; the hub holds one message of at most 4 MiB a view, and ends one
+whose browser takes nothing for 30 s. Nothing shown is logged or kept. Once reading of a machine is
+on, whoever holds the hub's shared token or a paired phone sees the screens of its coordinator and
+leads, with whatever stands on them, secrets included. Every agent on the hub's machine could too.
 
 **What a paired phone reaches** is a router of its own: `/`, `/board/app/<build>/<name>`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/goals/decisions`, `GET /board/panes`, the WebSocket
