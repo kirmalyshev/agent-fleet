@@ -15,11 +15,14 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::{CALL_TIMEOUT, HERDR_PROTOCOL, NotTaken, WAIT_POLL, Want, acted, wants_of};
 
-/// A worktree this backend made, keyed by the terminal (`workspace_id`) opened in it. Unlike
-/// herdr, Core has no worktree inventory of its own, so this small local map is the durable
-/// proof `worktree.remove` needs after the host restarts.
+/// A worktree this backend made, keyed by its path. Unlike herdr, Core has no worktree
+/// inventory of its own, so this small local map is the durable proof `worktree.remove` needs
+/// after the host restarts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Tree {
+    /// The terminal (`workspace_id`) opened in it; `None` once Core gave that address to a
+    /// later one, which it may after a restart.
+    pane: Option<String>,
     repo: String,
     path: String,
     branch: String,
@@ -650,18 +653,33 @@ impl HerdrApp {
             "export HERDR_PANE_ID=\"$HC_TERMINAL_ID\"\nexport HERDR_SESSION={}\nunset HC_SOCKET HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SESSION HERDR_SOCKET_PATH HERDR_ENV\nexec \"$@\"",
             crate::cmdline::sh_quote(&self.session)
         );
-        self.rpc(
-            "terminal.run",
-            json!({
-                "argv": ["/bin/sh", "-c", script, "fleet", "/bin/sh", "-i"],
-                "cwd": cwd,
-                "labels": labels,
-                "no_parent": true,
-                "no_notify": true,
-                "rm": true,
-            }),
-        )
-        .await
+        let made = self
+            .rpc(
+                "terminal.run",
+                json!({
+                    "argv": ["/bin/sh", "-c", script, "fleet", "/bin/sh", "-i"],
+                    "cwd": cwd,
+                    "labels": labels,
+                    "no_parent": true,
+                    "no_notify": true,
+                    "rm": true,
+                }),
+            )
+            .await?;
+        self.detach(&address_of(&made)?)?;
+        Ok(made)
+    }
+
+    /// `pane` is a new terminal: an older record naming it keeps its tree and loses the address.
+    fn detach(&self, pane: &str) -> Result<()> {
+        let mut stale = false;
+        for t in self.trees.lock().unwrap().values_mut() {
+            if t.pane.as_deref() == Some(pane) {
+                t.pane = None;
+                stale = true;
+            }
+        }
+        if stale { self.save_trees() } else { Ok(()) }
     }
 
     fn save_trees(&self) -> Result<()> {
@@ -871,7 +889,15 @@ impl HerdrApp {
     }
 
     async fn close_terminal(&self, key: &str, workspace: bool) -> Result<Value> {
-        match self.kept().await.and_then(|terms| Self::one(terms, key)) {
+        // The live one first: a lost terminal may still carry the name of its successor.
+        let found = self.kept().await.and_then(|terms| {
+            let live: Vec<Value> = terms.iter().filter(|t| !lost(t)).cloned().collect();
+            match Self::one(live, key) {
+                Err(e) if format!("{e:#}").contains("pane_not_found") => Self::one(terms, key),
+                found => found,
+            }
+        });
+        match found {
             Ok(t) => {
                 let address = t["address"].as_str().unwrap_or_default();
                 match self
@@ -970,12 +996,13 @@ impl HerdrApp {
                 let pane = address_of(&made).map_err(acted)?;
                 {
                     let mut trees = self.trees.lock().unwrap();
-                    // One record a tree, and none for a tree that is gone: an old entry must
-                    // never name this one.
-                    trees.retain(|_, t| t.path != tree && Path::new(&t.path).exists());
+                    // None for a tree that is gone, and one a path: an old entry of this path
+                    // is replaced.
+                    trees.retain(|_, t| Path::new(&t.path).exists());
                     trees.insert(
-                        pane.clone(),
+                        tree.clone(),
                         Tree {
+                            pane: Some(pane.clone()),
                             repo: repo.clone(),
                             path: tree.clone(),
                             branch: branch.clone(),
@@ -1009,15 +1036,13 @@ impl HerdrApp {
                     .trees
                     .lock()
                     .unwrap()
-                    .iter()
-                    .filter(|(_, t)| {
-                        crate::scan::real(&t.repo) == repo && Path::new(&t.path).exists()
-                    })
-                    .map(|(pane, t)| {
+                    .values()
+                    .filter(|t| crate::scan::real(&t.repo) == repo && Path::new(&t.path).exists())
+                    .map(|t| {
                         json!({
                             "branch": t.branch,
                             "label": t.label,
-                            "open_workspace_id": pane,
+                            "open_workspace_id": t.pane,
                             "path": t.path,
                         })
                     })
@@ -1030,7 +1055,8 @@ impl HerdrApp {
                     .trees
                     .lock()
                     .unwrap()
-                    .get(&pane)
+                    .values()
+                    .find(|t| t.pane.as_deref() == Some(pane.as_str()))
                     .cloned()
                     .ok_or_else(|| {
                         NotTaken(format!(
@@ -1066,7 +1092,7 @@ impl HerdrApp {
                         .await
                         .map_err(acted)?;
                 }
-                self.trees.lock().unwrap().remove(&pane);
+                self.trees.lock().unwrap().remove(&tree.path);
                 self.save_trees().map_err(acted)?;
                 Ok(json!({ "removed": tree.path }))
             }
@@ -2021,8 +2047,9 @@ mod tests {
         );
         let app = backend(&core, d.path());
         app.trees.lock().unwrap().insert(
-            "t1".into(),
+            "/tree".into(),
             Tree {
+                pane: Some("t1".into()),
                 repo: "/repo".into(),
                 path: "/tree".into(),
                 branch: "w-1".into(),
@@ -2039,7 +2066,7 @@ mod tests {
             "the failed kill must stop the removal before git runs: {err:#}"
         );
         assert!(
-            app.trees.lock().unwrap().contains_key("t1"),
+            app.trees.lock().unwrap().contains_key("/tree"),
             "the worktree stays attributed while its terminal may still be alive"
         );
     }
@@ -2405,7 +2432,11 @@ mod tests {
         let err = remove(&app, &pane).await.unwrap_err();
         assert!(format!("{err:#}").contains("worktree_kept"), "{err:#}");
         assert!(tree.join("work").exists());
-        assert!(app.trees.lock().unwrap().contains_key(&pane));
+        let held = app.trees.lock().unwrap();
+        assert!(
+            held.values()
+                .any(|t| t.pane.as_deref() == Some(pane.as_str()))
+        );
     }
 
     #[tokio::test]
@@ -2450,8 +2481,14 @@ mod tests {
         git(&repo, &["branch", "-d", "w-1"]);
         core.state.lock().unwrap().terminals.clear();
         let (again, _) = make_tree(&app, &repo).await;
-        let held: Vec<String> = app.trees.lock().unwrap().keys().cloned().collect();
-        assert_eq!(held, [again]);
+        let held: Vec<Option<String>> = app
+            .trees
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.pane.clone())
+            .collect();
+        assert_eq!(held, [Some(again)]);
     }
 
     #[tokio::test]
@@ -2621,5 +2658,66 @@ mod tests {
             assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
         }
         assert!(requests(&core, "terminal.send").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reissued_address_does_not_lose_the_older_trees_record() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let (pane, old) = make_tree(&app, &repo).await;
+        // Core restarted: its terminals are gone and it counts from t1 again.
+        {
+            let mut st = core.state.lock().unwrap();
+            st.terminals.clear();
+            st.next = 0;
+        }
+        let made = app
+            .call(
+                "worktree.create",
+                json!({"cwd":repo,"branch":"w-2","base":"HEAD","label":"w-2"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(made["workspace"]["workspace_id"], json!(pane));
+        let list = app
+            .call("worktree.list", json!({"cwd":repo}))
+            .await
+            .unwrap();
+        let held: Vec<(&str, Option<&str>)> = list["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                (
+                    w["branch"].as_str().unwrap(),
+                    w["open_workspace_id"].as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(held, [("w-1", None), ("w-2", Some(pane.as_str()))]);
+        // The address now names the new tree only; the old one stays on disk.
+        remove(&app, &pane).await.unwrap();
+        assert!(old.exists());
+    }
+
+    #[tokio::test]
+    async fn a_close_by_name_takes_the_live_terminal_over_a_lost_one() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let mut lost = terminal("t1", "/tree", fleet_labels(&[("fleet.name", "w-1")]));
+        lost["pid"] = Value::Null;
+        lost["reason"] = json!("holder_gone");
+        put_terminal(&core, lost);
+        put_terminal(
+            &core,
+            terminal("t2", "/tree", fleet_labels(&[("fleet.name", "w-1")])),
+        );
+        let app = backend(&core, d.path());
+        app.call("workspace.close", json!({"workspace_id":"w-1"}))
+            .await
+            .unwrap();
+        assert_eq!(requests(&core, "terminal.kill")[0]["terminal"], "t2");
     }
 }
