@@ -14,6 +14,7 @@ use super::made::{
     Made, MadePane, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
 };
+use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
@@ -25,11 +26,12 @@ use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
 use crate::fleet_config::FleetConfig;
-use crate::fleet_config::{self, MuxKind, host_runs};
+use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
+use crate::program::start::claude_setup;
 use crate::seat::{At, Read, Seat};
 use crate::state::{Spawn, State};
 use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
@@ -45,6 +47,9 @@ pub(crate) struct Answers {
     pub port: Option<u16>,
     pub agreed: Vec<Agreed>,
     pub service: bool,
+    /// Run the last test, with the yes of a run before; `again` also on a fleet that passed.
+    pub test: bool,
+    pub again: bool,
 }
 
 const HUB_PORT: u16 = 7710;
@@ -72,7 +77,7 @@ fn report_gap() -> Duration {
 const SPAWN_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(500);
 
-fn say(line: Line) {
+pub(super) fn say(line: Line) {
     print!("{}", line.render(colour()));
     let _ = std::io::stdout().flush();
 }
@@ -91,7 +96,10 @@ fn ask(question: &str, default: &str) -> Result<String> {
     Ok(if said.is_empty() { default } else { said }.to_string())
 }
 
-async fn until<T>(limit: Duration, mut look: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+pub(super) async fn until<T>(
+    limit: Duration,
+    mut look: impl AsyncFnMut() -> Option<T>,
+) -> Option<T> {
     let end = tokio::time::Instant::now() + limit;
     loop {
         if let Some(t) = look().await {
@@ -126,7 +134,7 @@ async fn hub_says(ctx: &Ctx) -> HubSays {
     }
 }
 
-async fn state(ctx: &Ctx) -> Option<State> {
+pub(super) async fn state(ctx: &Ctx) -> Option<State> {
     match hub_says(ctx).await {
         HubSays::State(s) => Some(*s),
         _ => None,
@@ -485,7 +493,7 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
 }
 
 /// [`run_own`], ended when it has given no answer within `limit`.
-fn run_own_within(
+pub(super) fn run_own_within(
     limit: Duration,
     ctx: &Ctx,
     cwd: &Path,
@@ -813,6 +821,77 @@ struct Choice {
     no_forge: bool,
 }
 
+/// This call, to be run again from anywhere, with every choice it was given.
+fn same_command(instance: &str) -> String {
+    let mut args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if instance != DEFAULT_INSTANCE && !args.iter().any(|a| a.starts_with("--instance")) {
+        args.splice(1..1, ["--instance".into(), instance.to_string()]);
+    }
+    let words: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    let call = words.join(" ");
+    match std::env::current_dir() {
+        Ok(cwd) => format!("cd {} && {call}", sh_quote(&cwd.to_string_lossy())),
+        Err(_) => call,
+    }
+}
+
+/// Claude's trust in the folders, which only the person can give (#2151): asked for before
+/// anything starts, all folders at once. The fleet writes none.
+fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Result<()> {
+    if !claude_setup(choice.program) {
+        return Ok(());
+    }
+    let repo = match &choice.repo {
+        Some((_, checkout)) => Some(checkout.clone()),
+        None => fleet_config::registered(dir)
+            .unwrap_or_default()
+            .into_values()
+            .next(),
+    };
+    // With no repository, `connect` says what is missing.
+    let Some(repo) = repo else { return Ok(()) };
+    let repo = setup::toplevel(&repo).unwrap_or(repo);
+    // A coordinator.cwd that cannot be used is refused where it is used.
+    let own = rotate::coordinator_folder(dir).ok().flatten();
+    let own = own.filter(|own| std::fs::canonicalize(&repo).ok().as_ref() != Some(own));
+    let folders: Vec<(&Path, &str)> = own
+        .iter()
+        .map(|f| (f.as_path(), "the folder the coordinator works in"))
+        .chain([(repo.as_path(), "your project's folder")])
+        .filter(|(f, _)| lean::root_has_not_trusted(f))
+        .collect();
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let mut next = Vec::new();
+    if !person {
+        next.push("Ask the person to do this. Never answer for them.".to_string());
+    }
+    let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
+    next.push(format!(
+        "Once, in a terminal: tell Claude that you trust {}.",
+        named.join(" and ")
+    ));
+    if folders.len() > 1 {
+        next.push("Do all three lines for one folder, then for the other.".into());
+    }
+    for (n, (folder, _)) in folders.iter().enumerate() {
+        next.push(format!("  Type:    {}", lean::root_trust_command(folder)));
+        if n == 0 {
+            next.push("  Claude may ask about colours and show a notice: answer them.".into());
+        }
+        next.push("  Choose:  Yes, I trust this folder".into());
+        next.push("  Leave:   /exit".into());
+    }
+    Err(Halt::before_anything(
+        "setup has started nothing yet",
+        next.join("\n"),
+        same_command(instance),
+    ))
+}
+
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
     let usable: Vec<&'static str> = agents
         .iter()
@@ -1097,6 +1176,29 @@ async fn host_gone(ctx: &Ctx) -> Result<bool> {
     Ok(!host_runs(&ctx.paths.dir)? && !lately)
 }
 
+/// How long the host's lock must stay free. A host that execs itself takes it again within
+/// milliseconds; a sealed one exits, and its system service (`RestartSec=2`, which [`service`]
+/// does not look for) starts it again.
+const GONE_OVER: Duration = Duration::from_secs(5);
+
+/// Whether the last report proves this computer's host gone: it is of this very build, whose
+/// hosts hold their lock for as long as they run, and the lock's file is there and stays
+/// free. Of
+/// another build, or with no file, it is not known.
+async fn proved_gone(ctx: &Ctx) -> Result<bool> {
+    let state = state(ctx).await;
+    let build = state.and_then(|s| s.hosts.get(&ctx.host_name())?.commit.clone());
+    let ours = build.is_some() && build.as_deref() == crate::cmdline::COMMIT;
+    if !ours {
+        return Ok(false);
+    }
+    say(note(format!(
+        "looking for {} s that no host of this computer takes its lock",
+        GONE_OVER.as_secs()
+    )));
+    host_lock_stays_free(&ctx.paths.dir, GONE_OVER).await
+}
+
 /// Whether a host was started here.
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     let name = ctx.host_name();
@@ -1108,7 +1210,10 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         return Ok(false);
     }
     // Not known: a host may run that holds no lock. Its next report says.
-    if !runs && let Some(seen) = last {
+    if !runs
+        && let Some(seen) = last
+        && !proved_gone(ctx).await?
+    {
         say(note(format!(
             "the hub heard this computer's host a moment ago, and whether it still runs is not \
              known: waiting up to {} s for its next report before starting one",
@@ -1341,8 +1446,8 @@ async fn coordinator(
                         folder.display()
                     ),
                     format!(
-                        "run `{program}` there once, accept its question about the folder and \
-                         leave it"
+                        "run `{}` once, accept its question about the folder and leave it",
+                        lean::root_trust_command(&folder)
                     ),
                 ));
             }
@@ -1507,10 +1612,16 @@ async fn coordinator(
             record_coordinator(ctx, panes, program, &id).await?;
         }
         None => {
-            let look = format!(
+            let mut look = format!(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
                  about the folder is yours to answer"
             );
+            if !person {
+                look.push_str(&format!(
+                    "\nIf you run this for somebody, tell them to run `{open}`, open the {place} \
+                     `coordinator` and answer what it asks"
+                ));
+            }
             if let Some(reason) = queued_coordinator(ctx, slug).await {
                 return Err(Halt::failed(
                     format!("the coordinator is not started yet: {reason}"),
@@ -1643,6 +1754,7 @@ async fn steps(
         .and_then(|s| agent_id::agent_place(s.coordinator()?))
         .filter(|(host, _)| *host == ctx.host_name())
         .map(|(_, session)| session);
+    let coordinated = running.is_some();
     let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
     check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
@@ -1653,6 +1765,15 @@ async fn steps(
     journal.agreed(&answers.agreed)?;
     // A step that needs a yes has asked for it above.
     journal.reached(Step::Agreed)?;
+    // A coordinator that runs has had its answers. One in a pane of an earlier run asks there,
+    // and an answer given elsewhere would not close its question.
+    let in_pane = before
+        .pane(Role::Coordinator)
+        .and_then(|p| p.program)
+        .is_some_and(|p| p.alive());
+    if !coordinated && !in_pane {
+        trust_first(dir, &choice, &ctx.cli.instance, person)?;
+    }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
     let new: Vec<PathBuf> = written
@@ -1762,6 +1883,17 @@ async fn steps(
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
     }
+    // Last: a test that does not pass leaves nothing else unsaid or undone.
+    let repos = fleet_config::registered(dir)?;
+    let checkout = repos
+        .get(&slug)
+        .context("the repository is not connected")?;
+    let wanted = proof::Wanted {
+        agreed: answers.agreed.contains(&Agreed::TestTask),
+        asked: answers.test,
+        again: answers.again,
+    };
+    proof::run(ctx, journal, &slug, checkout, wanted).await?;
     Ok(())
 }
 
