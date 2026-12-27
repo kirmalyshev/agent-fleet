@@ -1191,7 +1191,8 @@ pub(crate) enum CoordinatorCmd {
         baseline: bool,
     },
     /// Move the coordinator into a T3 Code chat, or back. A person types it at a terminal: the
-    /// chat runs with full access. The other agents stay where they are.
+    /// chat asks them before it runs a command or changes a file. The other agents stay where
+    /// they are.
     Move {
         /// Where to: `t3code`, or `herdr` to come back.
         #[arg(long, value_parser = ["t3code", "herdr"])]

@@ -416,7 +416,13 @@ impl T3Code {
         let projects = self.pages("t3_project_list", json!({}), "projects").await?;
         let project = projects
             .iter()
-            .find(|p| p["workspaceRoot"].as_str().map(Path::new) == Some(folder))
+            // T3 Code may name the folder by its real path.
+            .find(|p| {
+                let real = |f: &Path| std::fs::canonicalize(f).unwrap_or_else(|_| f.into());
+                p["workspaceRoot"]
+                    .as_str()
+                    .is_some_and(|root| real(Path::new(root)) == real(folder))
+            })
             .and_then(|p| p["id"].as_str())
             .with_context(|| format!("T3 Code has no project for {}", folder.display()))?;
         let args = json!({

@@ -91,11 +91,12 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
          Supervised), and waits for your answer, also while you are away. Two ways to stop \
          that, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
          {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json; the fleet does \
-         not write it, and it lets the chat start agents, which ask nothing), or pick Full \
+         not write it; it holds for every Claude of yours, and lets each start agents, which ask \
+         nothing), or pick Full \
          access in the chat, where it runs any command without asking.\n\
          - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
-         - Right after the start, open the chat `coordinator` and approve what it asks: it is \
-         `agent-fleet` taking its place.\n\
+         - Right after the start, open the chat `coordinator` and approve the commands that begin \
+         with `agent-fleet`: it is taking its place. Those that only look then run unasked.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
          - The chat begins anew: it does not know the talk you had with the old coordinator. \
          Tasks, questions and messages stay.\n\
@@ -160,7 +161,9 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     let (from, kind) = (seat_move::noted(&data).and_then(|n| n.pane), kind_of(&data));
     let done = watch(&data, before, To::Chat).await;
     match &done {
-        Ok(()) => println!("Its next commands ask you too: approve them in the chat."),
+        Ok(()) => {
+            println!("Approve its next commands that begin with `agent-fleet` in the chat too.")
+        }
         // It went home by itself: in a new pane.
         Err(_) => follow(ctx, &data, from, kind).await,
     }
@@ -317,8 +320,8 @@ fn over(seat: &Read, to: To) -> Option<Result<()>> {
 }
 
 const ASK_AGAIN: Duration = Duration::from_secs(60);
-const APPROVE: &str = "Open the chat `coordinator` in T3 Code and approve what it asks: it is \
-    `agent-fleet` taking its place.";
+const APPROVE: &str = "Open the chat `coordinator` in T3 Code and approve the commands that begin \
+    with `agent-fleet`: it is taking its place.";
 
 fn waits_for_claim(seat: &Read) -> bool {
     matches!(

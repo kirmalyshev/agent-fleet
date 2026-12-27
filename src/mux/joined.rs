@@ -8,8 +8,8 @@
 //! the chat is archived, or the file leaves `seated`. Its pane id stays the same from one chat
 //! to the next; the chat's id is its session.
 //!
-//! The one thing done to the chat is to send it a line, with `t3 thread send` (the MCP token
-//! may not write to a chat with full access), and only while it is proved idle: a text sent
+//! The one thing done to the chat is to send it a line, with `t3 thread send` (the fleet's MCP
+//! token only reads), and only while it is proved idle: a text sent
 //! into an open question answers it. Every other method that would change its pane is refused.
 
 use std::path::PathBuf;
