@@ -3376,11 +3376,12 @@ mod tests {
     /// What a fake hub was sent: the path, and the ids, in order.
     type Seen = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Vec<String>)>>>;
 
+    /// What a test hub says to one batch of lines.
+    type BatchAnswer = fn(&[Value]) -> (StatusCode, Value);
+
     /// A hub that takes every line it is posted, and answers a batch as `batch` says. `None`: it
     /// has no such route, as a hub from before.
-    async fn batch_hub(
-        batch: Option<fn(&[Value]) -> (StatusCode, Value)>,
-    ) -> (String, Seen, tokio::task::JoinHandle<()>) {
+    async fn batch_hub(batch: Option<BatchAnswer>) -> (String, Seen, tokio::task::JoinHandle<()>) {
         use axum::routing::post;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -3493,7 +3494,7 @@ mod tests {
     /// An answer that judges no line rejects none, whatever it says of the request.
     #[tokio::test]
     async fn a_batch_that_judges_no_line_is_sent_line_by_line() {
-        let answers: [fn(&[Value]) -> (StatusCode, Value); 7] = [
+        let answers: [BatchAnswer; 7] = [
             |_| {
                 (
                     StatusCode::BAD_REQUEST,
@@ -3531,7 +3532,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_that_gets_no_verdict_keeps_every_line() {
-        let answers: [fn(&[Value]) -> (StatusCode, Value); 4] = [
+        let answers: [BatchAnswer; 4] = [
             |e| taken(e, 0),
             |_| {
                 let status = StatusCode::INTERNAL_SERVER_ERROR;
