@@ -1,6 +1,11 @@
 // First: its macro is for every module after it.
 #[macro_use]
 mod said;
+/// The watcher of tests/common, for the crate's own tests that start a tmux server.
+#[cfg(all(test, unix))]
+#[path = "../tests/common/watch.rs"]
+#[allow(dead_code)] // The unit tests name less than the binaries of tests/.
+mod test_watch;
 
 mod adopt;
 mod agent_id;
