@@ -3521,9 +3521,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                                 return Ok(done(
                                     RetireOutcome::Refused,
                                     format!(
-                                        "{agent}: {why}; nothing closed. Look at its pane: with \
-                                         no half-written text and no running command in it, \
-                                         close it, then retire again"
+                                        "{agent}: {why}; nothing closed. A person looks at its pane \
+                                         and, with no half-written text and no running command \
+                                         in it, closes it; the cleanup does the rest"
                                     ),
                                 ));
                             }
@@ -6199,7 +6199,7 @@ mod tests {
             let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
             assert_eq!(d.outcome, RetireOutcome::Refused, "{name}: {}", d.text);
             assert!(d.text.contains(why), "{name}: {}", d.text);
-            assert!(d.text.contains("close it"), "{name}: {}", d.text);
+            assert!(d.text.contains("A person looks"), "{name}: {}", d.text);
             assert!(
                 !calls.lock().unwrap().iter().any(|c| c == "pane.close"),
                 "{name}"
