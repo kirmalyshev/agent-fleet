@@ -315,13 +315,18 @@ impl Takes {
 /// How long such a host is behind with no published build to take before it says so: a build
 /// takes the macOS job, which waits its turn.
 const PUBLISH_WAIT: chrono::Duration = chrono::Duration::hours(2);
-/// How long a host of `main` waits for CI's program before it builds: CI publishes it once the
-/// Linux checks are green.
-const PROGRAM_WAIT: chrono::Duration = chrono::Duration::minutes(20);
+/// How long a host of `main` waits for CI's program before it builds. CI publishes it once the
+/// Linux checks are green: 14 min after the push at half, 37.5 at nine in ten (27 green runs of
+/// one day; 6 to 8 min with GitHub's queue empty).
+const PROGRAM_WAIT: chrono::Duration = chrono::Duration::minutes(40);
 /// How many published commits are asked for a program.
 const PROGRAMS_ASKED: usize = 5;
 /// How a failed check of a downloaded program begins its error. Not tried again for that commit.
 pub(crate) const BAD_PROGRAM: &str = "the downloaded program failed its check";
+/// The same, for a commit refused earlier: nothing is fetched and nobody is told again.
+const REFUSED_BEFORE: &str = "the downloaded program failed its check before";
+/// The file beside the program that lists the commits whose program was refused, one to a line.
+const REFUSED_RECORD: &str = "agent-fleet.refused";
 /// How an error begins when GitHub did not answer about a program: no failed try.
 pub(crate) const NOT_FETCHED: &str = "the program was not fetched";
 /// How often a host looks whether it is behind `origin/main`.
@@ -672,8 +677,8 @@ async fn update_seated(
 ) -> Result<Outcome> {
     let mut found = look(clone, running, wait, takes).await?;
     // Needs no seat: nothing is compiled. The clone's lock is held meanwhile.
-    if let (Look::Build { .. }, Some(program)) = (&found, program)
-        && let Some(taken) = take_program(program, clone, exe, running, takes).await?
+    if let (Look::Build { head, .. }, Some(program)) = (&found, program)
+        && let Some(taken) = take_program(program, clone, exe, running, takes, head).await?
     {
         return Ok(taken);
     }
@@ -1462,14 +1467,42 @@ fn program_of(clone: &Path, takes: Takes) -> Option<Download> {
     })
 }
 
+fn refused(exe: &Path) -> HashSet<String> {
+    let list = std::fs::read_to_string(exe.with_file_name(REFUSED_RECORD)).unwrap_or_default();
+    list.lines().map(String::from).collect()
+}
+
+fn refuse(exe: &Path, commit: &str) {
+    use std::io::Write;
+    let record = exe.with_file_name(REFUSED_RECORD);
+    let written = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&record)
+        .and_then(|mut f| writeln!(f, "{commit}"));
+    if let Err(e) = written {
+        eprintln!("agent-fleet host: update: write {}: {e}", record.display());
+    }
+}
+
+/// What there is to download.
+enum Found {
+    Program(Source),
+    /// The newest release's program was refused: nothing of that commit is taken.
+    Refused(String),
+    None,
+}
+
 /// The program to take after `running`: the newest release's, or the newest among the last few
-/// commits of `main` that CI published one of. Only a commit of `main` is named.
+/// commits of `main` that CI published one of. Only a commit of `main` is named, and none whose
+/// program was refused.
 async fn find_program(
     program: &Download,
     clone: &Path,
     running: Option<&str>,
     takes: Takes,
-) -> Result<Option<Source>> {
+    refused: &HashSet<String>,
+) -> Result<Found> {
     let candidates = match takes {
         // `newest_release` passes over a tag that is not on `main`: nothing of it is fetched.
         Takes::Release { built } => newest_release(clone, running, built)
@@ -1490,6 +1523,12 @@ async fn find_program(
         }
     };
     for of in candidates {
+        if refused.contains(&of.commit) {
+            match takes {
+                Takes::Release { .. } => return Ok(Found::Refused(of.commit)),
+                _ => continue,
+            }
+        }
         if let Some(running) = running
             && !(ancestor(clone, running, &of.commit).await?
                 && binary_change(clone, running, &of.commit).await)
@@ -1497,10 +1536,10 @@ async fn find_program(
             continue;
         }
         if program.has(&of).await? {
-            return Ok(Some(of));
+            return Ok(Found::Program(of));
         }
     }
-    Ok(None)
+    Ok(Found::None)
 }
 
 /// Downloads and installs the program there is. `None`: none to take or nothing to check it with,
@@ -1512,14 +1551,25 @@ async fn take_program(
     exe: &Path,
     running: Option<&str>,
     takes: Takes,
+    head: &str,
 ) -> Result<Option<Outcome>> {
     if !program.usable().await {
         eprintln!("agent-fleet host: update: builds: this gh cannot check a downloaded program");
         return Ok(None);
     }
-    let found = find_program(program, clone, running, takes).await;
-    let Some(of) = found.map_err(|e| anyhow!("{NOT_FETCHED}: {e:#}"))? else {
-        return Ok(None);
+    let refused = refused(exe);
+    let found = find_program(program, clone, running, takes, &refused).await;
+    let before = |commit: &str| {
+        anyhow!(
+            "{REFUSED_BEFORE}: of {}; nothing is built for it, and `agent-fleet self-update` builds",
+            short(Some(commit))
+        )
+    };
+    let of = match found.map_err(|e| anyhow!("{NOT_FETCHED}: {e:#}"))? {
+        Found::Program(of) => of,
+        Found::Refused(commit) => return Err(before(&commit)),
+        Found::None if refused.contains(head) => return Err(before(head)),
+        Found::None => return Ok(None),
     };
     let commit = of.commit.clone();
     let dir = exe.parent().context("the binary has no directory")?;
@@ -1544,10 +1594,13 @@ async fn take_program(
             Ok(None)
         }
         Got::Unreached(why) => Err(anyhow!("{NOT_FETCHED}: {why}")),
-        Got::Bad(why) => Err(anyhow!(
-            "{BAD_PROGRAM}: of {}, {why}. It was removed and nothing is built for it; with `[update] download = false`, `agent-fleet self-update` builds",
-            short(Some(&commit))
-        )),
+        Got::Bad(why) => {
+            refuse(exe, &commit);
+            Err(anyhow!(
+                "{BAD_PROGRAM}: of {}, {why}. It was removed and nothing is built for it; `agent-fleet self-update` builds",
+                short(Some(&commit))
+            ))
+        }
     };
     clean(&root);
     done
@@ -1824,7 +1877,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             Err(err) => {
                 let why = tail(&format!("{err:#}"));
                 io.note(format!("update: failed: {why}"));
-                if why.starts_with(BAD_PROGRAM) {
+                if why.starts_with(BAD_PROGRAM) && !why.starts_with(REFUSED_BEFORE) {
                     io.warn(format!("{}: {why}", c.me)).await;
                 }
                 (
@@ -2064,15 +2117,16 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             // `DUE_OVER_LOAD` the request goes out over the limit (#2374). A person's
             // `agent-fleet update` is not held back.
             let mut over = String::new();
-            let mut download = false;
             if let Some(program) = &c.program {
                 let can = program.usable().await;
                 io.can_check(can);
                 if can {
-                    match find_program(program, c.clone, c.running, c.takes).await {
-                        Ok(Some(_)) => download = true,
+                    let refused = c.exe.as_ref().map(|e| refused(e)).unwrap_or_default();
+                    match find_program(program, c.clone, c.running, c.takes, &refused).await {
                         // CI is still at it. A release has its file from the start.
-                        Ok(None) if c.takes == Takes::Head && Utc::now() - due < PROGRAM_WAIT => {
+                        Ok(Found::None)
+                            if c.takes == Takes::Head && Utc::now() - due < PROGRAM_WAIT =>
+                        {
                             io.order(OrderEvent::Clear).await;
                             io.note(format!(
                                 "update: {} is {}; waiting for CI's program of it, at most {} min",
@@ -2082,7 +2136,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                             ));
                             return;
                         }
-                        Ok(None) => {}
+                        Ok(_) => {}
                         // The next look tries again.
                         Err(e) => {
                             io.order(OrderEvent::Clear).await;
@@ -2091,8 +2145,7 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                     }
                 }
             }
-            // A download compiles nothing, so the load holds it back less than a restart is worth.
-            if let Some(why) = io.overloaded().filter(|_| !download) {
+            if let Some(why) = io.overloaded() {
                 if io.queue().is_none() || Utc::now() - due < DUE_OVER_LOAD {
                     // Nothing is asked for, so merges have nothing to wait for.
                     io.order(OrderEvent::Clear).await;
@@ -3814,7 +3867,11 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let built = program_published(&origin);
         let hub = github(t.path()).await;
         hub.attach(&format!("linux-{built}"), &built);
-        std::fs::write(&hub.verdict, "Error: verification failed").unwrap();
+        std::fs::write(
+            &hub.verdict,
+            "Error: verifying with issuer \"sigstore.dev\"",
+        )
+        .unwrap();
         let before = std::fs::read(&exe).unwrap();
         let err = download(&clone, &exe, &running, &hub, Takes::Head)
             .await
@@ -3831,6 +3888,17 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             })
             .count();
         assert_eq!(left, 0, "the refused file is removed");
+        // Once: not fetched again, not built, and not told as a new failure.
+        let again = download(&clone, &exe, &running, &hub, Takes::Head)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{again:#}").starts_with(REFUSED_BEFORE),
+            "{again:#}"
+        );
+        let asked = std::fs::read_to_string(t.path().join("gh.asked")).unwrap();
+        assert_eq!(asked.lines().count(), 1, "{asked}");
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
     }
 
     /// #2374: a host following releases takes the release's own file, checked against the
@@ -3889,6 +3957,45 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             error: Some(err),
         };
         assert_eq!(answered_ok(Some(&failed), &built), None);
+    }
+
+    /// The words are `gh` 2.108's. With no network or an unwritable home it checks nothing.
+    #[tokio::test]
+    async fn only_a_refusal_of_gh_is_a_failed_check() {
+        let none =
+            "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized";
+        for (said, refused) in [
+            (none, false),
+            ("context deadline exceeded", false),
+            ("Error: expected something else", false),
+            ("Error: verifying with issuer \"sigstore.dev\"", true),
+            (
+                "Error: expected SourceRepositoryRef to be refs/heads/main, got refs/heads/x",
+                true,
+            ),
+            (
+                "Error: expected BuildSignerDigest to be 1111, got 0ba9",
+                true,
+            ),
+            (
+                "Error: expected SourceRepositoryDigest to be 1111, got 0ba9",
+                true,
+            ),
+        ] {
+            let (t, origin, clone, exe) = fixture();
+            let running = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let built = program_published(&origin);
+            let hub = github(t.path()).await;
+            hub.attach(&format!("linux-{built}"), &built);
+            std::fs::write(&hub.verdict, said).unwrap();
+            let err = download(&clone, &exe, &running, &hub, Takes::Head)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            let begins = if refused { BAD_PROGRAM } else { NOT_FETCHED };
+            assert!(err.starts_with(begins), "{said}: {err}");
+        }
     }
 
     /// No file, or no way to check one: built, as before.

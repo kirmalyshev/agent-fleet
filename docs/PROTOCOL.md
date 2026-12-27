@@ -4623,12 +4623,16 @@ Both name the commit as signer and source and refuse a self-hosted runner, and t
 before anything is fetched: the release's ref is a branch, so this is what makes its workflow
 `main`'s. A Mac following `main` builds.
 
-With no file the host builds; a host of `main` first waits for it 20 minutes from when there was a
-commit to take. With no `gh` that can check, it builds, and `doctor` says so. When GitHub does not
-answer, nothing is installed or built and the next look tries again. **A check that fails** removes
-the file, answers `failed` with "the downloaded program failed its check", tells the root
-coordinator, and nothing is built in its place: the host asks again only when there is something
-newer to take. `[update] download = false` makes
+With no file the host builds; a host of `main` first waits for it 40 minutes from when there was a
+commit to take. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
+so. When the check cannot be made (GitHub or its trust root does not answer, `gh` cannot write its
+copy), nothing is installed or built, the next look tries again, and after an hour `doctor` says so
+in `gh`'s words. **A refusal by `gh`** (the signature, or what the certificate claims) removes the
+file, answers `failed` with "the downloaded program failed its check" and tells the root
+coordinator. The commit is listed in `agent-fleet.refused` beside the program: its file is not
+fetched again and it is not built; `agent-fleet self-update` builds it all the same. A download
+waits for the load limit as a build does.
+`[update] download = false` makes
 the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read

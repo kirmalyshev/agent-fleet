@@ -56,7 +56,7 @@ pub(crate) enum Got {
     File,
     /// Nothing to check, or an answer no later look changes: the commit may be built instead.
     Missing(String),
-    /// GitHub did not answer: the next look tries again.
+    /// GitHub did not answer, or `gh` made no check: the next look tries again.
     Unreached(String),
     /// The check failed. The file is removed, and the commit is not to be built either.
     Bad(String),
@@ -66,14 +66,14 @@ pub(crate) enum Got {
 const FETCH: Duration = Duration::from_secs(10 * 60);
 const ASK: Duration = Duration::from_secs(60);
 const VERIFY: Duration = Duration::from_secs(2 * 60);
-/// What `gh` says when it could not check, as against a check that failed.
-const COULD_NOT: [&str; 6] = [
-    "dial tcp",
-    "no such host",
-    "timeout",
-    "connection re",
-    "TLS handshake",
-    "HTTP 5",
+/// What `gh attestation verify` says once it has checked and refused, each tried with 2.108 on a
+/// release's file: a changed file or another signer, another ref, signer digest or source digest.
+/// Anything else is a check that was not made.
+const REFUSED: [&str; 4] = [
+    "Error: verifying with issuer",
+    "Error: expected SourceRepositoryRef",
+    "Error: expected BuildSignerDigest",
+    "Error: expected SourceRepositoryDigest",
 ];
 
 fn client(limit: Duration) -> reqwest::Result<reqwest::Client> {
@@ -191,13 +191,14 @@ impl Download {
         match crate::kill::limited(c, VERIFY).await {
             Ok(out) if out.status.success() => Got::File,
             Ok(out) => {
-                // Short: the whole error is cut to its last 4 KiB, and its beginning says what it is.
                 let said = String::from_utf8_lossy(&out.stderr);
+                let refused = REFUSED.iter().any(|s| said.contains(s));
+                // Short: the whole error is cut to its last 4 KiB, and its beginning says what it is.
                 let said = crate::cmdline::tail_bytes(said.trim(), 1000);
-                if COULD_NOT.iter().any(|s| said.contains(s)) {
-                    Got::Unreached(format!("gh could not check: {said}"))
-                } else {
+                if refused {
                     Got::Bad(format!("gh attestation verify: {said}"))
+                } else {
+                    Got::Unreached(format!("gh could not check: {said}"))
                 }
             }
             Err(e) => Got::Unreached(format!("gh attestation verify did not end: {e:#}")),

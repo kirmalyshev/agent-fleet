@@ -4425,6 +4425,19 @@ mod tests {
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
         assert!(f[0].detail.contains("held by load"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
+        // A check that was not made reads the same way, in `gh`'s own words.
+        let unchecked = format!(
+            "{}: gh could not check: mkdir /h/.cache: permission denied",
+            crate::update::NOT_FETCHED
+        );
+        let unmade = |mins| up(mins, Some("mac"), vec![ans(false, Some(&unchecked))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), unmade(5));
+        assert!(findings(&s, now).is_empty(), "once");
+        s.updates.insert("old".into(), unmade(65));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+        assert!(f[0].detail.contains("permission denied"), "{f:#?}");
         // Behind every job by design: said only after half a day without a quiet moment.
         let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
         let waited = |mins| up(mins, Some("mac"), vec![ans(false, Some(&quiet))]);
