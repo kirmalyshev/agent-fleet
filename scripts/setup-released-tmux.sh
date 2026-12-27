@@ -93,10 +93,12 @@ mv "$t/fleet.toml" "$config/fleet.toml"
 
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 # Everything there is before setup, to tell at the end what it left. Not counted: what it says it
-# keeps, the checkout's git data, and the history of the person's own shell.
+# keeps, the checkout's git data, the history of the person's own shell, and `gh`'s own state: a
+# login shell of a Mac puts the real `gh` before the stand-in, and the host runs it.
 files() {
   find "$t/home" "$t/t" "$t/tmp" "$t/repo" ! -type d ! -path "$config/*" ! -path "$data/*" \
-    ! -path "$t/repo/.git/*" ! -name .bash_history ! -name .zsh_history ! -path '*/.zsh_sessions/*' |
+    ! -path "$t/repo/.git/*" ! -name .bash_history ! -name .zsh_history ! -path '*/.zsh_sessions/*' \
+    ! -path "$t/home/.local/state/gh/*" |
     sort
 }
 files >"$t/before"
