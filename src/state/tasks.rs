@@ -124,6 +124,29 @@ pub struct Task {
     /// What the forge last said of its record (#2573); none yet is `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<crate::event::TaskRecord>,
+    /// When it is due (#2656). It outlives the task's end: a reopened one is due as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<Due>,
+}
+
+/// A due time, and the `task.due` that set it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Due {
+    pub at: DateTime<Utc>,
+    pub set: String,
+}
+
+/// One ring a due task asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueRing {
+    pub task: String,
+    pub project: String,
+    pub to: String,
+    pub text: String,
+    /// The start of the day past due it is for: the ring's id carries it.
+    pub day: DateTime<Utc>,
+    /// Equal for one ring however often it is asked: task, due time, attempt and recipient.
+    pub seed: String,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -170,6 +193,9 @@ impl Serialize for Task {
         }
         if let Some(record) = &self.record {
             out.serialize_entry("record", record)?;
+        }
+        if let Some(due) = &self.due {
+            out.serialize_entry("due", due)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -273,6 +299,8 @@ struct TaskJson {
     created_by: Option<String>,
     #[serde(default)]
     record: Option<crate::event::TaskRecord>,
+    #[serde(default)]
+    due: Option<Due>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -300,6 +328,7 @@ impl<'de> Deserialize<'de> for Task {
             goal: t.goal,
             created_by: t.created_by,
             record: t.record,
+            due: t.due,
         })
     }
 }
@@ -498,6 +527,7 @@ pub(crate) fn task_for_test(
         goal: None,
         created_by: None,
         record: None,
+        due: None,
     }
 }
 
@@ -600,6 +630,56 @@ impl State {
                      waits for `agent-fleet block <task> \"<what>\"`";
         }
         text
+    }
+
+    /// The rings open tasks past their due time ask for at `now` (#2656): one for each whole
+    /// day of 24 hours since the due time, to the owner, else the task's lead, else the
+    /// coordinator, whoever of them is an agent that is up in the fleet tree. Whether a ring was
+    /// made already is the log's to say, by its id.
+    pub fn due_rings(&self, now: DateTime<Utc>) -> Vec<DueRing> {
+        let mut out = Vec::new();
+        for (tid, t) in &self.tasks {
+            let Some(due) = &t.due else { continue };
+            if t.state().is_terminal() || now < due.at {
+                continue;
+            }
+            let hears = |id: &str| {
+                let id = self.current(id);
+                (self.agents.contains_key(id) && !self.outside_tree(id)).then(|| id.to_string())
+            };
+            let Some(to) = t
+                .owner()
+                .and_then(hears)
+                .or_else(|| t.lead.as_deref().and_then(hears))
+                .or_else(|| self.coordinator().map(str::to_string))
+            else {
+                continue;
+            };
+            let day = due.at + chrono::Duration::days((now - due.at).num_days());
+            let mut text = format!(
+                "due since {}: {}",
+                due.at.format("%Y-%m-%dT%H:%MZ"),
+                t.title
+            );
+            let held = self
+                .blockers
+                .values()
+                .find(|b| b.task.as_deref() == Some(tid.as_str()));
+            if let Some(b) = held {
+                text += &format!(" (blocked: {})", b.what);
+            }
+            text += &format!(". Ended: agent-fleet task done {tid}");
+            let attempt = t.attempt().unwrap_or_default();
+            out.push(DueRing {
+                seed: format!("{tid}\n{}\n{attempt}\n{to}", due.set),
+                task: tid.clone(),
+                project: t.project.clone(),
+                to,
+                text,
+                day,
+            });
+        }
+        out
     }
 
     /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
@@ -1291,6 +1371,7 @@ impl State {
             goal: None,
             created_by: None,
             record: None,
+            due: None,
         })
     }
 }
@@ -1413,6 +1494,15 @@ impl State {
                     && d.may_follow(t.record.as_ref())
                 {
                     t.record = Some(d.clone());
+                }
+            }
+            Known::TaskDue(d) => {
+                // A due time of a task nobody wrote of makes none.
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
+                    t.due = d.due.map(|at| Due {
+                        at,
+                        set: e.id.clone(),
+                    });
                 }
             }
             Known::DepRemoved(d) => {
@@ -4185,5 +4275,173 @@ mod tests {
         }
         assert!(s.tasks.contains_key("task:app/7"));
         assert!(s.tasks.contains_key("task:default/7"));
+    }
+
+    const ROOT: &str = "agent:h/s/root";
+    const LEAD: &str = "agent:h/s/lead";
+    const OWNER: &str = "agent:other/s/own";
+
+    fn due_ev(at: Option<&str>) -> Event {
+        let data = match at {
+            Some(at) => serde_json::json!({ "due": at }),
+            None => serde_json::json!({}),
+        };
+        let d: TaskDue = serde_json::from_value(data).unwrap();
+        agent_ev(Known::TaskDue(d)).into_event()
+    }
+
+    fn when(t: &str) -> DateTime<Utc> {
+        t.parse().unwrap()
+    }
+
+    /// A fleet with a coordinator, a lead under it, and `task:p/1` that the lead's agent owns.
+    fn fleet() -> State {
+        use crate::state::tests::role_led;
+        let mut s = State::default();
+        for id in [ROOT, LEAD, OWNER] {
+            s.apply(&up_ev(id));
+        }
+        s.apply(&role(ROOT, Level::RootCoordinator));
+        s.apply(&role_led(LEAD, Level::DomainLead, Some(ROOT)));
+        s.apply(&role_led(OWNER, Level::Implementer, Some(LEAD)));
+        let title = TaskCreated {
+            title: "renew".into(),
+            url: None,
+        };
+        s.apply(&agent_ev(Known::TaskCreated(title)).into_event());
+        let to = TaskAssigned {
+            agent: OWNER.into(),
+            lead: Some(LEAD.into()),
+            expect: None,
+        };
+        s.apply(
+            &from(LEAD, Known::TaskAssigned(to))
+                .task("task:p/1")
+                .into_event(),
+        );
+        s
+    }
+
+    fn heard(s: &State, now: &str) -> Vec<String> {
+        s.due_rings(when(now)).into_iter().map(|r| r.to).collect()
+    }
+
+    /// #2656: a due time given with any zone is kept in UTC, and one with no zone is no event.
+    #[test]
+    fn a_due_time_needs_a_zone_and_is_kept_in_utc() {
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T05:00:00+02:00")));
+        let due = s.tasks["task:p/1"].due.clone().unwrap();
+        assert_eq!(due.at, when("2026-03-02T03:00:00Z"));
+        let zoneless = serde_json::json!({ "due": "2026-03-02T05:00:00" });
+        assert!(serde_json::from_value::<TaskDue>(zoneless).is_err());
+        s.apply(&due_ev(None));
+        assert_eq!(s.tasks["task:p/1"].due, None);
+    }
+
+    /// A state saved before loads, and a task with no due time is written as it always was.
+    #[test]
+    fn a_task_without_a_due_time_reads_and_writes_as_before() {
+        let s = fleet();
+        let written = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        assert!(written.get("due").is_none());
+        let back: Task = serde_json::from_value(written).unwrap();
+        assert_eq!(back.due, None);
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        let t = &s.tasks["task:p/1"];
+        let back: Task = serde_json::from_value(serde_json::to_value(t).unwrap()).unwrap();
+        assert_eq!(back.due, t.due);
+    }
+
+    #[test]
+    fn a_due_task_rings_its_owner_once_for_each_whole_day_past_due() {
+        let mut s = fleet();
+        assert!(heard(&s, "2030-01-01T00:00:00Z").is_empty(), "no due time");
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        assert!(heard(&s, "2026-03-02T02:59:59Z").is_empty());
+        let seed = |now: &str| {
+            let r = &s.due_rings(when(now))[0];
+            (r.to.clone(), r.day, r.seed.clone())
+        };
+        let first = seed("2026-03-02T03:00:00Z");
+        assert_eq!(first.0, OWNER);
+        assert_eq!(first, seed("2026-03-03T02:59:59Z"), "one day, one ring");
+        assert_eq!(seed("2026-03-03T03:00:00Z").1, when("2026-03-03T03:00:00Z"));
+        // After an outage: the day it is, not the days that were missed.
+        let late = s.due_rings(when("2026-03-09T12:00:00Z"));
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].day, when("2026-03-09T03:00:00Z"));
+    }
+
+    #[test]
+    fn a_changed_due_time_or_owner_is_another_ring_and_a_gone_owner_is_the_leads() {
+        const NOW: &str = "2026-03-05T00:00:00Z";
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        let was = s.due_rings(when(NOW))[0].seed.clone();
+        s.apply(&due_ev(Some("2026-03-03T03:00:00Z")));
+        assert_ne!(s.due_rings(when(NOW))[0].seed, was);
+        let down = AgentDown {
+            agent: OWNER.into(),
+            reason: None,
+            session: None,
+        };
+        s.apply(&ev(ActorKind::Host, Known::AgentDown(down)).into_event());
+        assert_eq!(heard(&s, NOW), [LEAD]);
+        // No lead up either: the coordinator. With a person as the owner it is the same way.
+        let down = AgentDown {
+            agent: LEAD.into(),
+            reason: None,
+            session: None,
+        };
+        s.apply(&ev(ActorKind::Host, Known::AgentDown(down)).into_event());
+        assert_eq!(heard(&s, NOW), [ROOT]);
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        let person = TaskAssigned {
+            agent: "human:op".into(),
+            lead: None,
+            expect: None,
+        };
+        s.tasks.get_mut("task:p/1").unwrap().phase = TaskPhase::Owned {
+            owner: person.agent,
+            assignment: "a".into(),
+            assigned_at: when(NOW),
+            sub: OpenTaskState::Working,
+        };
+        assert_eq!(heard(&s, NOW), [LEAD]);
+    }
+
+    #[test]
+    fn a_blocked_task_still_rings_and_an_ended_one_is_silent_until_reopened() {
+        const NOW: &str = "2026-03-05T00:00:00Z";
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        let blocker = BlockerRaised {
+            what: "the key".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+        };
+        s.apply(
+            &from(OWNER, Known::BlockerRaised(blocker))
+                .task("task:p/1")
+                .into_event(),
+        );
+        let ring = &s.due_rings(when(NOW))[0];
+        assert!(ring.text.contains("(blocked: the key)"), "{}", ring.text);
+        let due = s.tasks["task:p/1"].due.clone();
+        let done = TaskStateChanged {
+            state: TaskState::Completed,
+            reason: None,
+        };
+        let mut e = from(OWNER, Known::TaskState(done)).task("task:p/1");
+        e.re = s.tasks["task:p/1"].attempt().map(str::to_string);
+        s.apply(&e.into_event());
+        assert!(heard(&s, NOW).is_empty());
+        assert_eq!(s.tasks["task:p/1"].due, due, "it outlives the end");
     }
 }

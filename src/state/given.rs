@@ -778,6 +778,8 @@ mod tests {
             "task.assessed",
             "task.assigned",
             "task.unassigned",
+            "task.due",
+            "journal.noted",
             "task.state",
             "task.dep.added",
             "task.dep.removed",
