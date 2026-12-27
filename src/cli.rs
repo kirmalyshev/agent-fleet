@@ -514,8 +514,9 @@ pub(crate) enum Cmd {
     },
     /// Hand a folder of your own scratch to the fleet: this computer's host removes it, build
     /// output you are done with. It goes only when the folder is inside the scratch of the agent
-    /// whose pane you run in, is a cargo target or Xcode derived data by what is in it, holds no
-    /// git repository and no file of a secret's name, and no process has it open or works in it.
+    /// whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session
+    /// that runs there), is a cargo target or Xcode derived data by what is in it, holds no git
+    /// repository and no file of a secret's name, and no process has it open or works in it.
     /// Otherwise it stays, and the answer says why.
     HandOver {
         /// The folder.

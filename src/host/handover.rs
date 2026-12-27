@@ -1,6 +1,6 @@
 //! The request `agent-fleet hand-over` sends this computer's host (#2473), over a socket in the
-//! data folder: who asks is read from the connection's process, never from what it says. The
-//! proofs and the removal are `sweep::handover`'s.
+//! data folder: who asks, and which session, are read from the connection's process, never from
+//! what it says. The proofs and the removal are `sweep::handover`'s.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,15 +16,39 @@ use crate::mux::herdr_call;
 use crate::sweep::Prober;
 use crate::sweep::handover::SOCKET;
 
+/// Where a request is judged.
+#[derive(Clone)]
+struct Looks {
+    /// The folder every agent's scratch folder is under.
+    scratch: Option<PathBuf>,
+    /// Claude's scratch root.
+    root: PathBuf,
+    /// The configs whose session records are read; `None`: every one this host knows of.
+    configs: Option<Vec<PathBuf>>,
+    probe: Prober,
+    /// The agent program's process that the asking one runs under.
+    session: fn(u32) -> Option<u32>,
+}
+
+/// The nearest agent program above `pid`, as `kill` finds the caller's.
+fn program_above(pid: u32) -> Option<u32> {
+    crate::kill::agent_of(&crate::kill::table().ok()?, pid)
+}
+
 impl Host {
     /// Serves hand-overs for as long as the host runs. A socket that cannot be made ends this
     /// feature, not the host.
     pub(crate) async fn handover_loop(self: Arc<Self>) {
         match listen(&self.cfg.data_dir.join(SOCKET)) {
             Ok(listener) => {
-                let scratch = crate::tmpdir::base();
-                self.serve_handovers(listener, scratch, crate::sweep::real_probe)
-                    .await
+                let looks = Looks {
+                    scratch: crate::tmpdir::base(),
+                    root: crate::transcripts::scratch_root(),
+                    configs: None,
+                    probe: crate::sweep::real_probe,
+                    session: program_above,
+                };
+                self.serve_handovers(listener, looks).await
             }
             Err(e) => {
                 eprintln!("agent-fleet host: no hand-overs: {e:#}");
@@ -33,38 +57,27 @@ impl Host {
         }
     }
 
-    /// `scratch`: the folder every agent's scratch folder is under.
-    async fn serve_handovers(
-        self: Arc<Self>,
-        listener: UnixListener,
-        scratch: Option<PathBuf>,
-        probe: Prober,
-    ) {
+    async fn serve_handovers(self: Arc<Self>, listener: UnixListener, looks: Looks) {
         loop {
             let Ok((conn, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };
-            let (host, scratch) = (self.clone(), scratch.clone());
+            let (host, looks) = (self.clone(), looks.clone());
             tokio::spawn(async move {
-                if let Err(e) = host.hand_over(conn, scratch, probe).await {
+                if let Err(e) = host.hand_over(conn, looks).await {
                     eprintln!("agent-fleet host: hand-over: {e:#}");
                 }
             });
         }
     }
 
-    async fn hand_over(
-        &self,
-        mut conn: UnixStream,
-        scratch: Option<PathBuf>,
-        probe: Prober,
-    ) -> Result<()> {
+    async fn hand_over(&self, mut conn: UnixStream, looks: Looks) -> Result<()> {
         let mut folder = String::new();
         let mut limited = (&mut conn).take(8192);
         let read = limited.read_to_string(&mut folder);
         tokio::time::timeout(Duration::from_secs(10), read).await??;
-        let answer = match self.remove_for(&conn, scratch, &folder, probe).await {
+        let answer = match self.remove_for(&conn, looks, &folder).await {
             Ok((agent, bytes)) => {
                 eprintln!("agent-fleet host: {agent} handed over {folder} ({bytes} bytes)");
                 format!("ok {bytes}")
@@ -78,33 +91,53 @@ impl Host {
     async fn remove_for(
         &self,
         conn: &UnixStream,
-        scratch: Option<PathBuf>,
+        looks: Looks,
         folder: &str,
-        probe: Prober,
     ) -> Result<(String, u64)> {
         let pid = conn.peer_cred()?.pid().and_then(|p| u32::try_from(p).ok());
         let pid = pid.ok_or_else(|| anyhow!("the system does not say which process asks"))?;
-        let agent = self.asker(pid).await?;
-        let mine = scratch
-            .and_then(|base| crate::tmpdir::dir_in(&base, &agent))
+        let (agent, shell) = self.asker(pid).await?;
+        let mine = looks
+            .scratch
+            .as_deref()
+            .and_then(|base| crate::tmpdir::dir_in(base, &agent))
             .ok_or_else(|| anyhow!("{agent} has no scratch folder of the fleet's"))?;
         let folder = PathBuf::from(folder);
         if !folder.is_absolute() {
             bail!("name the folder by its whole path");
         }
+        let configs = looks.configs.unwrap_or_else(|| self.claude_configs());
+        let (root, probe, session) = (looks.root, looks.probe, looks.session);
         // Walks and removes a tree that can be gigabytes: off the runtime's workers.
         let runtime = tokio::runtime::Handle::current();
         let bytes = tokio::task::spawn_blocking(move || {
-            runtime.block_on(crate::sweep::handover::hand_over(&mine, &folder, probe))
+            // The session that asks: of the agent program above the asking process, in the
+            // pane. Its record and transcript name its scratchpads.
+            let procs = crate::scan::Procs::read();
+            let program = session(pid).filter(|&p| procs.under_any(p, &[shell].into()));
+            let pads = program.map_or_else(Vec::new, |p| {
+                crate::transcripts::scratchpads_of(&configs, p)
+            });
+            let scratch = crate::sweep::handover::place(&mine, &root, &pads, &folder)?;
+            runtime.block_on(crate::sweep::handover::hand_over(&scratch, &folder, probe))
         })
         .await?
         .map_err(|why| anyhow!(why))?;
         Ok((agent, bytes))
     }
 
-    /// The one agent in whose pane `pid` runs: under the pane's shell by parentage, which no
+    fn claude_configs(&self) -> Vec<PathBuf> {
+        let checkouts = self.cfg.checkouts_now();
+        let checkouts = checkouts
+            .map(|c| c.into_values().collect())
+            .map_err(|e| format!("connected repos: {e:#}"));
+        crate::transcripts::config_dirs_here(checkouts, self.cfg.config_dir.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The one agent in whose pane `pid` runs, and that pane's shell: under the pane's shell by parentage, which no
     /// process can claim. A job that left its pane is nobody's here.
-    async fn asker(&self, pid: u32) -> Result<String> {
+    async fn asker(&self, pid: u32) -> Result<(String, u32)> {
         let procs = crate::scan::Procs::read();
         let panes: Vec<(String, String)> = self
             .panes
@@ -126,8 +159,8 @@ impl Host {
             let Some(shell) = shell.and_then(|s| u32::try_from(s).ok()) else {
                 continue;
             };
-            if procs.under_any(pid, &[shell].into()) && !found.contains(&agent) {
-                found.push(agent);
+            if procs.under_any(pid, &[shell].into()) && !found.iter().any(|(a, _)| *a == agent) {
+                found.push((agent, shell));
             }
         }
         match &found[..] {
@@ -187,9 +220,44 @@ mod tests {
         }
         let socket = t.path().join(SOCKET);
         let listener = listen(&socket).unwrap();
-        // Holders only, as the sweep's own host tests probe (#1121).
-        let probe = crate::sweep::holders_only_probe;
-        tokio::spawn(Arc::clone(&host).serve_handovers(listener, Some(scratch), probe));
+        // A session of the stand-in: the record of the process above this one, and its
+        // transcript, which names one scratchpad.
+        let (config, root) = (t.path().join("config"), t.path().join("claude-1"));
+        let pad = root.join("s/mine/scratchpad");
+        let other = root.join("s/other/scratchpad");
+        for at in [pad.join("t"), other.join("t")] {
+            std::fs::create_dir_all(&at).unwrap();
+            let tag = "# This file is a cache directory tag created by cargo.\n";
+            std::fs::write(at.join("CACHEDIR.TAG"), tag).unwrap();
+            let info = "{\"rustc_fingerprint\":1}";
+            std::fs::write(at.join(".rustc_info.json"), info).unwrap();
+        }
+        for dir in [
+            "",
+            "s",
+            "s/mine",
+            "s/mine/scratchpad",
+            "s/mine/scratchpad/t",
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let alone = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(root.join(dir), alone).unwrap();
+        }
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        let record = format!("sessions/{}.json", std::os::unix::process::parent_id());
+        std::fs::write(config.join(record), "{\"sessionId\":\"mine\"}").unwrap();
+        let line = serde_json::json!({ "scratchpadDirectory": pad }).to_string();
+        std::fs::write(config.join("projects/p/mine.jsonl"), line).unwrap();
+        let looks = Looks {
+            scratch: Some(scratch),
+            root: root.clone(),
+            configs: Some(vec![config]),
+            // Holders only, as the sweep's own host tests probe (#1121).
+            probe: crate::sweep::holders_only_probe,
+            session: |_| Some(std::os::unix::process::parent_id()),
+        };
+        tokio::spawn(Arc::clone(&host).serve_handovers(listener, looks));
 
         // No refusal and no removal writes an event: nothing for a person to see.
         let logged = host.view().unwrap().events.len();
@@ -218,6 +286,13 @@ mod tests {
         let said = ask(&socket, &mine.join("t")).await;
         assert!(said.starts_with("ok "), "{said}");
         assert!(!mine.join("t").exists());
+
+        let said = ask(&socket, &other.join("t")).await;
+        assert!(said.contains("below the scratchpad"), "{said}");
+        assert!(other.join("t").exists());
+        let said = ask(&socket, &pad.join("t")).await;
+        assert!(said.starts_with("ok "), "{said}");
+        assert!(!pad.join("t").exists() && pad.exists());
         assert_eq!(host.view().unwrap().events.len(), logged);
     }
 }

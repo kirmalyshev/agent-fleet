@@ -1,5 +1,6 @@
 //! A folder of its own scratch that a living agent hands over (#2473): removed when every proof
-//! holds, else left with the reason. The proofs are the sweep's.
+//! holds, else left with the reason. The proofs are the sweep's. An agent's scratch is its
+//! folder of the fleet's, and the scratchpad of the Claude session it runs now.
 
 use super::{Prober, scratchpad};
 use chrono::{DateTime, Utc};
@@ -9,6 +10,55 @@ use std::path::{Path, PathBuf};
 /// The host's socket for hand-overs, in the data folder. A connection sends the folder's path
 /// and closes its side; the answer is `ok <bytes>` or `no <why it stays>`.
 pub(crate) const SOCKET: &str = "handover.sock";
+
+/// The scratch of the asking agent that `folder` is to lie in: `fleet`, its folder of the
+/// fleet's, or a scratchpad under `root`, Claude's scratch root. `pads` are the scratchpads the
+/// session it runs now records, by the host's own reading. A folder under `root` that is in none
+/// of them stays, as does one reached through a link or a folder others may write in.
+pub(crate) fn place(
+    fleet: &Path,
+    root: &Path,
+    pads: &[PathBuf],
+    folder: &Path,
+) -> Result<PathBuf, String> {
+    // Real paths throughout: `/tmp` is a link on a Mac.
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let Some(at) = real(folder) else {
+        return Ok(fleet.to_path_buf());
+    };
+    let under = |dir: &Path| real(dir).is_some_and(|d| at.starts_with(d));
+    if under(fleet) || !under(root) {
+        return Ok(fleet.to_path_buf());
+    }
+    if pads.is_empty() {
+        return Err("your running session is not known, so no scratchpad is proved yours".into());
+    }
+    let root = real(root).ok_or("Claude's scratch root cannot be resolved")?;
+    let mine = pads
+        .iter()
+        .filter_map(|p| real(p))
+        // `<root>/s/<session>/scratchpad`, and nothing else a transcript may name.
+        .filter(|p| p.ends_with("scratchpad") && p.ancestors().nth(2) == Some(&root.join("s")))
+        .find(|p| at.starts_with(p) && at != *p);
+    let Some(pad) = mine else {
+        return Err("it is not a folder below the scratchpad of the session you run now".into());
+    };
+    let private = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| super::private_dir(&m));
+    if let Some(open) = at.ancestors().find(|a| !private(a) && a.starts_with(&root)) {
+        return Err(format!(
+            "{} is not this user's alone to write in",
+            open.display()
+        ));
+    }
+    let linked = folder
+        .ancestors()
+        .take_while(|a| real(a).is_some_and(|r| r.starts_with(&pad) && r != pad))
+        .any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()));
+    if linked {
+        return Err("a link is on the way to it: name the folder itself".into());
+    }
+    Ok(pad)
+}
 
 /// Removes `folder`, which lies in `scratch`; the bytes it held. `Err` says why it stays.
 ///
@@ -26,6 +76,9 @@ pub(crate) async fn hand_over(scratch: &Path, folder: &Path, probe: Prober) -> R
     let held = std::cell::RefCell::new(Vec::new());
     let proofs = async |at: &Path| {
         unswapped(&scratch, at, same)?;
+        if scratchpad::kept_by_name(at) {
+            return Err("a `keep` file in its scratchpad holds it".into());
+        }
         no_repository(at)?;
         nothing_else_in(at, same.0)?;
         build_output(at)?;
@@ -67,7 +120,7 @@ fn resolve(scratch: &Path, folder: &Path) -> Result<(PathBuf, PathBuf), String> 
     }
     if !folder.starts_with(&scratch) {
         return Err(format!(
-            "it is not inside your scratch folder, {}",
+            "it is not inside your scratch folder, {}, nor in your session's scratchpad",
             scratch.display()
         ));
     }
@@ -513,6 +566,87 @@ mod tests {
         hand_over(t.path(), &at, super::super::holders_only_probe)
             .await
             .unwrap();
+    }
+
+    /// `<root>/s/<id>/scratchpad`, its folders this user's alone.
+    fn pad(root: &Path, id: &str) -> PathBuf {
+        let pad = root.join("s").join(id).join("scratchpad");
+        cargo(&pad.join("t"));
+        alone(root);
+        pad
+    }
+
+    /// As Claude makes its own folders, whatever the umask of the test run.
+    fn alone(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                alone(&e.path());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_the_running_sessions_scratchpad_goes() {
+        let t = tempfile::tempdir().unwrap();
+        let (fleet, root) = (t.path().join("fleet"), t.path().join("claude-1"));
+        std::fs::create_dir_all(&fleet).unwrap();
+        let mine = pad(&root, "mine");
+        // The root named through a link, as `/tmp` is on a Mac.
+        std::os::unix::fs::symlink(&root, t.path().join("tmp")).unwrap();
+        let at = t.path().join("tmp/s/mine/scratchpad/t");
+        let scratch = place(&fleet, &root, std::slice::from_ref(&mine), &at).unwrap();
+        hand_over(&scratch, &at, idle()).await.unwrap();
+        assert!(!mine.join("t").exists() && mine.exists());
+    }
+
+    #[tokio::test]
+    async fn no_other_scratchpad_and_nothing_above_one_is_taken() {
+        let t = tempfile::tempdir().unwrap();
+        let (fleet, root) = (t.path().join("fleet"), t.path().join("claude-1"));
+        std::fs::create_dir_all(&fleet).unwrap();
+        // Another live session's, or the one an earlier life of this agent ran.
+        let (mine, other) = (pad(&root, "mine"), pad(&root, "other"));
+        let pads = std::slice::from_ref(&mine);
+        for at in [&other.join("t"), &mine, &root.join("s/mine"), &root] {
+            let why = place(&fleet, &root, pads, at).unwrap_err();
+            assert!(why.contains("below the scratchpad"), "{why}");
+        }
+        let why = place(&fleet, &root, &[], &mine.join("t")).unwrap_err();
+        assert!(why.contains("session is not known"), "{why}");
+        // A transcript naming a folder of another shape proves nothing.
+        for named in [root.clone(), root.join("s/mine"), mine.join("t")] {
+            let why = place(&fleet, &root, &[named], &mine.join("t/debug")).unwrap_err();
+            assert!(why.contains("below the scratchpad"), "{why}");
+        }
+        assert!(other.join("t").exists() && mine.join("t").exists());
+    }
+
+    #[test]
+    fn a_link_or_an_open_folder_on_the_way_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (fleet, root) = (t.path().join("fleet"), t.path().join("claude-1"));
+        std::fs::create_dir_all(&fleet).unwrap();
+        let mine = pad(&root, "mine");
+        let pads = std::slice::from_ref(&mine);
+        std::os::unix::fs::symlink(mine.join("t"), mine.join("l")).unwrap();
+        let why = place(&fleet, &root, pads, &mine.join("l/debug")).unwrap_err();
+        assert!(why.contains("a link is on the way"), "{why}");
+        let shared = std::fs::Permissions::from_mode(0o770);
+        std::fs::set_permissions(mine.parent().unwrap(), shared).unwrap();
+        let why = place(&fleet, &root, pads, &mine.join("t")).unwrap_err();
+        assert!(why.contains("alone to write in"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_keep_file_in_the_scratchpad_keeps_it() {
+        let t = tempfile::tempdir().unwrap();
+        let mine = pad(t.path(), "mine");
+        put(&mine.join("keep"), "");
+        let why = stays(&mine, &mine.join("t"), idle()).await;
+        assert!(why.contains("`keep`"), "{why}");
     }
 
     /// The shapes above are made by hand: this one is what the cargo of this build writes.
