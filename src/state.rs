@@ -42,6 +42,7 @@ pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
+pub(crate) use retire_hand::{YES, retire_question};
 
 mod asks;
 mod batches;
@@ -66,6 +67,7 @@ mod proofs;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
+mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
@@ -3109,10 +3111,11 @@ impl State {
                     break 'ask;
                 }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());
-                self.retires.insert(
-                    e.id.clone(),
-                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life),
-                );
+                let mut asked =
+                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life);
+                // `re` also carries other things; a card only when it is a retire's (#2674).
+                asked.card = e.re.clone().filter(|re| self.is_retire_card(re, &d.agent));
+                self.retires.insert(e.id.clone(), asked);
             }
             Known::RetireResult(d) => {
                 let release =

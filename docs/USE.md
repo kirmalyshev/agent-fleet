@@ -49,8 +49,8 @@ NEVER
 - answer a question by yourself or for me;
 - press Allow, or answer any prompt, in an agent's window;
 - print the token, read a token file, or put a signed-in address into this chat;
-- stop an agent or a process unless I ask, and then only with agent-fleet retire <agent> or
-  agent-fleet kill <pid>.
+- stop an agent or a process unless I ask, and then only with agent-fleet ask retire <agent>
+  "<why>" and, on my yes, agent-fleet retire <agent> --card <id>, or agent-fleet kill <pid>.
 If a command fails, show me the error and stop.
 ```
 

@@ -965,6 +965,46 @@ where
                 false => print!("{}", card.text()),
             }
         }
+        Some(AskCmd::Retire { agent, why }) => {
+            let state = ctx.state().await?;
+            let agent = crate::cli::ctx::resolve_in(&Ok(state.clone()), agent)?;
+            // An implementer's questions go to its lead, never to the operator.
+            let me = ctx.me().await?.id;
+            if let Some(lead) = state.addressee_of(&me) {
+                bail!("nothing was raised: tell your lead {lead}, who asks the person");
+            }
+            // The board shows no card of an agent with no role: nobody could answer it.
+            if !state.roles.contains_key(&me) {
+                bail!("nothing was raised: {me} has no declared role; tell your lead, who asks");
+            }
+            let yes = crate::state::YES;
+            if let Some(open) = state.open_retire_card(&agent) {
+                println!(
+                    "already asked: {open}; once it is answered {yes}: agent-fleet retire {agent} --card {open}"
+                );
+                return Ok(());
+            }
+            let body = Known::AskRaised(AskRaised {
+                question: crate::state::retire_question(&agent, state.standing_lead(&agent)),
+                options: vec![crate::state::YES.into(), "no".into()],
+                context: Some(why.clone()),
+                rule: Some("closing an agent by hand".into()),
+                why: Some("no agent is retired by hand without your yes".into()),
+                cause: None,
+                addressee: None,
+                passes: vec![],
+                note_options: vec![],
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                recommendation: None,
+            });
+            let id = ctx.task_event(&ctx.task_id("retire"), body).await?;
+            println!(
+                "asked: {id}; once it is answered {}: agent-fleet retire {agent} --card {id}",
+                crate::state::YES
+            );
+        }
         Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;

@@ -2014,7 +2014,7 @@ pass:
   names every agent of that login it stopped. An outage is the login's (same program, same host)
   since its last `turn_end`; an agent it stops after the notice is named in one more notice.
   Beyond that notice it gets no
-  `STALLED`/`HUNG` push or escalation, no `IDLE` "retire?" ring, and a tell it leaves unread does
+  `STALLED`/`HUNG` push or escalation, no `IDLE` ring about closing it, and a tell it leaves unread does
   not go back `UNREAD`. Its cause stays `account` even when herdr shows it `blocked` or its
   worktree holds a resource, and with every task it owns closed. Claude's `idle` signal a
   minute after the failed turn does not replace the `account` one.
@@ -2071,7 +2071,8 @@ A project's fleet.toml `[idle]` sets `stale_min` (default 20) and `auto_retire` 
 `true`, #1390): the `task.ended` retire (#903). `false` turns it off, and an implementer is then
 retired only on a person's or its lead's say. A spawn repo whose fleet.toml does not load counts
 as `false`. An agent not `working` for `stale_min` gets its lead one
-`msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — retire?`, or
+`msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — nothing to do; the cleanup takes it once its task is closed` (where
+  the cleanup is off, or would not take it: the command that asks the person's yes), or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
 comes again only after the agent works or changes state. While the agent is parked on a rate
 limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
@@ -2129,10 +2130,10 @@ merge into that branch ends it. A squash made by hand on a remote
 with no forge holds no sha the retire knows, so it is refused: push, or `retire` by name. Once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
-of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
+of a job, so its lead is rung `IDLE`; it goes by hand only with the person's yes (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
 `told`) cancels it: the agent is not finished until it reports again (any tell counts, even a thanks; the
-lead is still rung `IDLE` and can retire it by hand) — a tell left unanswered for 2 h while the pane sat
-idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), without the `retire?`. An agent in a pane with no spawn record and no role (started by hand)
+lead is still rung `IDLE`, and it goes by hand only with the person's yes) — a tell left unanswered for 2 h while the pane sat
+idle and every task ended stops counting, and no longer holds it (#913). A domain-lead or root-coordinator is never auto-retired, nor is an agent while any agent that reports to it is up (#201, #288; a lead's own old task ending does not finish it). A standing lead is rung `IDLE` once since it came up (`lead_idled`), with no word on closing it. An agent in a pane with no spawn record and no role (started by hand)
 is **outside the fleet tree** — the tree is the root coordinator plus every agent whose lead
 chain (its role's lead, else its spawn record's) reaches the root: its lead gets one `UNMANAGED`
 ring and `doctor` lists it
@@ -3364,6 +3365,23 @@ and answers `trees.result` with its line; a clone git cannot list is named as no
 makes the answer `ok: false`. Two host agents on one machine serve a request once (a machine-wide
 lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
 30 s for the answers and prints each as `on <host>: …`.
+
+**An agent retires by hand only with the person's yes (#2674).** An implementer, or an agent with no
+role, asks its lead, and a second `ask retire` while a card is open names that one. `retire <agent>` run by an agent
+is refused, on any host, itself included, unless `--card <id>` names a card that is good by the
+hub's state; with the hub away it is refused. A good card asks the question `ask retire <agent>`
+writes, `Retire <agent>?` (`, a standing lead` before the `?` for one; a lead takes no other), with
+the options `yes` and `no`: the fleet writes both, and the question is the card's mark. It was raised since that agent's present
+life began, answered `yes` by a press, and named by no retire that is open or retired the agent: one
+that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). Even
+then `--decide delete` is refused, and a standing lead still needs `--replace-lead`. `retire
+--worktree` of the tree an agent is up or away in is refused too. A person's command is one whose
+standard input is a terminal and whose parents can be read up to the first one with no agent
+program among them; whatever cannot be read counts as an agent, so a person in a pane whose
+multiplexer server an agent started is refused. It is a rule of good faith, not a lock: the check
+is the command's, and an older command or a write by hand passes it. `--pane-only`, `--give-up`,
+the host's own retires and `setup` retiring the agent of its own test need no card.
+`[retire] by_agents = true` in the machine's `fleet.toml` turns the rule off.
 
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`

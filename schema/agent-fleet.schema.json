@@ -13048,6 +13048,13 @@
             "by": {
               "type": "string"
             },
+            "card": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "phase": {
               "anyOf": [
                 {

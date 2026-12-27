@@ -394,23 +394,10 @@ fn agents<'a>(state: &'a State, task: &str) -> Vec<(&'a str, bool)> {
     let Some(work) = state.given_work.get(task) else {
         return Vec::new();
     };
-    let coordinator = state.coordinator();
-    let its_own = |agent: &str| {
-        let asked = state.spawns.values().any(|s| {
-            s.request.agent == agent
-                && s.since >= work.since
-                && s.request.replaces.is_none()
-                && s.request.issue.is_none()
-                && (Some(s.by.as_str()) == coordinator || work.agents.contains_key(&s.by))
-        });
-        let elsewhere = state
-            .given_work
-            .iter()
-            .any(|(id, w)| id != task && w.agents.contains_key(agent));
-        work.agents.get(agent).is_some_and(|l| l.is_new && !l.ended) && asked && !elsewhere
-    };
     let linked = work.agents.keys();
-    linked.map(|a| (a.as_str(), its_own(a))).collect()
+    linked
+        .map(|a| (a.as_str(), state.started_for(task, a)))
+        .collect()
 }
 
 fn before_an_agent(state: &State, task: &str, work: &GivenWork) -> Seen {
@@ -629,6 +616,10 @@ mod tests {
         tell(&mut s, LEAD, A, "GO", &task, "read it");
         assert_eq!(agents(&s, &task), [(LEAD, false), (A, true)]);
         assert_eq!(seen(&s, &task), Seen::Started(A.into()));
+        // #2674: setup retires that one without a card, as the test's chat and as nobody else.
+        assert!(s.retires_setup_probe(CHAT_ACTOR, A));
+        assert!(!s.retires_setup_probe(ROOT, A));
+        assert!(!s.retires_setup_probe(CHAT_ACTOR, LEAD));
 
         // Started since the task, and still not for the test: by another, or for an issue.
         for (by, issue) in [("agent:h/s/me", None), (ROOT, Some(7))] {

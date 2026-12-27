@@ -482,6 +482,10 @@ pub struct RetireTable {
     /// with its worktree on retire, and the disk sweep takes their leftovers.
     #[serde(default)]
     pub transcripts: Transcripts,
+    /// An agent may retire another without the person's card (#2674); the machine's file alone
+    /// says it, and every binary on a machine must know the key before it is set.
+    #[serde(default)]
+    pub by_agents: bool,
 }
 
 /// `[retire] transcripts`: whether a retire and the disk sweep remove Claude Code's
