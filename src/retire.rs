@@ -3393,8 +3393,10 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             None if borrowed && up && replaced.is_none() => {
                 let since = sp.start().map_or(sp.since, |s| s.at);
                 let up = h.state.agents.get(&sp.request.agent);
+                let up = up.map(|a| (a.life.as_str(), a.pane.as_deref()));
+                let (name, tree) = (&sp.request.name, sp.request.worktree.as_deref());
                 let proof = match h.sock.as_ref() {
-                    Some(s) => crate::spawn::proven_pane(s, &sp.request, since, up).await,
+                    Some(s) => crate::mux::proven_pane(s, name, tree, since, up).await,
                     None => Err("there is no multiplexer here"),
                 };
                 match proof {

@@ -679,6 +679,48 @@ pub(crate) async fn main_checkout(tree: &str) -> Result<String> {
         .context("no main checkout")
 }
 
+/// The pane of the agent that is up under `name`, when it is proved to be the one of a request
+/// made at `since`: the agent came up after it (`up` is its life id and the pane it reports),
+/// the multiplexer shows one of that name, in that pane, and, for a tree the spawn was given,
+/// inside that tree. Else what is missing (#2437). An older agent of the name proves nothing.
+pub(crate) async fn proven_pane(
+    mux: &Mux,
+    name: &str,
+    tree: Option<&str>,
+    since: chrono::DateTime<chrono::Utc>,
+    up: Option<(&str, Option<&str>)>,
+) -> std::result::Result<String, &'static str> {
+    let (life, reported) = up.ok_or("no agent of that name is up")?;
+    let born = ulid::Ulid::from_string(life)
+        .map(|id| chrono::DateTime::<chrono::Utc>::from(id.datetime()));
+    if !born.is_ok_and(|at| at >= since) {
+        return Err("the agent that is up did not come up after the request");
+    }
+    let got = herdr_call(mux, "agent.get", json!({ "target": name }))
+        .await
+        .map_err(|_| "the multiplexer shows no agent of that name")?;
+    let agent = running_agent(&got)
+        .filter(|a| a["name"].as_str().is_none_or(|n| n == name))
+        .ok_or("the multiplexer shows no agent of that name")?;
+    let pane = agent["pane_id"]
+        .as_str()
+        .ok_or("the multiplexer names no pane for it")?;
+    if reported.is_some_and(|p| p != pane) {
+        return Err("its pane is not the one the agent reports");
+    }
+    if let Some(tree) = tree {
+        let tree = crate::scan::real(tree);
+        let inside = ["foreground_cwd", "cwd"]
+            .iter()
+            .filter_map(|k| agent[*k].as_str())
+            .any(|d| Path::new(&crate::scan::real(d)).starts_with(&tree));
+        if !inside {
+            return Err("its pane is not in the tree the spawn was given");
+        }
+    }
+    Ok(pane.to_string())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

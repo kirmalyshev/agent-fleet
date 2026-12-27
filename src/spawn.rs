@@ -1896,46 +1896,6 @@ async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
     agent["pane_id"].as_str().map(str::to_string)
 }
 
-/// The pane of the agent that is up under `r`'s name, when it is proved to be the one of a
-/// request made at `since`: the agent came up after it, the multiplexer shows one of that name,
-/// in the pane it reports, and, for a tree the spawn was given, inside that tree. Else what is
-/// missing (#2437). An older agent of the same name proves nothing.
-pub(crate) async fn proven_pane(
-    mux: &crate::mux::Mux,
-    r: &SpawnRequested,
-    since: DateTime<Utc>,
-    up: Option<&crate::state::Agent>,
-) -> std::result::Result<String, &'static str> {
-    let up = up.ok_or("no agent of that name is up")?;
-    let born = ulid::Ulid::from_string(&up.life).map(|id| DateTime::<Utc>::from(id.datetime()));
-    if !born.is_ok_and(|at| at >= since) {
-        return Err("the agent that is up did not come up after the request");
-    }
-    let got = herdr_call(mux, "agent.get", json!({ "target": r.name }))
-        .await
-        .map_err(|_| "the multiplexer shows no agent of that name")?;
-    let agent = crate::mux::running_agent(&got)
-        .filter(|a| a["name"].as_str().is_none_or(|n| n == r.name))
-        .ok_or("the multiplexer shows no agent of that name")?;
-    let pane = agent["pane_id"]
-        .as_str()
-        .ok_or("the multiplexer names no pane for it")?;
-    if up.pane.as_deref().is_some_and(|p| p != pane) {
-        return Err("its pane is not the one the agent reports");
-    }
-    if let Some(tree) = &r.worktree {
-        let tree = crate::scan::real(tree);
-        let inside = ["foreground_cwd", "cwd"]
-            .iter()
-            .filter_map(|k| agent[*k].as_str())
-            .any(|d| Path::new(&crate::scan::real(d)).starts_with(&tree));
-        if !inside {
-            return Err("its pane is not in the tree the spawn was given");
-        }
-    }
-    Ok(pane.to_string())
-}
-
 /// Answers a started spawn whose pane is already up. The pane alone proves nothing: a host that
 /// died between `agent.start` and the brief left an agent at an empty prompt, so adoption also
 /// needs the agent seen `working` since the start. What cannot be proved within
@@ -1972,7 +1932,12 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
             Some(_) => adopted_pane(host, r)
                 .await
                 .ok_or("the multiplexer shows no agent of that name"),
-            None => proven_pane(&host.cfg.mux, r, since, state.agents.get(&r.agent)).await,
+            None => {
+                let up = state.agents.get(&r.agent);
+                let up = up.map(|a| (a.life.as_str(), a.pane.as_deref()));
+                crate::mux::proven_pane(&host.cfg.mux, &r.name, r.worktree.as_deref(), since, up)
+                    .await
+            }
         };
         match pane {
             Ok(pane) => adopted_worktree(host, r, since)
