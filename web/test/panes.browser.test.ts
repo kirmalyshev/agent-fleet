@@ -78,6 +78,41 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
     }));
 }
 
+for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
+  test(`at ${width} px the address of an agent that is not listed opens nobody and says who (#2721)`, () =>
+    hub.open('#tab=kanban&token=good', options, async page => {
+      await live(page);
+      await page.evaluate(() => void (location.hash = 'panes/checkout-lead'));
+      await page.getByText('checkout-lead has no terminal here').waitFor();
+      assert.equal(await page.locator('[data-pane]').count(), 0);
+      assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+    }));
+}
+
+test('an agent that leaves while one types: nobody takes its place, and the letters typed on do nothing (#2719, #2721)', () =>
+  hub
+    .open('#tab=kanban&token=good', DESK, async page => {
+      panes = [seat, {...seat, agent: 'agent:studio/acme/pay', role: 'domain-lead'}];
+      const pane = await live(page);
+      await page.evaluate(() => void (location.hash = 'panes/agent%3Astudio%2Facme%2Fpay'));
+      await page.locator('[data-pane="agent:studio/acme/pay"] .xterm-screen').click();
+      await page.keyboard.type('ls');
+      panes = [seat];
+      await page.getByText('No terminal: It is down or no longer a lead.').waitFor();
+      const address = page.url();
+      const said = pane.said.length;
+      await page.keyboard.type('gac');
+      await page.waitForTimeout(500);
+      assert.equal(page.url(), address);
+      assert.equal(await page.getByRole('dialog').count(), 0);
+      assert.equal(await page.locator('[data-pane]').count(), 0);
+      assert.equal(pane.said.length, said);
+      await page.keyboard.press('Escape');
+      await page.keyboard.type('c');
+      await page.getByRole('dialog').waitFor();
+    })
+    .finally(() => (panes = [seat])));
+
 test('the terminal is drawn in a font the page has, Latin and Cyrillic', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await live(page);

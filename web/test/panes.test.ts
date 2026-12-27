@@ -8,9 +8,9 @@ const coordinator = seat({agent: 'agent:studio/acme/coordinator', role: 'root-co
 test('the coordinator is first and shown until another is asked for', () => {
   const slots = fill([], [seat({}), coordinator]);
   assert.deepEqual(slots.map(heading), ['Coordinator', 'pay']);
-  assert.equal(shownOf(slots, null).key, 'coordinator');
-  assert.equal(shownOf(slots, 'agent:studio/acme/pay').seat.agent, 'agent:studio/acme/pay');
-  assert.equal(shownOf(slots, 'gone').key, 'coordinator');
+  assert.equal(shownOf(slots, null)!.key, 'coordinator');
+  assert.equal(shownOf(slots, 'agent:studio/acme/pay')!.seat.agent, 'agent:studio/acme/pay');
+  assert.equal(shownOf(slots, 'gone'), undefined);
 });
 
 test('two leads of one domain, or of none, are both there under their own names', () => {
