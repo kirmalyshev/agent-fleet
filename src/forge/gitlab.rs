@@ -61,6 +61,11 @@ impl Server {
         &self.token_file
     }
 
+    /// The page of the project's merge requests.
+    pub fn pulls_url(&self) -> String {
+        format!("{}{}/-/merge_requests", self.base, self.project)
+    }
+
     /// The page of the merge request `number`.
     pub fn pr_url(&self, number: u64) -> String {
         format!("{}{}/-/merge_requests/{number}", self.base, self.project)
@@ -281,7 +286,7 @@ impl Server {
     /// the last try of each job, of every pipeline of the commit, so a red job of an older
     /// pipeline stays red. `None`, said, where there are more than one page holds: a job left
     /// out would read as passed, and a large project's one merge request must not take the list.
-    async fn builds(&self, sha: &str) -> Result<Option<Vec<Check>>> {
+    pub(crate) async fn builds(&self, sha: &str) -> Result<Option<Vec<Check>>> {
         let path = format!("projects/{}/repository/commits/{sha}/statuses", self.id());
         let count = PAGE.to_string();
         let found = self.json(&path, &[("per_page", count.as_str())]).await?;

@@ -202,6 +202,50 @@ pub fn parse_vm_stat(s: &str) -> Option<u64> {
     )
 }
 
+/// What `program` prints, when it ends well within `within`; a hung one is ended.
+pub fn output_within(program: &str, args: &[&str], within: std::time::Duration) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + within;
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // A few lines: what `program` wrote waits in the pipe.
+    let out = child.wait_with_output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `pmset -g batt`: `Now drawing from 'Battery Power'`, then the internal battery's line with
+/// its charge. A machine without one has no such line.
+pub fn parse_pmset(s: &str) -> Option<super::Power> {
+    let on_battery = s.lines().next()?.contains("'Battery Power'");
+    let line = s.lines().find(|l| l.contains("InternalBattery"))?;
+    let percent = line
+        .split(';')
+        .next()?
+        .strip_suffix('%')?
+        .rsplit(char::is_whitespace)
+        .next()?
+        .parse()
+        .ok()?;
+    Some(super::Power {
+        on_battery,
+        percent,
+    })
+}
+
 /// Whether `kern.memorystatus_vm_pressure_level` says warn (2) or critical (4), not normal (1).
 /// A level that could not be read says nothing.
 pub fn pressure_is_high(level: Option<u64>) -> bool {
