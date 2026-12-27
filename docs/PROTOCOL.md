@@ -2186,7 +2186,9 @@ changing) is rung `IDLE` as before. A host asks at most one rule retire a pass, 
 Before an `idle.task_ended` ask, the host also lists the repository's open PRs (`gh pr list`, one
 candidate a pass, the longest-unasked first, and one a lookup kept not again for 10 min, #1444): a PR, draft included, on the tree's branch or on any branch
 its HEAD reflog names keeps the agent, and so does a list, branch or reflog that cannot be read
-(15 s limit, 1000 PRs at most). The lead of an agent kept this way is rung `IDLE` as before. The same
+(15 s limit, 1000 PRs at most). A tree with no branch is one that cannot be named, unless it is
+detached on a commit the remote's default branch holds (`origin/HEAD`, as last fetched) and its
+reflog names a branch: then the reflog's branches alone are judged (#2768). The lead of an agent kept this way is rung `IDLE` as before. The same
 lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
