@@ -4241,6 +4241,8 @@ pub(crate) mod tests {
         pub(super) prompt_delay: Mutex<u64>,
         /// `agent.read` answers with an error.
         pub(super) unreadable: Mutex<bool>,
+        /// The same for a read that asks for the styles, alone.
+        pub(super) unstyled: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         pub(super) screen: Mutex<String>,
         pub(super) echo: Mutex<bool>,
@@ -4355,7 +4357,10 @@ pub(crate) mod tests {
                             let text = fake.screen.lock().unwrap().clone();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let answer = if *fake.unreadable.lock().unwrap() {
+                            let styled = req["params"]["format"] == "ansi";
+                            let answer = if *fake.unreadable.lock().unwrap()
+                                || styled && *fake.unstyled.lock().unwrap()
+                            {
                                 format!(
                                     "{}\n",
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })

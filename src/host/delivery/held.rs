@@ -1,0 +1,192 @@
+//! A tell held at its recipient's pane (a dialog, a screen or box that cannot be read, a box
+//! that holds unsent text): who is told after `HELD_ALERT`, and the card in the operator's Inbox
+//! where nobody stands above the one held.
+
+use super::*;
+use crate::state::TELL_DIGEST;
+use crate::tell::MailState;
+
+/// The cause of the card about the held box of an agent: `box:<agent>@<host>`.
+fn cause(agent: &str, host: &str) -> String {
+    format!("box:{agent}@{host}")
+}
+
+/// One recipient's input box found holding text, over all of its rings.
+pub(super) struct Draft {
+    pub(super) since: DateTime<Utc>,
+    looked: Instant,
+    pub(super) held: Option<Instant>,
+    pub(super) alerted: bool,
+}
+
+impl Draft {
+    /// The box of `to` was just found holding text. One not looked at for a few retries is a
+    /// new one: its tells were read meanwhile, and the box with it may have been emptied.
+    pub(super) fn seen<'a>(drafts: &'a mut HashMap<String, Self>, to: &str) -> &'a mut Self {
+        let new = || Self {
+            since: chrono::Utc::now(),
+            looked: Instant::now(),
+            held: None,
+            alerted: false,
+        };
+        let draft = drafts.entry(to.to_string()).or_insert_with(new);
+        if draft.looked.elapsed() > RETRY_AFTER * 3 {
+            *draft = new();
+        }
+        draft.looked = Instant::now();
+        draft
+    }
+}
+
+/// The open card with `cause`, by its `ask.raised` id.
+fn open_card<'a>(state: &'a State, cause: &str) -> Option<&'a str> {
+    let mut open = state
+        .asks
+        .iter()
+        .filter_map(|(id, a)| Some((id, a.open()?)));
+    open.find(|(_, a)| a.cause.as_deref() == Some(cause))
+        .map(|(id, _)| id.as_str())
+}
+
+impl Host {
+    /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
+    /// once: `held` and `alerted` are those of what holds it. With nobody above the recipient a
+    /// tell to tell of it would be held with the rest, so the operator gets a card.
+    pub(super) async fn held_alert(
+        &self,
+        held: &mut Option<Instant>,
+        alerted: &mut bool,
+        state: &State,
+        to: &str,
+        msg: &Msg,
+        why: &str,
+    ) {
+        let since = *held.get_or_insert_with(Instant::now);
+        if *alerted || since.elapsed() < HELD_ALERT {
+            return;
+        }
+        // Never a lead outside the tree, as `stuck::tell`.
+        let lead = crate::doctor::escalate(state, to)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
+            .filter(|l| *l != to);
+        let minutes = since.elapsed().as_secs() / 60;
+        let Some(lead) = lead else {
+            *alerted = self.card_held_box(state, to, why, minutes).await;
+            return;
+        };
+        *alerted = true;
+        eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
+        self.publish(self.presence(Known::MsgSent(MsgSent {
+            to: lead.to_string(),
+            kind: "STALLED".into(),
+            reference: to.to_string(),
+            text: format!(
+                "{} held {minutes}m: {why}; the {} {} from {} is not rung",
+                crate::host::short(to),
+                msg.kind,
+                msg.reference,
+                crate::host::short(&msg.from)
+            ),
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+
+    /// Puts the held box of `to` into the operator's Inbox, once; whether it is there.
+    async fn card_held_box(&self, state: &State, to: &str, why: &str, minutes: u64) -> bool {
+        let cause = cause(to, &self.cfg.host);
+        if open_card(state, &cause).is_some() {
+            return true;
+        }
+        // Those a digest stands for wait too; the digest is not one of them.
+        let waiting = state
+            .mail
+            .values()
+            .filter(|m| m.queued() || matches!(m.state(), MailState::Digested { .. }))
+            .filter(|m| m.msg.kind != TELL_DIGEST)
+            .filter(|m| state.recipient(&m.msg.to) == Some(to))
+            .count();
+        let name = crate::host::short(to);
+        eprintln!("agent-fleet host: tells to {to} are held, {why}: the operator is asked");
+        self.publish(self.presence(Known::AskRaised(crate::event::AskRaised {
+            addressee: None,
+            passes: vec![],
+            note_options: vec![],
+            not_urgent: false,
+            rule: Some("only a person may touch what stands in a terminal".into()),
+            why: Some("Nobody stands above this agent, and nothing is typed over it.".into()),
+            lead: None,
+            reference: None,
+            question: format!(
+                "Tells to {name} wait, held {minutes}m: {why}. Waiting: {waiting}. Open its \
+                 terminal."
+            ),
+            options: Vec::new(),
+            recommendation: Some("Send or clear what stands in its terminal.".into()),
+            context: None,
+            cause: Some(cause),
+        })))
+        .await
+    }
+
+    /// Takes each card of this host about a held box out of the Inbox once the box is free or
+    /// its pane is gone, at most one look in `RETRY_AFTER`.
+    pub(super) async fn withdraw_box_cards(
+        &self,
+        state: &State,
+        looked: &mut HashMap<String, Instant>,
+    ) {
+        let ours = format!("@{}", self.cfg.host);
+        for (id, ask) in &state.asks {
+            let Some(agent) = ask
+                .open()
+                .and_then(|a| a.cause.as_deref())
+                .and_then(|c| c.strip_prefix("box:")?.strip_suffix(&ours))
+            else {
+                continue;
+            };
+            if looked.get(id).is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                continue;
+            }
+            looked.insert(id.clone(), Instant::now());
+            let Some(reason) = self.freed(state, agent).await else {
+                continue;
+            };
+            let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
+                answer: None,
+                reason: reason.into(),
+            });
+            self.publish(self.presence(body).re(id)).await;
+        }
+    }
+
+    /// Why nothing holds a ring at the pane of `agent` any more; `None` while something does or
+    /// that cannot be told.
+    async fn freed(&self, state: &State, agent: &str) -> Option<&'static str> {
+        let pane = {
+            let panes = self.panes.read();
+            panes
+                .agents()
+                .find(|(_, l)| l.agent == agent)
+                .map(|(p, _)| p.clone())
+        };
+        let Some(pane) = pane else {
+            return Some("no pane runs it any more");
+        };
+        let shown = crate::stuck::screen_of(self, &pane).await?;
+        if crate::program::screen::dialog_open(&shown) {
+            return None;
+        }
+        if let Some(kind) = state.agents.get(agent).and_then(|a| a.kind.as_deref())
+            && let Some(text) = crate::stuck::box_text(&self.cfg.mux, &pane, kind)
+                .await
+                .ok()?
+            && !our_ring(state, &text)
+        {
+            return None;
+        }
+        Some("its pane takes tells again")
+    }
+}
