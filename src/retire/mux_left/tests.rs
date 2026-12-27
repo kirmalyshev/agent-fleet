@@ -1,0 +1,275 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::*;
+
+const AGENT: &str = "agent:h/s/t-1";
+
+/// A server (10) of a retired agent with a login shell (11) and a stand-in script (12).
+struct Fx {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+    scratch: String,
+    state: State,
+    procs: Procs,
+    argv: HashMap<u32, Vec<String>>,
+    env: HashMap<u32, Option<Vec<u8>>>,
+    exe: HashMap<u32, String>,
+    owner: HashMap<u32, u32>,
+}
+
+fn words(all: &[&str]) -> Vec<String> {
+    all.iter().map(|w| w.to_string()).collect()
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
+        std::fs::create_dir_all(base.join("s/t-1/bin")).unwrap();
+        let scratch = base.join("s/t-1").to_string_lossy().into_owned();
+        let mut state = State::default();
+        let ended = serde_json::json!({
+            "request": { "agent": AGENT, "host": "h" }, "by": "human:p", "project": "p",
+            "since": Utc::now(),
+            "result": { "agent": AGENT, "ok": true, "outcome": "retired", "text": "t" } });
+        state
+            .retires
+            .insert("r1".into(), serde_json::from_value(ended).unwrap());
+        let mut fx = Self {
+            _dir: dir,
+            base,
+            scratch: scratch.clone(),
+            state,
+            procs: Procs::default(),
+            argv: HashMap::new(),
+            env: HashMap::new(),
+            exe: HashMap::new(),
+            owner: HashMap::new(),
+        };
+        let socket = format!("{scratch}/t/s.sock");
+        fx.add(
+            10,
+            1,
+            "tmux: server",
+            &["tmux", "-S", &socket, "new-session"],
+        );
+        fx.add(11, 10, "bash", &["-bash"]);
+        let script = format!("{scratch}/bin/claude");
+        fx.add(12, 10, "claude", &["/bin/bash", &script]);
+        fx
+    }
+
+    fn add(&mut self, pid: u32, ppid: u32, name: &str, argv: &[&str]) {
+        let p = Proc {
+            ppid,
+            name: name.into(),
+            cwd: Some(self.scratch.clone()),
+            args: Some(argv.join(" ")),
+            started: Some(Utc::now()),
+            ..Proc::default()
+        };
+        self.procs.0.insert(pid, p);
+        self.argv.insert(pid, words(argv));
+        self.env.insert(pid, Some(b"HOME=/u".to_vec()));
+        self.exe.insert(pid, "/usr/bin/bash".into());
+        self.owner.insert(pid, 1000);
+    }
+
+    fn judged(&self) -> Vec<(u32, String, Verdict)> {
+        let argv = |pid| self.argv.get(&pid).cloned().unwrap_or_default();
+        let environ = |pid| self.env.get(&pid).cloned().flatten();
+        let exe = |pid| self.exe.get(&pid).map(|x| (x.clone(), false));
+        let owner = |pid| self.owner.get(&pid).copied();
+        let look = Look {
+            argv: &argv,
+            environ: &environ,
+            exe: &exe,
+            owner: &owner,
+            uid: 1000,
+        };
+        judge(&self.state, "h", "s", &self.base, &self.procs, &look)
+    }
+
+    fn ended(&self) -> Vec<u32> {
+        match self.judged().pop() {
+            Some((_, _, Verdict::Ended(them))) => {
+                let mut pids: Vec<u32> = them.iter().map(|l| l.pid).collect();
+                pids.sort_unstable();
+                pids
+            }
+            other => panic!("not ended: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_retired_agents_server_goes_with_its_waiting_shell_and_stand_in() {
+    let fx = Fx::new();
+    assert_eq!(fx.ended(), [10, 11, 12]);
+    // The folder, and the socket with it, removed under the running server.
+    std::fs::remove_dir_all(fx.base.join("s/t-1")).unwrap();
+    assert_eq!(fx.ended(), [10, 11, 12]);
+}
+
+#[test]
+fn a_program_of_the_scratch_is_nobodys() {
+    let mut fx = Fx::new();
+    let own = format!("{}/bin/tool", fx.scratch);
+    fx.add(13, 10, "tool", &["tool", "--serve"]);
+    fx.exe.insert(13, own);
+    assert_eq!(fx.ended(), [10, 11, 12, 13]);
+}
+
+#[test]
+fn any_doubt_keeps_the_whole_server_and_names_it() {
+    type Change = fn(&mut Fx);
+    let cases: [(&str, Change, &str); 14] = [
+        (
+            "its socket is in /tmp",
+            |f| {
+                f.argv.insert(10, words(&["tmux", "new-session"]));
+            },
+            "outside the scratch",
+        ),
+        (
+            "a title over its arguments",
+            |f| {
+                f.argv.insert(10, words(&["tmux:", "server"]));
+            },
+            "cannot be told",
+        ),
+        (
+            "a client is attached",
+            |f| {
+                let socket = f.argv[&10][2].clone();
+                f.add(20, 1, "tmux: client", &["tmux", "-S", &socket, "attach"]);
+            },
+            "on its socket",
+        ),
+        (
+            "a tmux whose environment cannot be read",
+            |f| {
+                f.add(20, 1, "tmux: client", &["tmux", "attach"]);
+                f.env.insert(20, None);
+            },
+            "cannot be told",
+        ),
+        (
+            "an editor with a file of the scratch open",
+            |f| {
+                let file = format!("{}/notes", f.scratch);
+                f.add(13, 11, "vim", &["vim", &file]);
+                f.exe.insert(13, "/usr/bin/vim".into());
+            },
+            "neither a waiting shell",
+        ),
+        (
+            "a shell with a command line",
+            |f| {
+                let script = f.argv[&12][1].clone();
+                f.argv.insert(12, words(&["/bin/bash", "-c", &script]));
+                f.procs.0.get_mut(&12).unwrap().args = Some(format!("/bin/bash -c {script}"));
+            },
+            "neither a waiting shell",
+        ),
+        (
+            "a shell running a script from outside",
+            |f| {
+                f.argv.insert(12, words(&["/bin/bash", "/opt/x.sh"]));
+                f.procs.0.get_mut(&12).unwrap().args = Some("/bin/bash /opt/x.sh".into());
+            },
+            "neither a waiting shell",
+        ),
+        (
+            "another interpreter with a script of the scratch",
+            |f| {
+                let script = f.argv[&12][1].clone();
+                f.argv.insert(12, words(&["python3", &script]));
+                f.procs.0.get_mut(&12).unwrap().args = Some(format!("python3 {script}"));
+                f.exe.insert(12, "/usr/bin/python3".into());
+            },
+            "neither a waiting shell",
+        ),
+        (
+            "a pane's environment cannot be read",
+            |f| {
+                f.env.insert(11, None);
+            },
+            "cannot be read",
+        ),
+        (
+            "another user's process",
+            |f| {
+                f.owner.insert(11, 1001);
+            },
+            "not proved this user's",
+        ),
+        (
+            "a process with no start time",
+            |f| {
+                f.procs.0.get_mut(&11).unwrap().started = None;
+            },
+            "no start time",
+        ),
+        (
+            "a process a service manager runs",
+            |f| {
+                f.procs.0.get_mut(&11).unwrap().service = Some("x.service".into());
+            },
+            "is kept",
+        ),
+        (
+            "a live agent's mark",
+            |f| {
+                let mut up = crate::spawn::tests::live_agent();
+                up.pane = Some("p1".into());
+                f.state.agents.insert("agent:h/s/other".into(), up);
+                f.env
+                    .insert(12, Some(b"AGENT_FLEET_JOB=agent:h/s/other".to_vec()));
+            },
+            "live agent",
+        ),
+        (
+            "its socket's label in a folder outside",
+            |f| {
+                f.argv
+                    .insert(10, words(&["tmux", "-L", "x", "new-session"]));
+                f.env.insert(10, Some(b"TMUX_TMPDIR=/tmp".to_vec()));
+            },
+            "outside the scratch",
+        ),
+    ];
+    for (name, change, why) in cases {
+        let mut fx = Fx::new();
+        change(&mut fx);
+        match fx.judged().as_slice() {
+            [(10, _, Verdict::Kept(said))] => assert!(said.contains(why), "{name}: {said}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn only_a_retired_agents_reparented_server_is_looked_at() {
+    type Change = fn(&mut Fx);
+    let cases: [(&str, Change); 4] = [
+        ("not retired", |f| f.state.retires.clear()),
+        ("one of its name is up again", |f| {
+            let up = crate::spawn::tests::live_agent();
+            f.state.agents.insert("agent:h/other/t-1".into(), up);
+        }),
+        ("it has a parent", |f| {
+            f.add(2, 1, "bash", &["-bash"]);
+            f.procs.0.get_mut(&10).unwrap().ppid = 2;
+        }),
+        ("it stands outside the scratch", |f| {
+            f.procs.0.get_mut(&10).unwrap().cwd = Some("/u".into());
+        }),
+    ];
+    for (name, change) in cases {
+        let mut fx = Fx::new();
+        change(&mut fx);
+        assert!(fx.judged().is_empty(), "{name}");
+    }
+}

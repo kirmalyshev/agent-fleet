@@ -218,6 +218,14 @@ pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
 }
 
+/// The user `pid` runs as, `None` when it cannot be told.
+pub fn owner(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid())
+}
+
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
 }

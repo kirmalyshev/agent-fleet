@@ -93,6 +93,10 @@ pub fn terminal_of(_: u32) -> Option<PathBuf> {
     None
 }
 
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }

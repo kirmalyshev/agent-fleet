@@ -127,6 +127,15 @@ fn units() -> Services {
         .unwrap_or_default()
 }
 
+/// The user `pid` runs as, `None` when it cannot be told.
+pub fn owner(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "uid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 pub fn started(pid: u32) -> Option<DateTime<Utc>> {
     let out = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])

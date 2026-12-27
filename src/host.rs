@@ -2720,6 +2720,7 @@ impl Host {
         let Some(base) = crate::tmpdir::base() else {
             return;
         };
+        crate::retire::mux_left::stop(view.clone(), host, &self.cfg.session, &base, procs).await;
         let fleet = scan::Fleet::of(state, host, &self.cfg.session, &[]);
         let paths = procs.0.iter().flat_map(|(&pid, p)| {
             let cwd = p.cwd.clone().filter(|_| p.deleted);
