@@ -636,7 +636,8 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
             // The system's colours follow light and dark by themselves.
             let ink: *mut AnyObject = msg_send![class!(UIColor), labelColor];
             let _: () = msg_send![&*label, setTitleColor: ink, forState: 0usize];
-            let paper: *mut AnyObject = msg_send![class!(UIColor), secondarySystemBackgroundColor];
+            // The strip and the status bar's place above it have one ground: the parent's.
+            let paper: *mut AnyObject = msg_send![class!(UIColor), systemBackgroundColor];
             let _: () = msg_send![&*label, setBackgroundColor: paper];
             let pressed = RcBlock::new(|_: *mut AnyObject| strip_pressed());
             let action: *mut AnyObject = msg_send![class!(UIAction), actionWithHandler: &*pressed];

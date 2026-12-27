@@ -56,9 +56,9 @@ class MainActivity : TauriActivity() {
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
     strip?.let { colour(it, newConfig) }
+    place()
   }
 
-  /** The app's Rust calls this: the hub whose board is up, or `null` for the app's own pages. */
   // In the app's library: to the list of hubs.
   private external fun stripPressed()
   private external fun leaveBoard()
@@ -72,6 +72,7 @@ class MainActivity : TauriActivity() {
       .show()
   }
 
+  /** The app's Rust calls this: the hub whose board is up, or `null` for the app's own pages. */
   fun showHub(name: String?) {
     hub = name
     place()
@@ -87,6 +88,10 @@ class MainActivity : TauriActivity() {
     val at = view.layoutParams as FrameLayout.LayoutParams
     at.topMargin = if (shown) dp(32) else 0
     view.layoutParams = at
+    // One ground for the status bar and the strip, else the page's own colour.
+    val night = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    val ground = if (shown) (if (night) "#1f1b2a" else "#fdfcff") else (if (night) "#110f18" else "#faf8fd")
+    (view.parent as View).setBackgroundColor(Color.parseColor(ground))
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
