@@ -363,15 +363,16 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet looks (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds, each parameter set of a job on its own), and an agent can
-open a pull request and comment on one (below). In the machine's `fleet.toml`:
+The fleet lists its pull requests (`dev prs`, with their conflicts and builds, each parameter set
+of a job on its own), and agents open, review, judge and merge them (below). In the machine's
+`fleet.toml`:
 
 ```toml
 [forge."team/app"]
 kind = "onedev"
 url = "https://git.example.org/team/app"   # the server and the project's path
 token_file = "~/.config/agent-fleet/onedev-token"
+required_jobs = ["check"]   # what a merge wants green; without it nothing is merged
 ```
 
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
@@ -391,9 +392,27 @@ Two commands write there, both under the token's account:
 A write is never sent twice: where the answer is lost, the server is asked whether it arrived. On a
 GitHub repository both refuse; use `gh`.
 
-No pull request is reviewed or merged there by the fleet yet. And when it
-is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
-a review is merged by a person.
+A pull request there is written `team/app#pr3`: `team/app#3` is an issue. A spawned agent's brief
+says so. Its `READY` and its review go as on GitHub, with two differences: a `READY` and a verdict
+are taken only at the head the pull request has now, and the account of the token must be able to
+read the project's code. No command reads an issue's or a pull request's text there, so a reviewer works from the commits.
+
+`agent-fleet merge team/app#pr3 <sha>` merges one pull request at a time (no `--batch`), and only
+with a merge commit: a pull request set to squash or rebase is refused. Set its strategy to Create
+Merge Commit (for new ones: the project's settings, Pull Request, Default Merge Strategy). It takes
+the server's preview commit of the merge, whose two parents have to be the base as it is and the
+reviewed head, and pushes it to the base branch, never by force: that one ref, with no hook of the
+checkout, no tag or submodule along and no credential helper. Before that:
+
+- every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
+  other build of the commit is green too; a build not run, running or cancelled refuses;
+- the `[merge] gate` of the base branch's fleet.toml runs on that commit;
+- a submodule pin the merge moves needs `--allow-pin-rewind=<reason>`; `[merge] label_checks` refuse.
+
+`required_jobs` is your word: OneDev keeps the required jobs in its branch protection, which only an
+account that manages the project may read, so the two are not compared. The server's own rules
+still hold at the push, and its refusal is shown as it words it; a branch that requires a review
+is merged by a person. A fleet older than this one ignores `required_jobs` and merges nothing there.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:

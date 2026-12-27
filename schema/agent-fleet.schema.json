@@ -2019,7 +2019,7 @@
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
             "numbers_apart": {
-              "description": "Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an\nissue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it\nyet (wire rule, step 1, #2141).",
+              "description": "Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an\nissue there and a pull request `#pr<n>`. Absent says nothing of any (#2141).",
               "items": {
                 "type": "string"
               },

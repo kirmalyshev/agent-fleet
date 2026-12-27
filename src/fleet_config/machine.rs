@@ -699,6 +699,9 @@ pub struct ForgeServer {
     pub kind: String,
     pub url: Option<String>,
     pub token_file: Option<String>,
+    /// The jobs a merge wants a green build of; with none named nothing is merged.
+    // lint-allow(wire): a key a person writes into the machine's file; an older binary ignores it and merges nothing there.
+    pub required_jobs: Option<Vec<String>>,
 }
 
 /// The `[forge."owner/repo"]` entries of kind `onedev`.
