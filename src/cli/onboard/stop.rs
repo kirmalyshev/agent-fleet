@@ -18,6 +18,8 @@ pub(super) struct Halt {
     next: String,
     /// The command to run when that is done, where a plain `setup` would not do.
     again: Option<String>,
+    /// `next` is the whole of what to do: nothing is added.
+    alone: bool,
 }
 
 impl Halt {
@@ -27,6 +29,17 @@ impl Halt {
 
     pub(super) fn person(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
         Self::of(true, what, next)
+    }
+
+    /// A failure whose `next` names its own command: a plain `setup` is not added after it.
+    pub(super) fn failed_alone(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: false,
+            what: what.into(),
+            next: next.into(),
+            again: None,
+            alone: true,
+        })
     }
 
     /// A stop before anything of the call is written down: only the same call keeps its choices.
@@ -40,6 +53,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             again: Some(again),
+            alone: false,
         })
     }
 
@@ -49,6 +63,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             again: None,
+            alone: false,
         })
     }
 }
@@ -151,7 +166,7 @@ fn render(halt: &Halt, here: &[String]) -> String {
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
-    if halt.again.is_none() {
+    if halt.again.is_none() && !halt.alone {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
     }
     out
@@ -166,6 +181,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
                can help"
             .into(),
         again: None,
+        alone: false,
     });
     let token_file = ctx.cli.token_file.clone();
     let token = std::fs::read_to_string(token_file.unwrap_or_else(|| ctx.paths.token()));
@@ -242,6 +258,7 @@ mod tests {
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
             again: None,
+            alone: false,
         };
         let said = render(&halt, &[]);
         let tea = in_fleet(&said, "tea");
@@ -262,6 +279,7 @@ mod tests {
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
             again: None,
+            alone: false,
             person,
             what: "w".into(),
             next: "n1\nn2".into(),
@@ -273,5 +291,10 @@ mod tests {
              What to do next:\n  n1\n  n2\n  Then run `agent-fleet setup` again: what is done stays.\n"
         );
         assert!(render(&halt(true), &[]).contains("What needs you:\n  w"));
+        let alone = Halt {
+            alone: true,
+            ..halt(false)
+        };
+        assert!(render(&alone, &[]).ends_with("  n1\n  n2\n"));
     }
 }
