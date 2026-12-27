@@ -176,6 +176,7 @@ esac
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
     hub.local = Local {
         host: "h".into(),
+        data: Some(dir.path().join("data")),
         herdr: herdr.display().to_string(),
         orca: dir.path().join("orca").display().to_string(),
         size: |cols| Some((u16::try_from(cols).ok()?, 24)),
@@ -1283,4 +1284,49 @@ async fn a_key_held_on_the_way_is_not_typed_late() {
         .map(|(_, v)| v["text"].clone())
         .collect();
     assert_eq!(typed, [json!("old-tab"), json!("again")]);
+}
+
+/// #2500: a host of this computer under another name. Its seats follow this machine's own
+/// rules, typing with no switch included, and no longer than that host runs.
+#[tokio::test]
+async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
+    let rig = rig().await;
+    let data = rig.dir.path().join("data");
+    let far = async || {
+        let panes = rig.hub.lock().unwrap().local.clone();
+        super::is_here(&panes, "elsewhere")
+    };
+    let flags = Default::default();
+    let soon = Duration::from_millis(20);
+    crate::fleet_config::hold_flags(&data, &flags, "another", soon).await;
+    assert!(!far().await, "another name than the one said stays far");
+
+    // Its own lock: the one above is held for as long as this process runs.
+    let data = rig.dir.path().join("data2");
+    rig.hub.lock().unwrap().local.data = Some(data.clone());
+    let lock = crate::fleet_config::note_flags(&data, &flags)
+        .await
+        .unwrap();
+    crate::fleet_config::note_here(&data, "elsewhere").unwrap();
+    let mut socket = rig.open(FAR, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    say(&mut socket, json!({"type": "text", "text": "hi", "n": 1})).await;
+    loop {
+        let said = next(&mut socket).await;
+        if said == json!({"type": "typed", "n": 1}) {
+            break;
+        }
+        assert_eq!(said["type"], "frame", "{said}");
+    }
+    assert!(!rig.calls().is_empty());
+
+    drop(lock);
+    loop {
+        let said = next(&mut socket).await;
+        if said["type"] == "gone" {
+            let why = said["reason"].as_str().unwrap();
+            assert!(why.contains("another computer"), "{why}");
+            break;
+        }
+    }
 }

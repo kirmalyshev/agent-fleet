@@ -1672,6 +1672,11 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
+**One machine under two names** (#2500), renamed with only the hub or only the host restarted
+since, or a host given `--host-name`, is still the hub's own: a host that shares the hub's data
+folder says there who it is, and the hub takes that name as its own only while that process runs.
+Else, a host before this included, its panes are another machine's.
+
 **A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
 

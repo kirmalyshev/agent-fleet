@@ -2509,6 +2509,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.local.data = db.parent().map(Path::to_owned);
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
     let own_prices = crate::fleet_config::machine_dir(&instance)
