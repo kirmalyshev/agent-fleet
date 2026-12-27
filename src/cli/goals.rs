@@ -444,6 +444,14 @@ pub(crate) async fn hang(ctx: &Ctx, me: &Actor, task: &str, goal: &str) -> Resul
     Ok(true)
 }
 
+/// Writes a `goal.ordered` or a `task.ordered`: sent or refused with the hub's words.
+pub(crate) async fn order(ctx: &Ctx, e: Envelope<Known>) -> Result<()> {
+    let ty = e.body.type_name();
+    ctx.client()?.write_exclusive(&e).await?;
+    println!("{ty}");
+    Ok(())
+}
+
 pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let Cmd::Goal { cmd } = &ctx.cli.cmd else {
         unreachable!()
@@ -461,6 +469,14 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         let said = re.as_deref().unwrap_or("chat");
         let of = (changes.clone(), corrects.clone());
         return decide(ctx, note, said, of, *new_project).await;
+    }
+    if let GoalCmd::Before { goal, before } = cmd {
+        let body = Known::GoalOrdered(GoalOrdered {
+            goal: goal_id(goal),
+            before: before.as_deref().map(goal_id),
+        });
+        let e = Envelope::new(ctx.me().await?, &ctx.cli.project, body);
+        return order(ctx, e).await;
     }
     let me = ctx.me().await?;
     let client = ctx.client()?;
@@ -609,6 +625,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalWaitAdded(wait))
         }
+        GoalCmd::Before { .. } => unreachable!("written above"),
         GoalCmd::Waited { wait } => {
             let goal = (state.goals.iter())
                 .find(|(_, g)| g.waits.contains_key(wait))

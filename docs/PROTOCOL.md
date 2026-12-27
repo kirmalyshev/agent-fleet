@@ -540,7 +540,7 @@ reopening need. A task's `goal` is what `task.goal` and `task.looked` left on it
 The order (#2576). `State.goal_order` is one order of goals for the whole hub, and a goal's
 `order` one of its open tasks. Both hold only what somebody placed, each with `person` when the
 person put it there; the unplaced goals stand after the placed ones, oldest first, and the unplaced
-tasks newest first. Nothing writes `goal.ordered` or `task.ordered` yet.
+tasks newest first. `agent-fleet goal before <goal> [<other>]` and `task before <task> [<other>]` write them; a hub or host from before the two events (#2705) skips them, so it keeps no order.
 
 - A move takes one goal or task and puts it before another of the same order, or last of the
   placed. When nobody placed the one it names, that one and those before it get the place they
@@ -3080,7 +3080,8 @@ remove it before a rollback.
 
 The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
 `free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
-owner (#2576). It is said once per free stretch of the lead; `lead_offers.json` in the host's
+owner (#2576). The task offered is the next in the order ([Goals](#goals)): of the lead's own open
+goals first, then of the others, then work on no goal; the tell names it and its goal's number. It is said once per free stretch of the lead; `lead_offers.json` in the host's
 data dir keeps what was said, and an entry goes once something has waited on the lead again or
 the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
 
