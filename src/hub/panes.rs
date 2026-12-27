@@ -55,6 +55,8 @@ const ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 #[derive(Clone)]
 pub struct Local {
     pub host: String,
+    /// The data dir, where a host of this computer says its name.
+    pub data: Option<PathBuf>,
     /// The herdr binary.
     pub herdr: String,
     /// The `orca` CLI.
@@ -72,6 +74,7 @@ impl Default for Local {
                 .nodename()
                 .to_string_lossy()
                 .into_owned(),
+            data: None,
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
             orca: std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| ORCA_BIN.into()),
             size: tty_size,
@@ -134,6 +137,21 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
+/// Whether agents of `host` run on the hub's own computer: under the hub's name, or under the
+/// one a host running here gives (#2500).
+fn is_here(local: &Local, host: &str) -> bool {
+    host == local.host
+        || (local.data.as_deref())
+            .and_then(crate::fleet_config::host_here)
+            .is_some_and(|here| here == host)
+}
+
+/// Asked again of an open view, which must not outlive the host it was opened for.
+fn no_longer_here(hub: &Shared, seat: &Seat) -> Option<String> {
+    let local = hub.lock().unwrap_or_else(|e| e.into_inner()).local.clone();
+    (!is_here(&local, &seat.host)).then(|| elsewhere(&seat.host))
+}
+
 /// Where a seat's terminal is, or why the view has none. `fleet` is the instance whose tmux
 /// server this hub may talk to.
 async fn locate(
@@ -143,7 +161,7 @@ async fn locate(
     sessions: &Result<BTreeMap<String, PathBuf>, String>,
     orca: &OrcaPanes,
 ) -> Result<View, String> {
-    if seat.host != local.host {
+    if !is_here(local, &seat.host) {
         let why = elsewhere(&seat.host);
         return Err(format!("{why}: {}", peek(&seat.agent)));
     }
@@ -204,7 +222,7 @@ pub(super) async fn get_panes(
     let orca = OrcaPanes::new();
     for (s, offered) in seats.iter().zip(offered) {
         let mut v = json!(s);
-        if s.host == local.host {
+        if is_here(&local, &s.host) {
             let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
             v["reason"] = json!(found.err());
         } else {
@@ -321,7 +339,7 @@ async fn open(
         );
     };
     seat.peer = peer;
-    if seat.host != local.host {
+    if !is_here(&local, &seat.host) {
         return match ws {
             Ok(ws) => ws
                 .protocols([PROTOCOL])
@@ -359,7 +377,7 @@ fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
 /// Refused unless the fold still has this agent in this pane and the multiplexer still sees it
 /// running there: text must never reach a shell or a new occupant.
 async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), String> {
-    if let Some(why) = replaced(hub, seat) {
+    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
         return Err(why);
     }
     target
@@ -621,7 +639,7 @@ async fn show(
                     }
                 },
                 _ = check.tick() => {
-                    if let Some(why) = replaced(hub, seat) {
+                    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
                         return Some(why);
                     }
                     match target.size(local.size).await {

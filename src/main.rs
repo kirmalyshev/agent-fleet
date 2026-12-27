@@ -822,7 +822,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
-            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, &cfg.host, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
