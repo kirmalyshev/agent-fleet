@@ -9645,6 +9645,37 @@
           ],
           "type": "object"
         },
+        "HubRuns": {
+          "description": "The hub runs another program than the host of its own machine (#2507).",
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that has the hub's node name.",
+              "type": "string"
+            },
+            "host_commit": {
+              "type": "string"
+            },
+            "older": {
+              "description": "The hub's clone shows `host_commit` built on `commit`; else only that they differ.",
+              "type": "boolean"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "commit",
+            "host_commit",
+            "older",
+            "since"
+          ],
+          "type": "object"
+        },
         "Job": {
           "description": "A job, keyed in `State.jobs` by its `job.started` event id: one attempt.",
           "properties": {
@@ -15981,6 +16012,17 @@
             "$ref": "#/$defs/Host"
           },
           "type": "object"
+        },
+        "hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubRuns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Put beside the state by the hub that answers it; no event carries it, no fold reads it."
         },
         "hung": {
           "additionalProperties": {
