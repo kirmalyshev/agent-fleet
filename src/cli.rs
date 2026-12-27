@@ -428,8 +428,10 @@ pub(crate) enum Cmd {
     /// root or your tree) counts as your own like anything else; so does a hub whose --db and
     /// --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your
     /// pane started after you did, wherever it runs (its environment carries your pane), and an
-    /// `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills
-    /// nothing and is logged.
+    /// `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a
+    /// tmux server of your own (socket and its working directory in your scratch, the server
+    /// started by you, nobody attached, no fleet agent's conversation) is your trial and may be
+    /// ended. A refusal kills nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
