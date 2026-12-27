@@ -522,7 +522,8 @@ services. A worktree goes as the TUI's `x` removes it: by the repository's retir
 `.agent-fleet/hook retire <path>`; with none, by `git worktree remove`, forced only for a tree
 with submodules that are clean and pushed. A script runs for at most 5 minutes and gets no
 `--decide`; only it removes the tree, and one that fails, runs too long, may not run or leaves the
-tree keeps it and its branch, and one line says why (#2034). Without a script `clean` runs
+tree keeps it and its branch, and one line says why (#2034); after one that ran too long the
+repository's other trees wait for the next run. Without a script `clean` runs
 `dev down --release` for a worktree before it removes it; with one the slot is freed once the
 tree is gone. An idle tree (below) goes the same way, in the disk sweep too. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, two `gh pr list` per repository: yours, and the open ones of anyone.

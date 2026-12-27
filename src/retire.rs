@@ -1022,19 +1022,7 @@ pub async fn run_hook(
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
-            if let Some(why) = script_refuses(checkout, Some(script)) {
-                return Err(Keep::problem(format!("{why}; nothing removed")).into());
-            }
-            // Again after `assess`: written since, it would go with the script's removal. A
-            // script found by its place also gets no locked tree, whichever path came here.
-            let refused = if script == REPO_RETIRE {
-                removal_refuses(wt, reviewer)
-            } else {
-                work_refuses(Path::new(wt), reviewer)
-            };
-            if let Some(why) = refused {
-                return Err(Keep::work(format!("{why}; nothing removed")).into());
-            }
+            script_may_run(checkout, wt, script, reviewer)?;
             let why = match table_or_why(crate::scan::table_wait().await) {
                 Ok(mut procs) => {
                     procs.0.retain(|pid, _| !leave.contains(pid));
@@ -1046,9 +1034,6 @@ pub async fn run_hook(
                 return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
             let (path, args) = crate::fleet_config::command_in(checkout, script);
-            if !path.is_file() {
-                bail!("retire script {script:?} is not in {}", checkout.display());
-            }
             let mut cmd = tokio::process::Command::new(&path);
             cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
@@ -1168,6 +1153,61 @@ pub fn caller_script(
         .or_else(|| hooked().then(|| CALLER_HOOK.to_string())))
 }
 
+/// Why a removal that stays its caller's own left the tree there.
+#[derive(Debug)]
+pub struct NotRemoved {
+    pub why: Keep,
+    /// A script ran past its limit: the repository's other trees wait for the next pass.
+    pub ran_past: bool,
+}
+
+impl From<Keep> for NotRemoved {
+    fn from(why: Keep) -> Self {
+        NotRemoved {
+            why,
+            ran_past: false,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.why.fmt(f)
+    }
+}
+
+/// What `run_hook` asks before it starts `script`, readable before a caller stops anything.
+pub fn script_may_run(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    reviewer: bool,
+) -> std::result::Result<(), Keep> {
+    if let Some(why) = script_refuses(checkout, Some(script)) {
+        return Err(Keep::problem(format!("{why}; nothing removed")));
+    }
+    // Again after `assess`: written since, it would go with the script's removal. A script
+    // found by its place also gets no locked tree, whichever path came here.
+    let refused = if script == REPO_RETIRE {
+        removal_refuses(wt, reviewer)
+    } else {
+        work_refuses(Path::new(wt), reviewer)
+    };
+    if let Some(why) = refused {
+        return Err(Keep::work(format!("{why}; nothing removed")));
+    }
+    if !crate::fleet_config::command_in(checkout, script)
+        .0
+        .is_file()
+    {
+        return Err(Keep::plain(format!(
+            "retire script {script:?} is not in {}",
+            checkout.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Runs `script` (`caller_script`) on `wt` as `agent-fleet retire` does, under the retire locks
 /// `held`. Ok only once the tree is gone; then its dev slot is freed, and the line says what
 /// could not be. The fleet removes nothing here itself.
@@ -1176,16 +1216,17 @@ pub async fn run_caller_script(
     wt: &str,
     script: &str,
     held: &(Held, Held),
-) -> std::result::Result<Option<String>, Keep> {
+) -> std::result::Result<Option<String>, NotRemoved> {
     // A gone tree no longer resolves to the path its dev slot is claimed by.
     let real = crate::scan::real(wt);
     run_hook(checkout, wt, Some(script), &[], &held.1, false, &[])
         .await
-        .map_err(|e| Keep::of_error(&e))?;
+        .map_err(|e| NotRemoved {
+            ran_past: e.downcast_ref::<crate::kill::TimedOut>().is_some(),
+            why: Keep::of_error(&e),
+        })?;
     if Path::new(wt).try_exists().ok() != Some(false) {
-        return Err(Keep::plain(format!(
-            "tree still on disk after its removal: {wt}"
-        )));
+        return Err(Keep::plain(format!("tree still on disk after its removal: {wt}")).into());
     }
     Ok(crate::dev::release(Path::new(&real))
         .err()

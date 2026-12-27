@@ -567,6 +567,8 @@ pub(crate) enum Idle {
     Owned(String),
     /// A proof fails or cannot be read.
     Keep(Keep),
+    /// The repository's script ran past its limit (`reap_idle` only): its other trees wait.
+    RanPast(Keep),
 }
 
 /// The one rule for removing a linked worktree nobody owns, whatever its branch (#1229), shared
@@ -1140,7 +1142,7 @@ async fn scan(
                         why: format!("{why} ({gb:.1} GB)"),
                     }
                 }
-                Idle::Keep(why) => Verdict::Blocked {
+                Idle::Keep(why) | Idle::RanPast(why) => Verdict::Blocked {
                     why: why.to_string(),
                 },
             };
@@ -1202,21 +1204,28 @@ async fn remove_idle(
     repo: &Path,
     path: &str,
     machine: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<String, (String, bool)> {
     let (own, _) = ownership(fleet)
         .await
-        .map_err(|e| format!("fleet state unreadable: {e:#}"))?;
+        .map_err(|e| (format!("fleet state unreadable: {e:#}"), false))?;
     let (probe, pr_head) = (crate::sweep::real_probe, crate::sweep::real_pr_head);
     let now = chrono::Utc::now();
     let host = fleet.host();
     match reap_idle(repo, path, &own, &host, now, probe, pr_head, machine).await {
-        Ok(unseen) if unseen.is_empty() => Ok(format!("removed {path}")),
-        Ok(unseen) => Ok(format!(
-            "removed {path} (processes nothing could be read of: {unseen:?})"
-        )),
-        Err(Idle::Waits { .. }) => Err("used again since it was checked".into()),
-        Err(Idle::Keep(why)) => Err(why.to_string()),
-        Err(Idle::Owned(why)) => Err(why),
+        Ok((unseen, note)) => {
+            let mut line = format!("removed {path}");
+            if !unseen.is_empty() {
+                line += &format!(" (processes nothing could be read of: {unseen:?})");
+            }
+            if let Some(note) = note {
+                line += &format!("; {note}");
+            }
+            Ok(line)
+        }
+        Err(Idle::Waits { .. }) => Err(("used again since it was checked".into(), false)),
+        Err(Idle::Keep(why)) => Err((why.to_string().replace('\n', " "), false)),
+        Err(Idle::RanPast(why)) => Err((why.to_string().replace('\n', " "), true)),
+        Err(Idle::Owned(why)) => Err((why, false)),
         Err(Idle::Ready { .. }) => unreachable!("a ready tree is removed"),
     }
 }
@@ -1234,9 +1243,9 @@ pub(crate) async fn reap_idle(
     probe: crate::sweep::Prober,
     pr_head: crate::sweep::PrHead,
     machine: Option<&Path>,
-) -> Result<Vec<u32>, Idle> {
-    let script =
-        crate::retire::caller_script(repo, machine).map_err(|why| Idle::Keep(Keep::plain(why)))?;
+) -> Result<(Vec<u32>, Option<String>), Idle> {
+    let script = crate::retire::caller_script(repo, machine)
+        .map_err(|why| Idle::Keep(Keep::problem(why)))?;
     let wait = std::time::Duration::from_secs(30);
     let held = crate::retire::locks(repo, Path::new(path), wait)
         .await
@@ -1248,11 +1257,11 @@ pub(crate) async fn reap_idle(
     if let Some(script) = script {
         let note = crate::retire::run_caller_script(repo, path, &script, &held)
             .await
-            .map_err(|why| Idle::Keep(Keep::plain(why.to_string().replace('\n', " "))))?;
-        if let Some(note) = note {
-            eprintln!("agent-fleet: {path}: {note}");
-        }
-        return Ok(unseen);
+            .map_err(|n| match n.ran_past {
+                true => Idle::RanPast(n.why),
+                false => Idle::Keep(n.why),
+            })?;
+        return Ok((unseen, note));
     }
     crate::dev::release(Path::new(path)).map_err(|e| {
         Idle::Keep(Keep::plain(format!(
@@ -1262,7 +1271,7 @@ pub(crate) async fn reap_idle(
     crate::sweep::remove_tree(Path::new(path), &tip)
         .await
         .map_err(|e| Idle::Keep(e.remove_failed()))?;
-    Ok(unseen)
+    Ok((unseen, None))
 }
 
 /// `dev ls` (`clean` false) or `dev clean`, over `repos`; the report.
@@ -1376,12 +1385,19 @@ pub async fn run(
         git(dir, &["worktree", "prune"]);
         let machine = crate::fleet_config::machine_dir(fleet.instance());
         let script = crate::retire::caller_script(dir, machine.as_deref());
+        // One script past its limit, and this repository's other trees wait for the next run.
+        let mut hung = false;
+        const WAIT: &str = "  the retire script ran past its limit: this repository's other \
+                            trees wait for the next run\n";
         let mut branches: Vec<(&str, &str)> = sc
             .delete
             .iter()
             .map(|(b, tip, _)| (b.as_str(), tip.as_str()))
             .collect();
         for r in retire {
+            if hung {
+                break;
+            }
             let was = (r.branch.as_deref(), r.tip.as_str());
             let kept = |why: String| format!("  keep worktree {}: {why}\n", r.path);
             // Read again before each step that destroys: the fetches and `gh` calls took long.
@@ -1392,6 +1408,17 @@ pub async fn run(
                     continue;
                 }
             };
+            // Before anything is stopped: a script that may not run leaves all of it running.
+            let may = match &script {
+                Ok(Some(s)) => crate::retire::script_may_run(dir, &r.path, s, false)
+                    .map_err(|why| why.to_string()),
+                Ok(None) => Ok(()),
+                Err(why) => Err(why.clone()),
+            };
+            if let Err(why) = may {
+                out += &kept(why.replace('\n', " "));
+                continue;
+            }
             // Its dev services first, through their own process groups; then what is left. With
             // a script the slot stays until the tree is gone: the script may need its facts.
             let released = match &script {
@@ -1435,7 +1462,10 @@ pub async fn run(
                 }
             }
             match crate::tui::retire(&repo, &r.path, machine.as_deref()).await {
-                Ok(()) => {
+                Ok(note) => {
+                    if let Some(note) = note {
+                        out += &format!("  {}: {note}\n", r.path);
+                    }
                     out += &format!(
                         "  {}\n",
                         crate::tui::removed_line(fleet, &gh, &repo, &r.path, r.branch.as_deref())
@@ -1444,12 +1474,19 @@ pub async fn run(
                     branches.extend(r.branch.as_deref().map(|b| (b, r.tip.as_str())));
                 }
                 Err(e) => {
-                    let e = e.replace('\n', " ");
+                    hung = e.ran_past;
+                    let e = e.to_string().replace('\n', " ");
                     out += &format!("  could not remove {}: {e}; branch kept\n", r.path);
+                    if hung {
+                        out += WAIT;
+                    }
                 }
             }
         }
         for r in idle {
+            if hung {
+                break;
+            }
             match remove_idle(fleet, dir, &r.path, machine.as_deref()).await {
                 Ok(line) => {
                     out += &format!("  {line}\n");
@@ -1457,7 +1494,13 @@ pub async fn run(
                         branches.extend(r.branch.as_deref().map(|b| (b, r.tip.as_str())));
                     }
                 }
-                Err(why) => out += &format!("  keep worktree {}: {why}\n", r.path),
+                Err((why, ran_past)) => {
+                    out += &format!("  keep worktree {}: {why}\n", r.path);
+                    hung = ran_past;
+                    if hung {
+                        out += WAIT;
+                    }
+                }
             }
         }
         for (b, tip) in branches {
@@ -2323,7 +2366,7 @@ mod tests {
             unimplemented!()
         }
         fn instance(&self) -> &str {
-            unimplemented!()
+            "no-such-instance"
         }
         fn hub(&self) -> String {
             unimplemented!()
@@ -2333,6 +2376,15 @@ mod tests {
         }
         fn never_had_fleet(&self) -> bool {
             self.1
+        }
+        async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
+            Ok(vec![])
+        }
+        fn attribution(&self) -> Result<crate::sweep::Attribution> {
+            Ok(Default::default())
+        }
+        fn checkouts(&self) -> Result<Vec<PathBuf>> {
+            Ok(vec![])
         }
     }
 
@@ -2595,7 +2647,7 @@ mod tests {
         ));
         let now = Utc::now() + chrono::Duration::days(4);
         let got = reap_idle(&repo, &tree, &own, "h", now, nobody, no_pr, None).await;
-        assert_eq!(got.unwrap(), Vec::<u32>::new());
+        assert_eq!(got.unwrap().0, Vec::<u32>::new());
         assert!(!Path::new(&tree).exists());
         assert!(repo.exists());
         assert!(git(&repo, &["rev-parse", "-q", "--verify", "refs/heads/done"]).is_some());
@@ -2609,7 +2661,7 @@ mod tests {
         next
     }
 
-    async fn reaped(repo: &Path, tree: &str) -> Result<Vec<u32>, Idle> {
+    async fn reaped(repo: &Path, tree: &str) -> Result<(Vec<u32>, Option<String>), Idle> {
         let now = Utc::now() + chrono::Duration::days(4);
         reap_idle(repo, tree, &no_owner(), "h", now, nobody, no_pr, None).await
     }
@@ -2682,6 +2734,75 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(!crate::scan::alive(child), "the hook's child still runs");
+    }
+
+    /// A repository with both runs its retire script, the one `agent-fleet retire` picks.
+    #[tokio::test]
+    async fn a_proven_retire_script_runs_and_the_hook_does_not() {
+        let (_dir, repo, tree, _) = pushed();
+        let hook = stand_in(&repo, "git worktree remove \"$2\"");
+        let ran = repo.join(".git/script-ran");
+        crate::write_script(
+            &repo.join(crate::retire::REPO_RETIRE),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ngit worktree remove \"$1\"\n",
+                ran.display()
+            ),
+        );
+        for args in [
+            &["add", crate::retire::REPO_RETIRE][..],
+            &["commit", "-q", "-m", "retire.sh"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            git(&repo, args).unwrap_or_else(|| panic!("{args:?}"));
+        }
+        reaped(&repo, &tree).await.unwrap();
+        assert!(!Path::new(&tree).exists());
+        assert_eq!(std::fs::read_to_string(ran).unwrap(), format!("{tree}\n"));
+        assert!(!hook.exists(), "the hook ran too");
+    }
+
+    /// `dev clean` leaves a repository's other trees for the next run once its script ran past
+    /// its limit, and says so.
+    #[tokio::test]
+    async fn dev_clean_stops_at_a_hook_that_ran_past_its_limit() {
+        let (_dir, repo, tree, _) = pushed();
+        let next = another(&repo, &tree);
+        let log = stand_in(&repo, "exec sleep 300");
+        for tree in [&tree, &next] {
+            backdate(tree);
+        }
+        crate::retire::SCRIPT_LIMIT_HERE.set(Some(std::time::Duration::from_secs(3)));
+        let fleet = Stub(std::sync::Mutex::new(Some(State::default())), true);
+        let repos = [("o/r".to_string(), repo.clone())];
+        let out = run(&fleet, &repos, Some(&no_owner()), true).await;
+        crate::retire::SCRIPT_LIMIT_HERE.set(None);
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap().lines().count(),
+            1,
+            "{out}"
+        );
+        assert!(out.contains("wait for the next run"), "{out}");
+        assert!(
+            Path::new(&tree).exists() && Path::new(&next).exists(),
+            "{out}"
+        );
+    }
+
+    /// Every time the idle rule reads in `tree`, ten days old.
+    fn backdate(tree: &str) {
+        let gitdir = crate::scan::worktree_gitdir(tree).unwrap();
+        std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+        for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.into()] {
+            let file = std::fs::File::open(file).unwrap();
+            file.set_modified(then).unwrap();
+        }
     }
 
     /// A `retire.sh` that is not the default branch's may not run, and git does not remove the
