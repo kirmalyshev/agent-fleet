@@ -11,7 +11,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use super::{Orca, Panes};
 use crate::mux::CALL_TIMEOUT;
-use crate::mux::view::{Held, KILLED, Output, base64};
+use crate::mux::view::{Held, KILLED, Output, plain_frame};
 
 /// The pause between two reads.
 const EVERY: &str = "1";
@@ -172,25 +172,9 @@ impl Stream {
             if terminal["status"] == "exited" {
                 return Output::Gone("the pane's program has exited".into());
             }
-            let lines = screen(terminal);
-            let widest = lines.iter().map(|l| width(l)).max().unwrap_or(0);
-            let fits = |n: usize| u16::try_from(n).unwrap_or(u16::MAX).min(500);
-            let size = (
-                self.size.0.max(fits(widest)),
-                self.size.1.max(fits(lines.len())),
-            );
-            // Cursor off: where it is, the read does not say.
-            let bytes = format!("\u{1b}[?25l\u{1b}[H\u{1b}[2J{}", lines.join("\r\n")).into_bytes();
-            if bytes == self.shown && size == self.size {
-                continue;
+            if let Some(frame) = plain_frame(&screen(terminal), &mut self.size, &mut self.shown) {
+                return Output::Frame(frame);
             }
-            self.size = size;
-            let frame = json!({
-                "type": "terminal.frame", "width": size.0, "height": size.1,
-                "bytes": base64(&bytes),
-            });
-            self.shown = bytes;
-            return Output::Frame(frame.to_string());
         }
     }
 }
@@ -231,17 +215,6 @@ fn screen(terminal: &Value) -> Vec<String> {
     lines
 }
 
-/// Columns a line takes, erring wide: too wide a screen only has room to spare.
-fn width(line: &str) -> usize {
-    line.chars()
-        .map(|c| match u32::from(c) {
-            0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF => 2,
-            0xFF00..=0xFF60 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD => 2,
-            _ => 1,
-        })
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +236,5 @@ mod tests {
         );
         let bare = json!({ "tail": ["a"], "draft": "typed" });
         assert_eq!(screen(&bare), ["a", "typed"]);
-        assert_eq!(width("─漢a"), 4);
     }
 }

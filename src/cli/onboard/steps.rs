@@ -190,7 +190,7 @@ fn own_unit(ctx: &Ctx, path: &str, role: &'static str, args: &[&str]) -> Result<
 
 /// The unit of the fleet's tmux server.
 fn tmux_unit(ctx: &Ctx, path: &str, session: &str) -> Result<Unit<'static>> {
-    let mux = mux::for_host(MuxKind::Tmux, None, &ctx.cli.instance, session, None)?;
+    let mux = mux::for_host(MuxKind::Tmux, None, &ctx.cli.instance, session, None, None)?;
     let Mux::Tmux(tmux) = &mux else {
         bail!("no tmux server's name");
     };
@@ -719,7 +719,7 @@ fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
     match mux {
         Mux::Tmux(tmux) => (tmux.attach_command(), "window"),
         // `setup` starts panes in no other multiplexer than these two.
-        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) | Mux::Joined(_) => {
+        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) | Mux::HerdrApp(_) | Mux::Joined(_) => {
             (herdr_command(session), "workspace")
         }
     }
@@ -846,7 +846,7 @@ async fn check_session(ctx: &Ctx, kind: MuxKind, session: &str, made: &Made) -> 
     let Some(socket) = herdr_socket(session)? else {
         return Ok(());
     };
-    let mux = mux::for_host(kind, Some(socket), &ctx.cli.instance, session, None)?;
+    let mux = mux::for_host(kind, Some(socket), &ctx.cli.instance, session, None, None)?;
     let at = format!("agent:{}/{session}/", ctx.host_name());
     let ours = state(ctx)
         .await
@@ -894,7 +894,7 @@ async fn multiplexer(
     let socket = match kind {
         MuxKind::Herdr => Some(herdr_server(session, made, &ctx.paths.dir).await?),
         MuxKind::Tmux => None,
-        MuxKind::Orca | MuxKind::T3Code => {
+        MuxKind::Orca | MuxKind::T3Code | MuxKind::HerdrApp => {
             return Err(Halt::person(
                 "setup starts panes in herdr or tmux only",
                 "start `agent-fleet hub` and `agent-fleet host` yourself \
@@ -902,7 +902,7 @@ async fn multiplexer(
             ));
         }
     };
-    let mux = mux::for_host(kind, socket.clone(), &ctx.cli.instance, session, None)?;
+    let mux = mux::for_host(kind, socket.clone(), &ctx.cli.instance, session, None, None)?;
     Ok((mux, socket))
 }
 
@@ -1421,7 +1421,7 @@ pub(super) async fn gone(ctx: &Ctx, dir: &Path, id: &str) -> bool {
         },
         _ => None,
     };
-    let Ok(mux) = mux::for_host(kind, socket, &ctx.cli.instance, session, None) else {
+    let Ok(mux) = mux::for_host(kind, socket, &ctx.cli.instance, session, None, None) else {
         return false;
     };
     gone_from_here(ctx, Some(&mux), &made, id).await
@@ -2547,6 +2547,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             &ctx.cli.instance,
             &session,
             None,
+            None,
         )?),
     };
     let at = async |pane: &MadePane| -> Result<Stands> {
@@ -3053,7 +3054,7 @@ mod tests {
         assert_eq!(open("default"), "herdr");
         assert_eq!(open("walk"), "herdr --session walk");
         assert_eq!(open("a walk"), "herdr --session 'a walk'");
-        let tmux = mux::for_host(MuxKind::Tmux, None, "i", "fleet", None).unwrap();
+        let tmux = mux::for_host(MuxKind::Tmux, None, "i", "fleet", None, None).unwrap();
         assert_eq!(
             to_open(&tmux, "fleet"),
             (

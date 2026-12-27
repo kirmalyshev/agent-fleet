@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::account::{Account, Gate, Quota, QuotaFile, Run, Sessions};
 use super::screen::{
-    Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said, notice_text,
-    plain, retry_in,
+    EmptyProof, Lines, ProgramScreen, RL_DEFAULT, Screen, StateReader, alert_icon, last_said,
+    notice_text, plain, retry_in,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
 use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
@@ -31,6 +31,8 @@ pub(super) const DEVIN: Program = Program {
         state: StateReader::Notice(read),
         input_box,
         typed: Some(typed),
+        empty: EmptyProof::Idle,
+        reports_from: None,
         box_closed: true,
         box_hints: false,
         lines: &LINES,
@@ -212,7 +214,13 @@ pub(crate) fn devin_screen(
     let top = (0..lines.len().saturating_sub(1))
         .rev()
         .find(|&i| rule(lines[i]) && lines[i + 1].trim_start().starts_with('❭'))?;
-    let input = lines[top + 1].trim_start().trim_start_matches('❭').trim();
+    // The first line of the box that says anything: a draft may begin with a blank one.
+    let input = lines[top + 1..]
+        .iter()
+        .take_while(|l| !rule(l))
+        .map(|l| l.trim_start().trim_start_matches('❭').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
     let spinner = lines[top.saturating_sub(4)..]
         .iter()
         .any(|l| l.contains("(esc"));

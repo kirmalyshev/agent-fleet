@@ -254,10 +254,12 @@ async fn prove(offer: &Offer, open: &Open) -> Result<(View, String), String> {
     let name = crate::agent_id::short(&open.agent);
     let herdr = std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into());
     let orca = std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| crate::mux::ORCA_BIN.into());
+    let app = crate::fleet_config::core_socket(&offer.config_dir).map_err(|e| format!("{e:#}"))?;
     let muxes = Muxes {
         herdr: &herdr,
         orca: &orca,
         fleet: Some(&offer.instance),
+        app: app.as_deref(),
     };
     let sessions = sessions(&herdr).await;
     let target =

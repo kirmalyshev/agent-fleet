@@ -11,6 +11,17 @@ pub(crate) use super::claude::CLAUDE_TRUST_CAUSE;
 pub(crate) use super::codex::{HOOK_REVIEW_CAUSE, SWITCH_PICKER_CAUSE, limit_reset};
 pub(crate) use super::devin::{queued_text, reset_at};
 
+/// What on a plain screen proves an empty prompt, for a multiplexer that knows no more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptyProof {
+    /// Nothing does: such a program is never typed to on its screen's word.
+    Never,
+    /// `state` calls a screen idle only over an empty box or the program's own placeholder.
+    Idle,
+    /// An idle screen whose box `typed` reads as holding nothing.
+    Box,
+}
+
 /// How the fleet reads one program's screen.
 pub(crate) struct ProgramScreen {
     /// The cause of a startup screen that holds the agent before its brief, off the screen's
@@ -18,6 +29,11 @@ pub(crate) struct ProgramScreen {
     /// operator: the fleet never types into it. `None`: no such screen of it is known.
     pub blocking: Option<Blocking>,
     pub state: StateReader,
+    /// Whether, and how, a plain screen proves the program waits at an empty prompt.
+    pub empty: EmptyProof,
+    /// The version from which it reports its status, where an older one cannot be briefed off a
+    /// plain screen: its fresh prompt shows a faint example, which reads there as typed text.
+    pub reports_from: Option<&'static str>,
     /// Whether the composer shows: the only place a brief can land.
     pub input_box: fn(&str) -> bool,
     /// Whether the input box on an ANSI screen holds typed, unsent text; it answers `None` when
@@ -241,6 +257,50 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
             read(screen, Utc::now(), *chrono::Local::now().offset()).map(|s| s.state)
         }
     }
+}
+
+/// [`state_on_screen`] in herdr's words, for a multiplexer that reads an agent's state off its
+/// screen.
+pub(crate) fn word_on_screen(kind: &str, screen: &str) -> &'static str {
+    match state_on_screen(kind, screen) {
+        Some(AgentState::Idle) => "idle",
+        Some(AgentState::Working) => "working",
+        Some(AgentState::Blocked) => "blocked",
+        Some(AgentState::Done) => "done",
+        Some(AgentState::Unknown) | None => "unknown",
+    }
+}
+
+fn empty_proof(kind: &str) -> EmptyProof {
+    Program::of(kind).map_or(EmptyProof::Never, |p| p.screen.empty)
+}
+
+/// [`ProgramScreen::reports_from`] of a `kind` program.
+pub(crate) fn reports_from(kind: &str) -> Option<&'static str> {
+    Program::of(kind)?.screen.reports_from
+}
+
+/// Whether some plain screen of a `kind` program can prove an empty waiting prompt.
+pub(crate) fn can_wait_empty(kind: &str) -> bool {
+    empty_proof(kind) != EmptyProof::Never
+}
+
+/// The programs [`can_wait_empty`] says yes to.
+pub(crate) fn provable() -> impl Iterator<Item = &'static str> {
+    let kinds = super::all().iter().map(|p| p.kind);
+    kinds.filter(|k| can_wait_empty(k))
+}
+
+/// Whether plain `screen` proves a `kind` agent waits at an empty prompt: the only screen a
+/// multiplexer that knows no more of the agent may type on. Plain text shows no faintness, so
+/// a placeholder a program does not name itself counts as typed text, and is refused.
+pub(crate) fn waits_empty(kind: &str, screen: &str) -> bool {
+    state_on_screen(kind, screen) == Some(AgentState::Idle)
+        && match empty_proof(kind) {
+            EmptyProof::Never => false,
+            EmptyProof::Idle => true,
+            EmptyProof::Box => typed(kind, screen) == Some(false),
+        }
 }
 
 /// Whether all the fleet has of a `kind` program's screen is the words of a file.
@@ -805,5 +865,30 @@ mod tests {
         )));
         let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
         assert!(!dialog_open(&old), "a dialog scrolled far up is history");
+    }
+
+    #[test]
+    fn only_a_screen_that_proves_an_empty_waiting_prompt_is_typed_on() {
+        let boxed = |text: &str| format!("{0}\n❯ {text}\n{0}\n", "─".repeat(20));
+        assert!(waits_empty("claude", &boxed("")));
+        assert!(!waits_empty("claude", &boxed("half a line")));
+        // A draft that begins with a blank line is no empty prompt.
+        assert!(!waits_empty(
+            "codex",
+            "› \n\n  send it\n\n  ? for shortcuts\n"
+        ));
+        assert!(waits_empty("codex", "› \n\n  ? for shortcuts\n"));
+        // Devin: the first line of its box is blank, the message below it.
+        let devin = "──────────────\n❭ \n  send it\n──────────────\nSWE-2 High · Context: 1,000 / 200,000 tokens (1%)\n";
+        assert!(!waits_empty("devin", devin));
+        assert!(waits_empty("codex", "› \n"));
+        assert!(waits_empty("codex", "› Ask Codex to do anything\n"));
+        assert!(!waits_empty("codex", "› half a line\n"));
+        // A program the fleet knows by the words of a file: its box cannot be proved empty.
+        assert!(!waits_empty("opencode", "ctrl+p commands\n"));
+        assert!(!waits_empty("nothing", "› \n"));
+        let mut can: Vec<&str> = provable().collect();
+        can.sort_unstable();
+        assert_eq!(can, ["agy", "claude", "codex", "devin"]);
     }
 }

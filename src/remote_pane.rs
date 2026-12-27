@@ -189,10 +189,12 @@ pub(crate) struct Muxes<'a> {
     pub(crate) herdr: &'a str,
     pub(crate) orca: &'a str,
     pub(crate) fleet: Option<&'a str>,
+    /// Herdr App's Core socket, where this machine names one.
+    pub(crate) app: Option<&'a Path>,
 }
 
-/// The terminal of the agent `name` in `session`, proved by its pane. A tmux pane id is `%N` and
-/// an Orca terminal handle `term_…`, which no herdr pane id is.
+/// The terminal of the agent `name` in `session`, proved by its pane. A tmux pane id is `%N`, an
+/// Orca terminal handle `term_…` and a Herdr App address `t<N>`, which no herdr pane id is.
 pub(crate) async fn find(
     muxes: &Muxes<'_>,
     session: &str,
@@ -211,6 +213,13 @@ pub(crate) async fn find(
         let panes = orca.get_or_init(|| orca_panes(muxes.orca)).await;
         let panes = panes.as_ref().map_err(Clone::clone)?;
         return View::orca(muxes.orca, panes, pane, name);
+    }
+    if crate::mux::core_terminal_address(pane) {
+        let socket = muxes
+            .app
+            .ok_or("this machine's fleet.toml names no core_socket")?;
+        let fleet = muxes.fleet.ok_or("this hub has no instance")?;
+        return View::herdr_app(socket, fleet, pane, name).await;
     }
     let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
     let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
@@ -247,6 +256,33 @@ pub(crate) fn gone(why: &str, is_final: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `t<N>` is Herdr App's, asked of its Core; a herdr pane id is not.
+    #[tokio::test]
+    async fn a_herdr_app_address_is_asked_of_its_core() {
+        let d = tempfile::tempdir().unwrap();
+        let mut muxes = Muxes {
+            herdr: "herdr",
+            orca: "orca",
+            fleet: Some("inst"),
+            app: None,
+        };
+        let sessions = Ok(BTreeMap::new());
+        let orca = OrcaPanes::new();
+        let said = async |muxes: &Muxes<'_>, pane| {
+            let found = find(muxes, "s", "w-1", pane, &sessions, &orca).await;
+            found.err().unwrap()
+        };
+        assert!(said(&muxes, "t7").await.contains("core_socket"));
+        // Core goes on past the digits: `t1b`.
+        assert!(said(&muxes, "t1b").await.contains("core_socket"));
+        let socket = d.path().join("core.sock");
+        muxes.app = Some(&socket);
+        assert!(said(&muxes, "t7").await.contains("did not list"));
+        for herdr in ["w1:t2", "t", "tab"] {
+            assert!(said(&muxes, herdr).await.contains("no herdr session"));
+        }
+    }
 
     #[test]
     fn who_can_read_is_said_in_the_same_words_in_the_docs() {

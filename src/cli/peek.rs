@@ -106,7 +106,11 @@ fn mux_of(ctx: &Ctx, session: &str) -> Result<mux::Mux> {
         (Some(d), MuxKind::T3Code) => mux::t3_settings(d, &ctx.paths.dir)?,
         _ => None,
     };
-    mux::for_host(kind, socket, &ctx.cli.instance, session, t3code)
+    let app = match (&dir, kind) {
+        (Some(d), MuxKind::HerdrApp) => mux::app_settings(d, &ctx.paths.dir)?,
+        _ => None,
+    };
+    mux::for_host(kind, socket, &ctx.cli.instance, session, t3code, app)
 }
 
 pub(crate) async fn run(ctx: &Ctx, name: &str) -> Result<()> {

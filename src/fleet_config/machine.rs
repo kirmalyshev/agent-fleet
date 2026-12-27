@@ -1116,6 +1116,9 @@ pub enum MuxKind {
     Tmux,
     #[serde(rename = "t3code")]
     T3Code,
+    /// Herdr App's herdr-core.
+    #[serde(rename = "herdr-app")]
+    HerdrApp,
 }
 
 /// `[t3code]` in the machine's fleet.toml: where T3 Code's MCP endpoint is, the file holding its
@@ -1141,6 +1144,33 @@ pub fn t3code_config(dir: &Path) -> Result<Option<T3Config>> {
             T3Config::deserialize(v.clone()).with_context(|| format!("{}: t3code", p.display()))
         })
         .transpose()
+}
+
+/// `core_socket` in the machine's `fleet.toml` in `dir`: the herdr-core socket a `herdr-app`
+/// host talks to. Machine-local, like `mux`; a file that does not parse says nothing, as it
+/// does for [`mux_kind`].
+pub fn core_socket(dir: &Path) -> Result<Option<PathBuf>> {
+    let p = dir.join("fleet.toml");
+    let table = match std::fs::read_to_string(&p).map(|s| s.parse::<toml::Table>()) {
+        Ok(Ok(t)) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            eprintln!("agent-fleet: read {}: {e}; no core socket", p.display());
+            return Ok(None);
+        }
+        Ok(Err(e)) => {
+            eprintln!("agent-fleet: {}: {e}; no core socket", p.display());
+            return Ok(None);
+        }
+    };
+    match table.get("core_socket") {
+        None => Ok(None),
+        Some(toml::Value::String(s)) if !s.is_empty() => Ok(Some(PathBuf::from(s))),
+        Some(v) => anyhow::bail!(
+            "{}: core_socket must be a socket path string, got {v}",
+            p.display()
+        ),
+    }
 }
 
 /// `mux` in the machine's `fleet.toml` in `dir`: herdr when there is no file, no key, or a file

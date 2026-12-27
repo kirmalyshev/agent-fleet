@@ -405,7 +405,10 @@ impl Host {
         mcp: &[String],
     ) -> Result<Plan, Stop> {
         if !self.cfg.mux.is_herdr() {
-            return refuse("only herdr says how a program was started");
+            return refuse(
+                "only herdr says how a program was started, so restart works on a herdr machine \
+                 only: here, commit and push its work, retire the agent and spawn it again",
+            );
         }
         // The start comes after `/exit`: a name it would refuse leaves the agent down.
         if let Some(why) = self.cfg.mux.agent_name_problem(short(agent)) {

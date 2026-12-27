@@ -556,18 +556,34 @@ async fn run_spawn(
             .with_context(|| format!("profile {:?}", r.profile))?;
     }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
-    if prof.kind == "cursor" {
-        // A test's spawn asks its own stand-in, never the machine's program.
-        let path = if cfg!(test) {
-            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
-        } else {
-            std::env::var_os("PATH")
-        };
-        if let Some(path) = path
-            && let Some(why) = crate::setup::cursor_is_grok(&path).await
-        {
-            bail!("profile {:?}: {why}", r.profile);
-        }
+    if let Some(why) = host.cfg.mux.cannot_brief(&prof.kind) {
+        bail!("profile {:?}: {why}", r.profile);
+    }
+    // A test's spawn asks its own stand-in, never the machine's program.
+    let programs = if cfg!(test) {
+        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    // Asked of the host's PATH; one that does not tell is let through, and its prompt refuses.
+    if let Some(from) = host.cfg.mux.briefs_from(&prof.kind)
+        && let Some(path) = &programs
+        && let Some(program) = crate::program::Program::of(&prof.kind)
+        && let Some(old) = crate::setup::version_below(path, program.process, from).await
+    {
+        bail!(
+            "profile {:?}: {} {old} cannot be told its brief in Herdr App, as it reports no \
+             status before {from} and the faint example in its fresh prompt reads as typed text; \
+             update it, or use herdr",
+            r.profile,
+            prof.kind
+        );
+    }
+    if prof.kind == "cursor"
+        && let Some(path) = programs
+        && let Some(why) = crate::setup::cursor_is_grok(&path).await
+    {
+        bail!("profile {:?}: {why}", r.profile);
     }
     if r.in_place && r.worktree.is_some() && r.replaces.is_none() {
         bail!("in_place and worktree are mutually exclusive");
@@ -7253,6 +7269,79 @@ profile = "devin"
         }
         // An outdated codex asks to update before its prompt: the brief would wait on it.
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
+    }
+
+    /// `exec` leaves the agent with the shell's pid: that is no shell alone in its pane, and the
+    /// spawn neither types ctrl-c into its agent nor takes its tree away.
+    #[tokio::test]
+    async fn herdr_app_spawn_leaves_its_agent_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        std::fs::write(co.join(".git/info/exclude"), ".worktree/\n").unwrap();
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(
+            &bin.join("claude"),
+            "#!/bin/sh\necho '2.1.300 (Claude Code)'\n",
+        );
+        let (mut host, _stub) = run(dir.path(), &[]).await;
+        let (mux, core) = crate::mux::shell_core(dir.path()).await;
+        Arc::get_mut(&mut host).unwrap().cfg.mux = mux;
+        let asked = spawn_of(SpawnRequested {
+            profile: "sonnet".into(),
+            ..req(None)
+        });
+        execute(&host, "req1", &asked, &State::default(), busy(&host)).await;
+        let said = result(&host).unwrap();
+        assert!(said.ok, "{:?}", said.error);
+        assert!(co.join(".worktree").exists(), "{:?}", said.error);
+        let typed = crate::mux::typed(&core);
+        let exec = typed
+            .iter()
+            .position(|(_, p)| p["text"].as_str().is_some_and(|t| t.starts_with("exec ")))
+            .expect("the agent was started");
+        let after = &typed[exec + 1..];
+        assert!(after.iter().all(|(m, _)| m == "terminal.send"), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn herdr_app_refuses_an_old_claude_before_any_tree_or_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\necho '2.1.94 (Claude Code)'\n";
+        crate::write_script(&bin.join("claude"), script);
+        let (mut host, stub) = run(dir.path(), &[]).await;
+        // No Core listens: a terminal asked for would fail this another way.
+        Arc::get_mut(&mut host).unwrap().cfg.mux = crate::mux::for_host(
+            crate::fleet_config::MuxKind::HerdrApp,
+            None,
+            "inst",
+            "sess",
+            None,
+            Some(crate::mux::AppSettings {
+                socket: dir.path().join("core.sock"),
+                data_dir: dir.path().to_path_buf(),
+            }),
+        )
+        .unwrap();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(SpawnRequested {
+                profile: "sonnet".into(),
+                ..req(None)
+            }),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        let error = result(&host).unwrap().error.unwrap();
+        assert!(error.contains("2.1.94"), "{error}");
+        assert!(error.contains("before 2.1.295"), "{error}");
+        assert!(!co.join(".worktree").exists());
+        assert!(stub.calls().is_empty(), "{:?}", stub.calls());
     }
 
     #[tokio::test]

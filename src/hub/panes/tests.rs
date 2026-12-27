@@ -175,6 +175,7 @@ esac
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
     hub.local = Local {
+        core_socket: None,
         host: "h".into(),
         data: Some(dir.path().join("data")),
         herdr: herdr.display().to_string(),

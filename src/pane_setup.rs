@@ -24,13 +24,26 @@ pub(crate) const AGENT_SCORE: u32 = 500;
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
 /// instance.
 pub(crate) fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
-    match mux.told_instance() {
+    let config_dir = std::env::var("AGENT_FLEET_CONFIG_DIR").ok();
+    identity(mux, agent, config_dir)
+}
+
+fn identity(mux: &Mux, agent: &str, config_dir: Option<String>) -> BTreeMap<String, String> {
+    let mut vars = match mux.told_instance() {
         None => BTreeMap::new(),
         Some(instance) => BTreeMap::from([
             ("AGENT_FLEET_AGENT".to_string(), agent.to_string()),
             ("AGENT_FLEET_INSTANCE".to_string(), instance.to_string()),
         ]),
+    };
+    // Core's terminals get the login environment, not the host's: without this an agent of a
+    // host given a config folder would read another fleet.toml than its host, in silence.
+    if matches!(mux, Mux::HerdrApp(_))
+        && let Some(dir) = config_dir
+    {
+        vars.insert("AGENT_FLEET_CONFIG_DIR".to_string(), dir);
     }
+    vars
 }
 
 /// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
@@ -431,5 +444,22 @@ mod tests {
         } else {
             assert_eq!(said, crate::platform::FACTS.lower_check);
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_herdr_app_pane_is_told_the_hosts_config_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::mux::HerdrApp::new("/c.sock", "inst", "s", dir.path().join("t.json"));
+        let app = Mux::HerdrApp(std::sync::Arc::new(app.unwrap()));
+        let told = identity(&app, "agent:h/s/w-1", Some("/cfg".into()));
+        assert_eq!(told["AGENT_FLEET_CONFIG_DIR"], "/cfg");
+        assert!(!identity(&app, "agent:h/s/w-1", None).contains_key("AGENT_FLEET_CONFIG_DIR"));
+        let herdr = identity(&Mux::herdr("/s"), "agent:h/s/w-1", Some("/cfg".into()));
+        assert!(herdr.is_empty());
     }
 }

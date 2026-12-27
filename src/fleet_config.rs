@@ -206,6 +206,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub t3code: Option<T3Config>,
+    /// `core_socket`: the herdr-core socket, for `mux = "herdr-app"`
+    /// (`fleet_config::core_socket`). Read only from the machine's own fleet.toml, as `mux` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub core_socket: Option<String>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,

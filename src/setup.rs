@@ -41,6 +41,23 @@ pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     })
 }
 
+/// The version `path`'s `name` says it is, when that is older than `from`. `None`: not older,
+/// or it does not tell.
+pub(crate) async fn version_below(
+    path: &std::ffi::OsStr,
+    name: &str,
+    from: &str,
+) -> Option<String> {
+    let out = ask_version(&on(path, name)?).await.ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let version = said.split_whitespace().next()?;
+    let numbers = |v: &str| {
+        let each = v.split('.').map(|n| n.parse::<u64>().ok());
+        each.collect::<Option<Vec<_>>>()
+    };
+    (numbers(version)? < numbers(from)?).then(|| version.to_string())
+}
+
 /// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
 /// name, and the line a person reads (what is wrong and what fixes it).
 pub type Missing = (&'static str, String);
@@ -62,6 +79,8 @@ fn mux_program(mux: MuxKind) -> Option<(&'static str, &'static str)> {
         MuxKind::Herdr => Some(("herdr", "https://herdr.dev")),
         MuxKind::Tmux => Some(("tmux", "https://github.com/tmux/tmux/wiki/Installing")),
         MuxKind::Orca => Some((crate::mux::ORCA_BIN, "https://orca.dev")),
+        // Its `ls` is the one way to the window's active space.
+        MuxKind::HerdrApp => Some(("herdr-app", "https://github.com/herdrdev/herdr-app")),
         // A server it is told the address of: no program here.
         MuxKind::T3Code => None,
     }
@@ -2702,5 +2721,32 @@ digest_sec = 0
         let got = grok_here_within(&path.unwrap(), std::time::Duration::from_millis(200));
         assert!(matches!(got, Some((_, None))), "{got:?}");
         assert!(started.elapsed().as_secs() < 30);
+    }
+
+    #[tokio::test]
+    async fn only_a_version_told_and_older_is_below() {
+        let d = tempfile::tempdir().unwrap();
+        let below = async |said: &str| {
+            let script = format!("#!/bin/sh\necho '{said}'\n");
+            crate::write_script(&d.path().join("claude"), &script);
+            version_below(d.path().as_os_str(), "claude", "2.1.295").await
+        };
+        assert_eq!(
+            below("2.1.94 (Claude Code)").await.as_deref(),
+            Some("2.1.94")
+        );
+        for said in [
+            "2.1.295 (Claude Code)",
+            "2.1.358 (Claude Code)",
+            "2.2 (Claude Code)",
+            "no version here",
+            "",
+        ] {
+            assert_eq!(below(said).await, None, "{said:?}");
+        }
+        assert_eq!(
+            version_below(d.path().as_os_str(), "absent", "2.1.295").await,
+            None
+        );
     }
 }

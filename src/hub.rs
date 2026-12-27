@@ -2585,6 +2585,12 @@ pub async fn serve(
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.local.data = db.parent().map(Path::to_owned);
+    if let Some(dir) = crate::fleet_config::machine_dir(&instance) {
+        hub.local.core_socket = crate::fleet_config::core_socket(&dir).unwrap_or_else(|e| {
+            eprintln!("agent-fleet hub: core_socket: {e:#}; no Herdr App pane is shown");
+            None
+        });
+    }
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
     let config_dir = crate::fleet_config::machine_dir(&instance);

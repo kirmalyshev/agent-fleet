@@ -3,8 +3,8 @@
 
 use super::account::{Account, Endpoint, Gate, Quota, Sessions};
 use super::screen::{
-    Blocking, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines, dialog_open,
-    draft,
+    Blocking, EmptyProof, Lines, ProgramScreen, StateReader, USUAL, blocking_screen, chrome_lines,
+    dialog_open, draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
 use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
@@ -32,6 +32,8 @@ pub(super) const CLAUDE: Program = Program {
         state: StateReader::Plain(state),
         input_box: claude_ready,
         typed: Some(typed),
+        empty: EmptyProof::Box,
+        reports_from: Some("2.1.295"),
         box_closed: true,
         box_hints: false,
         lines: &LINES,

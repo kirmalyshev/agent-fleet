@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 mod herdr;
+mod herdr_app;
+#[cfg(test)]
+pub(crate) use herdr_app::tests::{shell_core, typed};
 mod joined;
 mod orca;
 mod t3code;
@@ -27,6 +30,7 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
+pub(crate) use herdr_app::{CoreFeed, HerdrApp};
 pub(crate) use joined::{Away, Joined, SEAT_PANE, chat_at_work, find_t3, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
@@ -70,6 +74,8 @@ pub enum Mux {
     Tmux(Arc<Tmux>),
     /// T3 Code, through its MCP endpoint (`mux/t3code.rs`).
     T3Code(Arc<T3Code>),
+    /// Herdr App's herdr-core, over its JSON-RPC socket (`mux/herdr_app.rs`).
+    HerdrApp(Arc<HerdrApp>),
     /// One of the others, and the coordinator's chat beside it (`mux/joined.rs`).
     Joined(Arc<Joined>),
 }
@@ -82,6 +88,7 @@ impl PartialEq for Mux {
             (Mux::Orca(a), Mux::Orca(b)) => Arc::ptr_eq(a, b),
             (Mux::Tmux(a), Mux::Tmux(b)) => Arc::ptr_eq(a, b),
             (Mux::T3Code(a), Mux::T3Code(b)) => Arc::ptr_eq(a, b),
+            (Mux::HerdrApp(a), Mux::HerdrApp(b)) => Arc::ptr_eq(a, b),
             (Mux::Joined(a), Mux::Joined(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -192,6 +199,7 @@ impl Mux {
             Mux::Orca(o) => o.server().await,
             Mux::Tmux(t) => t.server().await,
             Mux::T3Code(t) => t.server().await,
+            Mux::HerdrApp(a) => a.server().await,
             // The chat lives and dies on its own side (`lists`): a pane's server is the agents'.
             Mux::Joined(j) => return Box::pin(j.agents.server()).await,
         }
@@ -206,6 +214,7 @@ impl Mux {
             Mux::Orca(o) => Ok(o.panes().await?.contains_key(pane)),
             Mux::Tmux(t) => t.lists(pane).await,
             Mux::T3Code(t) => t.lists(pane).await,
+            Mux::HerdrApp(a) => a.lists(pane).await,
             Mux::Joined(j) => j.lists(pane).await,
         }
     }
@@ -214,7 +223,7 @@ impl Mux {
     /// is exhaustive: a new backend must answer here, and implement the call, first (#759).
     pub fn renames(&self) -> bool {
         match self {
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::T3Code(_) => true,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::T3Code(_) | Mux::HerdrApp(_) => true,
             Mux::Joined(j) => j.agents.renames(),
         }
     }
@@ -227,6 +236,7 @@ impl Mux {
             ),
             Mux::Orca(_) => "Orca is not ready. Open Orca on that machine.".into(),
             Mux::Tmux(_) => "tmux cannot be run on that machine.".into(),
+            Mux::HerdrApp(_) => "herdr-core cannot be reached. Start it on that machine.".into(),
             Mux::T3Code(_) => "T3 Code cannot be reached. Start its server on that machine.".into(),
             Mux::Joined(j) => j.agents.unreached(session),
         }
@@ -266,6 +276,25 @@ impl Mux {
         !matches!(self.agents(), Mux::T3Code(_))
     }
 
+    /// Why no brief could ever be typed to a `kind` program here; `None` where one can.
+    pub(crate) fn cannot_brief(&self, kind: &str) -> Option<String> {
+        use crate::program::screen::{can_wait_empty, provable};
+        if !matches!(self.agents(), Mux::HerdrApp(_)) || can_wait_empty(kind) {
+            return None;
+        }
+        Some(format!(
+            "{kind} cannot be told its brief in Herdr App, as the fleet cannot prove its prompt \
+             empty; use herdr, or one of {} here",
+            provable().collect::<Vec<_>>().join(", ")
+        ))
+    }
+
+    /// The version a `kind` program must have to be briefed here; `None`: any.
+    pub(crate) fn briefs_from(&self, kind: &str) -> Option<&'static str> {
+        matches!(self.agents(), Mux::HerdrApp(_))
+            .then(|| crate::program::screen::reports_from(kind))?
+    }
+
     /// The taken chat (#2193) in `pane`.
     pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
         match self {
@@ -295,7 +324,7 @@ impl Mux {
     pub(crate) async fn question(&self, pane: &str) -> Question {
         match self {
             Mux::T3Code(t) => t.question(pane).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::HerdrApp(_) => Question::Clear,
             Mux::Joined(j) => j.question(pane).await,
         }
     }
@@ -305,7 +334,7 @@ impl Mux {
     pub(crate) async fn first_run(&self, target: &str) -> Result<FirstRun> {
         match self {
             Mux::T3Code(t) => t.first_run(target).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(FirstRun::Started),
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::HerdrApp(_) => Ok(FirstRun::Started),
             Mux::Joined(j) => Box::pin(j.agents.first_run(target)).await,
         }
     }
@@ -315,7 +344,7 @@ impl Mux {
     pub(crate) async fn run_failures(&self, panes: &[(String, bool)]) -> RunFailures {
         match self {
             Mux::T3Code(t) => t.run_failures(panes).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => (Vec::new(), None),
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::HerdrApp(_) => (Vec::new(), None),
             Mux::Joined(j) => Box::pin(j.agents.run_failures(panes)).await,
         }
     }
@@ -353,6 +382,7 @@ impl Mux {
             Mux::Orca(_) => "orca",
             Mux::Tmux(_) => "tmux",
             Mux::T3Code(_) => "t3code",
+            Mux::HerdrApp(_) => "herdr-app",
             Mux::Joined(j) => j.agents.kind(),
         }
     }
@@ -364,6 +394,7 @@ impl Mux {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
             Mux::Tmux(t) => format!("tmux={}", t.describe()),
+            Mux::HerdrApp(a) => format!("herdr-app={}", a.describe()),
             Mux::T3Code(t) => format!("t3code={}", t.describe()),
             Mux::Joined(j) => j.describe(),
         }
@@ -377,6 +408,7 @@ impl Mux {
             Mux::Orca(o) => Some(&o.instance),
             Mux::Tmux(t) => Some(&t.instance),
             Mux::T3Code(t) => Some(&t.instance),
+            Mux::HerdrApp(a) => Some(a.told_instance()),
             Mux::Joined(j) => j.agents.told_instance(),
         }
     }
@@ -391,6 +423,7 @@ impl Mux {
             Mux::Tmux(t) => t.holds(procs, pid),
             // Its agents are T3 Code's children and no pane's: no pid is known to be the fleet's.
             Mux::T3Code(_) => false,
+            Mux::HerdrApp(a) => a.holds(procs, pid),
             Mux::Joined(j) => j.agents.holds(procs, pid),
         }
     }
@@ -407,7 +440,7 @@ impl Mux {
     pub fn reads_herdr_ground(&self) -> bool {
         match self {
             Mux::Herdr(_) | Mux::Tmux(_) => true,
-            Mux::Orca(_) | Mux::T3Code(_) => false,
+            Mux::Orca(_) | Mux::T3Code(_) | Mux::HerdrApp(_) => false,
             Mux::Joined(j) => j.agents.reads_herdr_ground(),
         }
     }
@@ -421,6 +454,7 @@ pub fn for_host(
     instance: &str,
     session: &str,
     t3code: Option<T3Settings>,
+    app: Option<AppSettings>,
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
         (crate::fleet_config::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
@@ -433,13 +467,38 @@ pub fn for_host(
         (crate::fleet_config::MuxKind::Tmux, _) => {
             Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?)))
         }
+        (crate::fleet_config::MuxKind::HerdrApp, _) => match app {
+            Some(a) => Ok(Mux::HerdrApp(Arc::new(HerdrApp::new(
+                a.socket,
+                instance,
+                session,
+                a.data_dir.join("herdr-app-worktrees.json"),
+            )?))),
+            None => bail!("mux = \"herdr-app\" needs core_socket in the machine's fleet.toml"),
+        },
         (crate::fleet_config::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
         (crate::fleet_config::MuxKind::Herdr, None) => {
             bail!(
-                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\", \"tmux\" or \"t3code\" in the machine's fleet.toml"
+                "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\", \"tmux\", \"t3code\" or \"herdr-app\" in the machine's fleet.toml"
             )
         }
     }
+}
+
+/// Where a machine's herdr-core is, and the host's data dir, which holds its worktree map.
+pub struct AppSettings {
+    pub(crate) socket: PathBuf,
+    pub(crate) data_dir: PathBuf,
+}
+
+/// `core_socket` of the machine's `config_dir`, as the adapter takes it.
+pub(crate) fn app_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<AppSettings>> {
+    Ok(
+        crate::fleet_config::core_socket(config_dir)?.map(|socket| AppSettings {
+            socket,
+            data_dir: data_dir.to_path_buf(),
+        }),
+    )
 }
 
 /// Whether an agent in `pane` is a taken chat (#2193).
@@ -458,6 +517,17 @@ pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T
             data_dir: data_dir.to_path_buf(),
         }),
     )
+}
+
+/// A local Core terminal address (`t1`, then Core's own no-vowel alphabet), never a mirrored
+/// `machine/t1` and never herdr's `%1`.
+pub(crate) fn core_terminal_address(pane: &str) -> bool {
+    pane.strip_prefix('t').is_some_and(|rest| {
+        rest.starts_with(|c: char| matches!(c, '1'..='9'))
+            && rest
+                .bytes()
+                .all(|b| b"0123456789bcdfghjkmnpqrstvwxyz".contains(&b))
+    })
 }
 
 /// How often the shared poller reads the multiplexer's panes.
@@ -739,9 +809,27 @@ pub(crate) mod tests {
     pub(crate) use super::orca::tests::stub;
 
     #[test]
+    fn only_herdr_app_refuses_a_program_it_could_never_brief() {
+        let d = tempfile::tempdir().unwrap();
+        let app = HerdrApp::new("/c.sock", "inst", "s", d.path().join("t.json")).unwrap();
+        let app = Mux::HerdrApp(std::sync::Arc::new(app));
+        for kind in ["claude", "codex", "devin", "agy"] {
+            assert_eq!(app.cannot_brief(kind), None, "{kind}");
+        }
+        for kind in ["cursor", "grok", "omp", "opencode"] {
+            let why = app.cannot_brief(kind).unwrap();
+            assert!(
+                why.contains("cannot be told its brief in Herdr App"),
+                "{why}"
+            );
+        }
+        assert_eq!(Mux::herdr("/s").cannot_brief("opencode"), None);
+    }
+
+    #[test]
     fn t3code_needs_its_section_has_no_shell_and_reads_no_herdr_ground() {
         use crate::fleet_config::MuxKind;
-        let e = for_host(MuxKind::T3Code, None, "i", "s", None).unwrap_err();
+        let e = for_host(MuxKind::T3Code, None, "i", "s", None, None).unwrap_err();
         assert!(format!("{e:#}").contains("[t3code]"), "{e:#}");
         let d = tempfile::tempdir().unwrap();
         let m = for_host(
@@ -755,6 +843,7 @@ pub(crate) mod tests {
                 project: "p".into(),
                 data_dir: d.path().to_path_buf(),
             }),
+            None,
         )
         .unwrap();
         assert!(!m.has_shell() && !m.reads_herdr_ground() && m.renames());
@@ -824,26 +913,26 @@ pub(crate) mod tests {
     fn herdr_needs_its_socket_and_orca_none() {
         use crate::fleet_config::MuxKind;
         assert!(matches!(
-            for_host(MuxKind::Orca, None, "i", "s", None).unwrap(),
+            for_host(MuxKind::Orca, None, "i", "s", None, None).unwrap(),
             Mux::Orca(_)
         ));
         // A host started in a herdr pane has a socket in its env: Orca still wins.
         assert!(matches!(
-            for_host(MuxKind::Orca, Some("/s".into()), "i", "s", None).unwrap(),
+            for_host(MuxKind::Orca, Some("/s".into()), "i", "s", None, None).unwrap(),
             Mux::Orca(_)
         ));
         assert_eq!(
-            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s", None).unwrap(),
+            for_host(MuxKind::Herdr, Some("/s".into()), "i", "s", None, None).unwrap(),
             Mux::herdr("/s")
         );
-        let e = for_host(MuxKind::Herdr, None, "i", "s", None).unwrap_err();
+        let e = for_host(MuxKind::Herdr, None, "i", "s", None, None).unwrap_err();
         assert!(format!("{e:#}").contains("mux = \"orca\""), "{e:#}");
     }
 
     #[test]
     fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
         use crate::fleet_config::MuxKind;
-        let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess", None).unwrap();
+        let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess", None, None).unwrap();
         assert!(
             matches!(m, Mux::Tmux(_)),
             "a herdr socket in the env does not win"

@@ -80,8 +80,9 @@ protocol can still change without notice.
 - **Rust** (stable, with `cargo`) to build from source. A host that runs `self-update` needs
   `cargo` too. A Homebrew install needs neither.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
-  Or **[Orca](https://orca.dev)** or **tmux** instead, per machine: see [Run on Orca](#run-on-orca)
-  and [Run on tmux](#run-on-tmux).
+  Or **[Orca](https://orca.dev)**, **tmux** or **Herdr App** instead, per machine: see
+  [Run on Orca](#run-on-orca), [Run on tmux](#run-on-tmux) and
+  [Run on Herdr App](#run-on-herdr-app).
 - **git**: worktrees for spawned agents, `self-update`.
 - **[gh](https://cli.github.com)**, signed in: `agent-fleet spawn` reads issues with it, and
   `doctor` uses it to find open PRs no agent owns.
@@ -2252,6 +2253,66 @@ Orca: `hook` commands, `adopt`, `coordinator rotate`, `tui` focus, and the sweep
 labels; tmux has no agent session ids, so an agent is never resumed. The issue,
 [#537](https://github.com/kirmalyshev/agent-fleet/issues/537), has the mapping.
 
+### Run on Herdr App
+
+To run a machine's agents in Herdr App's herdr-core, set `mux` and Core's socket at the top of
+the machine's `fleet.toml`:
+
+```toml
+mux = "herdr-app"
+core_socket = "/path/to/herdr-core.sock"
+```
+
+Then start the host without a herdr socket: `agent-fleet host --session <name>`. The host talks
+to that Core directly; it starts no adapter and no second herdr. Herdr App must be open with a
+local space active, and the `herdr-app` CLI on PATH, because Core itself knows no spaces: the
+host reads the active local space through `herdr-app ls` and labels each terminal into it.
+
+A spawn opens one Core terminal, which is both the herdr-shaped workspace and its root pane. The
+host scopes itself with Core labels (`fleet.instance`, `herdr.space`, then `fleet.name` and
+`fleet.kind` when the agent starts), so it never adopts or closes another fleet's terminal or a
+mirrored `machine/tN`. A new worktree is `<main-checkout>/.worktree/<branch>`; `.worktree/` must
+already be ignored there. The host keeps its small worktree inventory in its data directory, so
+`worktree.list` and `worktree.remove` survive a host restart. Core reads agent status from the
+program's OSC 7501 reports and pushes terminal events, so presence is push rather than polling.
+A program that sends no OSC 7501 report has its state read off its screen, as on tmux, and is
+typed to only while that screen shows its prompt empty and waiting. Any other screen is refused
+and nothing is typed. The fleet can prove an empty prompt for `claude`, `codex`, `devin` and
+`agy`. A spawn of `cursor`, `grok`, `omp` or `opencode` is refused there before a tree or a
+terminal is made, as its brief could never be typed; use one of the four, or a herdr machine. A tree is removed only while it is still on
+the branch it was made with and holds nothing uncommitted, forced or not. The programs see the
+environment Core itself was started with (when an app or a command starts Core: your login
+shell's), not the host's, so a `PATH` set only for the host does not reach them. A host's
+`AGENT_FLEET_CONFIG_DIR` is typed into the pane with the instance.
+A spawned pane keeps Herdr-shaped attribution markers (`HERDR_SESSION`, `HERDR_PANE_ID`) but no
+Core socket variable; as on Orca and tmux it is told `AGENT_FLEET_AGENT` and
+`AGENT_FLEET_INSTANCE` explicitly.
+
+Claude Code must be 2.1.295 or newer here: an older one reports no status, and the faint example
+in its fresh prompt cannot be told from typed text on a plain screen, so it cannot be given its
+brief. The host asks the `claude` on its own `PATH` and refuses the spawn; if the terminal's
+`PATH` leads to another, older one, the spawn fails at the brief instead.
+
+The board's Panes tab shows these agents' screens and only reads them: plain text, read about once
+a second, with no colors, history or resize, and nothing typed there reaches the agent. Type in the
+app. A tell to an agent is not affected.
+
+What differs from a herdr machine, with Orca's and tmux's columns beside it:
+
+| Duty | Herdr App | Orca | tmux |
+|---|---|---|---|
+| Spawn, presence and `ps`, tells, screen reads, retire | yes | yes | yes |
+| Sweep's worktree labels | yes | no | no |
+| Programs a spawn takes | not `cursor`, `grok`, `omp`, `opencode`; `claude` from 2.1.295 | any Orca detects as an agent | not `cursor`, `grok` |
+| Status of a program | its OSC 7501 report, else its screen | what Orca detects | its screen |
+| Panes tab | read only | read about once a second, and typed into | typed into |
+| Mailbox doorbell (`hook mail`), `adopt`, `tui` focus | no | no | no |
+| `restart` ([#2563](https://github.com/kirmalyshev/agent-fleet/issues/2563)) | no: retire and spawn again | no | no |
+| `coordinator rotate` (#2563) | no: a coordinator there cannot hand over when its context is full, so run it in herdr | no | no |
+| `setup` (#2563) | no: start the hub and the host yourself | no | yes |
+
+Core carries no agent session ids, so an agent there is never resumed.
+
 **Check presets.** The host knows nothing about any one toolchain until a project asks. It
 measures only the caches every toolchain fills (`~/.cache`, `~/.npm`, `~/.bun/install/cache`,
 `~/.cargo/registry`, `~/Library/Caches/agent-fleet`) and treats no process as a device tool. A
@@ -2276,6 +2337,10 @@ minutes old and its agent is gone. `doctor` shows its command, CPU, age and the 
 holds. The host stops it itself only when it is known by more than `AGENT_FLEET_AGENT` and its
 cwd or the folder of a file it writes is gone; otherwise the line gives the `kill <pid>` a person
 runs. `keep` silences it.
+
+For an agent that reports no status, the fleet reads its screen right before typing and types only
+into a prompt it can see is empty and waiting. Core may hold the text for some seconds before it
+reaches the program: a dialog that comes up meanwhile gets the text.
 
 ## How it works
 

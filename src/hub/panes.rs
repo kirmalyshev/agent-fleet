@@ -63,6 +63,8 @@ pub struct Local {
     pub herdr: String,
     /// The `orca` CLI.
     pub orca: String,
+    /// Herdr App's Core socket, where the machine's fleet.toml names one.
+    pub core_socket: Option<std::path::PathBuf>,
     /// The columns and rows of the terminal `shell_pid` runs on.
     pub size: fn(u32) -> Option<(u16, u16)>,
     /// How often a socket is pinged; one that answers two pings with nothing is ended.
@@ -79,6 +81,7 @@ impl Default for Local {
             data: None,
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
             orca: std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| ORCA_BIN.into()),
+            core_socket: None,
             size: tty_size,
             ping: Duration::from_secs(30),
         }
@@ -173,6 +176,7 @@ async fn locate(
         herdr: &local.herdr,
         orca: &local.orca,
         fleet,
+        app: local.core_socket.as_deref(),
     };
     find(&muxes, session, name, pane, sessions, orca).await
 }
@@ -430,6 +434,9 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     // Before any frame: from a hub that says so, silence means the socket is dead, and the page
     // may offer its composer.
     for said in ["answers", "composes"] {
+        if said == "composes" && !target.takes_typing() {
+            continue;
+        }
         let said = json!({ "type": said }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
