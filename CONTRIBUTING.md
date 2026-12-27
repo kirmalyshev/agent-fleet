@@ -200,6 +200,8 @@ installers goes there.
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
+| `src/forge/gitlab.rs` | A GitLab server over its REST API: reads only, the token from its file, to that server alone. |
+| `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
 | `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
 | `src/forge/writes.rs` | What a merge writes to a forge, each read back when it failed; GitHub's side is `src/forge/github/writes.rs`. |
