@@ -1134,12 +1134,14 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 'd' => (
                     Known::TaskState(TaskStateChanged {
                         state: TaskState::Completed,
+                        reason: None,
                     }),
                     "mark done",
                 ),
                 'x' => (
                     Known::TaskState(TaskStateChanged {
                         state: TaskState::Canceled,
+                        reason: None,
                     }),
                     "cancel",
                 ),

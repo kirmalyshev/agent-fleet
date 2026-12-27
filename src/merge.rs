@@ -2104,6 +2104,12 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
+    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(a.repo) {
+        bail!(
+            "#{n}: agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
+            server.pr_url(n)
+        );
+    }
     if let Some(server) = crate::forge::onedev_of(a.repo) {
         if covered.is_some() {
             bail!("#{n}: no batch on OneDev: merge one pull request at a time");

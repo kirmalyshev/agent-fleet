@@ -4445,6 +4445,13 @@
         "TaskStateChanged": {
           "additionalProperties": false,
           "properties": {
+            "reason": {
+              "description": "Why, when the writer is not the one whose work it is (#2576).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "state": {
               "$ref": "#/$defs/TaskState"
             }

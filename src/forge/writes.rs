@@ -20,7 +20,7 @@ pub async fn squash_merge(via: Via<'_>, repo: &str, pr: u64, head: &str) -> Resu
 /// Puts the comment `body` on `<repo>#<pr>`. Ok when the call said so, or when it failed and
 /// the PR holds that comment.
 pub async fn post_comment(via: Via<'_>, repo: &str, pr: u64, body: &str) -> Result<()> {
-    match super::onedev_of(repo) {
+    match super::remote_of(repo) {
         Some(server) => server.comment(pr, body).await.map(drop),
         None => github::post_comment(via, repo, pr, body).await,
     }

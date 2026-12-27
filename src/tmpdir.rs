@@ -3,6 +3,8 @@
 //! closes or the spawn fails; doctor sizes it.
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
+pub mod repos;
+
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::Write as _;
@@ -181,8 +183,22 @@ fn clear(
 
 /// `remove`, a failure logged: the caller's step (a retire, a closed pane) is done regardless.
 pub fn remove_logged(dir: &Path) {
-    if let Err(e) = remove(dir) {
-        eprintln!("agent-fleet: scratch dir {}: {e}", dir.display());
+    match repos::set_aside(
+        dir,
+        &repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir)),
+    ) {
+        Ok(None) => {
+            if let Err(e) = remove(dir) {
+                eprintln!("agent-fleet: scratch dir {}: {e}", dir.display());
+            }
+        }
+        Ok(Some(held)) => eprintln!(
+            "agent-fleet: scratch dir {} holds a repository: moved to {}",
+            dir.display(),
+            held.display()
+        ),
+        // Unmoved, it stays: the leftover list names it.
+        Err(e) => eprintln!("agent-fleet: scratch dir {} kept: {e}", dir.display()),
     }
 }
 

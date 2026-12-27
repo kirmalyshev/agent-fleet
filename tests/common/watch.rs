@@ -74,7 +74,7 @@ while IFS=$tab read -r exe repo home; do
   [ -n "$exe" ] && [ -d "$repo" ] && [ -d "$home" ] && [ -d "$home/data" ] || continue
   (
     cd "$repo" || exit
-    unset AGENT_FLEET_INSTANCE
+    unset AGENT_FLEET_INSTANCE XDG_DATA_HOME XDG_CONFIG_HOME
     HOME="$home" AGENT_FLEET_HOME="$home/data" AGENT_FLEET_DEV_SHARED="$home/shared" \
       "$exe" dev down --release </dev/null
   )

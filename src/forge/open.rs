@@ -68,3 +68,14 @@ impl Check {
         ) || matches!(self.state.as_deref(), Some("FAILURE" | "ERROR"))
     }
 }
+
+/// What `open` found or left on the server.
+#[derive(Debug, PartialEq)]
+pub struct Opened {
+    pub url: String,
+    pub number: u64,
+    /// The branch it goes into.
+    pub target: String,
+    /// It was open before this call.
+    pub existed: bool,
+}

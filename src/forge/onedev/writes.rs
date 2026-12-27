@@ -5,26 +5,9 @@ use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use super::super::Opened;
+use super::super::server::{self, Failed};
 use super::{Server, quoted, words};
-
-/// What `open` found or left on the server.
-#[derive(Debug, PartialEq)]
-pub struct Opened {
-    pub url: String,
-    pub number: u64,
-    /// The branch it goes into.
-    pub target: String,
-    /// It was open before this call.
-    pub existed: bool,
-}
-
-/// Why a write has no answer to go by.
-enum Failed {
-    /// The server said no: nothing was written.
-    Refused(anyhow::Error),
-    /// Sent, or half sent: it may have been written.
-    Lost(anyhow::Error),
-}
 
 impl Server {
     async fn post(&self, path: &str, body: &Value) -> Result<(), Failed> {
@@ -35,31 +18,15 @@ impl Server {
             .collect();
         // Before anything is sent: a token that cannot be read is no lost answer.
         self.token().map_err(Failed::Refused)?;
-        let (status, text) = self.call(path, &[], Some(body)).await.map_err(|e| {
-            let unsent = e
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_connect);
-            match unsent {
-                true => Failed::Refused(e),
-                false => Failed::Lost(e),
-            }
-        })?;
-        if status.is_success() {
-            return Ok(());
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Failed::Refused(self.token_refused()));
-        }
-        let said = anyhow::anyhow!(
-            "{} answered {status} to ~api/{path}{}",
-            self.base,
-            words(&text, &sent)
-        );
-        // A 408 is a wait given up on, not a no.
-        match status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
-            true => Err(Failed::Refused(said)),
-            false => Err(Failed::Lost(said)),
-        }
+        let answer = self.call(path, &[], Some(body)).await;
+        server::judged(answer, |status, text| match status {
+            StatusCode::UNAUTHORIZED => self.token_refused(),
+            _ => anyhow::anyhow!(
+                "{} answered {status} to ~api/{path}{}",
+                self.base,
+                words(text, &sent)
+            ),
+        })
     }
 
     async fn user(&self) -> Result<(u64, String)> {
