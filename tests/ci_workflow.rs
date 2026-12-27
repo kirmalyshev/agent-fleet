@@ -483,6 +483,56 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         assert!(ok && said.contains("::warning::the tests left"), "{said}");
         assert!(said.contains("left-by-a-test"), "{said}");
     }
+    // Each is listed with when it changed and, 3 deep, what it holds: names and sizes.
+    let deep = "mkdir -p \"$TMPDIR/a/b/c/d/e\" \"$TMPDIR/z\" && printf secret >\"$TMPDIR/a/b/f\"";
+    let (_, said) = run(deep, fine);
+    let listed: Vec<Vec<&str>> = said
+        .lines()
+        .skip_while(|l| !l.starts_with("::error::the tests left"))
+        .skip(1)
+        .map(|l| l.split(' ').collect())
+        .collect();
+    let paths: Vec<&str> = listed.iter().map(|l| l[2]).collect();
+    assert_eq!(
+        paths,
+        ["a", "z", "a/b", "a/b/c", "a/b/c/d", "a/b/f"],
+        "{said}"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|l| l[0].len() == 20 && l[0].ends_with('Z')),
+        "{said}"
+    );
+    assert_eq!(listed[5][1], "6", "{said}");
+    assert!(!said.contains("secret"), "{said}");
+    // A folder full of files hides no other leftover, and the list is bounded.
+    let many =
+        "mkdir \"$TMPDIR/a\" \"$TMPDIR/z\" && for i in $(seq 100); do : >\"$TMPDIR/a/$i\"; done";
+    let (_, said) = run(many, fine);
+    assert!(said.lines().any(|l| l.ends_with(" z")), "{said}");
+    // A leftover's line starts with its date; a line of the run of tests/ with the time alone.
+    assert_eq!(
+        said.lines().filter(|l| l.starts_with("20")).count(),
+        40,
+        "{said}"
+    );
+    // A line of the run of tests/ says when it was written, not when it was printed.
+    let two = "echo 'test a::one ... ok'; sleep 2; echo 'test a::two ... ok'";
+    let (_, said) = run("sleep 3", two);
+    let at = |test: &str| {
+        let line = said
+            .lines()
+            .find(|l| l.ends_with(&format!("test {test} ... ok")));
+        let time = line.and_then(|l| l.split(' ').next()).unwrap_or_default();
+        assert!(time.len() == 9 && time.ends_with('Z'), "{said}");
+        time.to_string()
+    };
+    assert_ne!(at("a::one"), at("a::two"), "{said}");
+    // A process a test leaves holds no part of the script.
+    let from = std::time::Instant::now();
+    assert!(run(fine, "sleep 30 & echo done").0);
+    assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
     // What runs in `setup-e2e` is under the same checks.
     for red in ["exit 101", slow, leaves] {
         let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
@@ -1411,4 +1461,32 @@ fn no_file_of_tests_falls_out_of_both_jobs() {
     let mut both = [here, elsewhere].concat();
     both.sort();
     assert_eq!(both, all);
+}
+
+fn phone_workflow() -> String {
+    include_str!("../.github/workflows/mobile.yml").to_string()
+}
+
+/// #1563: no PR waits for a Mac. A PR runs `ios` only with the label `mac`. A label starts no run:
+/// its other jobs would be skipped on the same head, and the merge queue takes of each name the
+/// newest check and counts a skipped one as passed.
+#[test]
+fn a_pull_request_runs_ios_only_with_the_label_mac_and_a_label_starts_no_run() {
+    let text = phone_workflow();
+    assert!(!text.contains("\n    types:") && !text.contains("github.event.action"));
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))\n"
+    ));
+}
+
+/// On `main` one `ios` runs and one waits.
+#[test]
+fn main_has_one_group_for_ios_and_never_ends_a_running_one() {
+    let text = phone_workflow();
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}\n      \
+         cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ));
 }

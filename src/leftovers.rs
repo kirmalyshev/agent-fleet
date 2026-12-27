@@ -640,7 +640,7 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
         true => format!(
             "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
              Look inside: if nothing in it is needed, run `agent-fleet retire --worktree {path} \
-             --give-up` there. It takes no unsaved or unpushed work; the operator gets a card \
+             --give-up` there, or with `--host {host}` from another machine. It takes no unsaved or unpushed work; the operator gets a card \
              for what stays."
         ),
     }
@@ -650,7 +650,8 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
 fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> String {
     let mut out = format!(
         "Worktrees on {host} that no agent claimed. Keep or give up each: a tree given up is \
-         removed with `agent-fleet retire --worktree <path> --give-up`, and its branch stays. Answer one, or several like \
+         removed with `agent-fleet retire --worktree <path> --give-up` (from another machine add \
+         `--host {host}`), and its branch stays. Answer one, or several like \
          `keep 1, 3; give up 2`."
     );
     for (i, path) in paths.iter().enumerate() {
