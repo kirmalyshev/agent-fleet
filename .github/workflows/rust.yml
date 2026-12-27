@@ -508,30 +508,47 @@ jobs:
     concurrency:
       group: mac-program
       cancel-in-progress: false
+    # Nothing here is a check (`clippy` and `build-macos` cover the Mac), and our Macs freeze: each
+    # step goes on and the job ends green. A job its own limit ends is `cancelled`, which holds no
+    # merge either.
+    outputs:
+      there: ${{ steps.upload.outcome == 'success' }}
     env:
       TARGET: aarch64-apple-darwin
       CARGO_INCREMENTAL: "0"
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       timeout-minutes: 3
+      continue-on-error: true
+      id: source
       with:
         persist-credentials: false
         fetch-depth: 0
         filter: tree:0
     - name: Downloads, tried three times
+      if: steps.source.outcome == 'success'
       timeout-minutes: 10
+      continue-on-error: true
+      id: downloads
       run: scripts/ci-downloads.sh "$TARGET"
     - name: Build
+      if: steps.downloads.outcome == 'success'
       timeout-minutes: 35
+      continue-on-error: true
+      id: build
       run: cargo install --locked --path . --root out --target "$TARGET"
     - name: It is this commit for this target
+      if: steps.build.outcome == 'success'
       timeout-minutes: 1
+      continue-on-error: true
+      id: is
       run: |
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
         grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
     # Not an `agent-fleet-*` name: `publish` takes those.
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.is.outcome == 'success'
       timeout-minutes: 3
       continue-on-error: true
       id: upload
@@ -542,7 +559,7 @@ jobs:
         retention-days: 1
     - if: steps.upload.outcome != 'success'
       timeout-minutes: 1
-      run: echo "::error::the Mac program of $GITHUB_SHA was not uploaded; hosts find none"
+      run: echo "::error::the Mac program of $GITHUB_SHA was not made; hosts find none"
 
   # Onto the release `publish` made, so an attested Mac program exists only for a commit whose
   # checks were green. `--clobber`: a release run may have made this `build-` mark first, with a
@@ -551,7 +568,7 @@ jobs:
   # of `main` holds every merge: each step goes on, the next one asks how it went, and the job ends
   # green with an `::error`. A host then finds no program and builds, as before.
   attach-mac:
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.mac-program.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.mac-program.outputs.there == 'true' }}
     needs: [publish, mac-program]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

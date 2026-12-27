@@ -243,7 +243,7 @@ fn a_downloadable_program_is_attested_only_after_its_checks_are_green() {
         "`publish` would take it"
     );
     assert!(job(&text, "attach-mac").contains(
-        "\n    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.mac-program.result == 'success' }}\n    needs: [publish, mac-program]\n"
+        "\n    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.mac-program.outputs.there == 'true' }}\n    needs: [publish, mac-program]\n"
     ));
     // What `publish` asks, but the Mac: the same list, so a new check is added to both.
     let asked = |name: &str| -> Vec<String> {
@@ -270,7 +270,12 @@ fn a_downloadable_program_is_attested_only_after_its_checks_are_green() {
             );
         }
     }
-    for job in [job(&text, "attach-mac"), linux] {
+    assert!(program.contains("      there: ${{ steps.upload.outcome == 'success' }}\n"));
+    assert!(
+        program.contains("if: steps.is.outcome == 'success'\n"),
+        "only a checked file goes up"
+    );
+    for job in [program, job(&text, "attach-mac"), linux] {
         let steps: Vec<&str> = job.split("\n    - ").skip(1).collect();
         for step in &steps {
             let says = step.contains("run: echo \"::error::");
@@ -278,6 +283,9 @@ fn a_downloadable_program_is_attested_only_after_its_checks_are_green() {
                 says || step.contains("      continue-on-error: true\n"),
                 "{step}"
             );
+        }
+        if job == program {
+            continue;
         }
         // Nothing goes up that was not attested.
         let up = steps
