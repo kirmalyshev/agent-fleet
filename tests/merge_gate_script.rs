@@ -93,7 +93,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -108,7 +108,16 @@ fn setup(t: &Path) -> (PathBuf, String) {
         .unwrap()
         .success();
     assert!(ok);
+    std::fs::write(t.join("list"), guards("guard_tests").join("\n") + "\n").unwrap();
     (work, head)
+}
+
+/// The names the script's list `list` holds.
+fn guards(list: &str) -> Vec<String> {
+    let script = include_str!("../scripts/merge-gate.sh");
+    let (_, from) = script.split_once(&format!("\n{list}='")).expect("the list");
+    let (names, _) = from.split_once('\'').expect("its end");
+    names.split_whitespace().map(String::from).collect()
 }
 
 fn gate(t: &Path, work: &Path, head: &str, base: &str) -> (bool, String) {
@@ -156,6 +165,7 @@ fn gate_output(
         .env("AGENT_FLEET_MERGE_BASE", base)
         .env_remove("AGENT_FLEET_MERGE_STACK")
         .env("FAKE_CARGO_LOG", t.join("cargo.log"))
+        .env("FAKE_LIST", t.join("list"))
         .envs(env.iter().copied())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -737,7 +747,9 @@ fn red_gate(changes: &[&str], env: &[(&str, &str)], says: &[(&str, &str)]) -> Re
             (var.to_string(), f.display().to_string())
         })
         .collect();
+    // The second run is told here by the whole suite's two runs.
     let mut all: Vec<(&str, &str)> = env.to_vec();
+    all.push(("AGENT_FLEET_GATE_FULL", "1"));
     all.extend(files.iter().map(|(a, b)| (a.as_str(), b.as_str())));
     let (ok, out, err) = gate_output(t.path(), &work, &head, &tip, &all);
     let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap_or_default();
@@ -944,4 +956,180 @@ fn a_test_listed_before_is_said_and_an_unreadable_list_holds_nothing_up() {
     let r = red_gate(&[], &[("FAKE_VIEW_EXIT", "1")], &says);
     assert!(r.ok, "{}", r.err);
     assert!(r.err.contains("could not read issue #2536"), "{}", r.err);
+}
+
+#[test]
+fn every_guard_of_the_short_check_exists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let targets = guards("guard_targets");
+    let tests = guards("guard_tests");
+    assert!(!targets.is_empty() && !tests.is_empty());
+    for t in targets {
+        assert!(root.join(format!("tests/{t}.rs")).is_file(), "tests/{t}.rs");
+    }
+    for name in tests {
+        let (module, test) = name.split_once("::tests::").expect("a module's test");
+        let file = root.join(format!("src/{}.rs", module.replace("::", "/")));
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert!(source.contains(&format!("fn {test}()")), "{name}");
+    }
+}
+
+/// One gate run for a PR on top of `main`'s tip that writes `changes`; `main` holds `base`.
+/// Returns (passed, stdout, stderr, what cargo was asked).
+fn short_gate(
+    base: &[(&str, &str)],
+    changes: &[(&str, &str)],
+    env: &[(&str, &str)],
+    listed: &[&str],
+) -> (bool, String, String, String) {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    let write = |files: &[(&str, &str)]| {
+        for (f, body) in files {
+            std::fs::create_dir_all(work.join(f).parent().unwrap()).unwrap();
+            std::fs::write(work.join(f), body).unwrap();
+            git(&work, &["add", f]);
+        }
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "files"]);
+    };
+    write(base);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-q", "-B", "short"]);
+    write(changes);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let refspec = "short:refs/pull/7/head";
+    git(&work, &["push", "-q", "-f", "origin", refspec]);
+    git(&work, &["checkout", "-q", "main"]);
+    let mut list = guards("guard_tests");
+    list.extend(listed.iter().map(|n| n.to_string()));
+    std::fs::write(t.path().join("list"), list.join("\n") + "\n").unwrap();
+    let env: Vec<(&str, String)> = env
+        .iter()
+        .map(|(k, v)| (*k, v.replace("HEAD_SHA", &head)))
+        .collect();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // A `gh` of the case's own, in place of the one `setup` wrote.
+    for (_, body) in env.iter().filter(|(k, _)| *k == "FAKE_GH") {
+        script(&t.path().join("bin/gh"), body);
+    }
+    let (ok, out, err) = gate_output(t.path(), &work, &head, &tip, &env);
+    let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap_or_default();
+    (ok, out, err, args)
+}
+
+const A_TEST: &str = "#[test]\nfn t() {}\n";
+
+#[test]
+fn the_short_check_runs_the_tests_of_the_changed_files_and_the_guards() {
+    let changes = [
+        ("src/a/b.rs", A_TEST),
+        ("src/c/mod.rs", "fn f() {}\n"),
+        ("tests/x.rs", A_TEST),
+        ("docs/notes.md", "n"),
+        ("docs/page.md", "read by a source"),
+    ];
+    let base = [(
+        "src/d.rs",
+        "const P: &str = include_str!(\"../docs/page.md\");\n",
+    )];
+    let listed = [
+        "a::b::tests::t",
+        "xa::b::t",
+        "d::tests::reads_it",
+        "other::t",
+    ];
+    let (ok, out, err, args) = short_gate(&base, &changes, &[], &listed);
+    assert!(ok, "{out}{err}");
+    let run = args
+        .lines()
+        .find(|l| l.starts_with("test --no-fail-fast --bin agent-fleet -- --exact "))
+        .unwrap_or_else(|| panic!("{args}"));
+    let names: Vec<&str> = run.split(' ').skip(6).collect();
+    let mut want = guards("guard_tests");
+    want.extend(["a::b::tests::t".into(), "d::tests::reads_it".into()]);
+    want.sort();
+    assert_eq!(names, want);
+    assert!(args.contains("--test module_pairs") && args.contains("--test x "));
+    assert!(!args.contains("--bins"), "{args}");
+    for said in [
+        "tests of src/a/b.rs: 1 under a::b::",
+        "src/c/mod.rs has no test of its own",
+        "no test reads docs/notes.md",
+        "clippy took",
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+}
+
+#[test]
+fn what_maps_to_no_test_runs_the_whole_suite_and_says_why() {
+    for (file, why) in [
+        ("Cargo.toml", "changes what is built or run"),
+        ("programs/p.toml", "changes what is built or run"),
+        ("tests/common/mod.rs", "is shared by the tests"),
+        ("src/page.css", "no source includes it"),
+        ("thing.bin", "is not mapped to a test"),
+        ("src/e.rs", "has tests and none is named e::"),
+    ] {
+        let (ok, out, err, args) = short_gate(&[], &[(file, A_TEST)], &[], &[]);
+        assert!(ok, "{file}: {out}{err}");
+        assert!(
+            out.contains("whole suite: ") && out.contains(why),
+            "{file}: {out}"
+        );
+        assert!(
+            args.contains("test --no-fail-fast --bins "),
+            "{file}: {args}"
+        );
+    }
+    let full = [("AGENT_FLEET_GATE_FULL", "1")];
+    let (ok, out, err, args) = short_gate(&[], &[("src/a.rs", "")], &full, &[]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        args.contains("--bins ") && !args.contains("--exact"),
+        "{args}"
+    );
+}
+
+#[test]
+fn a_short_check_that_fails_or_runs_nothing_is_red() {
+    let change = [("src/a.rs", "")];
+    for env in [("FAKE_CARGO_FAIL", "short"), ("FAKE_PASSED", "0")] {
+        let (ok, out, err, _) = short_gate(&[], &change, &[env], &[]);
+        assert!(!ok, "{env:?}: {out}");
+        assert!(err.contains("failed on the merge result"), "{env:?}: {err}");
+    }
+}
+
+#[test]
+fn a_tree_github_already_passed_is_not_built_again() {
+    let gh = "#!/bin/sh\ncase \"$*\" in *baseRefName*) echo main ;; *headRefOid*) echo \"$FAKE_HEAD\" ;; api*) printf 'clippy\\ntest\\n' ;; 'pr checks'*) printf '%b' \"$FAKE_CHECKS\" ;; esac\n";
+    let run = |checks: &str, head: &str| {
+        let env = [
+            ("FAKE_GH", gh),
+            ("FAKE_CHECKS", checks),
+            ("FAKE_HEAD", head),
+        ];
+        let (ok, out, err, args) = short_gate(&[], &[("src/a.rs", "")], &env, &[]);
+        assert!(ok, "{out}{err}");
+        (out, args)
+    };
+    let green = "pass clippy\\nskipping test\\n";
+    let (out, args) = run(green, "HEAD_SHA");
+    assert!(out.contains("GitHub passed this very tree"), "{out}");
+    assert_eq!(args, "", "{out}");
+    for (checks, head) in [
+        ("pass clippy\\n", "HEAD_SHA"),
+        ("pass clippy\\npending test\\n", "HEAD_SHA"),
+        ("pass clippy\\npass test\\nfail extra\\n", "HEAD_SHA"),
+        (green, "0000"),
+    ] {
+        let (out, args) = run(checks, head);
+        assert!(
+            args.contains("clippy --all-targets"),
+            "{checks} {head}: {out}"
+        );
+    }
 }

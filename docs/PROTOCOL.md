@@ -4364,7 +4364,21 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
-   `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too; `tests/two_hosts.rs` runs beside the other test binaries, #1790), printing the machine's load before the tests, how long each
+   `cargo clippy --all-targets -- -D warnings` and a short check (#2696): the unit tests of each
+   changed source file (`src/a/b.rs`: the names under `a::b::`), and of a source that includes a
+   changed file; each changed file of `tests/`; `ci_workflow` for `.github/`; and always the guards,
+   listed in the script (`guard_targets`, `guard_tests`). A file with no test of its own is said.
+   A change of `Cargo.*`, `build.rs`, `.cargo/`, `scripts/`, `programs/`, a shared folder of
+   `tests/`, a file that maps to nothing, or a source whose tests the names do not show, runs the
+   whole suite instead and says why; `AGENT_FLEET_GATE_FULL=1` in the merging host's environment
+   always does. A short check in which no test ran refuses. With one PR whose head holds the base
+   tip (so the merge result is the head's tree) and every required check of the base passed at
+   that head, nothing is linted, built or tested, only the replay runs; anything unclear is the
+   check. **Not proved before a merge:** that the tests of unchanged modules still pass with the
+   change, and, where GitHub's run stands in, `two_hosts`, which GitHub does not run on a PR.
+   main's full run on GitHub finds that after the merge; while main is red nothing merges. In the
+   whole suite `cargo test` builds the binary too and `tests/two_hosts.rs` runs beside the other
+   test binaries (#1790). The gate prints the machine's load before the tests, how long each
    took and each test binary of 10 s or more, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start
    of their messages, and the path of its whole output, `merge-gate.logs/<pr>.log` beside the checkout (#1760). The
