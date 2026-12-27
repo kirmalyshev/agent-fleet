@@ -478,6 +478,7 @@ pub(super) async fn ended_pr(bin: &str, repo: &str, pr: u64) -> Result<Option<su
             review: None,
             mergeable: None,
             ci: None,
+            title: None,
         },
         pr: seen,
     }))
