@@ -313,6 +313,8 @@ impl Tally {
             Known::AskWithdrawn(d) => {
                 let answered = crate::asklog::chat_answer(d).is_some();
                 if !answered && d.reason.to_lowercase().contains("replace") {
+                    // The one raised in its place is the question the person saw.
+                    self.cards.retain(|c| c.id != ask);
                     return;
                 }
                 answered
