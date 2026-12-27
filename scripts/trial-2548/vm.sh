@@ -27,7 +27,7 @@ case)
     for e in $(sed -n 's/^# env: //p' "$f"); do export "${e?}"; done
     up "$kind" "$kill"
     rc=0
-    VM=1 N=$N KIND=$kind KILL=$kill RIG=$here timeout 900 sh "$f" || rc=$?
+    VM=1 N=$N KIND=$kind KILL=$kill RIG=$here timeout "${CASE_TIME:-2400}" sh "$f" || rc=$?
     docker rm -f $N >/dev/null 2>&1 || :
     echo "case $n $kind $kill (vm): rc=$rc" ;;
 down) down ;;

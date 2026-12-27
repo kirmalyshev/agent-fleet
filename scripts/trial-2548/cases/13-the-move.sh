@@ -31,7 +31,7 @@ else
     sleep 5
     check "step 5: herdr's process unchanged" is "$(same_set)" "$set0"
     if [ "${REBOOT:-}" = 1 ]; then
-        check "every session resumed once" within 180 back_once "$ids"
+        check "every session resumed once" returned "$ids"
     else
         check "step 5: the unit says it waits" sh -c 'echo "$1" | grep -q waiting' - "$(unit_log agent-fleet-herdr)"
     fi

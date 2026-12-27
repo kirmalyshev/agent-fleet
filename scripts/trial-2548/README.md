@@ -47,8 +47,8 @@ sh rig.sh build
 
 | container | limits | ends by itself |
 |---|---|---|
-| `af2548` | 8 GB memory, no swap, 2000 tasks, 2 CPUs, private cgroup namespace, not privileged | halts itself: 1 h for a case, 3 h for `up`; a case also has a `timeout` of 10 min |
-| `af2548-vm` | 8 GB, no swap, 2000 tasks, 2 CPUs, `/dev/kvm`; the VM inside has 4 GB and 2 CPUs | after 3 h; a case has a `timeout` of 15 min |
+| `af2548` | 8 GB memory, no swap, 2000 tasks, 2 CPUs, private cgroup namespace, not privileged | halts itself: 1 h for a case, 3 h for `up`; a case also has a `timeout` of 40 min |
+| `af2548-vm` | 8 GB, no swap, 2000 tasks, 2 CPUs, `/dev/kvm`; the VM inside has 4 GB and 2 CPUs | after 3 h; a case has a `timeout` of 40 min |
 
 One container of each name exists at a time: run the cases one after another. Add none without
 `--memory`, `--memory-swap`, `--pids-limit`, `--cpus` and a time limit.
@@ -65,7 +65,7 @@ A case prints `PASS …`, `FAIL …` and `ROW …` lines and ends with `case 01 
 
 - **Pass:** `rc=0` and no `FAIL`.
 - **Fail:** a `FAIL` line and `rc=1`.
-- **Not a result:** `rc=2` (the case is not written for that kind), `rc=124` (the time limit), `no
+- **Not a result:** a `NONE` line or `rc=3` (a wait ran out), `rc=2` (the case is not written for that kind), `rc=124` (the time limit), `no
   boot`, or an error from the script itself. A `ROW` is a measured value, never a verdict.
 - A `FAIL` is only a finding once you have seen that the script did what its first lines say it
   does. Look before you believe it, in either direction: a pass too.

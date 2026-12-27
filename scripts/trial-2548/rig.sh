@@ -37,7 +37,7 @@ case)
     up "$kind" "$kill" 1
     rc=0
     # Run from outside: a case may restart the container.
-    N=$N KIND=$kind KILL=$kill RIG=$here timeout 600 sh "$f" || rc=$?
+    N=$N KIND=$kind KILL=$kill RIG=$here timeout "${CASE_TIME:-2400}" sh "$f" || rc=$?
     docker rm -f "$N" >/dev/null 2>&1 || :
     echo "case $n $kind $kill: rc=$rc" ;;
 sh) docker exec -it "$N" bash ;;

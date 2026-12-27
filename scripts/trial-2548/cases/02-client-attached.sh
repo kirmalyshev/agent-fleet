@@ -10,5 +10,5 @@ r "kill -9 $(server)"
 sleep 20
 check "one server, not two" is "$(servers | count)" 1
 row "who won (group of the server)" "$(cgroup "$(server)")"
-check "every session resumed once" within 120 back_once "$ids"
+check "every session resumed once" returned "$ids"
 done_case

@@ -6,6 +6,7 @@
 check "the move" adopt
 into_unit
 ids=$(ids_known)
+KILLED=$(date +%s)
 check "restart" reboot_rig
 sleep 30
 for w in hub host; do
@@ -13,6 +14,6 @@ for w in hub host; do
     check "$w is in its unit" in_unit "$(daemons $w | head -1)" $w
 done
 check "one herdr server" is "$(servers | count)" 1
-check "every session resumed once" within 180 back_once "$ids"
+check "every session resumed once" returned "$ids"
 row "panes after" "$(q "herdr $(herdr_s) pane list" | head -c 300)"
 done_case

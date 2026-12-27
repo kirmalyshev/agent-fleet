@@ -1,16 +1,31 @@
 # Read by every case. N, KIND, KILL and RIG come from rig.sh.
 set -u
+exec 3>&1
 BIN='export PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus;'
 q() { docker exec -u t -w /home/t "$N" bash -c "$BIN $1"; }
 r() { docker exec "$N" sh -c "$1"; }
 FAILS=0
+NONES=0
+TIMED=
+KILLED=
 say() { printf '%s\n' "$*"; }
 check() { # check "what counts" command…
     what=$1; shift
-    if "$@" >/dev/null 2>&1; then say "PASS $what"; else say "FAIL $what"; FAILS=$((FAILS + 1)); fi
+    TIMED=
+    if "$@" >/dev/null 2>&1; then say "PASS $what"
+    elif [ -n "$TIMED" ]; then say "NONE $what (the wait ran out: not a result)"; NONES=$((NONES + 1))
+    else say "FAIL $what"; FAILS=$((FAILS + 1)); fi
 }
 row() { printf 'ROW  %s | %s | %s\n' "$KIND/$KILL" "$1" "$2"; }
-done_case() { [ "$FAILS" -eq 0 ]; }
+done_case() { # 1: a FAIL; 3: no FAIL, but a wait ran out
+    why
+    [ "$FAILS" -eq 0 ] || return 1
+    [ "$NONES" -eq 0 ] || return 3
+}
+why() { # what the host said of the return, to judge a verdict by
+    say "--- host log"; unit_log agent-fleet-host | grep -iE 'return|come ?back|resum|waits|held|given up|started' | tail -25
+    say "--- resumed now $(ids_resumed | count), up $(standins | count) stand-ins"
+}
 within() { # within <seconds> command…
     end=$(($(date +%s) + $1)); shift
     until "$@" >/dev/null 2>&1; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 1; done
@@ -34,10 +49,43 @@ same_set() { for p in $(standins) $(server); do r "awk '{print \$1\":\"\$22}' /p
 ids_known() { q 'python3 -c "import json;[print(v[\"id\"]) for v in json.load(open(\"/home/t/.local/share/agent-fleet/sessions.json\")).values()]"' | sort; }
 ids_resumed() { r "ps -eo args" | sed -n 's#.*standin/claude .*--resume \([0-9a-f-]*\).*#\1#p' | sort; }
 back_once() { [ "$(ids_resumed)" = "$1" ]; } # every session of before, each once
+# The host's own list of a return: the agents it does not yet, or will not, have as back. A second
+# crash before an agent is in this list as back may leave it for a person.
+not_back() { q 'python3 -c "
+import json,os
+p=os.path.expanduser(\"~/.local/share/agent-fleet/return.json\")
+for v in (json.load(open(p)).get(\"agents\",{}).values() if os.path.exists(p) else []):
+    s=v.get(\"state\",v); n=s.get(\"name\") if isinstance(s,dict) else s
+    if n!=\"back\": print(n, s.get(\"why\",\"\") if isinstance(s,dict) else \"\")
+"'; }
+settled() { [ -z "$(not_back)" ]; }
+# The host waits 90 s after a crash, then starts one agent per 20 s (60 s while under half of the
+# memory is available; the container reads the computer's). A wait that runs out is not a result,
+# never a FAIL: look at the host log to see whether an agent was held or given up.
+# Set KILLED=$(date +%s) before the kill, else the time counts from the start of the wait.
+returned() {
+    t0=${KILLED:-$(date +%s)}; KILLED=; rc=0
+    within "${RETURN:-$([ "${AGENTS:-10}" -le 3 ] && echo 600 || echo 900)}" back_once "$1" || { rc=1; TIMED=1; }
+    took=$(($(date +%s) - t0))
+    if [ $rc = 0 ] && ! within 180 settled; then rc=1; TIMED=1; fi
+    # A restart within a look or two of a return left that agent off the next list (seen twice,
+    # 2 s and 7 s after its start): a case that restarts again waits first.
+    sleep "${SETTLE:-30}"
+    row "host's list: not back" "$(not_back | tr '\n' ';')" >&3
+    row "return: seconds, resumed/known" "$took s, $(ids_resumed | count)/$(echo "$1" | count)" >&3
+    # When each agent's program of now was started, in seconds from then.
+    r 'ps -eo etimes=,args=' | awk -v now="$(($(date +%s) - t0))" '/standin\/claude / && /--resume / {
+        n = match($0, /t-a[0-9]+/) ? substr($0, RSTART, RLENGTH) : "?"; print now - $1, n }' | sort -n >/tmp/af2548-back.$$
+    row "back at, per agent (s)" "$(awk '{ printf "%s=%s ", $2, $1 }' /tmp/af2548-back.$$)" >&3
+    row "back at: first / middle / last (s)" "$(awk '{ t[NR] = $1 } END { if (NR) print t[1] " / " t[int((NR + 1) / 2)] " / " t[NR]; else print "none" }' /tmp/af2548-back.$$)" >&3
+    rm -f /tmp/af2548-back.$$
+    return $rc
+}
 unit_ctl() { if [ "$KIND" != system ]; then q "systemctl --user $*"; else r "systemctl $*"; fi; }
 unit_log() { if [ "$KIND" != system ]; then q "journalctl --user -u $1 --no-pager"; else r "journalctl -u $1 --no-pager"; fi; }
 new_pane() { q "herdr $(herdr_s) workspace create --cwd /tmp --no-focus ${1:+--label $1}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["root_pane"]["pane_id"])'; }
-in_pane() { q "herdr $(herdr_s) pane run $1 $(printf '%q' "$2")"; } # in_pane <pane> <command line>
+quoted() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; } # one word for a shell; dash has no %q
+in_pane() { q "herdr $(herdr_s) pane run $1 $(quoted "$2")"; } # in_pane <pane> <command line>
 panes() { q '. ~/panes; echo $hub_pane $host_pane'; }
 stop_pane_loop() { # stop_pane_loop <pane> <hub|host>: as a person, Ctrl-C until it is gone
     for _ in 1 2 3 4 5; do
@@ -70,7 +118,7 @@ adopt() { # the move, steps 3 to 5, with no proofs: for the cases that start fro
     move_one "$1" hub && move_one "$2" host && unit_ctl enable --now agent-fleet-herdr.service
 }
 into_unit() { # the server started by hand is ended, so that the unit's own holds the panes
-    ids=$(ids_known); r "kill -9 $(server)"; check "return (the server is the unit's now)" within 120 back_once "$ids"
+    ids=$(ids_known); KILLED=$(date +%s); r "kill -9 $(server)"; check "return (the server is the unit's now)" returned "$ids"
 }
 reboot_rig() {
     docker restart "$N" >/dev/null

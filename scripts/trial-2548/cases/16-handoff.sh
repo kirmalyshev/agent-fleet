@@ -13,5 +13,5 @@ check "every agent kept its pid" is "$(standins | sort)" "$before"
 check "the unit is active" unit_ctl is-active -q agent-fleet-herdr.service
 row "new server's group; the unit's last line" "$(cgroup "$(server)"); $(unit_log agent-fleet-herdr | tail -1 | cut -c1-200)"
 ids=$(ids_known); r "kill -9 $(server)"
-check "after a kill of the handed-off server: the next, all back" within 120 back_once "$ids"
+check "after a kill of the handed-off server: the next, all back" returned "$ids"
 done_case

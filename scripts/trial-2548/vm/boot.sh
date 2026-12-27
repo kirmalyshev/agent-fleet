@@ -18,7 +18,7 @@ package_update: true
 S
 printf 'instance-id: rig\n' >/vm/meta-data
 genisoimage -quiet -output /vm/seed.iso -volid cidata -joliet -rock /vm/user-data /vm/meta-data
-qemu-img create -q -f qcow2 -b $img -F qcow2 /vm/disk.qcow2 10G
+qemu-img create -q -f qcow2 -b $img -F qcow2 /vm/disk.qcow2 40G
 qemu-system-x86_64 -enable-kvm -cpu host -m 4096 -smp 2 -display none -serial file:/vm/console.log -daemonize \
     -drive file=/vm/disk.qcow2,if=virtio -drive file=/vm/seed.iso,media=cdrom \
     -netdev user,id=n,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n
