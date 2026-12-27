@@ -126,9 +126,14 @@ pub fn report(s: &State, host: &str, cands: &[PathBuf], min: u64, procs: &Procs)
 /// One line: size, kind, owner and whether it is up, the processes holding it.
 pub fn describe(t: &TempDir) -> String {
     let size = format!(
-        "{}{:.0} MB",
+        "{}{:.0} MB{}",
         if t.exact { "" } else { "at least " },
-        t.bytes as f64 / (1u64 << 20) as f64
+        t.bytes as f64 / (1u64 << 20) as f64,
+        if crate::sweep::lies_in_memory(&t.path) {
+            " of memory"
+        } else {
+            ""
+        }
     );
     let kind = if t.worktree { " (git worktree)" } else { "" };
     let owner = match &t.owner {

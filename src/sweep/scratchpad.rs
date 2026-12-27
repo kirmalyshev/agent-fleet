@@ -192,11 +192,13 @@ pub(super) async fn remove_trees(
         if let Err(e) = gone {
             return Err((t.clone(), e.remove_failed()));
         }
-        rep.freed += size;
-        rep.measured += sizes.measured();
-        rep.cleared.tree_freed(repo.as_deref(), &sizes);
+        if rep.took(t, size) {
+            rep.measured += sizes.measured();
+            rep.cleared.tree_freed(repo.as_deref(), &sizes);
+        }
+        let at = t.display().to_string();
         rep.removed
-            .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));
+            .push(format!("{at} ({})", super::size_said(&at, size)));
     }
     Ok(())
 }

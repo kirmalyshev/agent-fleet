@@ -295,6 +295,7 @@ mod tests {
 
     fn machine(load_per_core: f64, free: u64, swap_used: u64) -> Measure {
         Measure {
+            cores: 16,
             load_per_core,
             memory_free: Some(free),
             memory_total: 64 * GB,
