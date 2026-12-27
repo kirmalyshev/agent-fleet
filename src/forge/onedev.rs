@@ -2,6 +2,7 @@
 //! API: reads here, the writes in `writes`. The token is read from its file for each call and
 //! goes to that server and no other: no redirect is followed, and `http://` only to this machine.
 
+mod pulls;
 mod writes;
 #[cfg(test)]
 use writes::Opened;

@@ -1290,6 +1290,73 @@ fn the_review_backlog_queues_an_ordinary_spawn_and_not_a_reviews_one() {
     assert_eq!(fleet.named(), "agent:h/s/o-rv7");
 }
 
+/// #1830: `--give-up --host` asks as the pane's own agent whatever `--as` says, since who asks is
+/// what lets the other host remove a tree; a host that has not reported is not asked at all.
+#[test]
+fn a_give_up_asked_of_another_host_is_from_the_panes_agent() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+    let fleet = ReviewHub::start(&[]);
+    let healthy = serde_json::json!(
+        {"host": "far", "disk_free": 900000000000_u64, "disk_total": 1000000000000_u64, "agents": 0}
+    );
+    fleet.post(1, "host:far", "host.health", healthy, None);
+    // A herdr whose every pane holds `me`.
+    let sock = fleet.home.path().join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"me\"}}}\n");
+        }
+    });
+    let ask = |host: &str| {
+        let mut c = fleet.cli();
+        c.args(["--as", "agent:h/s/root", "retire", "--worktree", "/w/a"])
+            .args(["--give-up", "--host", host])
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SESSION", "s")
+            .env("HERDR_SOCKET_PATH", &sock)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    let out = ask("gone").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("host gone has not reported"), "{err}");
+    let state = fleet.state();
+    assert!(
+        state["giveups"].as_object().is_none_or(|g| g.is_empty()),
+        "{state}"
+    );
+
+    let child = ask("far").spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let (id, asked) = loop {
+        let state = fleet.state();
+        if let Some((id, g)) = state["giveups"].as_object().and_then(|g| g.iter().next()) {
+            break (id.clone(), g.clone());
+        }
+        assert!(Instant::now() < until, "nothing was asked: {state}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // The answer ends the command, before any assert can leave it waiting.
+    let answer = serde_json::json!({"ok": true, "text": "retired"});
+    fleet.post(2, "host:far", "giveup.result", answer, Some(&id));
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("retired\n"));
+    assert_eq!(asked["by"], "agent:h/s/me", "{asked}");
+}
+
 /// #1268: on a host over its limits the same spawns are refused, not queued. In a herdr pane
 /// `--reviews` is written as the pane's own agent: another `--as` is refused, and only the exact
 /// retry of a queued one runs as its requester.

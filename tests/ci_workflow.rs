@@ -1412,3 +1412,31 @@ fn no_file_of_tests_falls_out_of_both_jobs() {
     both.sort();
     assert_eq!(both, all);
 }
+
+fn phone_workflow() -> String {
+    include_str!("../.github/workflows/mobile.yml").to_string()
+}
+
+/// #1563: no PR waits for a Mac. A PR runs `ios` only with the label `mac`. A label starts no run:
+/// its other jobs would be skipped on the same head, and the merge queue takes of each name the
+/// newest check and counts a skipped one as passed.
+#[test]
+fn a_pull_request_runs_ios_only_with_the_label_mac_and_a_label_starts_no_run() {
+    let text = phone_workflow();
+    assert!(!text.contains("\n    types:") && !text.contains("github.event.action"));
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))\n"
+    ));
+}
+
+/// On `main` one `ios` runs and one waits.
+#[test]
+fn main_has_one_group_for_ios_and_never_ends_a_running_one() {
+    let text = phone_workflow();
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}\n      \
+         cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ));
+}
