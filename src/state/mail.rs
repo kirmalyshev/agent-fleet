@@ -485,6 +485,9 @@ impl State {
         if let (Some(at), Some((due, _))) = (m.ended(), &mut self.mail_due.0) {
             *due = at.min(*due);
         }
+        if moved {
+            self.peer_follow(id);
+        }
         moved
     }
 
