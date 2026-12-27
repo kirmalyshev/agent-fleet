@@ -122,6 +122,17 @@ impl State {
         all.into_iter().map(|(_, id)| id).collect()
     }
 
+    /// The goals as they stand in the order, and the open tasks of each as they stand in it.
+    pub(crate) fn in_order(&self) -> Vec<(&str, Vec<&str>)> {
+        standing(&self.goal_order, &self.goals_to_order())
+            .into_iter()
+            .filter_map(|id| {
+                let g = self.goals.get(id)?;
+                Some((id, standing(&g.order, &self.tasks_to_order(id))))
+            })
+            .collect()
+    }
+
     /// What `k` does to an order; `None` for any other event.
     fn order_move(
         &self,

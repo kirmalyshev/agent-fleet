@@ -216,6 +216,19 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// #2791: a lead past its limit that no host asks to hand itself over, and why.
+pub fn rotate_refused_findings(refused: Vec<(String, String)>) -> Vec<Finding> {
+    refused
+        .into_iter()
+        .map(|(lead, why)| {
+            let detail = format!(
+                "due to hand itself over and not asked, as the handover would be refused: {why}"
+            );
+            finding("rotate-refused", lead, detail)
+        })
+        .collect()
+}
+
 /// How long a move of the coordinator may stand in one state before it is said.
 const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 
@@ -1548,28 +1561,96 @@ pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
-/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
-/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
-/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
-/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
-pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+/// Whether `id` is one the fleet asks to rotate: the coordinator or a domain-lead.
+fn rotates(s: &State, id: &str) -> bool {
+    s.coordinator() == Some(id)
+        || s.roles
+            .get(id)
+            .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+}
+
+/// #458: an up coordinator or lead whose known context size reached its `limit` in tokens.
+pub fn context_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
     s.context
         .iter()
-        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .filter(|(id, c)| s.agents.contains_key(id) && rotates(s, id) && c.tokens >= limit(id))
         .map(|(id, c)| {
             finding(
                 "context",
                 id.clone(),
                 format!(
-                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    "{} tokens of context (session {}), past rotate_at_tokens {}: hand it over (`agent-fleet handoff`) or let it rotate",
                     c.tokens,
-                    c.session.as_deref().unwrap_or("unknown")
+                    c.session.as_deref().unwrap_or("unknown"),
+                    limit(id)
                 ),
             )
         })
         .collect()
 }
 
+/// #2506: an up coordinator or lead whose `limit` lies above the highest size it held when a
+/// session of it was compacted: the limit is never met. Nothing is said while no compaction was
+/// seen.
+pub fn unmet_limit_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
+    s.compacted_peak
+        .iter()
+        .filter(|(id, peak)| s.agents.contains_key(id) && rotates(s, id) && limit(id) > **peak)
+        .map(|(id, peak)| {
+            finding(
+                "context-limit",
+                id.clone(),
+                format!(
+                    "rotate_at_tokens {} lies above the highest size it reached before a compaction ({peak}), so it is never met: set `[coordinator] rotate_at_tokens` below that",
+                    limit(id)
+                ),
+            )
+        })
+        .collect()
+}
+
+// A record read while the program writes it is half there: only what both looks could not read.
+fn twice(mut look: impl FnMut() -> Vec<String>, wait: std::time::Duration) -> Vec<String> {
+    let first = look();
+    if first.is_empty() {
+        return first;
+    }
+    std::thread::sleep(wait);
+    // What comes before the reason names the file.
+    let file = |why: &String| why.split(": ").next().map(str::to_string);
+    let mut second = look();
+    second.retain(|w| first.iter().any(|f| file(f) == file(w)));
+    second
+}
+
+/// `session-records`: records of a program's sessions that cannot be read, so no handoff or
+/// rotation can prove an old session ended. `var` is this process's environment: an agent
+/// started with another config folder is not looked at.
+pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Finding> {
+    let detaching = crate::program::all()
+        .iter()
+        .filter_map(|p| p.detaching.as_ref());
+    detaching
+        .filter_map(|d| {
+            let folder = (d.folder)(var)?;
+            let moment = std::time::Duration::from_millis(500);
+            let why = twice(|| (d.unreadable)(&folder), moment);
+            let first = why.first()?;
+            Some(finding(
+                "session-records",
+                folder.display().to_string(),
+                format!(
+                    "{} of its session records cannot be read, first: {first}. Until they can, a handoff or rotation may not prove that the old session ended",
+                    why.len()
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
+/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
+/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -2519,6 +2600,16 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(hold) = &h.held {
             out.push(held_finding(name, hold, h.commit.as_deref(), now));
         }
+        if let Some(p) = h.machine.as_ref().and_then(|m| m.power)
+            && p.percent <= crate::battery::LOW
+            && let Some(words) = p.words()
+        {
+            out.push(finding(
+                "battery",
+                name,
+                format!("{words}: plug it in, at 0% every agent on it stops at once"),
+            ));
+        }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
         {
@@ -3018,8 +3109,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             format!(
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
-                    .as_deref()
-                    .map_or("?".into(), crate::cmdline::short_cmd),
+                    .as_ref()
+                    .map_or("?".into(), |c| crate::cmdline::short_cmd(c.as_str())),
                 h.pid,
                 h.agent
                     .as_deref()
@@ -4676,7 +4767,7 @@ mod tests {
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
         // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
-        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let no_seat = format!("{} in 20 min: less busy", crate::update::NO_SEAT);
         let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
         s.updates.clear();
         s.updates.insert("new".into(), try_at(5));
@@ -4685,7 +4776,7 @@ mod tests {
         s.updates.insert("old".into(), try_at(65));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
-        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("less busy"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // A check that was not made reads the same way, in `gh`'s own words.
         let unchecked = format!(
@@ -5945,6 +6036,42 @@ mod tests {
     }
 
     #[test]
+    fn only_the_coordinator_and_leads_are_past_a_limit() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (name, level, tokens) in [
+            ("root", Level::RootCoordinator, 160_000),
+            ("lead", Level::DomainLead, 300_000),
+            ("impl", Level::Implementer, 300_000),
+        ] {
+            let id = format!("agent:h/s/{name}");
+            s.agents
+                .insert(id.clone(), agent(AgentState::Working, now, "/w", 0, 1));
+            let role = crate::state::Role {
+                level,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: now,
+            };
+            s.roles.insert(id.clone(), role);
+            let size = crate::state::ContextSize {
+                tokens,
+                session: None,
+                at: now,
+            };
+            s.context.insert(id, size);
+        }
+        let limit = |id: &str| match id.ends_with("root") {
+            true => 150_000,
+            false => 250_000,
+        };
+        let found = context_findings(&s, &limit);
+        let named: Vec<&str> = found.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(named, ["agent:h/s/lead", "agent:h/s/root"]);
+    }
+
+    #[test]
     fn a_watch_notice_initially_goes_to_a_live_agent_alone() {
         let now = Utc::now();
         let role = |level: Level, lead: Option<&str>| crate::state::Role {
@@ -6060,7 +6187,7 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("hung", "h:30")], "{f:#?}");
         assert!(
-            f[0].detail.contains("bash scripts/e2e.sh (pid 30")
+            f[0].detail.contains("bash e2e.sh (pid 30")
                 && f[0].detail.contains("o-1")
                 && f[0].detail.contains("0% CPU")
                 && f[0].detail.ends_with("agent-fleet kill 30 31"),
@@ -7271,6 +7398,44 @@ mod tests {
         // A local edit is the operator's own.
         put(&co, "a = 3\n");
         assert!(stale_fleet_toml_findings(&repos).is_empty());
+    }
+
+    #[test]
+    fn session_records_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap().to_string();
+        let found =
+            || session_record_findings(&|k| (k == "CLAUDE_CONFIG_DIR").then(|| folder.clone()));
+        assert!(found().is_empty(), "no records at all is not unreadable");
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.path().join("jobs/a")).unwrap();
+        std::fs::write(dir.path().join("sessions/1.json"), "{}").unwrap();
+        // Only the whole reader sees a record without its fields.
+        assert!(
+            found()[0].detail.starts_with("1 of its"),
+            "{:?}",
+            found()[0].detail
+        );
+        std::fs::write(dir.path().join("sessions/2.json"), "{").unwrap();
+        std::fs::write(dir.path().join("jobs/a/state.json"), "{").unwrap();
+        let two = found();
+        assert_eq!((two.len(), two[0].kind), (1, "session-records"));
+        assert!(two[0].detail.starts_with("2 of its"), "{}", two[0].detail);
+    }
+
+    #[test]
+    fn a_record_one_look_alone_cannot_read_is_no_finding() {
+        let looks = |mut all: Vec<Vec<&str>>| {
+            let look = || all.remove(0).into_iter().map(String::from).collect();
+            twice(look, std::time::Duration::ZERO)
+        };
+        assert!(looks(vec![vec!["read a: half"], vec![]]).is_empty());
+        assert!(looks(vec![vec!["read a: half"], vec!["read b: half"]]).is_empty());
+        let both = looks(vec![
+            vec!["read a: at 1", "read b: x"],
+            vec!["read a: at 9"],
+        ]);
+        assert_eq!(both, ["read a: at 9"]);
     }
 
     #[test]

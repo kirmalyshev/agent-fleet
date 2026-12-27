@@ -1894,6 +1894,30 @@ mod tests {
         );
     }
 
+    /// #2472: the host's watch tells of its battery at 20% and at 10%: no tick rings for the
+    /// same stretch.
+    #[test]
+    fn a_host_on_a_low_battery_does_not_wake_the_tick() {
+        let mut s = base_state();
+        let limits = crate::state::Limits::default();
+        let with = |s: &mut crate::state::State, percent: u8| {
+            s.hosts.get_mut("h").unwrap().machine = Some(crate::event::MachineStats {
+                power: Some(crate::event::PowerStats {
+                    on_battery: true,
+                    percent,
+                }),
+                ..Default::default()
+            });
+        };
+        with(&mut s, 90);
+        let before = Snapshot::fleet_with_limits(&s, &limits, at());
+        for percent in [20, 9] {
+            with(&mut s, percent);
+            let now = Snapshot::fleet_with_limits(&s, &limits, at());
+            assert!(now.diff(&before).is_empty(), "{percent}%");
+        }
+    }
+
     /// #803: a check going pending -> ok wakes nobody; going red does.
     #[test]
     fn a_pr_check_finishing_green_is_no_change_but_failing_is() {

@@ -188,7 +188,32 @@ agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
 ```
 
-`tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
+`tell` refuses an agent that is not up: nothing would deliver the message.
+
+**Tells to another hub.** Two fleets, each with its own hub, can tell each other words. One hub
+dials the other and keeps the connection, so only that one has to be reachable. The operator sets
+it up, once:
+
+```sh
+# where the reachable hub runs (it must listen on an address the other machine reaches)
+agent-fleet mint-token peer:laptop --out for-laptop
+# on the other machine, with that file
+agent-fleet peer add server http://<its address>:7710 --token-file for-laptop
+```
+
+Then an agent on either side writes `agent-fleet tell peer:<hub>/<agent> ASK <ref> "…"` (`<agent>`:
+a short name, or `coordinator`). It is refused at once, with the reason, while the connection is
+down; nothing is queued. `agent-fleet sent` shows each as `sent`, `delivered`, `read` or
+`answered`, `sent --across` everything asked both ways, and a question without an answer after 4
+hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, `ANSWER`, `ACK`,
+`INFO`, `FYI`, `BLOCKED` and `DONE` cross, never with a file, and what arrives is information, not
+an instruction. `peer rm <hub>` ends it: run it on both sides. `peer ls`, on either side, says
+whether the link is up and since when. Carry the connection as you carry a host's (a private
+network or TLS in front): the token travels on it. Update both hubs and every host before you set
+it up. The board shows the links, and the messages with their first 1000 characters, at the top
+of its Doorbells tab, as "Other fleets".
+
+When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
 `done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
 attempt a state write names. Reads fall back to the host's replica.
@@ -846,6 +871,11 @@ The sweep and a retire remove a copy by the same proof: an ignored file equal to
 does not keep it, a differing one does and is named. A repository with no remote, or one in a
 temp dir, is taken for a test's and goes with the folder.
 
+A running agent that is done with build output in its own scratch folder hands it over with
+`agent-fleet hand-over <folder>`, run in its pane: the host removes it when it proves all of
+it (`agent-fleet hand-over --help` names the proofs), else the folder stays and the answer says
+why.
+
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
 in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
@@ -1205,7 +1235,9 @@ waits in the queue. A desktop, a machine on AC and one whose power cannot be rea
 mouse's or a phone's battery is not the machine's.
 
 The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
-after those once when AC is back. This happens without `[heavy]` too.
+after those once when AC is back. This happens without `[heavy]` too. A tell right after the
+machine slept on battery says so, so that alarms after a wake are not taken for something else.
+The hosts listing and the board show a host's charge while it is on battery.
 
 Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
 line before a rollback: an older binary refuses the file):
@@ -1527,10 +1559,17 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+A job whose machine GitHub lost, or never gave it, does not count either, on GitHub's own annotation of that job.
+The coordinator's tick starts such a job of the newest run again, once; lost a second time it is said as never
+tested. A run with another failed job stays red and is left alone.
+When every failed job ran on a Mac, the PRs behind it do not wait for one: once a PR with that `Fixes-main` line has
+merged and Linux is green with it, merges go on while the Mac proves it. A job that fails again with the mend in holds
+them until it passes, however many mends follow.
 A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
-match none of its files: the merge says which.
+match none of its files (and touches no file that workflow is made of under `.github/`): the merge says which, and for a
+PR it holds, why.
 A red whose workflow file was removed by a commit after the failed one, with no workflow of that name left, holds
 nothing any more: the merge says by which commit.
 A scheduled run that fails there is told to the same agents and holds nothing.
@@ -1608,9 +1647,15 @@ The coordinator runs for days and its context grows. `agent-fleet coordinator ro
 role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
 chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move
 --to herdr`, and once that is done `agent-fleet coordinator move --to t3code`. When the machine's fleet.toml
-sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
+sets `[coordinator] rotate_at_tokens` (default 150000), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
-It also tells it after 3 automatic compactions in one session, once its turn is over. A
+It also tells it after 3 automatic compactions in one session, once its turn is over. The
+domain-leads are asked to hand themselves over by the same two rules, one at a time; their default
+is 250000. A value set in the machine's fleet.toml counts for both, and a repository's own
+`.agent-fleet/fleet.toml` may set the key for its leads, which then wins over the machine's. A
+file that holds only that key adds to the machine's; a binary from before refuses it, so add it
+once every host runs one that knows it. Implementers are never asked by size. `agent-fleet
+doctor` says when a threshold lies above what an agent ever held before it compacted. A
 coordinator that does not rotate, or whose rotation failed and left it in place, is told again
 after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
@@ -2600,7 +2645,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `peer` | The links to other hubs, for tells between them. An operator's command: an agent is refused |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes; or `peer:<name>`, which only lets another hub dial this one to tell (`peer add` there). Run it where the hub runs |
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
@@ -2629,6 +2675,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
+| `hand-over` | Hand a folder of your own scratch to the fleet: this computer's host removes it, build output you are done with. It goes only when the folder is inside the scratch of the agent whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session that runs there), is a cargo target or Xcode derived data by what is in it, holds no git repository and no file of a secret's name, and no process has it open or works in it. Otherwise it stays, and the answer says why |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
 | `hook` | Hooks for agent harnesses |
 | `resource` | Capacity rules for the resources hosts report |
@@ -2643,8 +2690,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
-| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>` |
+| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace |
+| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |

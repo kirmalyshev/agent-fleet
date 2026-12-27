@@ -28,6 +28,8 @@ use crate::sweep::{Keep, Phrase};
 mod kept;
 pub(crate) mod mux_left;
 mod serve;
+#[cfg(test)]
+pub(crate) use serve::unproven_here;
 
 pub(crate) use kept::DIR as KEPT_DIR;
 
@@ -750,6 +752,32 @@ fn logged_branches(log: &str) -> BTreeSet<String> {
     out
 }
 
+/// Whether `tree` is proved detached, not merely of a branch that could not be read, on a commit
+/// the remote's default branch holds, as last fetched.
+fn detached_in_default(tree: &Path) -> bool {
+    git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_some_and(|s| s.trim() == "HEAD")
+        && git(
+            tree,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "HEAD",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .is_some()
+}
+
+/// Whether a word of [`logged_branches`] can be a branch of ours: not a commit id, `HEAD`, a
+/// remote's ref or a step from one.
+fn is_own_branch(name: &str) -> bool {
+    let id = name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    !(id || name == "HEAD"
+        || name.starts_with("origin/")
+        || name.starts_with("refs/")
+        || name.contains(['~', '^', '@']))
+}
+
 /// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
 /// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
 /// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
@@ -790,10 +818,14 @@ pub(crate) fn open_pr_keeps(
             .or_else(|| result.and_then(|r| r.branch.clone()))
             .or_else(|| Some(sp.request.branch.clone())),
     };
-    match current.filter(|b| !b.is_empty()) {
-        Some(b) => branches.insert(b),
-        None => return Some("the branch of its worktree cannot be named".into()),
-    };
+    let unnamed = || Some("the branch of its worktree cannot be named".to_string());
+    let current = current.filter(|b| !b.is_empty());
+    // #2768: a tree detached on merged work is judged by the branches its reflog names.
+    if current.is_none() && !tree.as_deref().is_some_and(detached_in_default) {
+        return unnamed();
+    }
+    let detached = current.is_none();
+    branches.extend(current);
     // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
     // agent's history.
     if let Some(t) = &tree
@@ -804,6 +836,9 @@ pub(crate) fn open_pr_keeps(
             Some((_, Ok(log))) => branches.extend(logged_branches(&log)),
             _ => return Some(format!("the HEAD reflog of {} cannot be read", t.display())),
         }
+    }
+    if detached && !branches.iter().any(|b| is_own_branch(b)) {
+        return unnamed();
     }
     let repo = &sp.request.repo;
     match open(repo) {
@@ -2041,6 +2076,51 @@ pub(crate) fn ended_at(
         .chain(state.agents.away_since(agent))
         .max()
         .unwrap_or(now - crate::presence::AWAY_KEPT)
+}
+
+/// Why the tree at `wt` is not the one its recorded `owners` had (#2795): it was made after the
+/// last end of each and after its last spawn's answer, by `LATE_CREATE`'s grace. For an owner
+/// with no end on record the path's `orphaned` is a bound too. `None`: it may be theirs, one of
+/// them is up or due back, or the log has no bound at all. A birth that cannot be read is a why.
+/// The tree's own marker is no record of a path: it lies in the git admin dir of the very tree
+/// that stands there, and each of its writers marks only a tree born while the agent was up.
+pub(crate) fn not_theirs(
+    state: &crate::state::State,
+    owners: &[String],
+    wt: &str,
+    orphaned: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<&'static str> {
+    if owners
+        .iter()
+        .any(|o| state.agents.contains_key(o) || state.agents.returning(o))
+        || crate::scan::marked_agent(wt).is_some_and(|a| owners.contains(&a))
+    {
+        return None;
+    }
+    let mut unended = owners.is_empty();
+    let mut bound = None;
+    for o in owners {
+        let answered = state
+            .spawns
+            .values()
+            .filter(|s| s.request.agent == *o)
+            .map(|s| {
+                let last = s.answered().or_else(|| s.start().map(|x| x.at));
+                last.unwrap_or(s.since) + LATE_CREATE
+            });
+        let ended = state.agents.away_since(o);
+        unended |= ended.is_none();
+        bound = bound.max(answered.chain(ended).max());
+    }
+    if unended {
+        bound = bound.max(orphaned);
+    }
+    let bound = bound?;
+    match crate::sweep::made_at(wt) {
+        None => Some("when it was made cannot be read"),
+        Some(at) => (chrono::DateTime::<chrono::Utc>::from(at) > bound)
+            .then_some("made after its recorded owner had ended"),
+    }
 }
 
 /// The bare shells a down agent left standing in its own tree — herdr brings a pane back as one
@@ -4040,6 +4120,26 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     if !Path::new(&wt).exists() {
         return gone(h, &wt).await;
     }
+    // Another tree at the path its spawn names (#2795): the agent retires, the tree stays.
+    let owner = [sp.request.agent.clone()];
+    let key = crate::state::worktree_key(h.host, &wt);
+    let orphaned = h.state.worktrees.get(&key).and_then(|w| w.orphaned);
+    if let Some(why) = not_theirs(h.state, &owner, &wt, orphaned) {
+        let pane = sp.result().and_then(|r| r.pane.clone());
+        return close_then_leave(&Leave {
+            state: h.state,
+            host: h.host,
+            agent: &sp.request.agent,
+            pane: pane.as_deref(),
+            sock: h.sock.as_ref(),
+            decide: h.decide,
+            recheck: h.recheck,
+            rule: h.rule,
+            left_tree: None,
+            left: format!("{wt}: {why}"),
+        })
+        .await;
+    }
     let registered = h
         .machine
         .as_deref()
@@ -5179,6 +5279,24 @@ async fn try_path(
             "{wt} is no worktree the fleet made: no spawn record, marker or fleet record names it"
         );
     }
+    // A record names a path, not the tree that stands there now (#2795).
+    if h.given_up.is_none() {
+        let mut owners: Vec<String> = h
+            .state
+            .spawns
+            .values()
+            .filter(|s| s.fleet_made().is_some_and(|w| crate::scan::real(w) == wt))
+            .map(|s| s.request.agent.clone())
+            .chain(marked.clone())
+            .chain(me.map(str::to_string))
+            .collect();
+        owners.sort();
+        owners.dedup();
+        let orphaned = att.record.as_ref().and_then(|w| w.orphaned);
+        if let Some(why) = not_theirs(h.state, &owners, &wt, orphaned) {
+            left!(Some(&repo), "{wt}: {why}; nothing removed");
+        }
+    }
     // A worktree of a plain repo (no fleet.toml anywhere) retires with the defaults:
     // `git worktree remove`, base origin/main, patches in the instance's data dir. A fleet.toml
     // that exists but does not parse is still an error, not silently skipped.
@@ -5809,6 +5927,7 @@ mod tests {
             &co,
             &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
         );
+        crate::sweep::made_long_ago(&wt);
         let hook = co.join("x.sh");
         crate::write_script(
             &hook,
@@ -6109,6 +6228,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retire_of_a_gone_agent_leaves_a_tree_made_after_it_ended() {
+        let f = fx();
+        let id = "agent:h/s/dv";
+        configure(&f);
+        let (mut s, dv) = spawned_in(&f, id);
+        s.agents.remove(id);
+        s.agents
+            .insert_away(id.into(), chrono::Utc::now() - chrono::Duration::hours(8));
+        let long_ago = chrono::Utc::now() - chrono::Duration::hours(9);
+        let result = dv.result().cloned();
+        let mut dv = dv.with_answer_for_test(result, Some(long_ago));
+        dv.since = long_ago;
+        s.spawns.insert("e1".into(), dv.clone());
+        // The fixture's mark of an old birth is taken back: this tree is of now.
+        let gd = crate::scan::worktree_gitdir(f.wt()).unwrap();
+        std::fs::remove_file(gd.join("made-long-ago")).unwrap();
+        std::fs::write(f.wt.join("work.rs"), "fn main() {}\n").unwrap();
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &dv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(
+            d.text.contains("made after its recorded owner"),
+            "{}",
+            d.text
+        );
+        assert!(f.wt.join("work.rs").exists(), "the tree is not dv's");
+    }
+
+    #[tokio::test]
     async fn retire_of_a_downed_replaced_agent_leaves_a_pane_another_agent_took() {
         // #699: herdr reuses pane ids — a pane `agent.get` names for another agent is not
         // the replaced agent's to close.
@@ -6345,6 +6493,80 @@ mod tests {
             }
             assert!(f.wt.exists(), "the tree is the author's");
         }
+    }
+
+    /// #2437, the whole road of a spawn that was never answered: refused while it is open; the
+    /// host's own answer `failed`, a recorded review and a merged PR let the cleanup ask, and
+    /// the retire closes the reviewer's pane and leaves the author's tree.
+    #[tokio::test]
+    async fn a_never_answered_reviewer_goes_once_answered_failed_reviewed_and_merged() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let (mut s, _) = spawned_in(&f, id);
+        let name = "agent:h/s/s-rv1-01234567";
+        let mut request = s.spawns["e1"].request.clone();
+        request.agent = name.into();
+        request.name = "s-rv1-01234567".into();
+        request.worktree = Some(f.wt().into());
+        request.why = format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+        let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let rv = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), since);
+        s.spawns.insert("rv".into(), rv.clone());
+        let mut up = crate::spawn::tests::live_agent();
+        up.life = ulid::Ulid::new().to_string();
+        up.pane = Some("p1".into());
+        s.agents.insert(name.into(), up);
+        let reply = format!(
+            r#"{{"id":"fleet","result":{{"agent":{{"agent":"x","name":"s-rv1-01234567","pane_id":"p1","cwd":"{}"}}}}}}"#,
+            f.wt()
+        );
+        let (sock, calls) = herdr_replying(f.co.parent().unwrap(), reply.leak());
+        let due = |s: &crate::state::State| {
+            crate::idle::due(s, "h", chrono::Utc::now(), &|_| Default::default(), &|_| {
+                false
+            })
+            .contains(&(name.to_string(), crate::idle::Act::RetireReviewed))
+        };
+
+        let d = run_here(&here_with(&f, &s, &rv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains("not answered yet"), "{}", d.text);
+
+        let failed = crate::event::SpawnResult {
+            branch: None,
+            agent: name.into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no host recorded a start of this request".into()),
+        };
+        let rv = rv.with_answer_for_test(Some(failed), Some(since));
+        s.spawns.insert("rv".into(), rv.clone());
+        let post = crate::pr_lifecycle::ReviewPost {
+            sha: "01234567".into(),
+            findings: 0,
+            by: name.into(),
+            at: chrono::Utc::now(),
+        };
+        let ended = crate::pr_lifecycle::PrEnded {
+            sha: "01234567".into(),
+            commit: Some("01234567".into()),
+            skip_review: None,
+            recorded_reviews: vec![post],
+            closed: false,
+            at: chrono::Utc::now(),
+        };
+        let pr = crate::pr_lifecycle::PrLifecycle::Ended(ended);
+        s.prs.insert("o/r#1".into(), pr);
+        assert!(due(&s), "the cleanup asks");
+
+        let mut here = here_with(&f, &s, &rv, sock, &|| None);
+        here.rule = true;
+        let d = run_here(&here).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        assert!(f.wt.exists(), "the tree is the author's");
     }
 
     const REVIEWER: &str = "agent:h/s/s-rv1-01234567";
@@ -8054,6 +8276,55 @@ profile = "p"
             };
         }
         assert_eq!(open_pr_keeps(&s, id, &heads(&["feat"])), None);
+    }
+
+    /// Makes `f`'s checkout's `main` the default branch of its remote.
+    fn with_remote_main(f: &Fx) {
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let head = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ];
+        sh(&f.co, &head);
+    }
+
+    /// #2768: left detached on merged work, the reflog says which branches it worked on.
+    #[test]
+    fn a_tree_detached_on_merged_work_is_judged_by_the_branches_its_reflog_names() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        with_remote_main(&f);
+        sh(&f.wt, &["switch", "-qc", "side"]);
+        sh(&f.wt, &["switch", "-q", "--detach", "origin/main"]);
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        let why = open_pr_keeps(&s, id, &heads(&["side"])).expect("kept");
+        assert!(why.contains("o/r#7"), "{why}");
+        // On a commit of its own.
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]);
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
+    }
+
+    /// #2768: a branch that cannot be read, and a reflog that names none, keep it as before.
+    #[test]
+    fn a_tree_whose_branch_cannot_be_read_or_named_keeps_the_agent() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        with_remote_main(&f);
+        sh(&f.wt, &["switch", "-q", "--detach", "origin/main"]);
+        let (log, _) = head_log(&f.wt).unwrap();
+        // A reflog of commit ids and the remote's refs alone says nothing of its branches.
+        let id_only = "0 1 t <t@t> 0 +0000\tcheckout: moving from 0123abc0123 to origin/main\n";
+        std::fs::write(&log, id_only).unwrap();
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
+        // git can no longer read the tree: no proof that it is detached.
+        std::fs::write(f.wt.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
     }
 
     #[cfg(unix)]

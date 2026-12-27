@@ -10,7 +10,9 @@ fn build(dir: &Path, release: Option<&str>) -> (String, bool) {
     let mut c = Command::new(env!("CARGO"));
     c.current_dir(dir)
         .args(["run", "--offline", "--target-dir", "target"])
-        .env_remove("AGENT_FLEET_RELEASE");
+        .env_remove("AGENT_FLEET_RELEASE")
+        // Set in the jobs that ship, and this crate has no page.
+        .env_remove("AGENT_FLEET_PAGE");
     if let Some(release) = release {
         c.env("AGENT_FLEET_RELEASE", release);
     }
@@ -39,7 +41,13 @@ fn the_version_is_the_tag_on_head_else_the_one_before_and_a_new_tag_alone_compil
     let dir = t.path();
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     std::fs::create_dir(dir.join("src")).unwrap();
-    for file in ["build.rs", "src/version.rs", "rust-toolchain.toml"] {
+    let read = [
+        "build.rs",
+        "src/version.rs",
+        "src/page_source.rs",
+        "rust-toolchain.toml",
+    ];
+    for file in read {
         std::fs::copy(here.join(file), dir.join(file)).unwrap();
     }
     std::fs::write(

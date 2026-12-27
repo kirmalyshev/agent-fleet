@@ -67,16 +67,54 @@ fn step(
 #[test]
 fn a_release_is_started_by_hand_and_on_main_only() {
     let text = workflow("release");
-    assert!(
-        text.contains("\non:\n  workflow_dispatch:\n\n"),
-        "no other trigger"
-    );
-    assert!(!text.contains("schedule:"));
+    // No other trigger, and no input but the one optional `commit` (#2785): all of `on:`, up to
+    // the next key at the margin.
+    let (_, on) = text.split_once("\non:\n").unwrap();
+    let keys: Vec<&str> = on
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with([' ', '#']))
+        .filter(|l| {
+            let said = l.trim_start();
+            !said.is_empty() && !said.starts_with('#') && !said.starts_with("description:")
+        })
+        .collect();
+    let only = [
+        "  workflow_dispatch:",
+        "    inputs:",
+        "      commit:",
+        "        required: false",
+        "        type: string",
+    ];
+    assert_eq!(keys, only);
     let pick = job(&text, "pick");
+    // Typed by a person: it reaches the script as data, through `env`, never pasted into it.
+    let uses: Vec<&str> = text.lines().filter(|l| l.contains("inputs.")).collect();
+    assert_eq!(uses, ["        COMMIT: ${{ inputs.commit }}"]);
+    let (_, plan) = pick.split_once("name: What the release is\n").unwrap();
+    let (env, script) = plan.split_once("      run: |\n").unwrap();
+    assert!(env.contains("\n        COMMIT: ${{ inputs.commit }}\n"));
+    let script = script.split("\n    - ").next().unwrap();
+    assert!(script.contains("${COMMIT:+--commit \"$COMMIT\"}") && !script.contains("${{"));
     let main = |r: &str| step(pick, "Started on main only", "", &[("GITHUB_REF", r)], &[]).0;
     assert_eq!(main("refs/heads/main"), 0);
     assert_eq!(main("refs/heads/x"), 1);
     assert_eq!(main("refs/tags/0.1.2"), 1);
+    // What the plan is asked for: the commit, as one argument, only when one was typed.
+    let asked = |commit: &str| {
+        let (code, said, _) = step(
+            pick,
+            "What the release is",
+            "cargo() { printf '[%s]' \"$@\" >&2; echo commit=abc; }",
+            &[("COMMIT", commit)],
+            &[],
+        );
+        assert_eq!(code, 0, "{said}");
+        said
+    };
+    let plain = "[run][--locked][--][release][--plan]";
+    let notes = "[--notes][notes.md]";
+    assert!(asked("").contains(&format!("{plain}{notes}")));
+    assert!(asked("a b;c").contains(&format!("{plain}[--commit][a b;c]{notes}")));
     // Every other job of it comes after `pick`.
     assert!(job(&text, "start").contains("    needs: [pick]\n"));
     // The build takes a candidate branch at a commit of main, and nothing else.
@@ -485,4 +523,46 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
         assert!(mark.contains(part), "{part}");
     }
     assert!(job(&build, "mac-test-again").contains("mac-test.outputs.started != 'true'"));
+}
+
+/// Every job that builds a program to hand out builds the board page first, refuses the copy of it
+/// kept in git, and asks the built program that it has not got that copy (#2006).
+#[test]
+fn every_job_that_ships_a_program_builds_the_board_page_first() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut shipping = Vec::new();
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (_, jobs) = text.split_once("\njobs:\n").unwrap_or_default();
+        let names = jobs.lines().filter(|l| {
+            l.starts_with("  ")
+                && !l.starts_with("   ")
+                && !l.starts_with("  #")
+                && l.ends_with(':')
+        });
+        for name in names.map(|l| l.trim().trim_end_matches(':')) {
+            let body = job(&text, name);
+            let builds = ["cargo install --locked --path .", "cargo build --release"];
+            let Some(at) = builds.iter().filter_map(|b| body.find(b)).min() else {
+                continue;
+            };
+            let at_file = format!("{}: {name}", path.file_name().unwrap().to_string_lossy());
+            assert!(
+                body.contains("\n      AGENT_FLEET_PAGE: built\n"),
+                "{at_file}"
+            );
+            assert!(
+                ["scripts/build-page.sh", "bun run build"]
+                    .iter()
+                    .filter_map(|b| body.find(b))
+                    .any(|page| page < at),
+                "{at_file}"
+            );
+            let asked = body.find("scripts/check-page.sh ");
+            assert!(asked.is_some_and(|ask| ask > at), "{at_file}");
+            shipping.push(at_file);
+        }
+    }
+    assert!(shipping.len() >= 6, "{shipping:?}");
 }

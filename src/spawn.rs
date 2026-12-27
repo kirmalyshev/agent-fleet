@@ -1113,6 +1113,8 @@ async fn run_spawn(
         },
     );
     made.recorded = true;
+    // No doorbell lands in the brief, from before the agent can be rung (#2714).
+    let _briefing = host.briefing(pane);
     let mut tries = 0;
     let started = Utc::now();
     let sent = loop {
@@ -7048,6 +7050,8 @@ profile = "devin"
         )
         .await;
         let r = result(&host).unwrap();
+        // #2714: a brief that failed frees its pane for rings.
+        assert!(!host.being_briefed("w:1"));
         let e = r.error.unwrap();
         assert!(!r.ok);
         assert!(

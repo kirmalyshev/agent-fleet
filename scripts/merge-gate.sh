@@ -29,6 +29,9 @@
 # (`agent-fleet api replay`) and refuses on a difference in any path the PR body does not name in
 # a line `replay: expected /path ...` (#2055; a path covers what is below it). Only state paths
 # and counts print; the log stays on this host.
+# The merged program of the last gate that passed is kept beside the checkout (`merge-gate.program`,
+# one file, written over) and is the next gate's base program when its base is that very tree, built
+# by the same toolchain in the same environment (#2696). Anything else builds the base tip.
 # With AGENT_FLEET_MERGE_STACK="<pr>:<head> ..." (`agent-fleet merge --batch`, #2006), $1 is not a
 # PR head but the tip of the batch's stack on the base tip, one commit per PR in that order: the
 # gate fetches and checks every head, tests the tip as it is and prints `passed tree <tree>`.
@@ -650,7 +653,65 @@ build_base() {
     front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
         fail "cannot build the base tip for the replay"
 }
-# The memory the fold beside the compile of the tests asks for, in MB: the compile takes some 13 GB
+# One program is kept (#2696): the merged one of the last gate that passed, as the next gate's base
+# program where its base is the very tree that was built. Beside it, in `.key`, what it is taken by.
+kept="$(dirname "$tree")/merge-gate.program"
+built_key=
+# What the program that cargo makes of the tree $1 depends on, run in a checkout of that tree. The
+# commit and the number built into the program differ under one tree; the fold reads neither.
+program_key() {
+    echo "tree $1"
+    echo "command cargo build"
+    echo "toolchain $(rustc -vV 2>/dev/null | tr '\n' ' ')"
+    echo "env $(env | grep -E '^(CARGO_[A-Z0-9_]*|RUSTC[A-Z0-9_]*|RUSTFLAGS|RUSTUP_TOOLCHAIN)=' | sort | git hash-object --stdin)"
+}
+# Why the kept program does not stand for a build of the base tip in $old; nothing when it does.
+not_kept() {
+    [ -f "$kept" ] && [ -f "$kept.key" ] || { echo "no program is kept"; return; }
+    now_=$(cd "$old" && program_key "$(git rev-parse 'HEAD^{tree}')")
+    for part in tree command toolchain env; do
+        line=$(echo "$now_" | grep "^$part ")
+        [ "$line" != "toolchain " ] || { echo "the toolchain cannot be read"; return; }
+        [ "$(grep "^$part " "$kept.key")" = "$line" ] ||
+            { echo "the kept program differs in its $part"; return; }
+    done
+    [ "$(grep '^program ' "$kept.key")" = "program $(git hash-object --no-filters "$kept")" ] ||
+        echo "the kept file is not the one that was noted"
+}
+# Sets `base_program`: the kept one, else built.
+base_ready() {
+    why_=$(not_kept)
+    if [ -z "$why_" ]; then
+        base_program=$kept
+        step "replay: the base program is the kept one, built from this very tree"
+        return 0
+    fi
+    step "replay: $why_: building the base tip"
+    from=$(now)
+    build_base
+    base_program="$old/target/debug/agent-fleet"
+    step "replay: building the base tip took $(($(now) - from))s"
+}
+# Takes a copy of the merged program that was just built, and notes what it was built from.
+copy_merged() {
+    cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    if git diff --quiet HEAD; then
+        built_key=$(program_key "$(git rev-parse 'HEAD^{tree}')")
+    else
+        step "replay: the tree was changed: this program is not kept"
+    fi
+}
+# Only after a pass. The note goes first and comes back last: cut short, nothing is taken.
+keep_program() {
+    [ -n "$built_key" ] || return 0
+    rm -f "$kept.key"
+    mv -f "$logs/$n.merged" "$kept" &&
+        { echo "$built_key"; echo "program $(git hash-object --no-filters "$kept")"; } >"$kept.key.new" &&
+        mv -f "$kept.key.new" "$kept.key" ||
+        { step "replay: could not keep the merged program"; return 0; }
+    step "replay: the merged program is kept for the next gate"
+}
+# The memory the fold beside the cargo steps asks for, in MB: the compile takes some 13 GB
 # and the fold 9 (#2696, measured here), and 8 GB stay for the rest of the machine.
 fold_min_mb=${AGENT_FLEET_GATE_FOLD_MIN_MB:-30720}
 # The memory available now, in MB; nothing where it cannot be read.
@@ -660,12 +721,12 @@ start_fold() {
     [ -n "$based" ] || return 0
     based=
     from=$(now)
-    front cargo build -q || fail "cannot build the merge result for the replay"
+    build build -q
     step "replay: building the merged program took $(($(now) - from))s"
-    cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    copy_merged
     step "replay: the fold starts"
     side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
-        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
+        --against "$base_program" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
 }
 
 skip=
@@ -697,27 +758,25 @@ else
         step "the board page changed: WebKit, $runs run(s), beside the cargo steps"
         side webkit sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit"
     fi
-    # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
-    # compiles the tests.
-    build clippy --all-targets -- -D warnings
-    # In the chain of builds, not beside it: with WebKit beside, two builds at once took more
-    # memory than the machine often has free.
+    # Both programs of the replay first, so that the fold runs beside clippy, the compile and the
+    # tests and is not the last to end. In the chain of builds, not beside it: with WebKit beside,
+    # two builds at once took more memory than the machine often has free. Short of memory, the
+    # merged program is built and the fold started after the compile of the tests.
     if replay_wanted; then
         prepare_old
-        from=$(now)
-        build_base
-        step "replay: building the base tip took $(($(now) - from))s"
+        base_ready
         based=1
-        # Beside the compile where the memory holds both, so that the fold is not the last to end;
-        # else after it, beside the tests.
         free=$(free_mb)
         if [ "${free:-0}" -ge "$fold_min_mb" ]; then
-            step "replay: ${free:-0} MB available: the fold runs beside the compile"
+            step "replay: ${free:-0} MB available: the fold runs beside the other steps"
             start_fold
         else
             step "replay: ${free:-0} MB available, under $fold_min_mb: the fold starts after the compile"
         fi
     fi
+    # No `cargo build` before these: `cargo test` builds the binary too, and alone it does that while
+    # it compiles the tests. The first red stops the fold.
+    build clippy --all-targets -- -D warnings
     if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
         step "whole suite: AGENT_FLEET_GATE_FULL is set"
         run_tests
@@ -773,12 +832,12 @@ if replay_wanted; then
         prepare_old
         from=$(now)
         front cargo build -q || fail "cannot build the merge result for the replay"
-        build_base
-        step "replay: building the base tip took $(($(now) - from))s"
+        copy_merged
+        base_ready
         from=$(now)
         folded=0
         out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
-            --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) ||
+            --against "$base_program" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) ||
             folded=$?
         echo "$out"
         step "replay: folding the log both ways took $(($(now) - from))s"
@@ -824,6 +883,7 @@ if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
     echo "MERGE GATE: REPLAY SKIPPED: this changes the reducer or the event types and AGENT_FLEET_REPLAY_DB is not set, so nothing checked how the event log folds" >&2
 fi
+keep_program
 rm -f "$logs/$n."*.rc "$logs/$n."*.side.log
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"

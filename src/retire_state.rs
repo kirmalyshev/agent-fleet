@@ -155,6 +155,20 @@ impl Retire {
         }
     }
 
+    /// The life of the agent this removal was asked of; `None` when it removed nothing, or the
+    /// agent was not up then.
+    pub fn removed_life(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Closed {
+                outcome,
+                life,
+                superseded: false,
+                ..
+            } if outcome.removed() => life.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The agent is retired: its pane and tree are gone, and no newer life replaced it.
     pub fn removed(&self) -> bool {
         matches!(&self.phase, Phase::Closed { outcome, superseded: false, .. } if outcome.removed())

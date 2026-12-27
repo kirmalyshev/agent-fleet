@@ -16,6 +16,10 @@ use rustix::fs::{FlockOperation, flock};
 /// execs, so the next flush would wrongly see a replay in progress.
 pub(crate) struct Held(File);
 
+/// The lock file in the data folder that the host and a coordinator's rotation hold over one look
+/// at a pane and what they then type into it (#2714).
+pub(crate) const TYPING: &str = "typing.flock";
+
 impl Drop for Held {
     fn drop(&mut self) {
         let _ = flock(&self.0, FlockOperation::Unlock);

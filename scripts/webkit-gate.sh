@@ -79,4 +79,4 @@ took=$(($(date +%s) - from))
     exit 1
 }
 rm -f "$logs.install.log"
-echo "merge gate: WebKit passed $runs of $runs run(s) in ${took}s"
+echo "$(date -u +%T) merge gate: WebKit passed $runs of $runs run(s) in ${took}s"

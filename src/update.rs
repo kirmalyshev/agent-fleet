@@ -3020,7 +3020,7 @@ chmod +x "$root/bin/agent-fleet"
             seat_in(&io, q.clone(), t.path(), None).await.err().unwrap()
         );
         assert!(why.starts_with(NO_SEAT), "{why}");
-        assert!(why.contains("held by load"), "{why}");
+        assert!(why.contains("less busy"), "{why}");
         assert_eq!(seated(&q), ["cargo test"]);
         let left = |dir: &str| std::fs::read_dir(q.root.join(dir)).unwrap().count();
         assert_eq!((left("heavy.waiting"), left("heavy.left")), (0, 1));
@@ -3036,7 +3036,7 @@ chmod +x "$root/bin/agent-fleet"
             answered_ok(Some(&failed("cargo install: boom")), "t"),
             Some(false)
         );
-        let no_seat = failed(&format!("{NO_SEAT} in 20 min: held by load"));
+        let no_seat = failed(&format!("{NO_SEAT} in 20 min: less busy"));
         assert_eq!(answered_ok(Some(&no_seat), "t"), None);
         assert_eq!(answered_ok(None, "t"), None);
         let now = Utc::now();
@@ -3272,6 +3272,21 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             for include in ["include_str!(", "include_bytes!("] {
                 for (at, _) in code.match_indices(include) {
                     let arg = code[at + include.len()..].trim_start();
+                    // A file of the board page: `build.rs` names its folder, `src` or a copy
+                    // of it that is built from `web/`.
+                    let named = arg.strip_prefix("concat!(").and_then(|a| {
+                        a.trim_start()
+                            .strip_prefix("env!(\"AGENT_FLEET_PAGE_DIR\"),")
+                    });
+                    if let Some(named) = named {
+                        let file = named
+                            .trim_start()
+                            .strip_prefix("\"/")
+                            .and_then(|a| a.split_once('"'));
+                        let (file, _) = file.expect("a file of the page");
+                        assert!(affects_binary(&format!("src/{file}")), "{file}");
+                        continue;
+                    }
                     let path = arg.strip_prefix('"').and_then(|a| a.split_once('"'));
                     let (path, _) = path.unwrap_or_else(|| {
                         panic!("{module}: write the path of {include}…) as one string")

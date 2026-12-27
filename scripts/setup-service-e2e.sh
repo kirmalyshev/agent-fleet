@@ -366,7 +366,7 @@ if [ $group != services ]; then
 echo "== a fleet in panes with its agents at work"
 # A log of its own: what earlier steps left unanswered in the old one is no part of this.
 user '{ [ ! -d .local/share/agent-fleet ] || mv .local/share/agent-fleet old-data; } &&
-  cd repo && agent-fleet setup --program claude </dev/null' >"$out" ||
+  cd repo && agent-fleet setup --program claude --agreed work-without-asking </dev/null' >"$out" ||
   { cat "$out"; fail "setup in panes failed"; }
 windows() { user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"'; }
 # The panes that are no hub's and no host's, with the process in each, and the programs in them.

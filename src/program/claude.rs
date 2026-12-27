@@ -27,6 +27,7 @@ pub(super) const CLAUDE: Program = Program {
     cache_dir: Some("claude"),
     ends_turn_with: None,
     turn_prompt: Some(crate::shown::prompted),
+    typed: Some(crate::typed::since),
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),

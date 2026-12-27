@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import {diskOf, fieldOf} from './fieldFixture.ts';
+import {ACROSS, acrossAt} from './acrossFixture.ts';
 import {FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
@@ -147,6 +148,47 @@ for (const [hash, width, names] of NAMES) {
   });
 }
 
+test('the heavy queue names each job, and a waiting agent shows its place (#2598)', () =>
+  open('#tab=resources&token=good', {viewport: {width: 1440, height: 1100}}, async tab => {
+    const idle = 'agent:studio/storefront/payments-reviewer';
+    const since = new Date(NOW - 180_000).toISOString();
+    const job = (pid: number, scope: string, agent?: string) => ({pid, since, agent, scope});
+    data.heavy = [{
+      host: 'studio', count: 21, oldest_only: false,
+      running: [job(1, 'cargo test', 'agent:studio/storefront/checkout-implementer-with-a-very-long-name'), job(2, 'bun run build', 'agent:mini/unplaced/export-helper'), job(3, 'cargo clippy')],
+      waiting: Array.from({length: 12}, (_, i) => job(10 + i, 'cargo test', i === 2 ? idle : undefined)),
+      next: 'The next one starts when the machine is less busy: load 2.41 a core now, under 2.00 needed.',
+    }];
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Big jobs'}).waitFor();
+    await tab.getByText('studio: 21 run, 12 wait for the machine').waitFor();
+    await tab.getByText('and 18 more run').waitFor();
+    await tab.getByText('under 2.00 needed').waitFor();
+    await tab.getByText('and 7 more wait').waitFor();
+    assert.equal(await tab.getByText('waits, place 6 of 12').count(), 0);
+    await tab.getByText('no agent (process 10)').waitFor();
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    // A filter keeps the jobs that match, with their places; the machine's name keeps them all.
+    const filter = tab.getByPlaceholder('Filter');
+    await filter.fill('payments-reviewer');
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    assert.equal(await tab.getByText(/^waits, place/).count(), 1);
+    assert.equal(await tab.getByText('bun run build').count(), 0);
+    await filter.fill('studio');
+    await tab.getByText('waits, place 12 of 12').waitFor();
+    await tab.getByText('bun run build').waitFor();
+    await filter.fill('');
+    await tab.getByRole('link', {name: /^Agents\b/}).click();
+    await tab.getByText('waits for the machine, place 3 of 12').waitFor();
+    await tab.getByRole('link', {name: /^Tree\b/}).click();
+    await tab.getByRole('heading', {level: 1}).waitFor();
+    data.heavy = [];
+    await tab.getByRole('link', {name: /^Resources\b/}).click();
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Capacity rules'}).waitFor();
+    assert.equal(await tab.getByRole('heading', {name: 'Big jobs'}).count(), 0);
+  }));
+
 for (const width of [390, 1440]) {
   test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
@@ -232,3 +274,36 @@ test('a kept answer that this page cannot draw breaks one load, not the next', (
     await field(tab).waitFor();
   }, /./));
 
+test('a linked fleet stands on Doorbells before a first message has crossed', () => {
+  data = rest();
+  data.state.peer_tells = {};
+  data.peers = [{name: 'garage', connected: true}];
+  return open('#tab=doorbells&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+    await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+    await tab.getByText('Messages to and from another fleet. No message yet.', {exact: true}).waitFor();
+    await tab.getByText('garage: connected', {exact: true}).waitFor();
+    assert.equal(await tab.getByText('Older messages are in', {exact: false}).count(), 0);
+    assert.deepEqual(await overflow(tab), []);
+    if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/empty-390.png`});
+  });
+});
+
+for (const width of [390, 1440]) {
+  test(`messages with another fleet stand on top of Doorbells and nothing runs over at ${width} px`, () => {
+    data = rest();
+    data.state.peer_tells = ACROSS;
+    data.peers = [{name: 'garage', connected: false, since: acrossAt(30)}];
+    return open('#tab=doorbells&token=good', {viewport: {width, height: width === 390 ? 1100 : 900}}, async tab => {
+      await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+      await tab.getByText('2 questions wait for an answer, 1 did not arrive.', {exact: false}).waitFor();
+      await tab.getByText('garage: not connected since', {exact: false}).waitFor();
+      await tab.getByText('send → working, median').waitFor();
+      // The words of the other fleet are never a link.
+      assert.equal(await tab.getByRole('link', {name: /example\.com/}).count(), 0);
+      assert.deepEqual(await overflow(tab), []);
+      assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (width > 390) assert.equal(await tab.evaluate(cutTables), 0);
+      if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/page-${width}.png`});
+    });
+  });
+}

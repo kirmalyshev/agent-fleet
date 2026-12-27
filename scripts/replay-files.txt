@@ -21,5 +21,6 @@ programs/
 src/proof.rs
 src/queued.rs
 src/retire_state.rs
+src/short_cmd.rs
 src/stall.rs
 src/tell.rs

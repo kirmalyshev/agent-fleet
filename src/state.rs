@@ -2,6 +2,7 @@
 
 pub(crate) use crate::agent_id::agent_host;
 use crate::idle_state::{Episode, RingEvent, WakeEvent};
+use crate::short_cmd::ShortCmd;
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -28,7 +29,7 @@ pub use given::MAX_ANSWER;
 pub(crate) use given::SETUP_TEST_CHAT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use given::{chat_task_head, chat_task_text};
-pub use giveups::Giveup;
+pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
 pub use jobs::Job;
 #[cfg(test)]
@@ -374,6 +375,10 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when its life ends.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
+    /// #2506: the highest context size each agent's sessions held when one was compacted. Kept
+    /// when its life ends: it tells a rotation threshold that is never met.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compacted_peak: BTreeMap<String, u64>,
     /// #811: when each up agent's context was last reset without a new program (`/clear`,
     /// a manual `/compact`, a new session): what was typed before it is gone. Gone with its down.
     #[serde(default)]
@@ -1582,6 +1587,8 @@ impl State {
             blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
+            // Already bounded (`prune_peer_tells`).
+            peer_tells: self.peer_tells.clone(),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
             unmanaged: self.unmanaged.clone(),
@@ -2262,7 +2269,7 @@ impl State {
                     host: d.host.clone(),
                     pane: d.pane.clone(),
                     agent: d.agent.clone(),
-                    command: d.command.clone(),
+                    command: d.command.to_string(),
                     ts,
                 });
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
@@ -2391,6 +2398,10 @@ impl State {
                         .or_insert(Compactions { count: 0, last: ts });
                     c.count += 1;
                     c.last = c.last.max(ts);
+                    if let Some(size) = self.context.get(&d.agent) {
+                        let peak = self.compacted_peak.entry(d.agent.clone()).or_default();
+                        *peak = (*peak).max(size.tokens);
+                    }
                     // The typed prompt may be gone from the context (#811).
                     self.move_rung(&d.agent, MailEvent::Untake);
                 }
@@ -3103,7 +3114,7 @@ impl State {
                                 host: d.host.clone(),
                                 pid: d.pid,
                                 agent: d.agent.clone(),
-                                cmd: d.cmd.clone(),
+                                cmd: d.cmd.as_ref().map(ShortCmd::to_string),
                                 started,
                                 since: ts,
                                 confirmed,
@@ -3635,9 +3646,18 @@ mod tests {
             ps.contains("CONTEXT") && ps.contains("160000") && ps.contains("cs1"),
             "{ps}"
         );
-        let f = crate::doctor::context_findings(&s, 150_000);
+        // Only the coordinator and leads are named.
+        let role = Role {
+            level: crate::event::Level::DomainLead,
+            lead: None,
+            domain: None,
+            by: a.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(a.into(), role);
+        let f = crate::doctor::context_findings(&s, &|_| 150_000);
         assert_eq!(f.len(), 1, "{f:?}");
-        assert!(crate::doctor::context_findings(&s, 200_000).is_empty());
+        assert!(crate::doctor::context_findings(&s, &|_| 200_000).is_empty());
         let up = |s: &mut State, pane: Option<&str>| {
             s.apply(
                 &ev(

@@ -6,7 +6,7 @@
   "packageManager": "bun@1.4.2",
   "scripts": {
     "dev": "bun run --bun vite",
-    "build": "bun run --bun astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && bun run --bun tsc && bun run --bun vite build",
+    "build": "bun run --bun astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && bun run --bun tsc && bun run --bun vite build && bun page-copy.ts",
     "test": "bun test/shards.ts all",
     "test:shard": "bun test/shards.ts",
     "picture:stats": "bun test/statsPicture.ts"

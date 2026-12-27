@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::chat::{self, Offer};
 mod migrate;
 
+use super::last_words;
 use super::made::{
     Made, MadePane, Now, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
@@ -455,6 +456,16 @@ impl Panes {
             })
     }
 
+    /// What `role`'s program said, once it is proven to have stopped ([`last_words::of_pane`]).
+    async fn stopped(&self, role: Role) -> Option<Vec<String>> {
+        if self.services.is_some() {
+            return None;
+        }
+        let exe = exe_name().ok();
+        let idle = |now: &Now| nothing_runs(now, exe.as_deref());
+        last_words::of_pane(&self.mux, self.made.pane(role)?, idle).await
+    }
+
     /// Records the process of `name` that `role`'s shell started.
     async fn note_program(&mut self, role: Role, name: &str) -> Result<()> {
         let Some(mut made) = self.made.pane(role).cloned() else {
@@ -462,9 +473,14 @@ impl Panes {
         };
         let found = until(PROGRAM_WAIT, async || {
             let now = read(&self.mux, &made.pane).await.ok()??;
-            child_named(&now, name)
+            match child_named(&now, name) {
+                Some(found) => Some(Some(found)),
+                // One that stopped already will not show.
+                None => self.stopped(role).await.map(|_| None),
+            }
         })
-        .await;
+        .await
+        .flatten();
         made.program = found;
         self.made.put(made);
         self.made.save(&self.data_dir)
@@ -992,9 +1008,18 @@ fn same_command(instance: &str, data: &Path) -> String {
     if run::said_yes(data, Agreed::WorkWithoutAsking).unwrap_or(false) {
         drop_yes(&mut args, Agreed::WorkWithoutAsking);
     }
+    in_this_folder(&with_instance(args, instance))
+}
+
+fn with_instance(mut args: Vec<String>, instance: &str) -> Vec<String> {
     if instance != DEFAULT_INSTANCE && !args.iter().any(|a| a.starts_with("--instance")) {
         args.splice(1..1, ["--instance".into(), instance.to_string()]);
     }
+    args
+}
+
+/// `args` as one line for a shell, to be run from anywhere.
+fn in_this_folder(args: &[String]) -> String {
     let words: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
     let call = words.join(" ");
     match std::env::current_dir() {
@@ -1343,10 +1368,11 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
             ));
         }
         HubSays::Foreign => {
-            return Err(Halt::failed(
-                format!("something else answers at {url}, not this instance's hub"),
-                "free that port, or run `agent-fleet setup --port <another port>`",
-            ));
+            let what = format!("something else answers at {url}, not this instance's hub");
+            if !local(&url) {
+                return Err(Halt::failed(what, "free that port"));
+            }
+            return Err(last_words::port_taken(what, port_of(&url)?, &again(ctx)?));
         }
         HubSays::Down => {}
     }
@@ -1365,8 +1391,8 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
             "start it there, or open the way to it",
         ));
     }
-    let port = reqwest::Url::parse(&url)?.port_or_known_default();
-    let listen = format!("127.0.0.1:{}", port.unwrap_or(HUB_PORT));
+    let port = port_of(&url)?;
+    let listen = format!("127.0.0.1:{port}");
     if let Some(path) = &panes.services {
         own_service(ctx, path, "hub", &["hub", "--listen", &listen])?;
     } else if !panes.running(Role::Hub) {
@@ -1374,9 +1400,16 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         panes.start(Role::Hub, home, &[line]).await?;
         panes.note_program(Role::Hub, &exe_name()?).await?;
     }
-    let up = until(HUB_WAIT, async || state(ctx).await.map(drop)).await;
+    let up = until(HUB_WAIT, async || match state(ctx).await {
+        Some(_) => Some(None),
+        None => panes.stopped(Role::Hub).await.map(Some),
+    })
+    .await;
+    if let Some(Some(said)) = &up {
+        return Err(stopped(ctx, Role::Hub, said, port)?);
+    }
     match up {
-        Some(()) => say(good(format!("started the hub at {url}"))),
+        Some(_) => say(good(format!("started the hub at {url}"))),
         None => {
             return Err(Halt::failed(
                 format!("the hub does not answer at {url}"),
@@ -1388,6 +1421,35 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn port_of(url: &str) -> Result<u16> {
+    let url = reqwest::Url::parse(url)?;
+    Ok(url.port_or_known_default().unwrap_or(HUB_PORT))
+}
+
+/// This call, for a stop that says what to run next.
+fn again(ctx: &Ctx) -> Result<last_words::Again> {
+    let instance = &ctx.cli.instance;
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let outright = std::env::var_os("AGENT_FLEET_HUB").is_some()
+        || args.iter().any(|a| a == "--hub" || a.starts_with("--hub="));
+    Ok(last_words::Again {
+        same: same_command(instance, &ctx.paths.dir),
+        args: with_instance(args, instance),
+        words: in_this_folder,
+        port_stays: outright || host_runs(&ctx.paths.dir)?,
+    })
+}
+
+/// The stop for `role`'s program, which ended as it started with `said`.
+fn stopped(ctx: &Ctx, role: Role, said: &[String], port: u16) -> Result<anyhow::Error> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let host = ctx.host_name();
+    let again = again(ctx)?;
+    Ok(last_words::halt(role, said, port, &home, &host, &again))
 }
 
 fn exe_name() -> Result<String> {
@@ -1713,9 +1775,19 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         }
     }
     let up = until(REPORT_WAIT, async || {
-        reported(ctx).await.filter(|ts| *ts >= since)
+        if let Some(ts) = reported(ctx).await.filter(|ts| *ts >= since) {
+            return Some(Ok(ts));
+        }
+        match start {
+            true => panes.stopped(Role::Host).await.map(Err),
+            false => None,
+        }
     })
     .await;
+    if let Some(Err(said)) = &up {
+        let port = port_of(&ctx.cli.hub.clone().unwrap_or_default())?;
+        return Err(stopped(ctx, Role::Host, said, port)?);
+    }
     match up {
         Some(_) if start => say(good(format!("started the host of this machine ({name})"))),
         Some(_) => reports(),

@@ -1,3 +1,5 @@
+import {waitsHere, type PeerLink, type PeerTell} from './across.ts';
+import type {HeavyQueue} from './fleet.ts';
 import type {OnBoard} from './tokens.ts';
 import type {Tab} from './address.ts';
 import {hasGoals, type GivenGoal, type GoalsBoard} from './goals.ts';
@@ -22,11 +24,15 @@ export type Board = {
     worktrees: Record<string, {state: {host: string; repo: string; branch?: string | null}}>;
     resources: Record<string, {holder?: unknown}>;
     mail: Record<string, {mail: {state: string}}>;
+    /** Messages to and from another fleet (#2570); an older hub sends none. */
+    peer_tells?: Record<string, PeerTell>;
     hosts: Record<string, unknown>;
     /** What an empty board has done of its first steps (#1899); an older hub sends none. */
     first_steps?: {machine: boolean; repository: boolean; coordinator: boolean; agent: boolean};
   };
   findings: Finding[];
+  /** The other hubs: those `peer_tells` are with and those linked. */
+  peers?: PeerLink[];
   inbox?: Item[];
   /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
@@ -38,6 +44,8 @@ export type Board = {
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
   under?: Record<string, string>;
+  /** Each machine's heavy queue (#2598); a hub from before sends none. */
+  heavy?: HeavyQueue[];
   tokens?: OnBoard;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
@@ -99,7 +107,11 @@ export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board)
     tasks: count(s.tasks, task => !TERMINAL.includes(taskState(task) ?? '')),
     resources: count(s.resources, resource => resource.holder),
     findings: findings.length,
-    doorbells: count(s.mail, tell => tell.mail.state === 'sent'),
+    // Undelivered here, and what another fleet asked somebody here, each once.
+    doorbells: new Set([
+      ...Object.keys(s.mail).filter(id => s.mail[id].mail.state === 'sent'),
+      ...Object.keys(s.peer_tells ?? {}).filter(id => waitsHere(s.peer_tells![id])),
+    ]).size,
     hosts: Object.keys(s.hosts).length,
   };
 }

@@ -24,6 +24,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("cursor"),
     ends_turn_with: None,
     turn_prompt: None,
+    typed: None,
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),

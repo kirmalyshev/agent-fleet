@@ -304,3 +304,151 @@ fn a_coordinator_that_leaves_the_queue_late_has_time_to_start() {
         "{said}"
     );
 }
+
+/// The port `port` bound and not listening: taken between the choice and the hub's start.
+fn hold(port: u16) -> std::os::fd::OwnedFd {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: a socket of this test's own.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0);
+    // SAFETY: it was just made, and nothing else owns it.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: a sockaddr_in of zeroes is one; bind reads `len` bytes of it.
+    unsafe {
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as _;
+        a.sin_port = port.to_be();
+        a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(libc::bind(fd.as_raw_fd(), (&raw const a).cast(), len), 0);
+    }
+    fd
+}
+
+/// #2773: the hub that cannot take its port is said at once, with a command that works as it is.
+#[test]
+fn a_taken_port_is_said_at_once_and_the_printed_command_works() {
+    let Some(home) = tmux_machine() else { return };
+    let _held = hold(home.port);
+    let began = std::time::Instant::now();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    println!("{said}");
+    assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    for part in [
+        "the hub, which keeps the fleet's log, stopped as it started. Its last words:",
+        "Address already in use",
+        &format!("uses port {}. Use another port:", home.port),
+    ] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("run `agent-fleet setup` again"), "{said}");
+    let command = said
+        .split_once("Use another port:\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .trim();
+    assert_eq!(command.matches("--port").count(), 1, "{command}");
+    let run = home
+        .command("sh")
+        .args(["-c", command])
+        .current_dir(home.at("h"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    home.watch.process(run.id());
+    let out = run.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}"
+    );
+}
+
+/// The same for the hub and for the host: an error of another kind, with its own words.
+#[test]
+fn a_hub_or_a_host_that_stops_is_said_with_its_error() {
+    for (in_the_way, name) in [
+        ("data/hub.db", "the hub, which keeps the fleet's log,"),
+        (
+            "data/replica.db",
+            "this computer's host, which starts the agents,",
+        ),
+    ] {
+        let Some(home) = tmux_machine() else { return };
+        std::fs::create_dir_all(home.at(in_the_way)).unwrap();
+        let began = std::time::Instant::now();
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        println!("{said}");
+        assert!(began.elapsed().as_secs() < 40, "{:?}", began.elapsed());
+        for part in [
+            &format!("{name} stopped as it started. Its last words:"),
+            "Error:",
+            "Put right what it says",
+            "Then run the same command again:",
+        ] {
+            assert!(said.contains(part), "no {part:?} in:\n{said}");
+        }
+    }
+}
+
+/// A hub that is only slow, with nothing running in its pane meanwhile, is waited for.
+#[test]
+fn a_shell_slow_to_run_the_hub_is_waited_for() {
+    let Some(home) = tmux_machine() else { return };
+    let fifo = home.at("h/never");
+    let made = home.command("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    // Only the first shell, the hub's: it waits 25 s with a builtin, past the wait for the
+    // program to show.
+    let rc = "if mkdir \"$HOME/slept\" 2>/dev/null; then read -t 25 -r _ <>\"$HOME/never\"; fi\n";
+    std::fs::write(home.at("h/.bash_profile"), rc).unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("started the hub"),
+        "{said}"
+    );
+    assert!(home.at("h/slept").is_dir(), "the shell never waited");
+}
+
+/// A port already listened on is found before the start. Another is offered only where it moves
+/// all of the fleet: a host that runs stays on the old one.
+#[test]
+fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
+    let Some(home) = tmux_machine() else { return };
+    let held = std::net::TcpListener::bind(("127.0.0.1", home.port)).unwrap();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let offer = format!("uses port {}. Use another port:", home.port);
+    assert!(said.contains(&offer), "{said}");
+    drop(held);
+
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let closed = home
+        .command("tmux")
+        .args(["kill-window", "-t", "fleet:fleet hub"])
+        .status()
+        .unwrap();
+    assert!(closed.success());
+    let held = soon("the port free again", || {
+        std::net::TcpListener::bind(("127.0.0.1", home.port)).ok()
+    });
+    // It hangs up at once: one that says nothing keeps every ask of the hub waiting out its limit.
+    std::thread::spawn(move || held.incoming().for_each(drop));
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    println!("{said}");
+    let end = format!("uses port {}. End that program.", home.port);
+    let other = "something else answers at http://127.0.0.1";
+    for part in [other, &end, "Then run the same command again:"] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("Use another port"), "{said}");
+}
