@@ -1996,8 +1996,10 @@ mirrored `machine/tN`. A new worktree is `<main-checkout>/.worktree/<branch>`; `
 already be ignored there. The host keeps its small worktree inventory in its data directory, so
 `worktree.list` and `worktree.remove` survive a host restart. Core reads agent status from the
 program's OSC 7501 reports and pushes terminal events, so presence is push rather than polling.
-**An agent whose program sends no OSC 7501 report cannot be spawned or told here**: Core knows
-no state for it, and nothing is typed on a guess. A tree is removed only while it is still on
+A program that sends no OSC 7501 report has its state read off its screen, as on tmux, and is
+typed to only while that screen shows its prompt empty and waiting. Any other screen is refused
+and nothing is typed. The fleet can prove an empty prompt for `claude`, `codex`, `devin` and
+`agy`; any other program is typed to only if it reports. A tree is removed only while it is still on
 the branch it was made with and holds nothing uncommitted, forced or not. The programs see the
 environment Core itself was started with (when an app or a command starts Core: your login
 shell's), not the host's, so a `PATH` set only for the host does not reach them. A host's

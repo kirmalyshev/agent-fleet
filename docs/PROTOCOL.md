@@ -1572,7 +1572,10 @@ On Herdr App (`src/mux/herdr_app.rs`) the host answers each method through herdr
 socket, the machine file's `core_socket`: a workspace and its root pane are one local Core
 terminal, labeled `fleet.instance` for this fleet and `herdr.space` for the active local space
 (read through `herdr-app ls`); its name, kind and setup-shell fact are further `fleet.*` labels,
-its agent and status Core's OSC 7501 report, and the events Core's push feed. A mirrored
+its agent and status Core's OSC 7501 report, and the events Core's push feed. For a program
+that reports nothing and whose screen the fleet reads, the status is the screen's verdict, read
+again every 2 s, and `agent.prompt` types only where the screen proves an empty waiting prompt
+(else `agent_not_accepting`, nothing typed). A mirrored
 `machine/tN` terminal is never this host's. Core knows no worktrees, so a new one is
 `.worktree/<branch>` in the main checkout (already ignored there) and the small inventory lives
 in the host's data directory. A terminal gone, finished or lost is `pane.closed`. A method with

@@ -6,7 +6,7 @@
 //! closed); a pane is a tmux pane (`%N`), its fleet name the pane option `@fleet_name`.
 //!
 //! tmux knows no agents: a pane's agent is the shallowest `kill::agents` program of its process
-//! tree (its own process first), its state the screen's verdict (`screen_status`), else
+//! tree (its own process first), its state the screen's verdict (`word_on_screen`), else
 //! `unknown`. Only programs whose screen tells their state (`screen::readable`) are started. tmux pushes
 //! no events, so presence is the shared poller's diffs (`mux::feed`), as on Orca. No agent
 //! session ids, so no resume. A method with no tmux equivalent fails as `unknown_method`.
@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use crate::cmdline::sh_quote;
 use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
+use crate::program::screen::word_on_screen;
 
 pub(super) mod view;
 
@@ -167,18 +168,6 @@ fn still_under(pane: u32, agent: u32) -> bool {
         }
     }
     true
-}
-
-/// What the screen proves of a `kind` agent's state, in herdr's words (`state_on_screen`).
-fn screen_status(kind: &str, screen: &str) -> &'static str {
-    use crate::event::AgentState;
-    match crate::program::screen::state_on_screen(kind, screen) {
-        Some(AgentState::Idle) => "idle",
-        Some(AgentState::Working) => "working",
-        Some(AgentState::Blocked) => "blocked",
-        Some(AgentState::Done) => "done",
-        Some(AgentState::Unknown) | None => "unknown",
-    }
 }
 
 /// herdr's key name as tmux's; an unknown one is refused before anything is typed (tmux would
@@ -578,7 +567,7 @@ impl Tmux {
                 Some(k) => self
                     .screen(&r.id)
                     .await
-                    .map_or("unknown", |s| screen_status(k, &s)),
+                    .map_or("unknown", |s| word_on_screen(k, &s)),
                 None => "unknown",
             };
             let pane = Pane {
@@ -900,7 +889,7 @@ impl Tmux {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         loop {
             let seen = match self.screen(pane).await {
-                Ok(screen) => screen_status(kind, &screen),
+                Ok(screen) => word_on_screen(kind, &screen),
                 Err(_) => "unknown",
             };
             if until.contains(&seen) {
@@ -1423,27 +1412,27 @@ mod tests {
     #[test]
     fn the_screen_says_working_idle_blocked_or_nothing() {
         let boxed = "────────────────────\n❯ \n────────────────────\n";
-        assert_eq!(screen_status("claude", boxed), "idle");
+        assert_eq!(word_on_screen("claude", boxed), "idle");
         let busy = format!("✻ Thinking… (3s · esc to interrupt)\n{boxed}");
-        assert_eq!(screen_status("claude", &busy), "working");
-        assert_eq!(screen_status("claude", "$ "), "unknown");
+        assert_eq!(word_on_screen("claude", &busy), "working");
+        assert_eq!(word_on_screen("claude", "$ "), "unknown");
         // A program with its own classifier gets its verdict (`Program::screen`).
-        assert_eq!(screen_status("codex", "› \n"), "idle");
-        assert_eq!(screen_status("agy", "anything"), "unknown");
+        assert_eq!(word_on_screen("codex", "› \n"), "idle");
+        assert_eq!(word_on_screen("agy", "anything"), "unknown");
         let rule = "─".repeat(60);
         let agy = |input: &str, foot: &str| format!("out\n{rule}\n{input}\n{rule}\n{foot}\n");
-        assert_eq!(screen_status("agy", &agy(">", "? for shortcuts")), "idle");
-        assert_eq!(screen_status("agy", &agy(">", "esc to cancel")), "working");
+        assert_eq!(word_on_screen("agy", &agy(">", "? for shortcuts")), "idle");
+        assert_eq!(word_on_screen("agy", &agy(">", "esc to cancel")), "working");
         assert_eq!(
-            screen_status("agy", &agy("> typed", "? for shortcuts")),
+            word_on_screen("agy", &agy("> typed", "? for shortcuts")),
             "unknown"
         );
         let devin = format!("{rule}\n❭ Ask Devin to build features\n{rule}\nfoot\n");
-        assert_eq!(screen_status("devin", &devin), "idle");
+        assert_eq!(word_on_screen("devin", &devin), "idle");
         let busy = format!(
             "⠈⠃ Thinking (esc twice to interrupt)\n{rule}\n❭ Guide Devin while it works\n{rule}\n"
         );
-        assert_eq!(screen_status("devin", &busy), "working");
+        assert_eq!(word_on_screen("devin", &busy), "working");
     }
 
     #[test]

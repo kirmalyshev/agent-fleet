@@ -231,6 +231,32 @@ pub(crate) fn state_on_screen(kind: &str, screen: &str) -> Option<AgentState> {
     }
 }
 
+/// [`state_on_screen`] in herdr's words, for a multiplexer that reads an agent's state off its
+/// screen.
+pub(crate) fn word_on_screen(kind: &str, screen: &str) -> &'static str {
+    match state_on_screen(kind, screen) {
+        Some(AgentState::Idle) => "idle",
+        Some(AgentState::Working) => "working",
+        Some(AgentState::Blocked) => "blocked",
+        Some(AgentState::Done) => "done",
+        Some(AgentState::Unknown) | None => "unknown",
+    }
+}
+
+/// Whether plain `screen` proves a `kind` agent waits at an empty prompt: the only screen a
+/// multiplexer that knows no more of the agent may type on. Plain text shows no faintness, so
+/// a placeholder a program does not name itself counts as typed text, and is refused.
+pub(crate) fn waits_empty(kind: &str, screen: &str) -> bool {
+    if state_on_screen(kind, screen) != Some(AgentState::Idle) {
+        return false;
+    }
+    match Program::of(kind).map(|p| p.screen.state) {
+        // These call a screen idle only over an empty box or their own placeholder.
+        Some(StateReader::Notice(_)) => true,
+        _ => typed(kind, screen) == Some(false),
+    }
+}
+
 /// Whether all the fleet has of a `kind` program's screen is the words of a file.
 pub(crate) fn word_of_a_file(kind: Option<&str>) -> bool {
     kind.and_then(Program::of)
@@ -761,5 +787,18 @@ mod tests {
         )));
         let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
         assert!(!dialog_open(&old), "a dialog scrolled far up is history");
+    }
+
+    #[test]
+    fn only_a_screen_that_proves_an_empty_waiting_prompt_is_typed_on() {
+        let boxed = |text: &str| format!("{0}\n❯ {text}\n{0}\n", "─".repeat(20));
+        assert!(waits_empty("claude", &boxed("")));
+        assert!(!waits_empty("claude", &boxed("half a line")));
+        assert!(waits_empty("codex", "› \n"));
+        assert!(waits_empty("codex", "› Ask Codex to do anything\n"));
+        assert!(!waits_empty("codex", "› half a line\n"));
+        // A program the fleet knows by the words of a file: its box cannot be proved empty.
+        assert!(!waits_empty("opencode", "ctrl+p commands\n"));
+        assert!(!waits_empty("nothing", "› \n"));
     }
 }

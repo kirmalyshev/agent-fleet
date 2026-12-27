@@ -15,6 +15,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::{CALL_TIMEOUT, HERDR_PROTOCOL, NotTaken, WAIT_POLL, Want, acted, wants_of};
 
+/// How often the screen of an agent that reports nothing is read.
+const SCREEN_EVERY: Duration = Duration::from_secs(2);
+
 /// A worktree this backend made, keyed by its path. Unlike herdr, Core has no worktree
 /// inventory of its own, so this small local map is the durable proof `worktree.remove` needs
 /// after the host restarts.
@@ -78,9 +81,9 @@ fn terminals<'a>(method: &str, v: &'a Value) -> Result<&'a Vec<Value>> {
         .with_context(|| format!("core {method}: unreadable answer: no terminal list"))
 }
 
-/// Core's effective status: its root 7501 record, else a blocked child record (a startup
-/// trust dialog can precede the agent's own root report).
-fn active_status(t: &Value) -> Option<&Value> {
+/// What the program itself reported: its root 7501 record, else a blocked child record (a
+/// startup trust dialog can precede the agent's own root report).
+fn reported(t: &Value) -> Option<&Value> {
     if t["status"].is_object() {
         return Some(&t["status"]);
     }
@@ -88,6 +91,24 @@ fn active_status(t: &Value) -> Option<&Value> {
         .as_object()?
         .values()
         .find(|s| s["state"].as_str() == Some("blocked"))
+}
+
+/// The status: the program's own report, else what its screen says (`seen`, set by
+/// [`HerdrApp::seen`]).
+fn active_status(t: &Value) -> Option<&Value> {
+    reported(t).or_else(|| Some(&t["seen"]).filter(|s| s.is_object()))
+}
+
+/// The program of an agent that reports nothing and whose screen tells its state: the fleet
+/// reads it there, as on tmux.
+fn read_off_screen(t: &Value) -> Option<&str> {
+    if reported(t).is_some() || t["labels"]["fleet.shell"].as_str() == Some("setup") {
+        return None;
+    }
+    let kind = t["labels"]["fleet.kind"].as_str()?;
+    crate::program::screen::readable()
+        .any(|k| k == kind)
+        .then_some(kind)
 }
 
 fn status_word(t: &Value) -> &str {
@@ -223,16 +244,23 @@ pub struct CoreFeed {
     queue: VecDeque<String>,
     floor: u64,
     ended: bool,
+    app: Arc<HerdrApp>,
+    /// When the screens of the agents that report nothing are read again: Core pushes no
+    /// event for them.
+    look: tokio::time::Interval,
 }
 
 impl CoreFeed {
     fn new(
         lines: Lines<BufReader<OwnedReadHalf>>,
         wr: OwnedWriteHalf,
-        instance: String,
+        app: Arc<HerdrApp>,
         snapshot: Value,
         wants: Vec<Want>,
     ) -> Self {
+        let instance = app.instance.clone();
+        let mut look = tokio::time::interval(SCREEN_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut terms = BTreeMap::new();
         for t in snapshot["terminals"].as_array().into_iter().flatten() {
             if owned(t, &instance)
@@ -253,6 +281,8 @@ impl CoreFeed {
             queue: VecDeque::new(),
             floor: snapshot["seq"].as_u64().unwrap_or(0),
             ended,
+            app,
+            look,
         }
     }
 
@@ -289,7 +319,14 @@ impl CoreFeed {
             }
             return;
         }
-        let t = t.unwrap();
+        let mut t = t.unwrap();
+        // A record from Core carries no screen verdict: the last one stands until the next.
+        if read_off_screen(&t).is_some()
+            && t.get("seen").is_none()
+            && let Some(seen) = prev.as_ref().and_then(|p| p.get("seen"))
+        {
+            t["seen"] = seen.clone();
+        }
         let before = prev.as_ref().map(info);
         self.terms.insert(key.to_string(), t.clone());
         let now = info(&t);
@@ -365,6 +402,24 @@ impl CoreFeed {
         true
     }
 
+    async fn read_screens(&mut self) {
+        let silent: Vec<String> = self
+            .terms
+            .iter()
+            .filter(|(_, t)| read_off_screen(t).is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in silent {
+            let Some(t) = self.terms.get(&key).cloned() else {
+                continue;
+            };
+            let seen = self.app.seen(t.clone()).await;
+            if seen != t {
+                self.update(&key, Some(seen));
+            }
+        }
+    }
+
     /// The next herdr event line; `None` when Core hung up, or once a per-pane watch's pane is
     /// gone and its close was told (`mux::Feed`'s rule).
     pub async fn next(&mut self) -> Option<String> {
@@ -375,7 +430,13 @@ impl CoreFeed {
             if self.ended {
                 return None;
             }
-            let line = self.lines.next_line().await.ok()??;
+            let line = tokio::select! {
+                line = self.lines.next_line() => line.ok()??,
+                _ = self.look.tick() => {
+                    self.read_screens().await;
+                    continue;
+                }
+            };
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -525,6 +586,27 @@ impl HerdrApp {
             .await?
             .iter()
             .any(|t| t["address"].as_str() == Some(pane)))
+    }
+
+    async fn screen(&self, address: &str) -> Result<String> {
+        let read = self
+            .rpc("terminal.read", json!({ "terminal": address, "lines": 0 }))
+            .await?;
+        Ok(read_text(&read)?.to_string())
+    }
+
+    /// `t` with the screen's verdict, where its program reports none. A screen that cannot be
+    /// read is `unknown`.
+    async fn seen(&self, mut t: Value) -> Value {
+        let Some(kind) = read_off_screen(&t).map(str::to_string) else {
+            return t;
+        };
+        let address = t["address"].as_str().unwrap_or_default().to_string();
+        let state = self.screen(&address).await.map_or("unknown", |s| {
+            crate::program::screen::word_on_screen(&kind, &s)
+        });
+        t["seen"] = json!({ "state": state, "app": kind });
+        t
     }
 
     /// This fleet's terminals, lost ones included: what a close may name.
@@ -825,14 +907,16 @@ impl HerdrApp {
         let mut floor = snapshot["seq"].as_u64().unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         loop {
+            let silent = term.as_ref().is_some_and(|t| read_off_screen(t).is_some());
             if let Some(t) = &term {
+                let t = self.seen(t.clone()).await;
                 // A finished terminal still sits in Core's snapshots until its `rm` removal;
                 // waiting on it would only time out. A kept terminal whose holder was lost is
                 // live in Core's vocabulary, but this fleet's pane ended with that program.
-                if t["state"].as_str() != Some("live") || lost(t) {
+                if t["state"].as_str() != Some("live") || lost(&t) {
                     bail!("pane_not_found: {pane} ended while waiting");
                 }
-                let state = status_word(t);
+                let state = status_word(&t);
                 let turn = t["turn"].as_u64().unwrap_or(0);
                 let proved = match proof {
                     None => until.contains(&state),
@@ -842,7 +926,7 @@ impl HerdrApp {
                     }
                 };
                 if proved {
-                    return Ok(json!({ "agent": info(t) }));
+                    return Ok(json!({ "agent": info(&t) }));
                 }
             } else {
                 bail!("pane_not_found: {pane} is already gone");
@@ -851,7 +935,11 @@ impl HerdrApp {
             if now >= deadline {
                 bail!("timeout: {pane} is not {until:?} after {ms} ms");
             }
-            let line = match tokio::time::timeout(deadline - now, lines.next_line()).await {
+            // A screen pushes no event: it is read again after a while.
+            let left = deadline - now;
+            let step = if silent { left.min(SCREEN_EVERY) } else { left };
+            let line = match tokio::time::timeout(step, lines.next_line()).await {
+                Err(_) if step < left => continue,
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => bail!("core ended the events subscription"),
                 Ok(Err(e)) => return Err(e.into()),
@@ -930,12 +1018,15 @@ impl HerdrApp {
                 Ok(json!({ "protocol": HERDR_PROTOCOL }))
             }
             "agent.list" => {
-                let agents: Vec<Value> = self.inventory().await?.iter().map(info).collect();
+                let mut agents = Vec::new();
+                for t in self.inventory().await? {
+                    agents.push(info(&self.seen(t).await));
+                }
                 Ok(json!({ "agents": agents }))
             }
             "agent.get" => {
                 let t = self.terminal(&s("target")).await?;
-                Ok(json!({ "agent": info(&t) }))
+                Ok(json!({ "agent": info(&self.seen(t).await) }))
             }
             "agent.rename" => {
                 let t = self.terminal(&s("target")).await?;
@@ -1252,26 +1343,50 @@ impl HerdrApp {
             "agent.prompt" => {
                 let t = self.terminal(&s("target")).await?;
                 let pane = t["address"].as_str().unwrap_or_default().to_string();
-                let a = info(&t);
-                let state = a["agent_status"].as_str().unwrap_or_default();
-                if a["agent"].is_null() || !matches!(state, "idle" | "done" | "working") {
-                    return Err(NotTaken(format!(
-                        "agent_not_accepting: {} is {state}",
-                        s("target")
-                    ))
-                    .into());
-                }
                 let mut params = json!({ "terminal": pane, "text": s("text") });
-                // Core's exact-state guard exists for idle and working. `done` cannot be guarded
-                // there, so the turn proof below is what counts for it.
-                if matches!(state, "idle" | "working") {
-                    params["if"] = json!(state);
+                // What a screen showed before the text was typed: it proves no turn.
+                let mut shown = None;
+                if let Some(kind) = read_off_screen(&t) {
+                    // Core knows nothing of this program: only a prompt known to be empty and
+                    // waiting is typed on, read just before.
+                    if !crate::program::screen::waits_empty(kind, &self.screen(&pane).await?) {
+                        return Err(NotTaken(format!(
+                            "agent_not_accepting: {} reports no status, and its screen does not show \
+                             an empty {kind} prompt that waits; nothing was typed",
+                            s("target")
+                        ))
+                        .into());
+                    }
+                    shown = Some("idle".to_string());
+                } else {
+                    let a = info(&t);
+                    let state = a["agent_status"].as_str().unwrap_or_default();
+                    if a["agent"].is_null() {
+                        return Err(NotTaken(format!(
+                            "agent_not_accepting: {} reports no status (OSC 7501) and its screen is \
+                             not one the fleet reads; nothing was typed",
+                            s("target")
+                        ))
+                        .into());
+                    }
+                    if !matches!(state, "idle" | "done" | "working") {
+                        return Err(NotTaken(format!(
+                            "agent_not_accepting: {} is {state}",
+                            s("target")
+                        ))
+                        .into());
+                    }
+                    // Core's exact-state guard exists for idle and working. `done` cannot be
+                    // guarded there, so the turn proof below is what counts for it.
+                    if matches!(state, "idle" | "working") {
+                        params["if"] = json!(state);
+                    }
                 }
                 let answer = self.rpc("terminal.send", params).await?;
                 if p["wait"].is_object() {
                     let wait = &p["wait"];
                     let ms = wait["timeout_ms"].as_u64().unwrap_or(30_000);
-                    let baseline = answer["status"].as_str().map(str::to_string);
+                    let baseline = shown.or_else(|| answer["status"].as_str().map(str::to_string));
                     let turn = answer["turn"]
                         .as_u64()
                         .unwrap_or_else(|| t["turn"].as_u64().unwrap_or(0));
@@ -1298,7 +1413,7 @@ impl HerdrApp {
         Ok(CoreFeed::new(
             lines,
             wr,
-            self.instance.clone(),
+            self.clone(),
             snapshot,
             wants_of(subs),
         ))
@@ -1328,6 +1443,8 @@ mod tests {
         drop_run_response: bool,
         /// (method, the whole answer line) instead of the fake's own.
         raw_answer: Option<(String, Value)>,
+        /// What `terminal.read` shows.
+        screen: Option<String>,
     }
 
     struct FakeCore {
@@ -1514,7 +1631,8 @@ mod tests {
                     }
                 }
                 "terminal.read" => {
-                    json!({"text":"screen text","complete":true,"how":"screen","why":null})
+                    let text = st.screen.clone().unwrap_or_else(|| "screen text".into());
+                    json!({"text":text,"complete":true,"how":"screen","why":null})
                 }
                 other => panic!("unexpected core method {other}"),
             }
@@ -2719,5 +2837,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(requests(&core, "terminal.kill")[0]["terminal"], "t2");
+    }
+
+    fn silent(core: &FakeCore, kind: &str, screen: &str) {
+        put_terminal(
+            core,
+            terminal(
+                "t1",
+                "/tree",
+                fleet_labels(&[("fleet.name", "w-1"), ("fleet.kind", kind)]),
+            ),
+        );
+        core.state.lock().unwrap().screen = Some(screen.into());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_reports_nothing_is_typed_to_only_at_an_empty_prompt() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        let boxed = format!("{0}\n❯ half a line\n{0}\n", "─".repeat(20));
+        for (kind, screen) in [
+            ("codex", "› half a line\n"),
+            ("codex", "$ \n"),
+            ("claude", boxed.as_str()),
+            ("cursor", "› \n"),
+        ] {
+            silent(&core, kind, screen);
+            let err = app
+                .call("agent.prompt", json!({"target":"w-1","text":"brief"}))
+                .await
+                .unwrap_err();
+            assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+            assert!(format!("{err:#}").contains("nothing was typed"), "{err:#}");
+        }
+        assert!(requests(&core, "terminal.send").is_empty());
+
+        silent(&core, "codex", "› \n");
+        let list = app.call("agent.list", json!({})).await.unwrap();
+        assert_eq!(list["agents"][0]["agent"], "codex");
+        assert_eq!(list["agents"][0]["agent_status"], "idle");
+        app.call("agent.prompt", json!({"target":"w-1","text":"brief"}))
+            .await
+            .unwrap();
+        let sent = requests(&core, "terminal.send");
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].get("if").is_none(), "Core knows no state to guard");
+    }
+
+    #[tokio::test]
+    async fn a_silent_agents_turn_is_proved_and_told_off_its_screen() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        silent(&core, "codex", "› \n");
+        // The screen as it was is no proof of a turn.
+        let err = app
+            .call(
+                "agent.prompt",
+                json!({"target":"w-1","text":"brief","wait":{"until":["idle"],"timeout_ms":100}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timeout"), "{err:#}");
+
+        let mut sub = app
+            .subscribe(&json!([{"type":"pane.agent_status_changed","pane_id":"t1"}]))
+            .await
+            .unwrap();
+        let mut next = async || -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), sub.next()).await;
+            serde_json::from_str(&line.unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(next().await["data"]["agent_status"], "idle");
+        core.state.lock().unwrap().screen =
+            Some("• Working (3s • esc to interrupt)\n\n› \n".into());
+        assert_eq!(next().await["data"]["agent_status"], "working");
     }
 }
