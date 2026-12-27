@@ -328,8 +328,8 @@ impl SweepConfig {
     }
 }
 
-/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
-/// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
+/// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. A repository's
+/// file sets only `rotate_at_tokens`, for its leads (`repo_rotate_at_tokens`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorConfig {
@@ -568,18 +568,40 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
         .collect())
 }
 
-/// The context size past which a lead or the coordinator is asked to rotate when the
-/// machine's fleet.toml sets none (#1168: about 80% of a long session's cost is re-reading it).
-pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 400_000;
+/// The context size past which the coordinator is asked to rotate when the machine's fleet.toml
+/// sets none (#1168: about 80% of a long session's cost is re-reading it; #2506: 400k was never
+/// met, sessions compact before it).
+pub const DEFAULT_ROTATE_AT_TOKENS: u64 = 150_000;
 
-/// The machine's rotation threshold in context tokens: `[coordinator] rotate_at_tokens`, else
-/// `DEFAULT_ROTATE_AT_TOKENS`. Implementers are never capped (`rotate::lead_rotations`).
+/// The same for a domain-lead: a lead stands at 93k to 147k after a compaction, so 150k would ask
+/// it again within the hour (#2506).
+pub const DEFAULT_LEAD_ROTATE_AT_TOKENS: u64 = 250_000;
+
+/// The coordinator's threshold in context tokens: `[coordinator] rotate_at_tokens`, else
+/// `DEFAULT_ROTATE_AT_TOKENS`.
 pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
     Ok(Some(
         coordinator_config(dir)?
             .rotate_at_tokens
             .unwrap_or(DEFAULT_ROTATE_AT_TOKENS),
     ))
+}
+
+/// The machine's threshold for domain-leads: the same key, else `DEFAULT_LEAD_ROTATE_AT_TOKENS`.
+/// Implementers are never capped (`rotate::lead_rotations`).
+pub fn lead_rotate_at_tokens(dir: &Path) -> Result<u64> {
+    Ok(coordinator_config(dir)?
+        .rotate_at_tokens
+        .unwrap_or(DEFAULT_LEAD_ROTATE_AT_TOKENS))
+}
+
+/// What the repository checked out at `checkout` sets for its own leads, over the machine's:
+/// `[coordinator] rotate_at_tokens` of its `.agent-fleet/fleet.toml`.
+pub fn repo_rotate_at_tokens(checkout: &Path) -> Option<u64> {
+    let src = std::fs::read_to_string(checkout.join(".agent-fleet/fleet.toml")).ok()?;
+    let table: toml::Table = src.parse().ok()?;
+    let set = table.get("coordinator")?.get("rotate_at_tokens")?;
+    u64::try_from(set.as_integer()?).ok().filter(|n| *n > 0)
 }
 
 /// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.

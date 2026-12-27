@@ -1635,9 +1635,15 @@ refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
-sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
+sets `[coordinator] rotate_at_tokens` (default 150000), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
-It also tells it after 3 automatic compactions in one session, once its turn is over. A
+It also tells it after 3 automatic compactions in one session, once its turn is over. The
+domain-leads are asked to hand themselves over by the same two rules, one at a time; their default
+is 250000. A value set in the machine's fleet.toml counts for both, and a repository's own
+`.agent-fleet/fleet.toml` may set the key for its leads, which then wins over the machine's. A
+file that holds only that key adds to the machine's; a binary from before refuses it, so add it
+once every host runs one that knows it. Implementers are never asked by size. `agent-fleet
+doctor` says when a threshold lies above what an agent ever held before it compacted. A
 coordinator that does not rotate, or whose rotation failed and left it in place, is told again
 after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
@@ -2654,7 +2660,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
-| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
+| `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>` |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |

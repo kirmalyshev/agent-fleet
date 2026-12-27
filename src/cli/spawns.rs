@@ -891,19 +891,17 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     }
     let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &sp.request.repo)?;
     cfg.vars.extend(set.iter().cloned());
-    let to = match to {
-        Some(t) => t.clone(),
-        None => cfg
-            .profiles
-            .get(&sp.request.profile)
-            .and_then(|p| p.fallback.clone())
-            .with_context(|| {
-                format!(
-                    "profile {:?} has no fallback; pass --to",
-                    sp.request.profile
-                )
-            })?,
-    };
+    let lead = state
+        .roles
+        .get(&sp.request.agent)
+        .is_some_and(|r| r.level == crate::event::Level::DomainLead);
+    let to = crate::handoff::handoff_to(&cfg, &sp.request.profile, to.as_deref(), lead)
+        .with_context(|| {
+            format!(
+                "profile {:?} has no fallback; pass --to",
+                sp.request.profile
+            )
+        })?;
     // #743: what closing the old pane stops or leaves, said before the request goes.
     let mut note = note.clone().unwrap_or_default();
     let mut warnings = Vec::new();

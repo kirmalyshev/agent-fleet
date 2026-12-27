@@ -925,10 +925,11 @@ pub fn no_checkout(repo: &str) -> anyhow::Error {
 }
 
 /// The top keys a repository's fleet.toml may hold and still add to the machine's file (#2027).
-const ADDED: [&str; 4] = ["ready", "retire", "sweep", "heavy"];
+const ADDED: [&str; 5] = ["ready", "retire", "sweep", "heavy", "coordinator"];
 
 /// Whether `src` is a repository's fleet.toml that adds to the machine's and does not replace
-/// it: it holds `ADDED` keys only. Its `[sweep]` is read from the file itself (`sweep`).
+/// it: it holds `ADDED` keys only. Its `[sweep]` is read from the file itself (`sweep`), and so is
+/// its `[coordinator]` (`repo_rotate_at_tokens`).
 pub(crate) fn is_addition(src: &str) -> bool {
     src.parse::<toml::Table>()
         .is_ok_and(|t| !t.is_empty() && t.keys().all(|k| ADDED.contains(&k.as_str())))

@@ -16229,6 +16229,16 @@
           "title": "2012: how long each repository's checks took, keyed `owner/repo`, and whether they are",
           "type": "object"
         },
+        "compacted_peak": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "when its life ends: it tells a rotation threshold that is never met.",
+          "title": "2506: the highest context size each agent's sessions held when one was compacted. Kept",
+          "type": "object"
+        },
         "compactions": {
           "additionalProperties": {
             "$ref": "#/$defs/Compactions"
