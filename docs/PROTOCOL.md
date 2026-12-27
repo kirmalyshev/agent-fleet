@@ -219,12 +219,12 @@ is a separate, explicit act, never implied by picking an option, and `approves` 
 question text it applies to. The answer to a host's escalation goes to `coordinator` (whoever
 holds the role when it is delivered), its text naming the host and its question: a host has no
 inbox (#1758). For a cleanup offer answered "Have an agent analyse the cleanup" the text ends with
-the `repo sample` command to run (#1891). With nobody in the role it waits, and it is never handed on. Every ask from an
-agent with a declared role is in the Inbox and
-answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
+the `repo sample` command to run (#1891). With nobody in the role it waits, and it is never handed on. Every question for the operator is
+in the Inbox and answerable, an implementer's too (#1181): the answer goes to the implementer and the hub also
 tells its lead (`msg.sent`, kind `FYI`, `ref` = the ask). An implementer's ask takes one answer:
-a second, different one is `409`; a repeat of it is a duplicate. An agent with no declared role
-is not in the Inbox.
+a second, different one is `409`; a repeat of it is a duplicate. A question of an agent with no
+declared role that names no addressee is the root coordinator's (#2714): it waits on the
+coordinator, who is rung for it, and is in the Inbox only while no coordinator is up.
 
 **Until it is taken** (#1350). An answered card leaves the Inbox when the Undo time is over and an
 agent has acked the answer; until then it is one folded line with what was chosen and who has it
@@ -609,8 +609,7 @@ are of the project the goal is in now.
   `task.assigned.agent`, `agent.role.agent`, `agent.role.lead`) a full agent id — or, for
   `msg.sent.to` only, the role name `coordinator`. A malformed or oversized event is `400`; a forbidden actor (any `human`,
   any `hub`, or a kind not in the table) is `403`. The board's `POST /board/answer`
-  (`{ask, answer, approve?, replaces?}`) is `400` for an unknown ask or an empty answer, `403` for
-  an ask outside the Inbox (an asker with no declared role); on one already answered a post that repeats the held answer and
+  (`{ask, answer, approve?, replaces?}`) is `400` for an unknown ask or an empty answer, on one already answered a post that repeats the held answer and
   `approve` is a duplicate (the held tell's id back, nothing appended), a differing answer is a
   re-answer only when `replaces` names the held one (`409` otherwise, so a stale tab cannot
   silently replace a newer answer), and one with a pending answer is `409`. Clients apply the same rules before sending,

@@ -658,7 +658,7 @@ impl State {
                 }
                 let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
                     // A question addressed to an agent (#1750) is not one a person holds.
-                    a.addressee.is_none()
+                    self.asked_of(a).is_none()
                         && a.task.as_deref() == Some(id)
                         && (a.by == root || Some(a.by.as_str()) == owner)
                 });

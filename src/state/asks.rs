@@ -734,11 +734,22 @@ impl State {
         of_worker || self.leads_domain(writer, repo)
     }
 
+    /// Whom `ask` is for: its addressee. An agent with no declared role has no lead to go to, so
+    /// its question is the root coordinator's (#2714). `None`: the operator's.
+    pub(crate) fn asked_of<'a>(&self, ask: &'a Ask) -> Option<&'a str> {
+        ask.addressee.as_deref().or_else(|| {
+            let roleless = crate::event::is_agent_id(&ask.by)
+                && !self.roles.contains_key(&ask.by)
+                && !self.roles.contains_key(&self.running_now(&ask.by));
+            (roleless && ask.cause.is_none() && ask.passes.is_empty()).then_some(COORDINATOR)
+        })
+    }
+
     /// Whether `writer`, an agent, may answer `ask` (#1750): the question is for an agent, and
     /// `writer` is that agent, after renames and handoffs, or the root coordinator. Never the
     /// asker, never an approval, and it does not matter who else is up.
     pub fn may_answer(&self, writer: &str, ask: &Ask) -> bool {
-        let Some(to) = ask.addressee.as_deref() else {
+        let Some(to) = self.asked_of(ask) else {
             return false;
         };
         let asker = writer == ask.by || writer == self.running_now(&ask.by);
@@ -749,7 +760,7 @@ impl State {
     /// Whom `ask` waits on now (#1750), computed and never stored: its addressee when it is up,
     /// else the root coordinator when up, else the operator (`None`), so no question is lost.
     pub fn answerer(&self, ask: &Ask) -> Option<String> {
-        let to = self.recipient(ask.addressee.as_deref()?);
+        let to = self.recipient(self.asked_of(ask)?);
         let asker = self.running_now(&ask.by);
         to.map(|l| self.running_now(l))
             .into_iter()
@@ -783,7 +794,7 @@ impl State {
         self.asks
             .iter()
             .filter_map(|(id, a)| match a {
-                AskState::Open(a) if a.addressee.is_some() => Some((id, a)),
+                AskState::Open(a) if self.asked_of(a).is_some() => Some((id, a)),
                 _ => None,
             })
             .filter_map(|(id, a)| {
@@ -819,17 +830,18 @@ impl State {
         a.open().filter(|a| self.answerer(a).is_none())
     }
 
-    /// The questions the board's Inbox shows: asks from any agent with a declared role (an
-    /// implementer's too, #1181) or a host's escalation (#567), open first, then the answered
-    /// ones. Agents with no declared role go through their lead. A question for an agent shows
-    /// only while nobody but the operator can take it, and an agent's answer never (#1750).
+    /// The questions the board's Inbox shows: the operator's, open first, then the answered
+    /// ones (an implementer's too, #1181; a host's escalation, #567). A question for an agent
+    /// shows only while nobody but the operator can take it, and an agent's answer never
+    /// (#1750).
     pub fn inbox(&self) -> Vec<InboxItem> {
-        // A host's escalation rings the root: it shows at the root's level.
+        // A host's escalation rings the root: it shows at the root's level. An asker with no
+        // role shows as the lowest.
         let level = |by: &str| {
             if by.starts_with("host:") {
-                return Some(Level::RootCoordinator);
+                return Level::RootCoordinator;
             }
-            self.roles.get(by).map(|r| r.level)
+            self.roles.get(by).map_or(Level::Implementer, |r| r.level)
         };
         self.asks
             .iter()
@@ -839,7 +851,7 @@ impl State {
                 AskState::Answered(x) if x.by.is_some() => None,
                 AskState::Open(ask) => Some(InboxItem {
                     id: id.clone(),
-                    level: level(&ask.by)?,
+                    level: level(&ask.by),
                     ask: ask.clone(),
                     answer: None,
                     holder: None,
@@ -850,7 +862,7 @@ impl State {
                 }),
                 AskState::Pending(p) => Some(InboxItem {
                     id: id.clone(),
-                    level: level(&p.ask.by)?,
+                    level: level(&p.ask.by),
                     ask: p.ask.clone(),
                     answer: p.prior.as_deref().cloned(),
                     holder: p.prior.as_deref().map(|a| self.holder(id, a)),
@@ -861,7 +873,7 @@ impl State {
                 }),
                 AskState::Answered(a) => Some(InboxItem {
                     id: id.clone(),
-                    level: level(&a.ask.by)?,
+                    level: level(&a.ask.by),
                     ask: a.ask.clone(),
                     answer: Some(a.clone()),
                     holder: Some(self.holder(id, a)),
@@ -1921,19 +1933,36 @@ mod tests {
             s.apply(&role(agent, level));
             s.apply(&ask_by(agent, agent));
         }
-        s.apply(&ask_by("agent:h/s/norole", "no role declared"));
-        let by: Vec<_> = s.inbox().into_iter().map(|i| i.ask.by).collect();
-        assert_eq!(
-            by.len(),
-            4,
-            "an implementer's ask is in; a role-less one stays out: {by:?}"
-        );
-        assert!(!by.iter().any(|b| b.ends_with("/norole")));
-        assert_eq!(
-            s.asks.len(),
-            5,
-            "they are still open asks for everyone else"
-        );
+        assert_eq!(s.inbox().len(), 4, "an implementer's ask is in");
+    }
+
+    /// #2714: the question of an asker with no role is the coordinator's, who is rung for it;
+    /// with none up it is the operator's, in the list and in its number alike.
+    #[test]
+    fn a_roleless_askers_question_is_the_coordinators_and_never_nobodys() {
+        let (rc, norole) = ("agent:h/s/rc", "agent:h/s/norole");
+        let mut s = State::default();
+        s.apply(&role(rc, Level::RootCoordinator));
+        let ask = ask_by(norole, "which one?");
+        s.apply(&ask);
+        let open = |s: &State| {
+            let listed = s.inbox().into_iter().filter(|i| i.answer.is_none()).count();
+            assert_eq!(listed, s.waits_for_operator());
+            listed
+        };
+        assert_eq!(open(&s), 1, "no coordinator is up");
+        let up = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": ask.ts,
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "agent.up",
+            "data": {"agent": rc, "host": "h", "state": "idle"}});
+        s.apply(&serde_json::from_value(up).unwrap());
+        assert_eq!(open(&s), 0);
+        let asked = s.asks[&ask.id].ask();
+        assert_eq!(s.answerer(asked).as_deref(), Some(rc));
+        assert!(s.may_answer(rc, asked));
+        let min = chrono::Duration::minutes(10);
+        let rung = s.asks_to_ring("agent:h/s/", ask.ts + min, min);
+        assert_eq!(rung.len(), 1);
+        assert_eq!(rung[0].1, rc);
     }
 
     #[test]

@@ -965,7 +965,8 @@ where
             if let Some(lead) = state.addressee_of(&me) {
                 bail!("nothing was raised: tell your lead {lead}, who asks the person");
             }
-            // The board shows no card of an agent with no role: nobody could answer it.
+            // A retire card is the person's, and a card of an agent with no role is the
+            // coordinator's (#2714).
             if !state.roles.contains_key(&me) {
                 bail!("nothing was raised: {me} has no declared role; tell your lead, who asks");
             }
