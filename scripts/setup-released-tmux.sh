@@ -100,7 +100,7 @@ case $(run agent-fleet --version) in
   show --program claude --port "$port"
   exits 1
   said "setup has started nothing yet"
-  grep -qE "tell Claude that you trust|Trust your project" "$t/out" ||
+  grep -qE "tell Claude that you trust|Trust your project|Trust your folder" "$t/out" ||
     { echo "setup-tmux: the stop does not ask for the folder's trust" >&2; exit 1; }
   ;;
 esac
