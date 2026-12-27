@@ -1491,4 +1491,15 @@ fn an_answer_to_one_case_is_among_all_the_notes_and_does_not_stand_open() {
     assert_eq!(board["notedAll"], 3);
     assert_eq!(open.len(), 2, "{open:?}");
     assert!(open.contains(&"from now on") && open.contains(&"old"));
+    // Under "All notes" it is struck as any other, and stays there, struck.
+    let id = (h.book.get().unwrap().entries.iter())
+        .find(|(_, e)| e.words == "this once")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    press(&mut h, "p1", now(), json!({"do": "strike", "note": id})).unwrap();
+    let book = h.book.get().unwrap();
+    assert!(!book.holds(&id));
+    let all = serde_json::to_value(super::super::decisions::noted(&h.state, book)).unwrap();
+    let line = (all.as_array().unwrap().iter()).find(|n| n["id"] == id.as_str());
+    assert!(line.unwrap()["struck"].is_string(), "{all}");
 }
