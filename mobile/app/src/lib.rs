@@ -245,9 +245,9 @@ async fn back<R: Runtime>(
     tauri::async_runtime::spawn(async move {
         match hubs.probe(&id).await {
             Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
-            Ok(Some(Err(agent_fleet_phone::Failure::Unreachable))) => {
-                away_late(&app, turn, &id, at).await
-            }
+            // Any other failure is "away", as on the hub's row: a hub on its way down takes the
+            // connection and drops it, which reads as another hub's.
+            Ok(Some(Err(_))) => away_late(&app, turn, &id, at).await,
             _ => {}
         }
     });
