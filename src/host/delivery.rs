@@ -594,7 +594,7 @@ impl Host {
                 }
                 match self.cfg.mux.question(&pane).await {
                     Question::Clear => {}
-                    Question::Open => {
+                    Question::Open | Question::Queued => {
                         ring.apply(id, Move::Block);
                         ring.skip(id, to, "its chat has an open question");
                         continue;

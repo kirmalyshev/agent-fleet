@@ -1509,6 +1509,11 @@ Claude of yours, not only this chat, and lets each start agents, which ask nothi
 access in the chat, where it runs any command without asking. For the one launch of the chat the
 fleet may act in your T3 Code; it ends that right after.
 
+While the chat waits for you, a `tell` to the coordinator says so to its sender, and `doctor`, `ps`
+and the board say it: at once while the new chat has not yet taken its place, after ten minutes
+later on. If a message stays queued in the chat (T3 Code keeps it through a restart of the app),
+the fleet sends nothing behind it and asks you to send or delete it.
+
 Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
 chat, which still believes it is the coordinator. While the app is closed nobody hands
 out work, and nothing starts the app after the computer restarts. The move needs the hub and every

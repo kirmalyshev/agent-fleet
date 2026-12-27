@@ -2648,6 +2648,19 @@ it. A question that opens between the look and the send is answered by the line;
 begins with `[fleet ` and ends with the event id) and tells the chat it is not the person's. The
 host's report says, as for `away`, a question open for ten minutes and a `t3` it does not find.
 
+**The waiting is seen.** A chat that asks for a yes is `blocked`, as one at a question. A `tell`
+to it prints that the coordinator waits for the person's answer or yes, and after ten minutes the
+host's report says so (`doctor`, `ps`, the board). Before the new chat has claimed, it is in no
+listing: the host finds it by the hook that ran in it and says its request at once, and a `tell
+coordinator` is refused with the same words. `setup`'s last test says it too.
+
+**A line T3 Code queued.** A send into a chat with an open request answers `Queued.`; the line
+runs when the turn ends. After a restart of the app it stays queued while the chat is at rest, and
+runs beside whatever is sent next (seen on 0.1.17). So a chat with a `queued` run in
+`recentRuns` of `t3_thread_read` is not proved idle: nothing is sent, the line is found in the
+messages once it runs, and after ten minutes the report asks the person to send or delete it. The
+host does not touch the queue: its token reads only.
+
 `agent-fleet hook mail` is a `PostToolUse` hook (every tool) for Claude Code and Devin CLI: it
 takes the doorbells in its own mailbox and prints them as
 `hookSpecificOutput.additionalContext`, which both harnesses add to the agent's context. Only when

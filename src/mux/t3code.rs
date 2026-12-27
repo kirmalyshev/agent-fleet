@@ -821,6 +821,14 @@ impl T3Code {
         if waiting == Some(true) || pending > Some(0) {
             return Question::Open;
         }
+        // After a restart of the app a queued message stays unrun while the chat is at rest,
+        // and runs, beside the new one, on the next send (seen on 0.1.17).
+        let queued = read["recentRuns"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r["status"] == "queued"));
+        if queued {
+            return Question::Queued;
+        }
         let at_rest = |t: &Value| {
             matches!(
                 status_of(t["status"].as_str().unwrap_or_default(), false),

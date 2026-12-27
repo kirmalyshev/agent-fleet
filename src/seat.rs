@@ -321,6 +321,21 @@ pub(crate) fn hooked(data_dir: &Path, var: impl Fn(&str) -> Option<String>) {
     }
 }
 
+/// The chat of a move under way that no claim has seated yet, known by the hook that ran in it.
+pub(crate) fn starting(data_dir: &Path, session: &str) -> Option<(Place, String)> {
+    let Read::Seat(Seat {
+        attempt,
+        at: At::Starting { place, .. },
+        ..
+    }) = read(data_dir)
+    else {
+        return None;
+    };
+    let hook = std::fs::read(data_dir.join(HOOKED)).ok()?;
+    let hook: Claim = serde_json::from_slice(&hook).ok()?;
+    (place.session == session && hook.attempt == attempt).then_some((place, hook.thread))
+}
+
 /// The chat gives up waiting to be seated. Under the lock the host seats under: either it is
 /// seated by now, and the role is its own (`true`), or its claim is gone and nothing seats it.
 pub(crate) fn withdraw(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -> Result<bool> {

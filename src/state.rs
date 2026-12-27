@@ -501,7 +501,14 @@ pub const NO_START: &str = "no agent can start here: ";
 pub const AWAY_KIND: &str = "away";
 pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
 /// The words where a question in the chat stays open.
-pub const AWAY_QUESTION: &str = "the coordinator waits for your answer in T3 Code";
+pub const AWAY_QUESTION: &str =
+    "the coordinator waits for your answer or your yes in its chat in T3 Code";
+/// The words while the chat a move started asks before it has taken the role.
+pub const AWAY_NEW_CHAT: &str = "the new coordinator waits for your yes in T3 Code: open the \
+    chat `coordinator` and approve what it asks";
+/// The words where a message stays queued in the chat.
+pub const AWAY_QUEUED: &str = "a message waits unsent in the coordinator's chat in T3 Code, and \
+    tells wait behind it: open the chat and send or delete it";
 /// The words where nothing can be sent to the chat.
 pub const AWAY_NO_T3: &str = "tells cannot reach the coordinator: the `t3` program is not found \
     on this machine; install T3 Code's command line";

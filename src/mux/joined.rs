@@ -131,6 +131,10 @@ pub(crate) enum Away {
     Refused,
     /// A question in the chat has been open for long: nothing is sent into it meanwhile.
     Question,
+    /// The chat a move has just started asks the person before it has taken the role.
+    NewChat,
+    /// A message waits unrun in the chat for long: nothing is sent into it meanwhile.
+    Queued,
     /// The `t3` program was not found, so nothing can be sent.
     NoCommand,
 }
@@ -171,6 +175,10 @@ struct SeatSide {
     busy: Mutex<Option<(Instant, Question)>>,
     /// Since when the chat has waited for the person.
     asked: Mutex<Option<Instant>>,
+    /// Since when a queued message has held the tells up.
+    queued: Mutex<Option<Instant>>,
+    /// Whether the chat of a move under way asks the person.
+    new_asks: std::sync::atomic::AtomicBool,
     /// A send was due and there was no `t3` to do it with.
     no_t3: std::sync::atomic::AtomicBool,
     /// The `t3` program a test gives, by its full path.
@@ -221,6 +229,8 @@ impl Joined {
                 unread: Mutex::new(None),
                 busy: Mutex::new(None),
                 asked: Mutex::new(None),
+                queued: Mutex::new(None),
+                new_asks: Default::default(),
                 no_t3: Default::default(),
                 #[cfg(test)]
                 t3_program: Mutex::new(None),
@@ -402,8 +412,19 @@ impl Joined {
         {
             return Some(why);
         }
+        if self
+            .seat
+            .new_asks
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // No time to wait out: the move stands still until the person says yes.
+            return Some(Away::NewChat);
+        }
         if self.seat.asked.lock().unwrap().is_some_and(long) {
             return Some(Away::Question);
+        }
+        if self.seat.queued.lock().unwrap().is_some_and(long) {
+            return Some(Away::Queued);
         }
         let no_t3 = self.seat.no_t3.load(std::sync::atomic::Ordering::Relaxed);
         no_t3.then_some(Away::NoCommand)
@@ -503,9 +524,14 @@ impl SeatSide {
     /// The chat's pane, or none. It never fails: a server that does not answer leaves the pane
     /// with its state unknown.
     async fn panes(&self) -> Panes {
-        let Some((place, thread)) = self.chat() else {
+        let chat = self.chat();
+        let new_asks = chat.is_none() && self.new_chat_asks().await;
+        self.new_asks
+            .store(new_asks, std::sync::atomic::Ordering::Relaxed);
+        let Some((place, thread)) = chat else {
             *self.unread.lock().unwrap() = None;
             *self.asked.lock().unwrap() = None;
+            *self.queued.lock().unwrap() = None;
             self.no_t3
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             return Panes::new();
@@ -548,6 +574,22 @@ impl SeatSide {
             server: 0,
         };
         Panes::from([(SEAT_PANE.to_string(), pane)])
+    }
+
+    /// Whether the chat a move has started, not yet seated and so not listed, waits for the
+    /// person: the first thing it runs is the claim.
+    async fn new_chat_asks(&self) -> bool {
+        let starting = self
+            .beside
+            .then(|| crate::seat::starting(&self.data_dir, &self.session));
+        let Some((place, thread)) = starting.flatten() else {
+            return false;
+        };
+        let Ok(t3) = self.server(&place) else {
+            return false;
+        };
+        let status = within_limit(t3.thread_status(&thread)).await;
+        matches!(status, Ok(Some("blocked")))
     }
 
     /// Whether the chat is there: `false` only when T3 Code itself says it is over, an error
@@ -595,6 +637,10 @@ impl SeatSide {
             return Question::Unread;
         };
         let found = look(&t3, &thread).await;
+        {
+            let mut queued = self.queued.lock().unwrap();
+            *queued = (found == Question::Queued).then(|| queued.unwrap_or_else(Instant::now));
+        }
         *self.busy.lock().unwrap() = (found != Question::Clear).then(|| (Instant::now(), found));
         found
     }

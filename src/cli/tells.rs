@@ -164,6 +164,18 @@ async fn ack_shown(ctx: &Ctx, me: &Actor) -> Result<()> {
 fn tell_to(s: &State, agent: &str) -> Result<String> {
     if agent == COORDINATOR {
         if s.coordinator().is_none() {
+            // The coordinator's chat asks before it has taken the role (#2227).
+            let asking = s.agents.values().any(|a| {
+                a.state == AgentState::Blocked && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+            }) || s
+                .hosts
+                .values()
+                .any(|h| h.away.as_deref() == Some(crate::state::AWAY_NEW_CHAT));
+            if asking {
+                bail!(
+                    "not sent: the new coordinator waits for the person's yes in its chat in T3 Code and has not taken the role yet; tell again once it has"
+                );
+            }
             bail!(
                 "nobody holds the coordinator role: no agent that is up declared root-coordinator (`agent-fleet role me root-coordinator`)"
             );
@@ -554,6 +566,13 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .recipient(&to)
         .and_then(|r| state.agents.get(r))
         .is_some_and(|a| a.pane.as_deref().is_some_and(crate::mux::taken_pane));
+    // The seated chat at a question or a request of its own (#2227).
+    let chat_asks = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| {
+            a.state == AgentState::Blocked && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+        });
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
     // Before the tell: a GO whose goal is refused is not sent.
@@ -727,7 +746,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if let Some(note) = note {
         eprintln!("agent-fleet: {note}");
     }
-    if busy {
+    if chat_asks {
+        println!(
+            "queued: {} waits for the person's answer or yes in its chat in T3 Code; sent into the chat once that is at rest ({waiting} pending)",
+            short(agent)
+        );
+    } else if busy {
         let how = if recipient_chat {
             "sent into its chat once that is at rest"
         } else if recipient_queues {
@@ -1015,6 +1039,15 @@ mod tests {
         assert!(err(tell_to(&s, "agent:h/s/w9:p1")).contains("is not up"));
         assert!(err(tell_to(&s, "w9:p1")).contains("no agent named"));
         assert!(err(tell_to(&s, COORDINATOR)).contains("nobody holds the coordinator role"));
+        // A chat that asks before it has taken the role: the sender reads that (#2227).
+        up(&mut s, "agent:h/s/seat");
+        let seat = s.agents.get_mut("agent:h/s/seat").unwrap();
+        seat.pane = Some(crate::mux::SEAT_PANE.into());
+        assert!(err(tell_to(&s, COORDINATOR)).contains("nobody holds"));
+        let seat = s.agents.get_mut("agent:h/s/seat").unwrap();
+        seat.state = AgentState::Blocked;
+        assert!(err(tell_to(&s, COORDINATOR)).contains("waits for the person's yes"));
+        s.agents.remove("agent:h/s/seat");
         up(&mut s, "agent:h/s/w1:p1");
         assert_eq!(tell_to(&s, "agent:h/s/w1:p1").unwrap(), "agent:h/s/w1:p1");
         assert_eq!(tell_to(&s, "w1:p1").unwrap(), "agent:h/s/w1:p1");
