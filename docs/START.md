@@ -17,9 +17,7 @@ At the end, open the board for me, signed in. Then tell me how my questions reac
 
 Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in
 and to set the fleet up. If Claude Code has not been told to trust your project's folder, setup stops
-before it starts anything and says what you type. With Claude as the coordinator and the T3 Code
-desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal. After
-a yes for T3 Code, approve there what the new chat asks, right after the start. At the end, with your yes, it tests the fleet with
+before it starts anything and says what you type. At the end, with your yes, it tests the fleet with
 one small task on your agent program's plan: an agent reads your project and says in one sentence
 what it is. When it is done, open the board and tell the coordinator what you want.
 [Your first day](FIRST-DAY.md) shows what to say.

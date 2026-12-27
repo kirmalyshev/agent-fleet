@@ -215,7 +215,7 @@ After a restart of this computer, open T3 Code and run `agent-fleet setup`.";
 pub(super) const MOVE_LATER: &str = "the coordinator is in herdr. For a chat in T3 Code:\n  \
                                      agent-fleet coordinator move --to t3code";
 
-pub(super) const SEATED: &str = "  √ your coordinator is the chat \"coordinator\" in T3 Code";
+pub(super) const SEATED: &str = "  ✓ your coordinator is the chat \"coordinator\" in T3 Code";
 
 fn not_moved(why: &str) -> String {
     format!(
