@@ -829,7 +829,8 @@ pub(crate) enum Cmd {
     /// the handoff could not close; the worktree is the replacement's. For an agent on another
     /// host the retire is queued and the command returns at once: read the answer with
     /// `--result <event id>` (an agent that asked is also sent it). An agent needs the
-    /// person's yes: `ask retire <agent>`, then `--card <id>`.
+    /// person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an
+    /// agent that the cleanup would take as it is.
     Retire {
         /// The agent: a name or full id.
         #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]

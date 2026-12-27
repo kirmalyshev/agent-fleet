@@ -16,7 +16,7 @@ use crate::host::Host;
 use crate::hub::{FNV_START, fnv1a};
 use crate::idle_state::Ring;
 use crate::program::screen::{through_box, typed};
-use crate::quiet::Pane;
+use crate::quiet::{Pane, QUIET_BEFORE_RETIRE};
 pub(crate) use crate::state::AUTO_RETIRE_RULE;
 use crate::state::State;
 use crate::state::{find_spawn, worktree_of};
@@ -116,6 +116,63 @@ pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
     a.bg_job && now - a.since < HELD_CAP
 }
 
+/// The tree of `id`: the one scanned, else the directory it was first seen in.
+fn tree_of(s: &State, id: &str, a: &crate::state::Agent) -> Option<String> {
+    worktree_of(s, a)
+        .map(|(_, w)| w.state.path.clone())
+        .or_else(|| s.first_cwd.get(id).cloned())
+}
+
+/// Whether `[idle] exempt` names the agent or its tree.
+fn exempt(c: &Config, id: &str, tree: Option<&str>) -> bool {
+    let base = tree.and_then(|p| p.trim_end_matches('/').rsplit('/').next());
+    c.exempt
+        .iter()
+        .any(|e| e == short(id) || Some(e.as_str()) == base)
+}
+
+/// The proofs of the `task.ended` cleanup that the fleet state shows and `id` lacks (#2674);
+/// none: a lead's `retire` of it needs no card. The host proves the rest before the pane
+/// closes: its settings, the screen, the tree and the open PRs.
+pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<String> {
+    let Some(a) = s.agents.get(id) else {
+        return vec!["it is not up".into()];
+    };
+    let mut out = Vec::new();
+    match a.state {
+        AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
+            out.push("it has not rested for 5 minutes".into());
+        }
+        // `ended_keeps` says that it works.
+        AgentState::Idle | AgentState::Done | AgentState::Working => {}
+        _ => out.push("a prompt waits in it, or its screen is not read".into()),
+    }
+    if !crate::state::find_spawn(s, id).is_some_and(|sp| !sp.adopted) {
+        out.push("the fleet did not start it".into());
+    }
+    if s.superseded(id).is_none() && !s.tasks.values().any(|t| t.owner_or_finisher() == Some(id)) {
+        out.push("it has no task that ended".into());
+    }
+    out.extend(ended_keeps(s, id, a, now).iter().map(ToString::to_string));
+    out
+}
+
+/// Why this host's settings keep its cleanup from `id`.
+pub(crate) fn cleanup_off(host: &Host, state: &State, id: &str) -> Option<&'static str> {
+    let a = state.agents.get(id)?;
+    let c = idle_configs(host, state)(id);
+    if exempt(&c, id, tree_of(state, id, a).as_deref()) {
+        return Some("`[idle] exempt` names it");
+    }
+    if !c.auto_retire {
+        return Some("the cleanup is off for its repository (auto_retire)");
+    }
+    host.cfg
+        .mux
+        .state_from_a_file(a.kind.as_deref())
+        .then_some("its program's state is only read from a file")
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
@@ -162,16 +219,8 @@ pub fn due(
         }
         let sp = crate::state::find_spawn(s, id);
         let c = cfg(id);
-        let wt = worktree_of(s, a)
-            .map(|(_, w)| w.state.path.clone())
-            .or_else(|| s.first_cwd.get(id).cloned());
-        let base = wt
-            .as_deref()
-            .and_then(|p| p.trim_end_matches('/').rsplit('/').next());
-        if c.exempt
-            .iter()
-            .any(|e| e == short(id) || Some(e.as_str()) == base)
-        {
+        let wt = tree_of(s, id, a);
+        if exempt(&c, id, wt.as_deref()) {
             continue;
         }
         // A pane with a prompt waiting (Blocked) or a screen the host could not read
@@ -281,7 +330,10 @@ pub fn due(
             // #913: only this rule's own asks count — a manual `retire` refused in the same
             // stretch is not the rule having asked.
             let asked = asks.iter().any(|r| {
-                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE) && r.since >= since
+                r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
+                    && r.since >= since
+                    // A lead's ask that the host refused does not stop the rule's own (#2674).
+                    && r.by.starts_with("host:")
             });
             let open = asks.iter().any(|r| r.open());
             // Asked once per idle stretch; while an ask for it still runs, ring nobody either.
@@ -593,11 +645,9 @@ async fn ask_retire(host: &Host, agent: &str, project: &str, rule: Option<&str>,
     host.publish(ask.re(stretch)).await;
 }
 
-/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
-/// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
-/// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
-pub(crate) async fn idle(host: &Host, state: &State) {
-    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+/// Each agent's `[idle]` settings on this host: its spawn repository's, the machine's
+/// `[idle.repos]` over them.
+fn idle_configs<'a>(host: &Host, state: &'a State) -> impl Fn(&str) -> Config + use<'a> {
     let cfgs: BTreeMap<String, crate::fleet_config::IdleConfig> = host
         .cfg
         .checkouts_now()
@@ -618,7 +668,7 @@ pub(crate) async fn idle(host: &Host, state: &State) {
         .config_dir
         .as_deref()
         .map_or_else(|| Ok(Default::default()), crate::fleet_config::idle_repos);
-    let cfg = |id: &str| {
+    move |id: &str| {
         let spawned = find_spawn(state, id).and_then(|sp| {
             let repo = &sp.request.repo;
             let mut c = cfgs.get(repo)?.clone();
@@ -636,7 +686,15 @@ pub(crate) async fn idle(host: &Host, state: &State) {
                 ..Default::default()
             })
         }
-    };
+    }
+}
+
+/// Idle agents are rung to their lead (`IDLE`, `HELD`, `UNMANAGED`); one whose task ended
+/// (unless its repo set `auto_retire = false`), or whose review was recorded, is asked to retire
+/// (#712, #903), one at a time. The reducer marks each ring, so a restart does not ring twice.
+pub(crate) async fn idle(host: &Host, state: &State) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    let cfg = idle_configs(host, state);
     // One rule retire at a time (#1390), so a wrong rule cannot sweep the host: none while an
     // earlier one is still open, and at most one new one a pass.
     let mut retiring = state.retires.values().any(|r| {
@@ -3686,6 +3744,88 @@ mod tests {
         pane_read(&format!(
             "⏺ Done.\n\n{rule}\n❯ {typed}\n{rule}\n  {below}\n"
         ))
+    }
+
+    /// #2674: what a lead's `retire` with no card is refused for is the cleanup's own list.
+    #[test]
+    fn a_retire_with_no_card_lacks_nothing_or_names_the_proof() {
+        const A: &str = "agent:h/s/a";
+        let mut done = state();
+        spawned(&mut done, A);
+        on_screen(&mut done, A);
+        merged(&mut done);
+        let at = t0() + Duration::minutes(10);
+        assert_eq!(cleanup_missing(&done, A, at), Vec::<String>::new());
+        type Change = fn(&mut State);
+        let cases: [(&str, Change); 6] = [
+            ("working", |s| {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Working
+            }),
+            ("a prompt waits", |s| {
+                s.agents.get_mut("agent:h/s/a").unwrap().state = AgentState::Blocked
+            }),
+            ("did not start it", |s| {
+                s.spawns.get_mut("sp").unwrap().adopted = true
+            }),
+            ("no task that ended", |s| s.tasks.clear()),
+            ("open task", |s| {
+                let working = crate::event::TaskState::Working;
+                let a = Some("agent:h/s/a".into());
+                let task = crate::state::task_for_test("p", "u", working, a, t0());
+                s.tasks.insert("task:p/u".into(), task);
+            }),
+            ("is open", |s| {
+                let open = crate::pr_lifecycle::OpenPr {
+                    implementer: Some("agent:h/s/a".into()),
+                    ..Default::default()
+                };
+                let open = crate::pr_lifecycle::PrLifecycle::Open(Box::new(open));
+                s.prs.insert("o/r#7".into(), open);
+            }),
+        ];
+        for (want, change) in cases {
+            let mut s = done.clone();
+            change(&mut s);
+            let missing = cleanup_missing(&s, A, at).join("; ");
+            assert!(missing.contains(want), "{want}: {missing}");
+        }
+        let soon = cleanup_missing(&done, A, t0() + Duration::minutes(2)).join("; ");
+        assert!(soon.contains("5 minutes"), "{soon}");
+    }
+
+    /// #2674: the host's proofs for a rule ask an agent wrote: its setting and the screen.
+    #[tokio::test]
+    async fn an_agents_rule_ask_passes_the_hosts_proofs_or_is_refused() {
+        for (typed, by, want) in [
+            ("", "agent:h/s/lead", None),
+            ("rm -rf no", "agent:h/s/lead", Some("unsent draft")),
+            ("rm -rf no", "host:h", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let screen = vec![box_screen(typed, "")];
+            let (host, _stub) = run(dir.path(), &[("agent.read", screen)]).await;
+            let s = finished(&host, &["a"]);
+            let id = s.agents.keys().next().unwrap().clone();
+            let ask = crate::retire_state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id,
+                    host: host.cfg.host.clone(),
+                    decide: None,
+                    rule: Some(crate::state::TASK_ENDED_RULE.into()),
+                    replace_lead: None,
+                },
+                by.into(),
+                "p".into(),
+                Utc::now(),
+                None,
+            );
+            let got = crate::retire::unproven_here(&host, &s, &ask).await;
+            match want {
+                None => assert_eq!(got, None, "{by}"),
+                Some(want) => assert!(got.unwrap().contains(want), "{by}"),
+            }
+        }
     }
 
     /// #905's case: an operator types in a finished agent's pane. No ask however long the

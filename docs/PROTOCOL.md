@@ -3621,6 +3621,16 @@ deliberately starts outside its own parents, such as through `systemd-run`. `--p
 the host's own retires and `setup` retiring the agent of its own test need no card.
 `[retire] by_agents = true` in the machine's `fleet.toml` turns the rule off.
 
+**With no card, a lead asks for the cleanup now.** A `retire <agent>` with no `--decide`, no
+`--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
+`<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
+the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
+what is missing. It writes `retire.requested` with `rule: idle.task_ended`, so the host treats it
+as its own rule's ask (new work, open PRs, the tree, commits on no remote), and before it runs it
+the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
+(an empty input box, no list of sessions, no background shell). A host older than this rule skips
+those last two. A refusal there does not stop the cleanup's own ask later.
+
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
 prints its answer and the other hosts' tree lines, and fails while there is none; a request is

@@ -28,6 +28,8 @@ use crate::sweep::{Keep, Phrase};
 mod kept;
 pub(crate) mod mux_left;
 mod serve;
+#[cfg(test)]
+pub(crate) use serve::unproven_here;
 
 pub(crate) use kept::DIR as KEPT_DIR;
 

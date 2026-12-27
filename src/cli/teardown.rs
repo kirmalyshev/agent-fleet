@@ -274,23 +274,43 @@ async fn hub_state(ctx: &Ctx) -> Result<State> {
     )
 }
 
-/// Refuses an agent's `retire <agent>` without the person's yes.
-async fn gate(ctx: &Ctx, agent: &str, by: &str, card: Option<&str>) -> Result<()> {
+/// Refuses an agent's `retire <agent>` without the person's yes. With no card, its lead's
+/// `retire` of an agent the cleanup would take is that cleanup asked for now (`Some`: the
+/// idle stretch the ask is about, #2674). `plain`: no `--decide`, `--replace-lead` and so on.
+async fn gate(
+    ctx: &Ctx,
+    agent: &str,
+    by: &str,
+    card: Option<&str>,
+    plain: bool,
+) -> Result<Option<String>> {
     let Err(why) = person() else {
-        return Ok(());
+        return Ok(None);
     };
     if by_agents(ctx) {
-        return Ok(());
+        return Ok(None);
     }
     let state = hub_state(ctx).await?;
     if state.retires_setup_probe(by, agent) {
-        return Ok(());
+        return Ok(None);
     }
     let refused = match card {
         Some(card) => match state.card_to_retire(card, agent) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(None),
             Err(e) => e,
         },
+        None if plain && state.chain(agent).contains(&by) => {
+            let missing = crate::idle::cleanup_missing(&state, agent, chrono::Utc::now());
+            match state.agents.get(agent) {
+                _ if !missing.is_empty() => format!(
+                    "with no card a lead retires only an agent the cleanup would take: {}",
+                    missing.join("; ")
+                ),
+                Some(_) if state.retire_open(agent) => "a retire of it is already open".into(),
+                Some(a) => return Ok(Some(a.stretch().to_rfc3339())),
+                None => "it is not up".into(),
+            }
+        }
         None => "an agent retires another only with the person's yes".into(),
     };
     bail!(
@@ -403,7 +423,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     // the result that releases its tasks and keeps.
     let sweeps_before: std::collections::HashSet<String> = state.sweeps.keys().cloned().collect();
     let me = ctx.me().await?;
-    let (project, req) = retire::request(
+    let (project, mut req) = retire::request(
         &state,
         agent,
         &host,
@@ -417,8 +437,13 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     )?;
     // As given: `ask_id` names open questions, and this one has its answer.
     let card = card.clone();
+    let mut stretch = None;
     if !*pane_only {
-        gate(ctx, &req.agent, &me.id, card.as_deref()).await?;
+        let plain = decide.is_none() && replace_lead.is_none();
+        stretch = gate(ctx, &req.agent, &me.id, card.as_deref(), plain).await?;
+        if stretch.is_some() {
+            req.rule = Some(crate::state::TASK_ENDED_RULE.into());
+        }
     }
     let target_agent = req.agent.clone();
     let target_host = req.host.clone();
@@ -440,7 +465,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         bail!("{agent}: {why}");
     }
     let mut e = Envelope::new(me, &project, body);
-    e.re = card;
+    e.re = stretch.or(card);
     let (ty, id) = (e.body.type_name(), e.id.clone());
     // The hub's append order is the life-pinning order: a spooled request the host has
     // not seen is not a retire this command can wait on, so it is sent or refused here.
