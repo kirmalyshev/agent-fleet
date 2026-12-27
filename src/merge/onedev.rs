@@ -164,6 +164,35 @@ fn refspec(commit: &str, branch: &str) -> Result<String> {
     Ok(format!("{commit}:refs/heads/{branch}"))
 }
 
+/// The settings that map `url` to itself.
+fn unrewritten(url: &str) -> [String; 2] {
+    ["insteadOf", "pushInsteadOf"].map(|key| format!("url.{url}.{key}={url}"))
+}
+
+/// Refuses when git would still push `url` somewhere else: a rewrite of exactly this address is
+/// as long as the fleet's own, and the one read first wins. A shorter one loses to the fleet's.
+async fn goes_where_said(co: &Path, url: &str) -> Result<()> {
+    let settings = git(co, &["config", "-z", "--list"])
+        .await
+        .map_err(|e| anyhow!("git config: {e}"))?;
+    let other = settings.split('\0').find_map(|entry| {
+        let (key, value) = entry.split_once('\n')?;
+        let rest = key.strip_prefix("url.")?;
+        let base = rest
+            .strip_suffix(".insteadof")
+            .or_else(|| rest.strip_suffix(".pushinsteadof"))?;
+        (value == url && base != url).then_some(base)
+    });
+    if let Some(base) = other {
+        bail!(
+            "git's settings rewrite {} to {} (url.<x>.insteadOf or pushInsteadOf), so nothing is pushed",
+            crate::cmdline::without_userinfo(url),
+            crate::cmdline::without_userinfo(base)
+        );
+    }
+    Ok(())
+}
+
 /// `git push` of that one refspec. It runs in a person's checkout, with the token in its
 /// environment, so what the checkout's and the person's git settings would add is turned off:
 /// hooks, tags and submodules pushed along, and another account's credentials.
@@ -171,6 +200,11 @@ fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command 
     let mut cmd = tokio::process::Command::new("git");
     scrub_git_env(&mut cmd);
     cmd.arg("-C").arg(co);
+    // `url.<x>.insteadOf` and `pushInsteadOf` of the person's would send the push elsewhere, over
+    // SSH on their own key. The longest match wins, and nothing is longer than the whole address.
+    for set in unrewritten(url) {
+        cmd.args(["-c", &set]);
+    }
     for set in [
         "core.hooksPath=/dev/null",
         "credential.helper=",
@@ -189,6 +223,7 @@ fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command 
 
 /// The one push, with the token in git's environment. An `Err` carries the server's words.
 async fn push(co: &Path, server: &Server, refspec: &str) -> Result<()> {
+    goes_where_said(co, &server.git_url()).await?;
     let mut cmd = push_command(co, &server.git_url(), refspec);
     cmd.envs(server.git_auth()?);
     let out = crate::kill::limited(cmd, PUSH_LIMIT).await?;
