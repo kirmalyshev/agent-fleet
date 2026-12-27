@@ -708,7 +708,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::state::Limits::default(),
         Err(e) => return Err(e).context("read fleet.toml"),
     };
-    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits, chrono::Utc::now());
     // #456: what each open PR looks like, for the log; only a changed one is written.
     let mut observed = (Vec::new(), Vec::new());
     // #848: the agents whose PR's checks ended while they wait.

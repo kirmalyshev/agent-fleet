@@ -3002,7 +3002,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         ));
     }
     for (key, q) in &s.quotas {
-        if q.exhausted {
+        if q.exhausted_at(now) {
             out.push(finding(
                 "quota",
                 key,
@@ -6743,6 +6743,11 @@ mod tests {
         // Nearly full with no reset known: no finding.
         s.quotas
             .insert("h3:claude".into(), quota(false, vec![("day", 99.0, None)]));
+        // #2714: flagged out, and its reset has passed since the reading: no finding.
+        let passed = Some(now - Duration::minutes(1));
+        let mut reset = quota(true, vec![("5h", 100.0, passed)]);
+        reset.read_at = now - Duration::minutes(10);
+        s.quotas.insert("h4:claude".into(), reset);
         // Room to run: no finding.
         s.quotas.insert(
             "h:devin".into(),
