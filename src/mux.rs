@@ -18,6 +18,8 @@ use tokio::sync::watch;
 
 mod herdr;
 mod herdr_app;
+#[cfg(test)]
+pub(crate) use herdr_app::tests::{shell_core, typed};
 mod joined;
 mod orca;
 mod t3code;

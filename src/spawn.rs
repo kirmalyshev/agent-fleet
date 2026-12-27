@@ -7205,6 +7205,39 @@ profile = "devin"
         assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
     }
 
+    /// `exec` leaves the agent with the shell's pid: that is no shell alone in its pane, and the
+    /// spawn neither types ctrl-c into its agent nor takes its tree away.
+    #[tokio::test]
+    async fn herdr_app_spawn_leaves_its_agent_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        std::fs::write(co.join(".git/info/exclude"), ".worktree/\n").unwrap();
+        let bin = crate::tmpdir::base().unwrap().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(
+            &bin.join("claude"),
+            "#!/bin/sh\necho '2.1.300 (Claude Code)'\n",
+        );
+        let (mut host, _stub) = run(dir.path(), &[]).await;
+        let (mux, core) = crate::mux::shell_core(dir.path()).await;
+        Arc::get_mut(&mut host).unwrap().cfg.mux = mux;
+        let asked = spawn_of(SpawnRequested {
+            profile: "sonnet".into(),
+            ..req(None)
+        });
+        execute(&host, "req1", &asked, &State::default(), busy(&host)).await;
+        let said = result(&host).unwrap();
+        assert!(said.ok, "{:?}", said.error);
+        assert!(co.join(".worktree").exists(), "{:?}", said.error);
+        let typed = crate::mux::typed(&core);
+        let exec = typed
+            .iter()
+            .position(|(_, p)| p["text"].as_str().is_some_and(|t| t.starts_with("exec ")))
+            .expect("the agent was started");
+        let after = &typed[exec + 1..];
+        assert!(after.iter().all(|(m, _)| m == "terminal.send"), "{after:?}");
+    }
+
     #[tokio::test]
     async fn herdr_app_refuses_an_old_claude_before_any_tree_or_terminal() {
         let dir = tempfile::tempdir().unwrap();

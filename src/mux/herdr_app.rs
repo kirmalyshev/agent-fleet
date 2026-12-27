@@ -1066,11 +1066,14 @@ impl HerdrApp {
                         s("pane_id")
                     ))
                 })?;
-                Ok(json!({ "process_info": {
-                    "pane_id": t["address"],
-                    "shell_pid": pid,
-                    "foreground_process_group_id": t["foreground"]["pid"],
-                }}))
+                let mut info = json!({ "pane_id": t["address"], "shell_pid": pid });
+                // `agent.start` types `exec`, so the agent keeps the shell's pid: past the
+                // setup shell, equal numbers would say the shell is alone under a live agent.
+                // No group is told there, which reads as "cannot tell".
+                if t["labels"]["fleet.shell"] == "setup" {
+                    info["foreground_process_group_id"] = t["foreground"]["pid"].clone();
+                }
+                Ok(json!({ "process_info": info }))
             }
             "workspace.create" => {
                 let t = self.launch(&s("cwd"), &[("fleet.shell", "setup")]).await?;
@@ -1456,7 +1459,7 @@ impl HerdrApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -1480,9 +1483,12 @@ mod tests {
         raw_answer: Option<(String, Value)>,
         /// What `terminal.read` shows.
         screen: Option<String>,
+        /// The terminal is a shell that answers: a typed confirmation shows its sum on the
+        /// screen, `exec` starts an agent that keeps the shell's pid, a prompt starts a turn.
+        shell: bool,
     }
 
-    struct FakeCore {
+    pub(crate) struct FakeCore {
         socket: PathBuf,
         state: Arc<Mutex<CoreState>>,
         _server: tokio::task::JoinHandle<()>,
@@ -1641,7 +1647,35 @@ mod tests {
                     t
                 }
                 "terminal.send" => {
-                    if let Some(kind) = st.send_error.clone() {
+                    if st.shell {
+                        let key = params["terminal"].as_str().unwrap().to_string();
+                        let typed = params["text"].as_str().unwrap().to_string();
+                        let t = &st.terminals[&key];
+                        let setup = t["labels"]["fleet.shell"] == "setup";
+                        let answer = json!({"status": t["status"]["state"].clone(), "turn": t["turn"].clone(), "started": false, "wait": null});
+                        if setup {
+                            st.screen = Some(sums(&typed));
+                        } else {
+                            let first = typed.starts_with("exec ");
+                            if first {
+                                st.screen = Some(crate::spawn::tests::READY_BOX.into());
+                            }
+                            let t = st.terminals.get_mut(&key).unwrap();
+                            if first {
+                                t["foreground"] = json!({"pid": t["pid"], "name": "claude", "argv": ["claude"], "cwd": t["cwd"]});
+                            }
+                            let word = if first { "idle" } else { "working" };
+                            t["turn"] = json!(u64::from(!first));
+                            t["status"] = json!({"state": word, "app": "claude"});
+                            t["reported"] = json!(true);
+                            after = Some((
+                                key,
+                                "status".into(),
+                                json!({"status": t["status"], "records": {}, "reported": true, "status_ms": 1}),
+                            ));
+                        }
+                        answer
+                    } else if let Some(kind) = st.send_error.clone() {
                         error = Some(
                             json!({"code":-32000,"message":format!("send {kind}"),"data":{"kind":kind,"hint":"test"}}),
                         );
@@ -1705,6 +1739,34 @@ mod tests {
             state,
             _server: server,
         }
+    }
+
+    /// What a shell prints for the `$((a + b))` of a typed confirmation.
+    fn sums(typed: &str) -> String {
+        let sum = |part: &str| {
+            let (left, rest) = part.split_once(" + ")?;
+            let right: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            Some((left.parse::<u64>().ok()? + right.parse::<u64>().ok()?).to_string())
+        };
+        let said: Vec<String> = typed.split("$((").skip(1).filter_map(sum).collect();
+        said.join("\n")
+    }
+
+    /// A Core whose terminals are shells that answer, and the backend of `dir` on it.
+    pub(crate) async fn shell_core(dir: &Path) -> (crate::mux::Mux, FakeCore) {
+        let core = fake_core(dir).await;
+        core.state.lock().unwrap().shell = true;
+        (crate::mux::Mux::HerdrApp(backend(&core, dir)), core)
+    }
+
+    /// What was typed into terminals, and the keys sent to them, in order.
+    pub(crate) fn typed(core: &FakeCore) -> Vec<(String, Value)> {
+        let st = core.state.lock().unwrap();
+        let typed = st.requests.iter();
+        typed
+            .filter(|(m, _)| m == "terminal.send" || m == "terminal.keys")
+            .cloned()
+            .collect()
     }
 
     fn put_terminal(core: &FakeCore, t: Value) {
