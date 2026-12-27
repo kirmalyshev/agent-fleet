@@ -1830,25 +1830,20 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
 }
 
 /// #458: the tell that asks domain lead `agent` to hand itself over.
-fn rotate_tell(s: &State, agent: &str, tokens: u64, session: &str, threshold: u64) -> MsgSent {
-    let name = s
-        .spawn_of(agent)
-        .map_or(agent, |sp| sp.request.name.as_str());
-    // The host never hands an adopted lead over itself (#1382).
-    let else_host = if s.adopted(agent) {
-        String::new()
-    } else {
-        format!(
-            ". Idle at {}, or idle 4 h past {threshold}, your host hands you over itself",
-            2 * threshold
-        )
-    };
+fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
+    let agent = ask.agent.as_str();
+    // The id's name, not the record's: after a rename only that one finds the spawn.
+    let name = crate::agent_id::short(agent);
+    let spawn = s.spawn_of(agent);
+    // Its own profile, named: a rotation changes the session, not what runs it.
+    let to = spawn.map_or_else(String::new, |sp| format!(" --to {}", sp.request.profile));
     MsgSent {
         to: agent.to_string(),
         kind: "ROTATE".into(),
-        reference: crate::rotate::lead_rotate_ref(session),
+        reference: crate::rotate::lead_rotate_ref(&ask.session),
         text: format!(
-            "your context is at {tokens} tokens, past rotate_at_tokens {threshold}. At your next turn boundary write your handover (open work, decisions, who waits on you) and run `agent-fleet handoff {name} --note '<handover>'`{else_host}"
+            "{}. At your next turn boundary write your handover (open work and who waits on you, what you promised in words, what you decided and why, what you were about to do) and run `agent-fleet handoff {name}{to} --note '<handover>'`",
+            ask.why
         ),
         closes: Vec::new(),
         group: None,
@@ -2321,7 +2316,12 @@ pub(crate) async fn stuck(
                     let to = &sp.request.profile;
                     host_handoff_request(host, state, sp, to, "")
                         .await
-                        .map(|_| format!("agent-fleet handoff {} --to {to}", sp.request.name))
+                        .map(|_| {
+                            format!(
+                                "agent-fleet handoff {} --to {to}",
+                                crate::agent_id::short(id)
+                            )
+                        })
                         .map_err(|e| format!("{e:#}"))
                 }
             };
@@ -2360,63 +2360,28 @@ pub(crate) async fn stuck(
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
-    // #458: a domain-lead past `rotate_at_tokens` is asked to hand itself over; idle at twice
-    // that, or idle 4 h past it, its host hands it over.
-    let threshold = host.cfg.config_dir.as_deref().and_then(|d| {
-        crate::fleet_config::coordinator_rotate_at_tokens(d)
-            .ok()
-            .flatten()
-    });
-    if let Some(threshold) = threshold {
+    // #458, #2506: a domain-lead past its limit is asked to hand itself over, one at a time.
+    let machine = host
+        .cfg
+        .config_dir
+        .as_deref()
+        .and_then(|d| crate::fleet_config::lead_rotate_at_tokens(d).ok());
+    if let Some(machine) = machine {
         let now = chrono::Utc::now();
         let sizes = crate::rotate::context_sizes(state, &host.cfg.host, &host.cfg.data_dir, now);
+        let checkouts = host.cfg.checkouts_now().unwrap_or_default();
         let due = crate::rotate::lead_rotations(
             state,
             events,
             &sizes,
             &host.cfg.host,
             &prefix,
-            threshold,
+            &|id| crate::rotate::lead_limit(state, id, machine, &checkouts),
             now,
         );
-        for r in due {
-            match r {
-                crate::rotate::LeadRotation::HandOff { agent, why, .. } if host.cfg.stuck_act => {
-                    let Some((old_spawn, sp)) = state.spawn_entry_of(&agent) else {
-                        continue;
-                    };
-                    let note = format!("{why}; a fresh session continues from its handover");
-                    if let Err(err) = hand_off(
-                        host,
-                        state,
-                        old_spawn,
-                        sp,
-                        &sp.request.profile,
-                        &note,
-                        crate::handoff::Why::Worn,
-                    )
-                    .await
-                    {
-                        eprintln!("agent-fleet host: {agent}: lead handoff: {err:#}");
-                        let why = format!("{why}; the host's own handoff failed: {err:#}");
-                        let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
-                        host.publish(host.presence(Known::MsgSent(m))).await;
-                    }
-                }
-                crate::rotate::LeadRotation::HandOff { agent, why, .. } => {
-                    let why = format!("{why}; this host does not act, no --stuck-act");
-                    let m = crate::stuck::handoff_suggestion(state, &agent, None, &why);
-                    host.publish(host.presence(Known::MsgSent(m))).await;
-                }
-                crate::rotate::LeadRotation::Nudge {
-                    agent,
-                    tokens,
-                    session,
-                } => {
-                    let m = rotate_tell(state, &agent, tokens, &session, threshold);
-                    host.publish(host.presence(Known::MsgSent(m))).await;
-                }
-            }
+        if let Some(ask) = due {
+            let m = rotate_tell(state, &ask);
+            host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
     for (id, a) in &state.agents {
@@ -4646,6 +4611,12 @@ profile = "work"
                 assert!(handed.is_empty(), "{handed:?}");
                 assert_eq!(asked.len(), 1);
                 assert_eq!(asked[0].to, "agent:h/s/lead");
+                // #2506: the record says `cl-a`, the id `a`: the command names what finds it.
+                assert!(
+                    adopted || asked[0].text.contains("agent-fleet handoff a --to cl"),
+                    "{}",
+                    asked[0].text
+                );
                 assert_eq!(
                     asked[0].text.contains("started by hand"),
                     adopted,
@@ -4656,27 +4627,85 @@ profile = "work"
         }
     }
 
-    /// #1430: the host never hands an adopted lead over, so its ROTATE does not say it will.
+    /// #2506: the tell says why, what to write down and the command.
     #[test]
-    fn a_rotate_tell_promises_a_handover_only_to_a_lead_the_fleet_started() {
+    fn a_rotate_tell_says_why_and_what_to_write_down() {
         let mut s = stalled_state(None);
         let mut r = req(None);
         r.agent = "agent:h/s/a".into();
         r.name = "cl-a".into();
         s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
-        for adopted in [false, true] {
-            for sp in s.spawns.values_mut() {
-                sp.adopted = adopted;
-            }
-            let m = rotate_tell(&s, "agent:h/s/a", 160_000, "cs1", 150_000);
-            assert!(m.text.contains("agent-fleet handoff cl-a"), "{}", m.text);
-            assert_eq!(
-                m.text.contains("your host hands you over itself"),
-                !adopted,
-                "{}",
-                m.text
-            );
+        let ask = crate::rotate::LeadAsk {
+            agent: "agent:h/s/a".into(),
+            why: "your context was compacted 3 times this session".into(),
+            session: "cs1".into(),
+        };
+        let m = rotate_tell(&s, &ask);
+        for part in [
+            "compacted 3 times",
+            "promised in words",
+            "agent-fleet handoff a --to ",
+        ] {
+            assert!(m.text.contains(part), "{}", m.text);
         }
+    }
+
+    /// #2506: the command a renamed lead is told finds its spawn, its role and its tree.
+    #[test]
+    fn a_renamed_leads_rotate_tell_names_what_finds_it() {
+        let (old, new) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = stalled_state(None);
+        let mut r = req(None);
+        r.agent = old.into();
+        r.name = "a".into();
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for sp in s.spawns.values_mut() {
+            sp.set_result_for_test(Some(crate::event::SpawnResult {
+                agent: old.into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/tree".into()),
+                branch: None,
+                error: None,
+            }));
+        }
+        let role = crate::state::Role {
+            level: crate::event::Level::DomainLead,
+            lead: None,
+            domain: None,
+            by: old.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(old.into(), role);
+        let renamed = crate::event::AgentRenamed {
+            agent: new.into(),
+            pane: "w:1".into(),
+            from: Some(old.into()),
+            rule: "rename".into(),
+            prev: None,
+        };
+        // What the fold asks of a rename: up in that pane, on a host that follows renames, by
+        // one who may.
+        s.agents.get_mut(old).unwrap().pane = Some("w:1".into());
+        s.follows_renames("h");
+        let by = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: old.into(),
+        };
+        let renamed = Envelope::new(by, "p", Known::AgentRenamed(renamed)).into_event();
+        assert_eq!(s.refuses_rename(&renamed), None);
+        s.apply(&renamed);
+        let ask = crate::rotate::LeadAsk {
+            agent: new.into(),
+            why: "w".into(),
+            session: "cs1".into(),
+        };
+        let m = rotate_tell(&s, &ask);
+        assert!(m.text.contains("agent-fleet handoff b --to "), "{}", m.text);
+        let sp = crate::state::find_spawn(&s, "b").expect("the named one has its record");
+        assert_eq!(sp.request.name, "a", "the record keeps the old name");
+        assert_eq!(s.roles[new].level, crate::event::Level::DomainLead);
+        assert_eq!(s.tree_path(new), Some("/tree"));
     }
 
     #[tokio::test]

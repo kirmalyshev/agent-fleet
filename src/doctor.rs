@@ -1536,22 +1536,48 @@ pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
-/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
-/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
-/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
-/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
-pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+/// Whether `id` is one the fleet asks to rotate: the coordinator or a domain-lead.
+fn rotates(s: &State, id: &str) -> bool {
+    s.coordinator() == Some(id)
+        || s.roles
+            .get(id)
+            .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+}
+
+/// #458: an up coordinator or lead whose known context size reached its `limit` in tokens.
+pub fn context_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
     s.context
         .iter()
-        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .filter(|(id, c)| s.agents.contains_key(id) && rotates(s, id) && c.tokens >= limit(id))
         .map(|(id, c)| {
             finding(
                 "context",
                 id.clone(),
                 format!(
-                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    "{} tokens of context (session {}), past rotate_at_tokens {}: hand it over (`agent-fleet handoff`) or let it rotate",
                     c.tokens,
-                    c.session.as_deref().unwrap_or("unknown")
+                    c.session.as_deref().unwrap_or("unknown"),
+                    limit(id)
+                ),
+            )
+        })
+        .collect()
+}
+
+/// #2506: an up coordinator or lead whose `limit` lies above the highest size it held when a
+/// session of it was compacted: the limit is never met. Nothing is said while no compaction was
+/// seen.
+pub fn unmet_limit_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
+    s.compacted_peak
+        .iter()
+        .filter(|(id, peak)| s.agents.contains_key(id) && rotates(s, id) && limit(id) > **peak)
+        .map(|(id, peak)| {
+            finding(
+                "context-limit",
+                id.clone(),
+                format!(
+                    "rotate_at_tokens {} lies above the highest size it reached before a compaction ({peak}), so it is never met: set `[coordinator] rotate_at_tokens` below that",
+                    limit(id)
                 ),
             )
         })
@@ -1597,6 +1623,9 @@ pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Find
         .collect()
 }
 
+/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
+/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
+/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -5979,6 +6008,42 @@ mod tests {
             f[1].detail,
             format!("update waits for a merge since {since}: runs 1111111, behind origin/main")
         );
+    }
+
+    #[test]
+    fn only_the_coordinator_and_leads_are_past_a_limit() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (name, level, tokens) in [
+            ("root", Level::RootCoordinator, 160_000),
+            ("lead", Level::DomainLead, 300_000),
+            ("impl", Level::Implementer, 300_000),
+        ] {
+            let id = format!("agent:h/s/{name}");
+            s.agents
+                .insert(id.clone(), agent(AgentState::Working, now, "/w", 0, 1));
+            let role = crate::state::Role {
+                level,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: now,
+            };
+            s.roles.insert(id.clone(), role);
+            let size = crate::state::ContextSize {
+                tokens,
+                session: None,
+                at: now,
+            };
+            s.context.insert(id, size);
+        }
+        let limit = |id: &str| match id.ends_with("root") {
+            true => 150_000,
+            false => 250_000,
+        };
+        let found = context_findings(&s, &limit);
+        let named: Vec<&str> = found.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(named, ["agent:h/s/lead", "agent:h/s/root"]);
     }
 
     #[test]

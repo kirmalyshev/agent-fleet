@@ -270,6 +270,11 @@ fn listening_in(table: &str, held: &HashSet<String>) -> Vec<super::Listening> {
         .collect()
 }
 
+pub(crate) fn mount_namespace(pid: u32) -> Option<String> {
+    let link = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()?;
+    Some(link.to_str()?.to_string())
+}
+
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
     std::fs::read(format!("/proc/{pid}/environ")).ok()
 }

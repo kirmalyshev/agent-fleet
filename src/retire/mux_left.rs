@@ -1,5 +1,8 @@
 //! #2567: a tmux server a retired agent left in its scratch, with what its panes run.
 //!
+//! A server is found by the folder it stands in. One that stands at `/` is found by its socket,
+//! and then also has to have started within that agent's life, to see the file system the host
+//! sees, and its agent's scratch folder has to be gone, with no held copy of it.
 //! `scan::fleet_pids` spares every multiplexer by its name, so that a person's own is never
 //! signalled. This is the one way past that, and it is narrow: the server stands in the scratch
 //! of an agent the hub's record says is retired, the kernel says the socket it listens on lies
@@ -11,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::agent_id::short;
 use crate::kill::ScratchDir;
@@ -27,6 +30,8 @@ pub(crate) struct Look<'a> {
     pub exe: &'a (dyn Fn(u32) -> Option<(String, bool)> + Send + Sync),
     pub owner: &'a (dyn Fn(u32) -> Option<u32> + Send + Sync),
     pub listening: &'a (dyn Fn(u32) -> Option<Vec<Listening>> + Send + Sync),
+    /// `platform::mount_namespace`.
+    pub mounts: &'a (dyn Fn(u32) -> Option<String> + Send + Sync),
     pub uid: u32,
 }
 
@@ -45,6 +50,7 @@ fn look() -> Look<'static> {
         exe: &crate::scan::exe_of,
         owner: &crate::platform::owner,
         listening: &crate::platform::listening,
+        mounts: &crate::platform::mount_namespace,
         // SAFETY: getuid has no precondition and cannot fail.
         uid: unsafe { libc::getuid() },
     }
@@ -147,17 +153,108 @@ fn stoppable(
     Ok(env)
 }
 
+/// Where a server was found.
+enum Stands {
+    InScratch,
+    /// At `/`, found by its socket: the lives of the agent the record can bound, each from
+    /// `agent.up` to the retire that removed it.
+    AtRoot(Vec<(DateTime<Utc>, DateTime<Utc>)>),
+}
+
+fn lives(state: &State, agent: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let named = state.renamed.get(agent).map_or(agent, String::as_str);
+    state
+        .retires_of(agent)
+        .chain(
+            (named != agent)
+                .then(|| state.retires_of(named))
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|r| {
+            let up = ulid::Ulid::from_string(r.removed_life()?).ok()?;
+            Some((up.datetime().into(), r.since))
+        })
+        .collect()
+}
+
+/// Neither `dir`, `<base>/<session>/<name>`, nor a copy of it moved aside stands. Only "not
+/// found" says so: whatever else cannot be told reads as standing.
+fn gone(dir: &str) -> Result<(), String> {
+    use std::io::ErrorKind::NotFound;
+    let dir = Path::new(dir);
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == NotFound => {}
+        Ok(_) => return Err("its agent's scratch folder still stands".into()),
+        Err(e) => return Err(format!("its agent's scratch folder cannot be read: {e}")),
+    }
+    let parts = || {
+        let session = dir.parent()?;
+        Some((
+            session.parent()?,
+            session.file_name()?,
+            dir.file_name()?.to_str()?,
+        ))
+    };
+    let (base, session, name) = parts().ok_or("its agent's scratch folder has no parent")?;
+    let held = base.join(crate::tmpdir::repos::HELD).join(session);
+    let unread = |e: std::io::Error| format!("the held copies cannot be listed: {e}");
+    let list = match std::fs::read_dir(held) {
+        Ok(list) => list,
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(e) => return Err(unread(e)),
+    };
+    // `<name>@<seconds>`, and the notes beside it, `.from` and `.stays`.
+    for entry in list {
+        let entry = entry.map_err(unread)?.file_name();
+        if entry.to_string_lossy().split('@').next() == Some(name) {
+            return Err("a held copy of its agent's scratch folder stands".into());
+        }
+    }
+    Ok(())
+}
+
+/// What a server at `/` has to show beside the rest: it is the agent's own by when it started,
+/// its socket's path means what it means here, and nothing is left of the folder it was in.
+fn at_root(
+    server: u32,
+    p: &Proc,
+    lives: &[(DateTime<Utc>, DateTime<Utc>)],
+    dir: &ScratchDir,
+    look: &Look<'_>,
+) -> Result<(), String> {
+    let started = p.started.ok_or("its start time is not known")?;
+    // A start time is told to the second.
+    let within = |(up, gone): &(DateTime<Utc>, DateTime<Utc>)| {
+        started >= *up && started + TimeDelta::seconds(1) <= *gone
+    };
+    if !lives.iter().any(within) {
+        return Err("it is not shown to have started within that agent's life".into());
+    }
+    // A container on the same network can have bound the same text.
+    let own = (look.mounts)(std::process::id());
+    if own.is_none() || (look.mounts)(server) != own {
+        return Err("it is not shown to see the file system this host sees".into());
+    }
+    gone(&dir.real)
+}
+
 /// Every part of the server `server` in `agent`'s scratch `dir` proved, or the first that is not.
 fn prove(
     procs: &Procs,
     server: u32,
     dir: &ScratchDir,
+    stands: &Stands,
     claimed: &dyn Fn(u32, &Proc, &[u8]) -> bool,
     kept: &dyn Fn(u32) -> bool,
     look: &Look<'_>,
 ) -> Result<Vec<Leftover>, String> {
     let p = procs.0.get(&server).ok_or("it is gone")?;
-    if !p.cwd.as_deref().is_some_and(|c| inside(c, &dir.real)) {
+    let there = |c: &str| match stands {
+        Stands::InScratch => inside(c, &dir.real),
+        Stands::AtRoot(_) => c == "/",
+    };
+    if !p.cwd.as_deref().is_some_and(there) {
         return Err("its folder is not in the scratch".into());
     }
     // The kernel's word for the socket: what the arguments and environment give is where tmux
@@ -175,6 +272,9 @@ fn prove(
         if s.connected > 0 {
             return Err("somebody is connected to its socket".into());
         }
+    }
+    if let Stands::AtRoot(lives) = stands {
+        at_root(server, p, lives, dir, look)?;
     }
     stoppable(server, p, claimed, kept, look)?;
     let under: HashSet<u32> = procs.tree(server).into_iter().collect();
@@ -222,9 +322,16 @@ fn prove(
     Ok(them)
 }
 
-/// The tmux servers standing in the scratch under `base` of an agent of this host and session
-/// with none of its name up, and whether the hub's record says a retire removed it.
-fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, String, bool)> {
+/// The tmux servers of an agent of this host and session with none of its name up: those standing
+/// in its scratch under a `base`, and those at `/` whose socket is in it. With each, whether the
+/// hub's record says a retire removed the agent, and whether it stands at `/`.
+fn servers(
+    state: &State,
+    prefix: &str,
+    base: &[&str],
+    procs: &Procs,
+    look: &Look<'_>,
+) -> Vec<(u32, String, bool, bool)> {
     let mut out = Vec::new();
     for (&pid, p) in &procs.0 {
         // A server has panes; a client has nothing under it.
@@ -234,11 +341,17 @@ fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, 
         {
             continue;
         }
-        let rest = p
-            .cwd
-            .as_deref()
-            .and_then(|c| c.strip_prefix(base)?.strip_prefix('/'));
-        let mut parts = rest.unwrap_or_default().split('/');
+        let under = |path: &str| {
+            base.iter()
+                .find_map(|b| Some(path.strip_prefix(b)?.strip_prefix('/')?.to_string()))
+        };
+        let at_root = p.cwd.as_deref() == Some("/");
+        let rest = match at_root {
+            true => (look.listening)(pid).and_then(|s| under(&s.first()?.path)),
+            false => p.cwd.as_deref().and_then(under),
+        };
+        let rest = rest.unwrap_or_default();
+        let mut parts = rest.split('/');
         let (Some(session), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
@@ -250,7 +363,7 @@ fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, 
         if agent.starts_with(prefix) && !state.agents.keys().any(|a| short(a) == name || a == named)
         {
             let retired = state.retire_removed(&agent) || state.retire_removed(named);
-            out.push((pid, agent, retired));
+            out.push((pid, agent, retired, at_root));
         }
     }
     out
@@ -299,11 +412,19 @@ fn judge(
     };
     let kept = |pid| crate::scan::keep_covers_for_automation(state, procs, host, pid, Utc::now());
     let mut out = Vec::new();
-    for (server, agent, retired) in servers(state, &fleet.prefix, &base_real, procs) {
+    let given = base.to_string_lossy();
+    let bases = [base_real.as_str(), &given];
+    for (server, agent, retired, root) in servers(state, &fleet.prefix, &bases, procs, look) {
         let proved = match ScratchDir::of(base, &agent) {
             // The hub drops a retire `SPAWN_KEPT` after its request: from then on, said only.
             _ if !retired => Err("the hub's state holds no retire of it".into()),
-            Some(dir) => prove(procs, server, &dir, &claimed, &kept, look),
+            Some(dir) => {
+                let stands = match root {
+                    true => Stands::AtRoot(lives(state, &agent)),
+                    false => Stands::InScratch,
+                };
+                prove(procs, server, &dir, &stands, &claimed, &kept, look)
+            }
             None => Err("the scratch folder's own path cannot be proved".into()),
         };
         let verdict = proved.map_or_else(Verdict::Kept, Verdict::Ended);
