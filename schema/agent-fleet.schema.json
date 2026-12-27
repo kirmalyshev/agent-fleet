@@ -1711,6 +1711,25 @@
           ],
           "type": "object"
         },
+        "GoalOrdered": {
+          "additionalProperties": false,
+          "description": "`goal.ordered`: put `goal` before `before`, or last of the placed goals.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
         "GoalOutcome": {
           "enum": [
             "reached",
@@ -4390,6 +4409,19 @@
           ],
           "type": "object"
         },
+        "TaskOrdered": {
+          "additionalProperties": false,
+          "description": "`task.ordered`: the same for the envelope's task, among the tasks of its goal.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskRecord": {
           "additionalProperties": false,
           "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
@@ -6980,6 +7012,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/GoalOrdered"
+            },
+            "type": {
+              "const": "goal.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskOrdered"
+            },
+            "type": {
+              "const": "task.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TaskGoalSet"
             },
             "type": {
@@ -8831,6 +8895,13 @@
               "description": "When it last moved: work on it, a question, or its own start and reopening.",
               "format": "date-time",
               "type": "string"
+            },
+            "order": {
+              "description": "The placed ones of its open tasks, the first first (#2576).",
+              "items": {
+                "$ref": "#/$defs/Place"
+              },
+              "type": "array"
             },
             "phase": {
               "$ref": "#/$defs/GoalPhase"
@@ -11571,6 +11642,22 @@
               "type": "object"
             }
           ]
+        },
+        "Place": {
+          "description": "One placed goal or task.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "person": {
+              "description": "The person put it there: only the person moves it again.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
         },
         "PrChecks": {
           "enum": [
@@ -15675,6 +15762,13 @@
           },
           "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
+        },
+        "goal_order": {
+          "description": "The placed goals, the first first: one order for the whole hub (#2576).",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "type": "array"
         },
         "goals": {
           "additionalProperties": {

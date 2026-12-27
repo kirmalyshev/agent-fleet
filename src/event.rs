@@ -443,6 +443,10 @@ pub enum Known {
     GoalClosed(GoalClosed),
     #[serde(rename = "goal.reopened")]
     GoalReopened(GoalReopened),
+    #[serde(rename = "goal.ordered")]
+    GoalOrdered(GoalOrdered),
+    #[serde(rename = "task.ordered")]
+    TaskOrdered(TaskOrdered),
     #[serde(rename = "task.goal")]
     TaskGoalSet(TaskGoalSet),
     #[serde(rename = "task.record")]
@@ -692,6 +696,23 @@ pub struct GoalClosed {
 #[serde(deny_unknown_fields)]
 pub struct GoalReopened {
     pub goal: String,
+}
+
+/// `goal.ordered`: put `goal` before `before`, or last of the placed goals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalOrdered {
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+}
+
+/// `task.ordered`: the same for the envelope's task, among the tasks of its goal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskOrdered {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
 }
 
 /// `task.goal`: the envelope's task hangs on `goal`, or on none.
@@ -3247,6 +3268,8 @@ impl Known {
             Self::GoalReturned(_) => "goal.returned",
             Self::GoalClosed(_) => "goal.closed",
             Self::GoalReopened(_) => "goal.reopened",
+            Self::GoalOrdered(_) => "goal.ordered",
+            Self::TaskOrdered(_) => "task.ordered",
             Self::TaskGoalSet(_) => "task.goal",
             Self::TaskRecord(_) => "task.record",
             Self::TaskLooked(_) => "task.looked",
@@ -3440,7 +3463,9 @@ impl Known {
             | Self::GoalWaitAdded(_)
             | Self::GoalReturned(_)
             | Self::GoalClosed(_)
-            | Self::TaskGoalSet(_) => &[Agent, Human],
+            | Self::TaskGoalSet(_)
+            | Self::GoalOrdered(_)
+            | Self::TaskOrdered(_) => &[Agent, Human],
             Self::GoalChangeProposed(_)
             | Self::GoalConfirmed(_)
             | Self::GoalSaid(_)
@@ -3479,6 +3504,7 @@ impl Known {
             Self::GoalReopened(d) => &d.goal,
             Self::TaskGoalSet(d) => return d.goal.as_deref(),
             Self::TaskLooked(d) => &d.goal,
+            Self::GoalOrdered(d) => &d.goal,
             Self::DecisionNoted(d) => return d.goal.as_deref(),
             _ => return None,
         })
@@ -3499,6 +3525,7 @@ impl Known {
                 | Self::AskRaised(_)
                 | Self::Handoff(_)
                 | Self::TaskGoalSet(_)
+                | Self::TaskOrdered(_)
                 | Self::TaskLooked(_)
                 | Self::TaskRecord(_)
         )

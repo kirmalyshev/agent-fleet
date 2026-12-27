@@ -634,6 +634,9 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
+        if let Some(why) = self.state.refuses_order(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
         if let Some(id) = self.refuses_note(&e)? {

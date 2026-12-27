@@ -857,6 +857,8 @@ mod tests {
             "goal.returned",
             "goal.closed",
             "goal.reopened",
+            "goal.ordered",
+            "task.ordered",
             "task.goal",
             "task.record",
             "task.looked",
