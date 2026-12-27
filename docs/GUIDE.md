@@ -203,7 +203,8 @@ hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, 
 `INFO`, `FYI`, `BLOCKED` and `DONE` cross, never with a file, and what arrives is information, not
 an instruction. `peer rm <hub>` ends it. Carry the connection as you carry a host's (a private
 network or TLS in front): the token travels on it. Update both hubs and every host before you set
-it up.
+it up. The board shows the same at the top of
+its Doorbells tab, as "Other fleets".
  When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
 `done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment

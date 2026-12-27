@@ -1515,6 +1515,8 @@ impl State {
             blockers: self.blockers.clone(),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
+            // Already bounded (`prune_peer_tells`).
+            peer_tells: self.peer_tells.clone(),
             worktrees: self.worktrees.clone(),
             worktree_procs: self.worktree_procs.clone(),
             unmanaged: self.unmanaged.clone(),

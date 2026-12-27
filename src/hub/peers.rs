@@ -83,9 +83,22 @@ impl Link {
 #[derive(Default)]
 pub(super) struct Peers {
     links: BTreeMap<String, Link>,
+    /// When each link that was up since the hub started went down.
+    down: BTreeMap<String, DateTime<Utc>>,
+    /// Counts the links that came up or went down, so that a kept board is built again.
+    pub(super) turns: u64,
     /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
     /// the far hub's table ignores a repeat.
     receipted: BTreeMap<String, Receipt>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct PeerLink {
+    name: String,
+    connected: bool,
+    /// When it went down; absent for one that was not up since the hub started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<DateTime<Utc>>,
 }
 
 /// Takes a link's place in the hub and gives it up however the link ends.
@@ -106,6 +119,8 @@ impl Drop for Seat {
             .is_some_and(|l| l.out.same_channel(&self.link.out))
         {
             hub.peers.links.remove(&self.peer);
+            hub.peers.down.insert(self.peer.clone(), Utc::now());
+            hub.peers.turns += 1;
             eprintln!("agent-fleet hub: the link to hub {} is down", self.peer);
         }
         self.link.pending.lock().unwrap().clear();
@@ -130,11 +145,12 @@ async fn carry<S, M, E>(
         pending: Pending::default(),
         next: Arc::default(),
     };
-    hub.lock()
-        .unwrap()
-        .peers
-        .links
-        .insert(peer.clone(), link.clone());
+    {
+        let mut held = hub.lock().unwrap();
+        held.peers.links.insert(peer.clone(), link.clone());
+        held.peers.down.remove(&peer);
+        held.peers.turns += 1;
+    }
     eprintln!("agent-fleet hub: the link to hub {peer} is up");
     let seat = Seat { hub, peer, link };
     let mut tick = tokio::time::interval(PING);
@@ -324,6 +340,21 @@ impl Hub {
             }),
         };
         self.peer_event(&format!("peer:{peer}"), body, Some(id))
+    }
+
+    /// The hubs the tells across hubs are with, and whether each is connected now, as the
+    /// board shows them.
+    pub(super) fn peer_links(&self) -> Vec<PeerLink> {
+        let names: std::collections::BTreeSet<&str> =
+            self.state.peer_tells.values().map(|p| p.peer()).collect();
+        names
+            .into_iter()
+            .map(|name| PeerLink {
+                name: name.into(),
+                connected: self.peers.links.contains_key(name),
+                since: self.peers.down.get(name).copied(),
+            })
+            .collect()
     }
 
     /// The receipts owed over the links that are up.

@@ -975,7 +975,9 @@ The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
 from there, the phase follows the mail's own state. A `STILL-WAITING` by a hub with `re` = the send
 marks `reminded`. Finished records (answered, failed, or read when no answer is asked: every kind
 but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
-`agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them.
+`agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them. `GET /board` has
+them as `state.peer_tells`, and beside them `peers`: `{name, connected, since?}` of each hub they
+are with, `since` when its link went down. The board's Doorbells tab shows both.
 
 ## Doorbells
 

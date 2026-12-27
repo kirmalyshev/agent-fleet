@@ -201,6 +201,9 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     let state = b.http.get(format!("{}/state", b.url)).bearer_auth(&token);
     assert_eq!(state.send().await.unwrap().status(), 401);
 
+    let link = |side: &Side| json!(side.hub.lock().unwrap().peer_links());
+    assert_eq!(link(&a), json!([{"name": "b", "connected": true}]));
+
     peers::remove(a.dir.path(), "b").unwrap();
     for _ in 0..200 {
         if !a.hub.lock().unwrap().peers.links.contains_key("b") {
@@ -210,6 +213,9 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     }
     let (status, said) = a.tell(LEAD, "peer:b/boss", "ASK").await;
     assert_eq!(status, 409, "{said}");
+    let down = link(&a);
+    assert_eq!(down[0]["connected"], false, "{down}");
+    assert!(down[0]["since"].is_string(), "{down}");
 }
 
 #[test]

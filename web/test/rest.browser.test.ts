@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Did} from '../src/did.ts';
 import {didOfDays} from './didFixture.ts';
+import {ACROSS, acrossAt} from './acrossFixture.ts';
 import {DISK, FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
@@ -430,3 +431,23 @@ test('a period says its length only once all of it is measured', () =>
     await tab.getByRole('radio', {name: '7 days', exact: true}).click();
     await tab.getByText('cleared on 2 machines in the last 7 days', {exact: true}).waitFor();
   }));
+
+for (const width of [390, 1440]) {
+  test(`messages with another fleet stand on top of Doorbells and nothing runs over at ${width} px`, () => {
+    data = rest();
+    data.state.peer_tells = ACROSS;
+    data.peers = [{name: 'garage', connected: false, since: acrossAt(30)}];
+    return open('#tab=doorbells&token=good', {viewport: {width, height: width === 390 ? 1100 : 900}}, async tab => {
+      await tab.getByRole('heading', {name: 'Other fleets'}).waitFor();
+      await tab.getByText('2 questions wait for an answer, 1 did not arrive.', {exact: false}).waitFor();
+      await tab.getByText('garage: not connected since', {exact: false}).waitFor();
+      await tab.getByText('send → working, median').waitFor();
+      // The words of the other fleet are never a link.
+      assert.equal(await tab.getByRole('link', {name: /example\.com/}).count(), 0);
+      assert.deepEqual(await overflow(tab), []);
+      assert.equal(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (width > 390) assert.equal(await tab.evaluate(cutTables), 0);
+      if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/page-${width}.png`});
+    });
+  });
+}

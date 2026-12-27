@@ -2942,7 +2942,8 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
         all,
         &hub.board_start,
         minute,
-        hub.images_version,
+        // Both only rise, so the sum changes with either.
+        hub.images_version + hub.peers.turns,
         &images,
     );
     if let Some(built) = &hub.board_cache[usize::from(all)] {
@@ -3225,6 +3226,10 @@ fn board_json(
             "all": all_tasks,
         }),
     )?;
+    let peers = hub.peer_links();
+    if !peers.is_empty() {
+        put(&mut body, b",\"peers\":", &peers)?;
+    }
     let today = now.date_naive();
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
