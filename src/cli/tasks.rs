@@ -380,10 +380,10 @@ async fn migrate_tasks(
         match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
-                    match got.get(&rec.n) {
+                    match got.get(&rec.n).and_then(crate::forge::Told::task_end) {
                         // A closed record ends an ownerless task here; one whose owner
                         // still stands is the host check's to end — and to tell about.
-                        Some(&state) if gone => closed.push((id, state)),
+                        Some(state) if gone => closed.push((id, state)),
                         _ => stay += 1,
                     }
                 }

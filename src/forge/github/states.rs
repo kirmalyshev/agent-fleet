@@ -1,11 +1,12 @@
-//! What the issues and pull requests of a repository ended as, asked of `gh` in one query.
+//! Where the issues and pull requests of a repository stand, asked of `gh` in one query.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 
 use super::command;
-use crate::event::TaskState;
+use crate::event::RecordState;
+use crate::forge::Told;
 use std::time::Duration as Wait;
 
 /// `gh api graphql` asking after all of `recs` at once: `r<i>` aliases keep the caller's
@@ -17,41 +18,40 @@ fn records_query(recs: &[u64]) -> String {
         String::from("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
     for (i, n) in recs.iter().enumerate() {
         q.push_str(&format!(
-            "r{i}:issueOrPullRequest(number:{n}){{... on Issue{{issueState:state stateReason}} ... on PullRequest{{prState:state}}}}"
+            "r{i}:issueOrPullRequest(number:{n}){{... on Issue{{issueState:state stateReason closedAt}} ... on PullRequest{{prState:state closedAt}}}}"
         ));
     }
     q.push_str("}}");
     q
 }
 
-/// The terminal state `node`'s record gives the task: a merged pull request or an issue
-/// closed as completed completes it, anything else closed cancels it, and open — or a
-/// missing or errored node — is no verdict.
-fn verdict(node: &serde_json::Value) -> Option<TaskState> {
+/// What `node` says of its record: a merged pull request or an issue closed as completed is
+/// completed, any other close is not planned. A missing or errored node, or a state not known
+/// here, says nothing.
+fn verdict(node: &serde_json::Value) -> Option<Told> {
     let state = node["issueState"]
         .as_str()
         .or_else(|| node["prState"].as_str())?;
-    match state {
-        "MERGED" => Some(TaskState::Completed),
-        "CLOSED" => Some(if node["stateReason"].as_str() == Some("COMPLETED") {
-            TaskState::Completed
-        } else {
-            TaskState::Canceled
-        }),
-        _ => None,
-    }
+    let state = match state {
+        "OPEN" => RecordState::Open,
+        "MERGED" => RecordState::Completed,
+        "CLOSED" if node["stateReason"].as_str() == Some("COMPLETED") => RecordState::Completed,
+        "CLOSED" => RecordState::NotPlanned,
+        _ => return None,
+    };
+    let at = node["closedAt"].as_str().and_then(|at| at.parse().ok());
+    Some(Told { state, at })
 }
 
-/// What `repo`'s records ended as, asked of `gh` (`AGENT_FLEET_GH` names it) in batches.
-/// The answer holds only the records GitHub closed — an open or unknown one leaves its
-/// task alone. One alias's error answers for that record alone; an answer with no
+/// Where `repo`'s records stand, asked of `gh` (`AGENT_FLEET_GH` names it) in batches.
+/// An unknown one is not in the answer and leaves its task alone. One alias's error answers for that record alone; an answer with no
 /// `data.repository` at all is a failed read, never "everything open".
 /// `-f` keeps `owner`/`name` strings: a numeric name must not become an Int variable.
 pub(in crate::forge) async fn record_states(
     gh: &str,
     repo: &str,
     recs: &[u64],
-) -> Result<BTreeMap<u64, TaskState>> {
+) -> Result<BTreeMap<u64, Told>> {
     let (o, n) = repo.split_once('/').context("repo is owner/name")?;
     let mut out = BTreeMap::new();
     for chunk in recs.chunks(50) {
@@ -104,42 +104,45 @@ mod tests {
         assert_eq!(
             q,
             "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){\
-             r0:issueOrPullRequest(number:3){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}\
-             r1:issueOrPullRequest(number:7){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}\
-             r2:issueOrPullRequest(number:8){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}}}"
+             r0:issueOrPullRequest(number:3){... on Issue{issueState:state stateReason closedAt} ... on PullRequest{prState:state closedAt}}\
+             r1:issueOrPullRequest(number:7){... on Issue{issueState:state stateReason closedAt} ... on PullRequest{prState:state closedAt}}\
+             r2:issueOrPullRequest(number:8){... on Issue{issueState:state stateReason closedAt} ... on PullRequest{prState:state closedAt}}}}"
         );
     }
 
     #[test]
-    fn a_closed_record_is_completed_when_it_says_done_and_canceled_else() {
-        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    fn a_record_is_completed_when_it_says_done_and_not_planned_else() {
+        let v = |s: &str| verdict(&serde_json::from_str(s).unwrap()).map(|t| (t.state, t.at));
+        let at: chrono::DateTime<chrono::Utc> = "2026-03-02T10:00:00Z".parse().unwrap();
         assert_eq!(
-            verdict(&v(r#"{"issueState":"CLOSED","stateReason":"COMPLETED"}"#)),
-            Some(TaskState::Completed)
+            v(
+                r#"{"issueState":"CLOSED","stateReason":"COMPLETED","closedAt":"2026-03-02T10:00:00Z"}"#
+            ),
+            Some((RecordState::Completed, Some(at)))
         );
         for reason in ["\"NOT_PLANNED\"", "\"DUPLICATE\"", "\"REOPENED\"", "null"] {
-            assert_eq!(
-                verdict(&v(&format!(
-                    r#"{{"issueState":"CLOSED","stateReason":{reason}}}"#
-                ))),
-                Some(TaskState::Canceled),
-                "{reason}"
-            );
+            let node = format!(r#"{{"issueState":"CLOSED","stateReason":{reason}}}"#);
+            assert_eq!(v(&node), Some((RecordState::NotPlanned, None)), "{reason}");
         }
         assert_eq!(
-            verdict(&v(r#"{"issueState":"OPEN","stateReason":null}"#)),
-            None
+            v(r#"{"issueState":"OPEN","stateReason":null,"closedAt":null}"#),
+            Some((RecordState::Open, None))
         );
         assert_eq!(
-            verdict(&v(r#"{"prState":"MERGED"}"#)),
-            Some(TaskState::Completed)
+            v(r#"{"prState":"MERGED"}"#),
+            Some((RecordState::Completed, None))
         );
         assert_eq!(
-            verdict(&v(r#"{"prState":"CLOSED"}"#)),
-            Some(TaskState::Canceled)
+            v(r#"{"prState":"CLOSED"}"#),
+            Some((RecordState::NotPlanned, None))
         );
-        assert_eq!(verdict(&v(r#"{"prState":"OPEN"}"#)), None);
-        assert_eq!(verdict(&v("null")), None, "a record GitHub does not know");
+        assert_eq!(
+            v(r#"{"prState":"MERGED","closedAt":"yesterday"}"#),
+            Some((RecordState::Completed, None)),
+            "a date that cannot be read is no date"
+        );
+        assert_eq!(v(r#"{"prState":"SOMETHING_NEW"}"#), None);
+        assert_eq!(v("null"), None, "a record GitHub does not know");
     }
 
     #[tokio::test]
@@ -160,7 +163,7 @@ mod tests {
         let got = record_states(gh.to_str().unwrap(), "o/p", &[1, 2])
             .await
             .unwrap();
-        assert_eq!(got.get(&1), Some(&TaskState::Completed));
+        assert_eq!(got[&1].state, RecordState::Completed);
         assert_eq!(got.get(&2), None);
         // `-f` keeps owner/name strings: a numeric repo name must stay a String variable.
         let args = std::fs::read_to_string(dir.path().join("gh.args")).unwrap();

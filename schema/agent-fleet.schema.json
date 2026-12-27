@@ -4422,7 +4422,7 @@
         },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
@@ -14555,7 +14555,7 @@
         },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",

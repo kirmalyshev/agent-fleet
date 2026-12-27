@@ -16,9 +16,11 @@ use serde_json::json;
 
 use crate::agent_id::short;
 use crate::event::{
-    AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
+    AgentState, BlockerResolved, Envelope, Known, MsgSent, RecordState, TaskRecord, TaskState,
+    TaskStateChanged,
 };
 use crate::fleet_config::{NudgeCfg, QueueCfg, SweepCfg, WatchCfg};
+use crate::forge::Told;
 use crate::host::Host;
 use crate::mux::herdr_call;
 use crate::state::State;
@@ -1019,10 +1021,34 @@ fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSe
         .collect()
 }
 
+/// The `task.record` a task is owed for what the forge told, or none: only a change is written.
+/// Open is what a task with no record reads as, so it is written only over an end, dated when
+/// it was asked for, the forge giving no date. An end with no date of the forge is not written.
+fn record_owed(
+    told: Told,
+    stands: Option<&TaskRecord>,
+    asked: DateTime<Utc>,
+) -> Option<TaskRecord> {
+    let at = match told.state {
+        RecordState::Open => {
+            stands.filter(|s| s.state != RecordState::Open)?;
+            asked
+        }
+        _ => told.at?,
+    };
+    let new = TaskRecord {
+        state: told.state,
+        at,
+    };
+    (new.may_follow(stands) && stands != Some(&new)).then_some(new)
+}
+
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
-/// The write names the current attempt, so a task reassigned meanwhile is left alone. A
+/// What the record itself says goes first, as `task.record`. Both are written only while the
+/// task still has the link that was asked about. The end names the current attempt, so a task
+/// reassigned meanwhile is left alone. A
 /// task the hub would refuse the close of is left untouched — its blockers and people
 /// hear of an end that stands, never of a write that failed.
 async fn close_ended(
@@ -1063,8 +1089,38 @@ async fn close_ended(
                 continue;
             }
         };
+        // A task's link may have changed while the forge was asked: the answer is then about
+        // another record. The hub is read again only where there is something to write.
+        let writes = want.iter().any(|(_, t, rec)| {
+            got.get(&rec.n).is_some_and(|told| {
+                told.task_end().is_some() || record_owed(*told, t.record.as_ref(), now).is_some()
+            })
+        });
+        if !writes {
+            continue;
+        }
+        let fresh = match host.client.state().await {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("agent-fleet host: tasks: {e:#}");
+                continue;
+            }
+        };
         for (id, t, rec) in want {
-            let Some(state) = got.get(&rec.n).copied() else {
+            let Some(told) = got.get(&rec.n).copied() else {
+                continue;
+            };
+            let Some(task) = fresh.tasks.get(id) else {
+                continue;
+            };
+            if record_of(id, task.url.as_deref(), checkouts) != Some(rec) {
+                continue;
+            }
+            if let Some(record) = record_owed(told, task.record.as_ref(), now) {
+                let e = Envelope::new(host.actor(), t.project.clone(), Known::TaskRecord(record));
+                host.publish(e.task(id.clone())).await;
+            }
+            let Some(state) = told.task_end() else {
                 continue;
             };
             let mut e = Envelope::new(
@@ -2019,9 +2075,19 @@ mod tests {
         assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
     }
 
-    /// The check end to end: three closed records give each recipient one summary.
-    #[tokio::test]
-    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
+    struct Ending {
+        dir: tempfile::TempDir,
+        seed: crate::client::Client,
+        server: tokio::task::JoinHandle<()>,
+        host: Arc<Host>,
+        checkouts: BTreeMap<String, PathBuf>,
+    }
+
+    const AGENT: &str = "agent:h/s/w";
+    const LEAD: &str = "agent:h/s/lead";
+
+    /// A real hub with `task:p/1` to `3` of `o/p` assigned, the first blocked, and its host.
+    async fn three_tasks() -> Ending {
         use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2037,8 +2103,7 @@ mod tests {
             kind,
             id: id.into(),
         };
-        let agent = "agent:h/s/w";
-        let lead = "agent:h/s/lead";
+        let (agent, lead) = (AGENT, LEAD);
         seed.write(&Envelope::new(
             actor("host:h", crate::event::ActorKind::Host),
             "p",
@@ -2114,16 +2179,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let gh = dir.path().join("gh");
-        crate::write_script(
-            &gh,
-            concat!(
-                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r1\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
-            ),
-        );
         let cfg = crate::host::Config {
             host: "h".into(),
             session: "s".into(),
@@ -2146,21 +2201,58 @@ mod tests {
             crate::client::Client::new(&base, "tok".into(), dir.path().join("hspool")),
             crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
         ));
-        let s = seed.state().await.unwrap();
         let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
-        close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
-        let s = seed.state().await.unwrap();
+        Ending {
+            dir,
+            seed,
+            server,
+            host,
+            checkouts,
+        }
+    }
+
+    impl Ending {
+        /// One pass over `s`, the forge answering `nodes` for the three records.
+        async fn pass(&self, s: &State, nodes: [&str; 3]) -> State {
+            let gh = self.dir.path().join("gh");
+            let [a, b, c] = nodes;
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\nprintf '%s' '{{\"data\":{{\"repository\":{{\"r0\":{a},\"r1\":{b},\"r2\":{c}}}}}}}'\n"
+                ),
+            );
+            let gh = gh.to_str().unwrap();
+            close_ended(&self.host, s, &self.checkouts, gh, Utc::now()).await;
+            self.seed.state().await.unwrap()
+        }
+    }
+
+    const DONE: &str =
+        r#"{"issueState":"CLOSED","stateReason":"COMPLETED","closedAt":"2026-03-02T10:00:00Z"}"#;
+
+    /// The check end to end: three closed records give each recipient one summary.
+    #[tokio::test]
+    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
+        let e = three_tasks().await;
+        let s = e.seed.state().await.unwrap();
+        let s = e.pass(&s, [DONE; 3]).await;
         for n in 1..=3 {
+            let task = &s.tasks[&format!("task:p/{n}")];
+            assert_eq!(task.state(), TaskState::Completed);
             assert_eq!(
-                s.tasks[&format!("task:p/{n}")].state(),
-                TaskState::Completed
+                task.record,
+                Some(TaskRecord {
+                    state: RecordState::Completed,
+                    at: "2026-03-02T10:00:00Z".parse().unwrap(),
+                })
             );
         }
         assert!(s.blockers.is_empty(), "its open blocker resolved");
         let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
         assert_eq!(
             told,
-            BTreeSet::from([agent, lead]),
+            BTreeSet::from([AGENT, LEAD]),
             "the owner and its lead heard the end once"
         );
         assert_eq!(s.msgs().len(), 2, "one summary per recipient");
@@ -2169,7 +2261,66 @@ mod tests {
                 assert!(m.text.contains(&format!("task:p/{n}")), "{}", m.text);
             }
         }
-        server.abort();
+        e.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_record_is_written_only_for_the_link_that_was_asked_about() {
+        let e = three_tasks().await;
+        let mut s = e.seed.state().await.unwrap();
+        // The pass saw another link on the first task than the hub has now.
+        s.tasks.get_mut("task:p/1").unwrap().url = Some("https://github.com/o/p/issues/9".into());
+        let open = r#"{"issueState":"OPEN","stateReason":null,"closedAt":null}"#;
+        // The third is not answered for.
+        let s = e.pass(&s, [DONE, open, "null"]).await;
+        for n in 1..=3 {
+            let task = &s.tasks[&format!("task:p/{n}")];
+            assert!(!task.state().is_terminal(), "{n}");
+            assert_eq!(task.record, None, "{n}");
+        }
+        assert_eq!(s.blockers.len(), 1);
+        e.server.abort();
+    }
+
+    #[test]
+    fn only_a_change_of_the_record_is_written() {
+        use RecordState::{Completed, NotPlanned, Open};
+        let told = |state, at: Option<i64>| Told {
+            state,
+            at: at.map(t),
+        };
+        let rec = |state, at| TaskRecord { state, at: t(at) };
+        let asked = t(100);
+        let owed = |told, stands: Option<TaskRecord>| record_owed(told, stands.as_ref(), asked);
+        assert_eq!(owed(told(Open, None), None), None, "none reads as open");
+        assert_eq!(
+            owed(told(Completed, Some(5)), None),
+            Some(rec(Completed, 5))
+        );
+        assert_eq!(
+            owed(told(Completed, Some(5)), Some(rec(Completed, 5))),
+            None
+        );
+        assert_eq!(
+            owed(told(Completed, Some(9)), Some(rec(Completed, 5))),
+            Some(rec(Completed, 9)),
+            "closed again after a reopening nobody saw"
+        );
+        assert_eq!(
+            owed(told(NotPlanned, Some(5)), Some(rec(Completed, 5))),
+            Some(rec(NotPlanned, 5))
+        );
+        assert_eq!(
+            owed(told(Completed, Some(3)), Some(rec(Open, 5))),
+            None,
+            "older"
+        );
+        assert_eq!(
+            owed(told(Open, None), Some(rec(Completed, 5))),
+            Some(rec(Open, 100))
+        );
+        assert_eq!(owed(told(Open, None), Some(rec(Open, 5))), None);
+        assert_eq!(owed(told(Completed, None), None), None, "no date to read");
     }
 
     #[test]

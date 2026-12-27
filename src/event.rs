@@ -1805,7 +1805,7 @@ pub struct TaskStateChanged {
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record
 /// (#2573). A `task.state` says what an agent or a host made of the task; this says how the record
-/// ended, which an agent's own close does not. No writer yet (wire rule, step 1).
+/// ended, which an agent's own close does not. The host's record pass writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
