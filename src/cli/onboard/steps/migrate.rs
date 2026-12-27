@@ -32,6 +32,13 @@ use crate::{fleet_config::host_runs, kill, platform, service_unit};
 
 /// How long a service is watched before it counts as up.
 const PROOF: Duration = Duration::from_secs(60);
+
+/// [`PROOF`], or the shorter time a test sets for a case that is not about it.
+fn proof() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_PROOF_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(PROOF, Duration::from_secs)
+}
 /// How long a program has to end after it was interrupted.
 const END_WAIT: Duration = Duration::from_secs(60);
 /// How long a command that asks what a service could read has.
@@ -454,13 +461,13 @@ impl<'a> Move<'a> {
         .is_some()
     }
 
-    /// The service's process is the same after [`PROOF`] as before it.
+    /// The service's process is the same after [`proof`] as before it.
     async fn stays(&self, role: &str) -> Result<()> {
         let name = service_unit::name(&self.ctx.cli.instance, role);
         let Some(pid) = units::main_pid(&name) else {
             bail!("{name} does not run");
         };
-        tokio::time::sleep(PROOF).await;
+        tokio::time::sleep(proof()).await;
         if units::main_pid(&name) != Some(pid) {
             bail!("{name} did not stay up: `journalctl --user -u {name}` says why");
         }

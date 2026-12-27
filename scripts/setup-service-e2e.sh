@@ -5,12 +5,46 @@
 # stay; after a restart of the whole container, with nobody signed in, hub, host and tmux are up;
 # a hub that cannot start gives up and `setup --check` names it; `--remove` takes the units away.
 # Needs docker and a binary that runs in the image (the default is this machine's Ubuntu).
-# Usage: scripts/setup-service-e2e.sh <path to agent-fleet>
+# Usage: scripts/setup-service-e2e.sh <path to agent-fleet> [services|move|back]
+# Without a group all three run side by side, each in a container and with a log of its own:
+# `services` is all of the above, `move` a fleet in panes moving into services, `back` the way back
+# and a move that is broken off.
 set -eu
-[ $# -eq 1 ] || { echo "usage: $0 <agent-fleet>" >&2; exit 2; }
+usage() { echo "usage: $0 <agent-fleet> [services|move|back]" >&2; exit 2; }
+[ $# -eq 1 ] || [ $# -eq 2 ] || usage
+if [ $# -eq 1 ]; then
+  logs=$(mktemp -d)
+  pids=
+  for group in services move back; do
+    (
+      start=$(date +%s) status=0
+      sh "$0" "$1" "$group" >"$logs/$group.log" 2>&1 || status=$?
+      echo "$status $(($(date +%s) - start))" >"$logs/$group.end"
+    ) &
+    pids="$pids $!"
+  done
+  trap 'kill $pids 2>/dev/null; exit 1' INT TERM
+  wait
+  red=0
+  for group in services move back; do
+    read -r status took <"$logs/$group.end" || status=1 took=0
+    if [ "$status" = 0 ]; then
+      grep -E '^(==|kept:)' "$logs/$group.log" || true
+      echo "setup-service-e2e $group: ok in ${took}s"
+    else
+      cat "$logs/$group.log"
+      echo "setup-service-e2e $group: FAILED with $status after ${took}s" >&2
+      red=1
+    fi
+  done
+  rm -r "${logs:?}"
+  exit $red
+fi
+group=$2
+case $group in services | move | back) ;; *) usage ;; esac
 fleet=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 image=${SETUP_SERVICE_IMAGE:-ubuntu:$(. /etc/os-release && echo "$VERSION_ID")}
-name=af-service-e2e-$$
+name=af-service-e2e-$group-$$
 out=$(mktemp)
 end() {
   status=$?
@@ -89,7 +123,7 @@ exit 1
 SSH
 
 user() {
-  root su - u -c "export XDG_RUNTIME_DIR=/run/user/$uid LANG=C.UTF-8; PATH=\$HOME/.local/bin:\$PATH; $1"
+  root su - u -c "export XDG_RUNTIME_DIR=/run/user/$uid LANG=C.UTF-8 ${proof:+AGENT_FLEET_TEST_PROOF_S=$proof}; PATH=\$HOME/.local/bin:\$PATH; $1"
 }
 root systemctl start "user@$uid.service"
 user 'git config --global core.sshCommand /home/u/ssh-here && git config --global ssh.variant simple &&
@@ -104,6 +138,9 @@ user 'agent-fleet init >/dev/null &&
   sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'
 
 fail() { echo "setup-service-e2e: $1" >&2; exit 1; }
+# Empty: a service is watched for its real minute.
+proof=
+server() { user 'tmux -L agent-fleet-default display -p "#{pid}"'; }
 units="agent-fleet-hub agent-fleet-host agent-fleet-tmux"
 active() {
   for unit in $units; do
@@ -151,6 +188,7 @@ remove_with_yes() {
   user 'tmux -L person kill-server'
 }
 
+if [ $group = services ]; then
 echo "== setup --service"
 user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup --service failed"; }
@@ -191,7 +229,6 @@ for unit in agent-fleet-hub agent-fleet-host; do
 done
 
 echo "== the tmux server dies; a spawn asked for at once waits for the unit's server"
-server() { user 'tmux -L agent-fleet-default display -p "#{pid}"'; }
 # What is left of the unit after its server is gone, and ignores being ended. Not a pane: this
 # tmux puts each pane in a scope of its own, and what it runs itself stays in the unit's group.
 user 'tmux -L agent-fleet-default run-shell -b "trap \"\" HUP TERM; exec sleep 20"'
@@ -309,10 +346,12 @@ user 'cd repo && agent-fleet setup --service --agreed services --program claude 
   { cat "$out"; fail "setup --service after --remove failed"; }
 active
 remove_with_yes
+fi
 
-echo "== a fleet in panes moves into services with its agents at work"
+if [ $group != services ]; then
+echo "== a fleet in panes with its agents at work"
 # A log of its own: what earlier steps left unanswered in the old one is no part of this.
-user 'mv .local/share/agent-fleet old-data && rm -f spawned &&
+user '{ [ ! -d .local/share/agent-fleet ] || mv .local/share/agent-fleet old-data; } &&
   cd repo && agent-fleet setup --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup in panes failed"; }
 windows() { user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"'; }
@@ -335,31 +374,6 @@ one_of_each() {
   [ "$(agents)" = "$working" ] || fail "$1: the agents changed: $(agents)"
 }
 one_of_each "in panes"
-user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
-  { cat "$out"; fail "the move failed"; }
-cat "$out"
-for unit in agent-fleet-hub agent-fleet-host; do
-  user "systemctl --user is-active -q $unit" || fail "$unit is not active after the move"
-done
-answers
-one_of_each "after the move"
-! windows | grep -q '^fleet ' || fail "a pane of the hub or the host is left: $(windows)"
-user 'agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
-! grep -q "stopped on the way" "$out" || { cat "$out"; fail "--check says the move is not done"; }
-
-echo "== and back into panes"
-user 'cd repo && agent-fleet setup --no-service --agreed services </dev/null' >"$out" 2>&1 ||
-  { cat "$out"; fail "the way back failed"; }
-cat "$out"
-for unit in $units; do
-  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
-done
-answers
-one_of_each "after the way back"
-for role in hub host; do
-  [ "$(windows | grep -c "^fleet $role\$")" = 1 ] || fail "not one pane of the $role: $(windows)"
-done
-
 # Where the move stands, as the record has it.
 at() {
   root python3 -c 'import json; r = json.load(open("/home/u/.local/share/agent-fleet/setup-record.json"))
@@ -386,6 +400,39 @@ in_services() {
   one_of_each "$1"
 }
 
+coordinator=$(user 'agent-fleet ps' | grep -o '^agent:[^ ]*/coordinator' | head -1)
+[ -n "$coordinator" ] || fail "no coordinator is listed"
+fi
+
+if [ $group = move ]; then
+echo "== a fleet in panes moves into services with its agents at work"
+user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the move failed"; }
+cat "$out"
+for unit in agent-fleet-hub agent-fleet-host; do
+  user "systemctl --user is-active -q $unit" || fail "$unit is not active after the move"
+done
+answers
+one_of_each "after the move"
+! windows | grep -q '^fleet ' || fail "a pane of the hub or the host is left: $(windows)"
+user 'agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
+! grep -q "stopped on the way" "$out" || { cat "$out"; fail "--check says the move is not done"; }
+
+echo "== and back into panes"
+user 'cd repo && agent-fleet setup --no-service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the way back failed"; }
+cat "$out"
+for unit in $units; do
+  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
+done
+answers
+one_of_each "after the way back"
+for role in hub host; do
+  [ "$(windows | grep -c "^fleet $role\$")" = 1 ] || fail "not one pane of the $role: $(windows)"
+done
+
+# The cases below are not about the minute a service is watched for.
+proof=10
 for broken in agent-fleet-hub agent-fleet-host; do
   echo "== a move whose $broken cannot start goes back"
   user "mkdir -p .config/systemd/user/$broken.service.d &&
@@ -397,6 +444,10 @@ for broken in agent-fleet-hub agent-fleet-host; do
   user "rm .config/systemd/user/$broken.service.d/fail.conf && systemctl --user daemon-reload"
 done
 
+fi
+
+if [ $group = back ]; then
+proof=10
 # Runs `setup <$1>` and ends it, as a closed terminal would, once the record says $2. One process
 # watches inside the container: a state can last less than a `docker exec` takes.
 killed_at() {
@@ -483,4 +534,5 @@ cat "$out"
 for unit in $units; do
   user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
 done
-echo "setup-service-e2e: ok"
+fi
+echo "setup-service-e2e $group: ok"

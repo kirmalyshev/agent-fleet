@@ -77,9 +77,9 @@ jobs:
     - name: Build
       timeout-minutes: 20
       run: cargo build
-    # Each case of the move waits out the minute a service is watched for: 20 minutes in all.
+    # Three containers side by side. The limit is about twice what the step takes.
     - name: services, a restart and --remove
-      timeout-minutes: 30
+      timeout-minutes: 15
       run: scripts/setup-service-e2e.sh target/debug/agent-fleet
 
   # By hand only: GitHub often has no Apple Silicon runner to give (twice in a row for #1953),
