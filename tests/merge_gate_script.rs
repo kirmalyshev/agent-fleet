@@ -1010,9 +1010,18 @@ fn short_gate(
         .map(|(k, v)| (*k, v.replace("HEAD_SHA", &head)))
         .collect();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    // A `gh` of the case's own, in place of the one `setup` wrote.
-    for (_, body) in env.iter().filter(|(k, _)| *k == "FAKE_GH") {
-        script(&t.path().join("bin/gh"), body);
+    // Programs of the case's own: a `gh` in place of the one `setup` wrote, and a `timeout`.
+    for (key, name) in [("FAKE_GH", "gh"), ("FAKE_TIMEOUT", "timeout")] {
+        for (_, body) in env.iter().filter(|(k, _)| *k == key) {
+            script(&t.path().join("bin").join(name), body);
+        }
+    }
+    // A `PATH` of the case's own, behind the fakes of `bin`.
+    let path = env.iter().find(|(k, _)| *k == "ONLY_PATH");
+    let path = path.map(|(_, dir)| format!("{}:{dir}", t.path().join("bin").display()));
+    let mut env = env;
+    if let Some(path) = &path {
+        env.push(("PATH", path));
     }
     let (ok, out, err) = gate_output(t.path(), &work, &head, &tip, &env);
     let args = std::fs::read_to_string(t.path().join("cargo.log.args")).unwrap_or_default();
@@ -1105,10 +1114,13 @@ fn a_short_check_that_fails_or_runs_nothing_is_red() {
 
 #[test]
 fn a_tree_github_already_passed_is_not_built_again() {
+    // A Mac has no `timeout` by itself: the case brings one, which drops the seconds.
+    let timeout = "#!/bin/sh\nshift\nexec \"$@\"\n";
     let gh = "#!/bin/sh\ncase \"$*\" in *baseRefName*) echo main ;; *headRefOid*) echo \"$FAKE_HEAD\" ;; api*) printf 'clippy\\ntest\\n' ;; 'pr checks'*) printf '%b' \"$FAKE_CHECKS\" ;; esac\n";
     let run = |checks: &str, head: &str| {
         let env = [
             ("FAKE_GH", gh),
+            ("FAKE_TIMEOUT", timeout),
             ("FAKE_CHECKS", checks),
             ("FAKE_HEAD", head),
         ];
@@ -1132,6 +1144,7 @@ fn a_tree_github_already_passed_is_not_built_again() {
     ] {
         let env = [
             ("FAKE_GH", gh),
+            ("FAKE_TIMEOUT", timeout),
             ("FAKE_CHECKS", green),
             ("FAKE_HEAD", "HEAD_SHA"),
         ];
@@ -1139,6 +1152,27 @@ fn a_tree_github_already_passed_is_not_built_again() {
         assert!(ok, "{file}: {out}{err}");
         assert!(args.contains("clippy --all-targets"), "{file}: {out}");
     }
+    // With no `timeout` at all GitHub is not asked, and the tree is built: every program of
+    // this `PATH` but that one.
+    let bare = tempfile::tempdir().unwrap();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
+        for found in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if found.file_name() != "timeout" {
+                // The first of a name wins, as on `PATH`: a second link fails.
+                let _ =
+                    std::os::unix::fs::symlink(found.path(), bare.path().join(found.file_name()));
+            }
+        }
+    }
+    let env = [
+        ("FAKE_GH", gh),
+        ("ONLY_PATH", bare.path().to_str().unwrap()),
+        ("FAKE_CHECKS", green),
+        ("FAKE_HEAD", "HEAD_SHA"),
+    ];
+    let (ok, out, err, args) = short_gate(&[], &[("src/a.rs", "")], &env, &[]);
+    assert!(ok, "{out}{err}");
+    assert!(args.contains("clippy --all-targets"), "{out}");
     for (checks, head) in [
         ("pass clippy\\n", "HEAD_SHA"),
         ("pass clippy\\npending test\\n", "HEAD_SHA"),

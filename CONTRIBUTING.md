@@ -88,6 +88,7 @@ installers goes there.
 | `src/main.rs` | The binary's entry: the module list, and `main()`. It picks the instance and runs, before any context, `api schema`, the `hook` commands, `init`, the bare `coordinator`, `repo add` and `repo ls`, every `dev` command but `dev ls`, `dev clean`, `dev agents` and `dev prs`, and `tui --all`; then it builds `Ctx` and dispatches every other command: to its handler in `src/cli/`, or inline for `hub`, `mint-token`, `host`, `tui` without `--all`, `dev ls`, `dev clean`, `dev agents`, `dev prs`, `instances`, `ps`, `self-update`, `digest`, `stats`, `proc`, `rename`, `adopt`, `doctor`, `bench`, `state`, `ui`, `run`, `resource` and `role`. Also here: `up_named` (with `renamed_named`), which `Ctx::resolve_agent`, `rename` and `tell` use; `tell_root`, which `doctor` uses; and `write_script`, the test helper the whole crate's tests call. |
 | `src/cli.rs` | The command line's clap definitions (`Cli`, `Cmd` and every subcommand enum) and the parsers of argument values (`--expect`, `--until`, `--repo`, …). |
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
+| `src/cli/coordinator_move.rs` | `coordinator move` into a T3 Code chat and back, the person's command (#2227), and `coordinator claim`, which the new chat runs. |
 | `src/cli/chat.rs` | `hand-in` and `follow` (#2192): a task from a chat outside the fleet, and waiting for its questions and report. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
@@ -100,6 +101,7 @@ installers goes there.
 | `src/cli/assess.rs` | `assess`: an issue's title through `gh`, the records from the hub or a log file, and the answer. |
 | `src/cli/merges.rs` | `reviewer`, `review-posted`, `verdict` and `merge`: `reviewer` names a PR's reviewer, the next two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
 | `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
+| `src/cli/said.rs` | `said ls` and `said forget`: what was said in panes (#2509). |
 | `src/cli/tasks.rs` | `task`, `dep`, `block`, `unblock` and `ask`; `task add`'s claim (`claim_of`) and its `--after` dependencies; `task rm --orphaned`, the one-shot sweep of open tasks with no live owner; the one-shot `migrate` (#785); `repo rm`, which disconnects a repository and cancels its open tasks unless another live host still serves it. |
 | `src/cli/teardown.rs` | `agent-fleet sweep`, `keep`, `retire` and `restart`. |
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
@@ -109,6 +111,8 @@ installers goes there.
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
 | `src/state/cards.rs` | The operator's cards in the coordinator's conversation (#2173): the `CARD` tell and the mark that each was shown. |
 | `src/state/batches.rs` | The reducer's batch merges: opens one, gives each later step to `batch.rs`, and keeps each repository's last 10 ended ones. |
+| `src/hub/said.rs` | `said.kept` (#2509): the text kept apart from the event, `GET /said`, `POST /said/forget` and who may. |
+| `src/mask.rs` | Passwords and tokens taken out of a text before it is kept (#2509). |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
 | `src/state/gates.rs` | The reducer's release gate runs (#1167): one state per run, its transition table and its lanes. |
@@ -146,6 +150,9 @@ installers goes there.
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
+| `src/ended/unproved.rs` | The data-dir list of earlier coordinators whose end is not proved (#2409): no second one is started while one may still run; `coordinator forget` is a person's way out. |
+| `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
+| `src/host/seat_move.rs` | The host's side of the move: reads the facts, ends the old coordinator, starts the chat, or starts the coordinator where it was. |
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
