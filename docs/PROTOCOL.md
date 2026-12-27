@@ -2734,7 +2734,8 @@ of that list is open, the switch is off, or another crash has made another list.
 
 An agent whose name the multiplexer would not start a program under (herdr: the pane id that names a
 pane it has no name for, #2512) is not started. It is held, with the commands that resume it by hand,
-its folder and session in them, until its session runs. `agent-fleet doctor` names such an agent
+its folder and session in them, until its session runs, in any pane. Resumed in another pane it is a
+new agent there; the old one's role and tasks stay with the old id. `agent-fleet doctor` names such an agent
 while it is up (`agent-name`), with the rename.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and

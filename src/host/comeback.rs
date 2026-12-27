@@ -645,7 +645,8 @@ fn name_by_hand(agent: &str, record: &Record) -> Option<String> {
     let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
     Some(format!(
         "{why}. So it is not started. By hand, in a herdr pane: `cd {} && {} {}`, then \
-         `agent-fleet adopt <pane> <new-name>`",
+         `agent-fleet adopt <pane> <new-name>`. In another pane than before that is a new agent: its \
+         role and tasks stay with {agent}: hand them over",
         quote(&record.folder),
         record.kind,
         args.join(" ")

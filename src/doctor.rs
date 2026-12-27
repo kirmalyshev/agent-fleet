@@ -3326,6 +3326,10 @@ mod tests {
                     pane: Some(pane.into()),
                     state: crate::event::AgentState::Idle,
                     since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
                 },
             );
         }

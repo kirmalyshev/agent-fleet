@@ -106,9 +106,6 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         Runs::Unknown(why) => return Cannot(format!("whether it runs is not known: {why}")),
         Runs::No => {}
     }
-    if let Some(why) = &f.name {
-        return Cannot(why.clone());
-    }
     // After `/clear` the record names the old conversation until the new one is proved.
     if f.moved {
         return Cannot("the session last seen under its name is not the one proved".into());
@@ -135,6 +132,10 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     }
     if record.mux != "herdr" {
         return Cannot(format!("on {} a return is not built yet", record.mux));
+    }
+    // Last: the way by hand is for one the fleet would have started itself.
+    if let Some(why) = &f.name {
+        return Cannot(why.clone());
     }
     Back(match f.spot {
         Spot::Shell => Way::SamePane,
@@ -240,14 +241,25 @@ mod tests {
     #[test]
     fn one_the_multiplexer_will_not_name_is_said_unless_it_runs() {
         let ok = of(|_| {});
-        let bad = Facts {
+        let bad = || Facts {
             name: Some("by hand".into()),
             ..facts(&ok)
         };
-        assert_eq!(decide(&bad), Verdict::Cannot("by hand".into()));
+        assert_eq!(decide(&bad()), Verdict::Cannot("by hand".into()));
+        // What keeps the fleet from starting it says so itself: the way by hand would not do.
+        let moved = Facts {
+            moved: true,
+            ..bad()
+        };
+        assert!(matches!(decide(&moved), Verdict::Cannot(why) if why.contains("last seen")));
+        let untold = Facts {
+            transcript: Some(false),
+            ..bad()
+        };
+        assert!(matches!(decide(&untold), Verdict::Cannot(why) if why.contains("no transcript")));
         let runs = Facts {
             runs: Runs::Yes,
-            ..bad
+            ..bad()
         };
         assert_eq!(decide(&runs), Verdict::Back(Way::Runs));
     }

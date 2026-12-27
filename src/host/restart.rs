@@ -1574,6 +1574,8 @@ mod tests {
         let entry = list["agents"][AGENT].take();
         list["at"] = json!(chrono::Utc::now() - chrono::Duration::hours(1));
         list["agents"] = json!({ UNNAMED: entry });
+        // The crash left its old pane to a shell; `w:1` is where it is resumed by hand.
+        list["agents"][UNNAMED]["pane"] = json!("w:9");
         std::fs::write(data.join("return.json"), list.to_string()).unwrap();
 
         step(&f).await;
@@ -1589,6 +1591,7 @@ mod tests {
             &session,
             "--settings",
             "agent-fleet adopt <pane> <new-name>",
+            "role and tasks stay with agent:h/s/w:1",
         ] {
             assert!(why.contains(part), "{part}: {why}");
         }
@@ -1602,6 +1605,11 @@ mod tests {
             matches!(&got, super::right::Outcome::NotTyped(w) if w.contains("herdr wants")),
             "{got:?}"
         );
+        // Resumed by hand in another pane, under a new name: the old entry ends by itself.
+        f.fake.lock().unwrap().running = true;
+        f.host.comeback_due(chrono::Utc::now()).await;
+        let e = on_list(&f)["agents"][UNNAMED].clone();
+        assert_eq!(e["state"]["name"], "back", "{e}");
         let fake = f.fake.lock().unwrap();
         assert!(fake.starts.is_empty() && fake.lines.is_empty());
     }
