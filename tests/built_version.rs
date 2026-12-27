@@ -34,7 +34,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn the_version_is_the_tag_on_head_and_a_new_tag_alone_compiles_nothing() {
+fn the_version_is_the_tag_on_head_else_the_one_before_and_a_new_tag_alone_compiles_nothing() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path();
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -54,7 +54,7 @@ fn the_version_is_the_tag_on_head_and_a_new_tag_alone_compiles_nothing() {
     .unwrap();
 
     // No git at all.
-    assert_eq!(build(dir, None).0, "0.0.1");
+    assert_eq!(build(dir, None).0, "0.0.1+main");
     git(dir, &["init", "-q"]);
     std::fs::write(dir.join(".gitignore"), "target\n").unwrap();
     git(dir, &["add", "."]);
@@ -63,12 +63,16 @@ fn the_version_is_the_tag_on_head_and_a_new_tag_alone_compiles_nothing() {
     let clean = || std::fs::remove_dir_all(dir.join("target")).unwrap();
     clean();
     // No tags.
-    assert_eq!(build(dir, None).0, "0.0.1");
+    assert_eq!(build(dir, None).0, "0.0.1+main");
     assert!(!build(dir, None).1, "nothing changed: nothing compiled");
 
     // A published build's tag, or any other, costs a warm tree nothing.
     git(dir, &["tag", "build-abc"]);
-    assert_eq!(build(dir, None), ("0.0.1".into(), false), "build-* tag");
+    assert_eq!(
+        build(dir, None),
+        ("0.0.1+main".into(), false),
+        "build-* tag"
+    );
 
     git(dir, &["tag", "v0.1.2"]);
     clean();
@@ -80,4 +84,8 @@ fn the_version_is_the_tag_on_head_and_a_new_tag_alone_compiles_nothing() {
 
     assert_eq!(build(dir, Some("0.3.0")).0, "0.3.0", "the one given wins");
     assert_eq!(build(dir, None).0, "0.1.10");
+
+    // After two releases on the way: the higher one, marked.
+    git(dir, &["commit", "-qm", "two", "--allow-empty"]);
+    assert_eq!(build(dir, None).0, "0.1.10+main");
 }
