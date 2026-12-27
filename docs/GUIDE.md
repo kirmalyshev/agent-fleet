@@ -622,8 +622,8 @@ when it cannot tell. It takes no browser, model or simulator device. A script ha
 kept goes to the coordinator, unique work first.
 
 Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
-memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
-not as freed disk.
+memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
+it is summed apart, not as freed disk.
 
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
