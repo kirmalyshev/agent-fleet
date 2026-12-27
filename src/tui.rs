@@ -1079,7 +1079,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if host != fleet.host() {
                 return app.say(format!("those run on {host}; kill them there"));
             }
-            app.mode = ask_kill(&pids);
+            app.mode = ask_kill(&pids, "");
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
@@ -1161,7 +1161,12 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 return app
                     .say("its folder is still there: K kills only what a removed folder left");
             }
-            app.mode = ask_kill(&p.procs.pids);
+            let what = format!(
+                " ({}, in {})",
+                p.procs.names.join(", "),
+                home(&p.procs.path)
+            );
+            app.mode = ask_kill(&p.procs.pids, &what);
         }
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
@@ -1203,13 +1208,14 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     }
 }
 
-/// `agent-fleet kill <pids>`, waiting for `y`: the only way the screen ends a process.
-fn ask_kill(pids: &[u32]) -> Mode {
+/// `agent-fleet kill <pids>`, waiting for `y`: the only way the screen ends a process. `what`
+/// follows the command in the question only.
+fn ask_kill(pids: &[u32], what: &str) -> Mode {
     let mut args = vec!["kill".to_string()];
     args.extend(pids.iter().map(u32::to_string));
     Mode::Confirm(
         format!(
-            "agent-fleet {}? (it checks again and may refuse)",
+            "agent-fleet {}{what}? (it checks again and may refuse)",
             args.join(" ")
         ),
         Pending::Run(args),
@@ -3168,6 +3174,7 @@ mod tests {
         let fleet = Told(Default::default());
         let there = tempfile::tempdir().unwrap();
         let gone = there.path().join("gone");
+        let gone_path = gone.to_str().unwrap().to_string();
         for (path, want) in [(gone.as_path(), Some("kill 41 42")), (there.path(), None)] {
             let mut app = App::new();
             app.state.worktree_procs.insert(
@@ -3191,7 +3198,14 @@ mod tests {
             app.tables[Tab::Worktrees as usize].select(Some(0));
             action(&mut app, 'K', &fleet).await;
             match want {
-                Some(want) => assert_eq!(line(&app, "").join(" "), want),
+                Some(want) => {
+                    assert_eq!(line(&app, "").join(" "), want);
+                    let Mode::Confirm(ask, _) = &app.mode else {
+                        panic!("no question")
+                    };
+                    let named = format!("agent-fleet {want} (node, in {})?", home(&gone_path));
+                    assert!(ask.starts_with(&named), "{ask}");
+                }
                 None => {
                     assert!(matches!(app.mode, Mode::Normal), "{}", note(&app));
                     assert!(note(&app).contains("still there"), "{}", note(&app));
