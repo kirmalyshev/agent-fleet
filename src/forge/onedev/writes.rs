@@ -70,7 +70,7 @@ impl Server {
     }
 
     /// The commit `branch` is at on the server; `None` when it has no such branch.
-    async fn head(&self, project: u64, branch: &str) -> Result<Option<String>> {
+    pub(super) async fn head(&self, project: u64, branch: &str) -> Result<Option<String>> {
         let path = format!("repositories/{project}/branches/{}", escaped(branch));
         let (status, text) = self.call(&path, &[], None).await?;
         if status == StatusCode::NOT_FOUND {

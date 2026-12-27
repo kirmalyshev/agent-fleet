@@ -517,3 +517,68 @@ async fn a_masked_value_of_another_type_is_like_no_other_too() {
     });
     assert_eq!(health.await, crate::prs::Health::Failing);
 }
+
+/// Pull request 2 of the project: two updates, listed here newest first, and a branch that a
+/// push has moved past them.
+fn one_pull(at: &str) -> (u16, &'static str) {
+    if at.starts_with("/~api/pulls?") && at.contains("%222%22") {
+        (
+            200,
+            r#"[{"id":7,"number":2,"status":"OPEN","sourceProjectId":2,"sourceBranch":"feat"}]"#,
+        )
+    } else if at == "/~api/repositories/2/branches/feat" {
+        (200, r#"{"refName":"refs/heads/feat","commitHash":"cccc"}"#)
+    } else if at.starts_with("/~api/pulls?") && at.contains("%223%22") {
+        (200, r#"[{"id":8,"number":3,"status":"MERGED"}]"#)
+    } else if at.starts_with("/~api/pulls?") {
+        (200, "[ ]")
+    } else if at == "/~api/pulls/7/updates" {
+        (
+            200,
+            r#"[{"id":12,"headCommitHash":"bbbb"},{"id":4,"headCommitHash":"aaaa"}]"#,
+        )
+    } else {
+        signed_in(at)
+    }
+}
+
+#[tokio::test]
+async fn one_pull_request_is_read_by_the_projects_number() {
+    let (url, asked) = serve(one_pull).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    assert!(s.pr_open(2).await.unwrap());
+    assert!(!s.pr_open(3).await.unwrap());
+    let of = s.pr_commits(2).await.unwrap();
+    assert_eq!((of.head.as_str(), of.cut), ("cccc", false));
+    assert_eq!(of.commits, ["aaaa", "bbbb", "cccc"]);
+    let first = asked.lock().unwrap()[0].0.clone();
+    assert!(first.contains("team%2Fapp"), "{first}");
+
+    let e = format!("{:#}", s.pr_open(9).await.unwrap_err());
+    assert!(e.contains("has no pull request team/app#9"), "{e}");
+}
+
+#[tokio::test]
+async fn a_number_and_a_project_the_server_has_not_are_told_apart() {
+    let (url, _) = serve(one_pull).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    assert_eq!(s.not_a_pr(2).await, None);
+    assert_eq!(s.not_a_pr(9).await, Some(crate::forge::NotAPr::Number));
+    let gone = server(&format!("{url}/team/nope"), dir.path(), "t");
+    assert_eq!(gone.not_a_pr(2).await, None, "the fake lists it");
+    assert_eq!(
+        gone.not_a_pr(9).await,
+        Some(crate::forge::NotAPr::Repository)
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_is_no_answer_about_a_pull_request() {
+    let (url, _) = serve(|_| (500, "boom")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    assert!(s.pr_open(2).await.is_err());
+    assert_eq!(s.not_a_pr(2).await, None);
+}

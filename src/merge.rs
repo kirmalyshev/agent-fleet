@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
-use crate::git::{answer as git, scrub_git_env};
+// In `git`: what a host asks of them too.
+pub(crate) use crate::git::gate_running;
+use crate::git::{GATE_LOCK, answer as git, scrub_git_env};
 use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
@@ -1582,9 +1584,6 @@ impl Detach<'_> {
     }
 }
 
-/// The lock a gate run holds, in its checkout's git common dir.
-const GATE_LOCK: &str = "agent-fleet-merge.lock";
-
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
 const BATCH_LOCK: &str = "agent-fleet-batch.lock";
 
@@ -1628,16 +1627,6 @@ impl UpdateFirst {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
-}
-
-/// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
-pub(crate) async fn gate_running(checkout: &Path) -> bool {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let Ok(common) = git(checkout, &args).await else {
-        return false;
-    };
-    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
-    crate::lock::is_held(&PathBuf::from(common).join(GATE_LOCK))
 }
 
 /// How long a gate may run, and wait for another gate on this machine.
