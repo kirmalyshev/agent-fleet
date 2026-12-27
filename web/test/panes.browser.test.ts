@@ -101,15 +101,15 @@ test('an agent that leaves while one types: nobody takes its place, and the lett
       await page.getByText('No terminal: It is down or no longer a lead.').waitFor();
       const address = page.url();
       const said = pane.said.length;
-      await page.keyboard.type('gac');
+      await page.keyboard.type('gic');
       await page.waitForTimeout(500);
       assert.equal(page.url(), address);
       assert.equal(await page.getByRole('dialog').count(), 0);
       assert.equal(await page.locator('[data-pane]').count(), 0);
       assert.equal(pane.said.length, said);
       await page.keyboard.press('Escape');
-      await page.keyboard.type('c');
-      await page.getByRole('dialog').waitFor();
+      await page.keyboard.type('gi');
+      await page.waitForFunction(() => location.hash === '#inbox');
     })
     .finally(() => (panes = [seat])));
 

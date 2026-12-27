@@ -157,7 +157,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('words three').waitFor();
       assert.equal(await tab.getByText('words four').count(), 0, 'three stand open');
       await tab.getByRole('link', {name: 'All notes (12), 1 more is new'}).waitFor();
-      await tab.getByText('About acme/storefront#41, Invoice payment').first().waitFor();
+      await tab.getByText(/About acme\/storefront#41.*, Invoice payment/).first().waitFor();
       assert.equal(await tab.getByRole('link', {name: /acme\/storefront#41/}).first().getAttribute('href'), 'https://example.test/acme/storefront/41');
       await fits(tab);
       await until(tab, () => sent.length === 1);

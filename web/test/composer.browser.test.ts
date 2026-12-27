@@ -525,7 +525,7 @@ test1440('a message left in a field the setting took away is offered once, to pa
 test1440('a kept message with a file is not pasted again while one part is on its way (#2714)', async page => {
   await page.route(/\/files\?name=/, route => route.fulfill({json: {file: 'f.txt', name: 'a.txt', marker: 'm'}}));
   await open(page);
-  await page.locator('[data-pane-view] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+  await page.locator('[data-composer] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
   await page.locator('[data-attached="done"]').waitFor();
   await field(page).fill('with a file');
   hasSetting = false;
