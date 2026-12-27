@@ -451,6 +451,9 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
+    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    #[serde(rename = "red.dismissed")]
+    RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
@@ -723,6 +726,20 @@ pub struct TaskLooked {
 #[serde(deny_unknown_fields)]
 pub struct AnswerMarked {
     pub decision: bool,
+}
+
+/// The coordinator, or the repository's lead, takes back the notice of a red workflow up to one
+/// failed run. A newer failure is told again. It holds or frees no merge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedDismissed {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The workflow's name, as the runs list it.
+    pub workflow: String,
+    /// The failed run the notice named.
+    pub run: u64,
+    pub reason: String,
 }
 
 /// What the person said in a chat, written down by an agent; no question had to be asked. It is
@@ -3215,6 +3232,7 @@ impl Known {
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
+            Self::RedDismissed(_) => "red.dismissed",
             Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
@@ -3411,7 +3429,7 @@ impl Known {
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
-            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionNoted(_) | Self::RedDismissed(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],

@@ -31,6 +31,10 @@ pub enum What {
     Disabled,
     /// GitHub disabled it for inactivity: its notice stays.
     Stopped { id: u64 },
+    /// Dismissed by hand, up to this run.
+    Dismissed { by: String, reason: String },
+    /// It failed again after `dismissed` was dismissed: its notice is back.
+    Again { dismissed: u64 },
 }
 
 /// The folder GitHub takes a workflow file from. Another path (`dynamic/...`) is GitHub's own.
@@ -70,6 +74,32 @@ pub(super) async fn look(bin: &str, repo: &str, branch: &str, ci: &mut super::Ci
     let kept = |id: &u64| matches!(seen.get(id), None | Some(None | Some(What::Stopped { .. })));
     ci.red.retain(|r| kept(&r.workflow_id));
     ci.nights.retain(|n| kept(&n.workflow_id));
+}
+
+/// Takes out of `ci` the notices dismissed by hand, and notes those that failed again since.
+pub fn dismiss(s: &crate::state::State, repo: &str, ci: &mut super::Ci) {
+    let dismissed = |workflow: &str| s.dismissal(repo, workflow);
+    let red = ci.red.iter().map(|r| (&r.workflow, r.run, true));
+    let nights = ci.nights.iter().map(|n| (&n.workflow, n.run, false));
+    for (workflow, run, holds) in red.chain(nights) {
+        let what = match dismissed(workflow) {
+            None => continue,
+            Some(d) if run <= d.run => What::Dismissed {
+                by: d.by.clone(),
+                reason: d.reason.clone(),
+            },
+            Some(d) => What::Again { dismissed: d.run },
+        };
+        ci.gone.push(Finding {
+            workflow: workflow.clone(),
+            run,
+            holds,
+            what,
+        });
+    }
+    let quiet = |workflow: &str, run| dismissed(workflow).is_some_and(|d| run <= d.run);
+    ci.red.retain(|r| !quiet(&r.workflow, r.run));
+    ci.nights.retain(|n| !quiet(&n.workflow, n.run));
 }
 
 fn not_found(e: &anyhow::Error) -> bool {
@@ -169,6 +199,15 @@ pub fn rings(
                     ": GitHub disabled its workflow for inactivity, so its red stays; `gh workflow enable {id} -R {repo}`"
                 ),
             ),
+            What::Dismissed { by, reason } => (
+                format!("notice of {workflow} (run {run}) is dropped"),
+                format!(": dismissed by {by}: {reason}"),
+            ),
+            What::Again { dismissed } => (
+                // Once for each dismissal, however often it fails after it.
+                format!("{workflow} failed again after run {dismissed} was dismissed"),
+                format!(": run {run}"),
+            ),
             What::Disabled => (
                 format!("notice of {workflow} (run {run}) is dropped"),
                 ": its workflow is disabled by hand".to_string(),
@@ -199,7 +238,7 @@ pub fn rings(
                     .any(|m| told(s, spooled, to, &reference, &[m]));
             if heard && !told(s, spooled, to, &reference, &[&mark]) {
                 let still = match what {
-                    What::Stopped { .. } => "",
+                    What::Stopped { .. } | What::Again { .. } => "",
                     _ if *holds => "; `agent-fleet merge` still holds for it, as before",
                     _ => "",
                 };
@@ -332,6 +371,56 @@ esac
         for (case, answers) in cases {
             assert!(found(answers).await.is_err(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_dismissed_notice_is_quiet_until_a_newer_run_fails() {
+        let mut s = crate::state::State::default();
+        root(&mut s);
+        let by = |id: &str| crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: id.into(),
+        };
+        let event = |who: &str, run| {
+            let data = crate::event::RedDismissed {
+                repo: "O/R".into(),
+                workflow: "weekly".into(),
+                run,
+                reason: "runs elsewhere now".into(),
+            };
+            let body = crate::event::Known::RedDismissed(data);
+            crate::event::Envelope::new(by(who), "p", body).into_event()
+        };
+        let heard = super::super::night::rings(&s, "o/r", "main", &ci().nights, &[]);
+        // Nobody but the coordinator and the repository's leads.
+        s.apply(&event("agent:h/s/c-1", 5));
+        assert!(s.dismissed.is_empty());
+        s.apply(&event("agent:h/s/root", 5));
+        let mut quiet = ci();
+        dismiss(&s, "o/r", &mut quiet);
+        assert!(quiet.nights.is_empty());
+        let said = rings(&s, "o/r", "main", &quiet.gone, &heard);
+        assert_eq!(
+            said[0].text,
+            "main: notice of weekly (run 5) is dropped: dismissed by agent:h/s/root: runs elsewhere now"
+        );
+        let mut newer = ci();
+        newer.nights[0].run = 6;
+        dismiss(&s, "o/r", &mut newer);
+        assert_eq!(newer.nights.len(), 1);
+        let again = rings(&s, "o/r", "main", &newer.gone, &heard);
+        assert_eq!(
+            again[0].text,
+            "main: weekly failed again after run 5 was dismissed: run 6"
+        );
+        let told: Vec<MsgSent> = heard.into_iter().chain(again).collect();
+        newer.nights[0].run = 7;
+        newer.gone.clear();
+        dismiss(&s, "o/r", &mut newer);
+        assert_eq!(rings(&s, "o/r", "main", &newer.gone, &told), []);
+        // An older run's dismissal, late, changes nothing.
+        s.apply(&event("agent:h/s/root", 4));
+        assert_eq!(s.dismissed["o/r weekly"].run, 5);
     }
 
     #[tokio::test]
