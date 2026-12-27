@@ -1425,7 +1425,9 @@ Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `p
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
-role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
+role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
+chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move
+--to herdr`, and once that is done `agent-fleet coordinator move --to t3code`. When the machine's fleet.toml
 sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
 It also tells it after 3 automatic compactions in one session, once its turn is over. A
