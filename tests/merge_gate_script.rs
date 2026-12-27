@@ -59,6 +59,10 @@ fn setup(t: &Path) -> (PathBuf, String) {
     );
     git(&work, &["checkout", "-q", "-b", "main"]);
     commit(&work, "base.txt", "1");
+    // The gate reads its replay list out of the commits.
+    std::fs::create_dir_all(work.join("scripts")).unwrap();
+    let list = include_str!("../scripts/replay-files.txt");
+    commit(&work, "scripts/replay-files.txt", list);
     git(&work, &["push", "-q", "origin", "main"]);
     git(&work, &["checkout", "-q", "-b", "pr"]);
     let head = commit(&work, "pr.txt", "pr");
@@ -81,11 +85,6 @@ fn setup(t: &Path) -> (PathBuf, String) {
     )
     .unwrap();
     std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/replay-files.txt"),
-        work.join("scripts/replay-files.txt"),
-    )
-    .unwrap();
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gate-report.sh"),
         work.join("scripts/gate-report.sh"),
