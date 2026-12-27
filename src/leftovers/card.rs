@@ -285,9 +285,14 @@ async fn may(
     Ok((real, yes, walked))
 }
 
-/// Removes the folder of the request's card. Whether it went, and what to print.
+/// The fleet state as it is now, or why it cannot be read.
+pub(super) type View<'a> = dyn Fn() -> Result<State, String> + Sync + 'a;
+
+/// Removes the folder of the request's card. Whether it went, and what to print. The state is
+/// read anew for the second round of checks: listing a large clone takes long enough for its
+/// owner to come back.
 pub(super) async fn give_up(
-    s: &State,
+    view: &View<'_>,
     host: &str,
     places: &Places,
     g: &Giveup,
@@ -295,11 +300,11 @@ pub(super) async fn give_up(
 ) -> (bool, String) {
     let path = g.request.path.as_str();
     let listed = async {
-        let (folder, _, walked) = may(s, host, places, g, card).await?;
+        let (folder, _, walked) = may(&view()?, host, places, g, card).await?;
         let work = tokio::task::spawn_blocking(move || work_in(&folder, &walked))
             .await
             .map_err(|e| e.to_string())??;
-        let (folder, yes, _) = may(s, host, places, g, card).await?;
+        let (folder, yes, _) = may(&view()?, host, places, g, card).await?;
         Ok::<_, String>((folder, yes, work))
     };
     let (folder, yes, work) = match listed.await {

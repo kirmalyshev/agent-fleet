@@ -126,6 +126,11 @@ fn yes(f: &mut Fx) -> String {
 }
 
 async fn run(f: &Fx, card: &str, by: &str) -> (bool, String) {
+    let view = || Ok(f.s.clone());
+    run_on(f, &view, card, by).await
+}
+
+async fn run_on(f: &Fx, view: &View<'_>, card: &str, by: &str) -> (bool, String) {
     let g = Giveup {
         request: GiveupRequested {
             host: "h".into(),
@@ -137,7 +142,7 @@ async fn run(f: &Fx, card: &str, by: &str) -> (bool, String) {
         result: None,
         card: Some(card.into()),
     };
-    give_up(&f.s, "h", &places(f), &g, card).await
+    give_up(view, "h", &places(f), &g, card).await
 }
 
 /// The real look for open files, without the processes this user cannot read: another test's,
@@ -458,6 +463,37 @@ async fn a_lost_agent_and_one_that_works_on_under_a_new_name_keep_the_scratch() 
     f.s.renamed.insert(dv.into(), "agent:h/s/new".into());
     say(&mut f.s, by, None, up("agent:h/s/new"));
     refused(&f, &id, BOSS, "is not gone").await;
+}
+
+#[tokio::test]
+async fn an_owner_that_comes_up_while_the_work_is_listed_keeps_the_folder() {
+    let mut f = fx();
+    let id = yes(&mut f);
+    let mut back = f.s.clone();
+    let up = crate::event::AgentUp {
+        agent: "agent:h/s/dv".into(),
+        host: "h".into(),
+        kind: None,
+        state: crate::event::AgentState::Idle,
+        pane: None,
+    };
+    say(
+        &mut back,
+        (ActorKind::Host, "host:h"),
+        None,
+        Known::AgentUp(up),
+    );
+    let rounds = std::sync::atomic::AtomicUsize::new(0);
+    let view = || match rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+        0 => Ok(f.s.clone()),
+        _ => Ok(back.clone()),
+    };
+    let (ok, text) = run_on(&f, &view, &id, BOSS).await;
+    assert!(!ok && text.contains("is not gone"), "{text}");
+    assert!(Path::new(&f.folder).join("a.txt").exists());
+    let unread = || Err("the fleet state cannot be read".to_string());
+    let (ok, text) = run_on(&f, &unread, &id, BOSS).await;
+    assert!(!ok && text.contains("cannot be read"), "{text}");
 }
 
 /// A Mac's `/tmp` is a link: the card's path and the asked one are compared as they resolve.

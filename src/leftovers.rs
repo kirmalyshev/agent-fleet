@@ -519,7 +519,12 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
                 let got = match g.card.as_deref() {
                     Some(card) if Utc::now() - g.since <= GIVEUP_WAIT => {
                         let places = places_of(host);
-                        card::give_up(&view.state, &host.cfg.host, &places, &g, card).await
+                        let now = || {
+                            let view = host.view();
+                            view.map(|v| v.state.clone())
+                                .map_err(|e| format!("the fleet state cannot be read: {e:#}"))
+                        };
+                        card::give_up(&now, &host.cfg.host, &places, &g, card).await
                     }
                     _ => {
                         answer_giveup(
