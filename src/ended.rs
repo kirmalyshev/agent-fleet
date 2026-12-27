@@ -18,12 +18,12 @@ use std::time::{Duration, SystemTime};
 /// A shell younger than this, or one that wrote output within it, still works.
 const SHELL_QUIET: Duration = Duration::from_secs(10 * 60);
 /// For a session told to stop to be gone from the records.
-const STOP_WAIT: Duration = Duration::from_secs(30);
+const STOP_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// A process started this long after its record was written has only the pid.
 const SAME_PROCESS_MS: i64 = 5_000;
 
 /// What tells a pane's session apart, taken while the pane still holds it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Held {
     /// The program, by its `kind`.
     pub kind: String,
@@ -397,11 +397,19 @@ fn may_end(elsewhere: &[Other], shells: &[Shell], now: SystemTime) -> Result<()>
     // Can be eased once a background session no longer takes the pane's name (#2619).
     if let Some(o) = elsewhere.iter().find(|o| o.stranger) {
         let name = o.name();
+        // `stop` takes only a session with a job: any other is named by its process.
+        let end = match &o.live.job {
+            Some(job) => format!("claude stop {job}"),
+            None => format!(
+                "end it where it runs (process {}); `claude stop` takes no such session",
+                o.live.pid
+            ),
+        };
         bail!(
             "session {name} writes under this pane's name, so a new session would be a second one \
              beside it. Claude Code gives every background session the pane of the one that \
              started its daemon, so it may have been started anywhere. It is not the fleet's to \
-             end: look at its work, then: claude stop {name}"
+             end: look at its work, then: {end}"
         );
     }
     for o in elsewhere {
@@ -440,7 +448,8 @@ fn command(held: &Held, d: &Detaching, command: &str, job: &str) -> tokio::proce
     c
 }
 
-async fn run(held: &Held, d: &Detaching, what: &str, job: &str) {
+/// `Some`: why the command could not be started at all, an update's removed executable for one.
+async fn run(held: &Held, d: &Detaching, what: &str, job: &str) -> Option<String> {
     // What the records say afterwards counts, not the exit code.
     match tokio::time::timeout(COMMAND_WAIT, command(held, d, what, job).output()).await {
         Ok(Ok(o)) if o.status.success() => {}
@@ -449,12 +458,18 @@ async fn run(held: &Held, d: &Detaching, what: &str, job: &str) {
             o.status,
             String::from_utf8_lossy(&o.stderr).trim()
         ),
-        Ok(Err(e)) => eprintln!("agent-fleet: {what} {job}: {e}"),
+        Ok(Err(e)) => {
+            return Some(format!(
+                "`{what}` could not be started: {}: {e}",
+                held.program.display()
+            ));
+        }
         Err(_) => eprintln!(
             "agent-fleet: {what} {job}: no answer within {} s",
             COMMAND_WAIT.as_secs()
         ),
     }
+    None
 }
 
 /// What is said of the quiet `shells` of a session that is ended.
@@ -486,9 +501,10 @@ pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
     may_end(&elsewhere, &shells, SystemTime::now())?;
     let mut left = Vec::new();
     let mut all_removed = true;
+    let mut unstarted = None;
     for o in &elsewhere {
         let Some(job) = &o.live.job else { continue };
-        run(held, d, d.stop, job).await;
+        unstarted = run(held, d, d.stop, job).await.or(unstarted);
         // `remove` also takes a worktree of the session's own, and a shell it started before the
         // move: only where neither can be lost.
         if o.live.own_worktree || !held.sees_shells {
@@ -509,7 +525,8 @@ pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
             Answer::Still { elsewhere, .. } if tokio::time::Instant::now() >= deadline => {
                 may_end(&elsewhere, &[], SystemTime::now())?;
                 let names: Vec<&str> = elsewhere.iter().map(Other::name).collect();
-                bail!("session {} did not end", names.join(", "));
+                let why = unstarted.map(|w| format!(": {w}")).unwrap_or_default();
+                bail!("session {} did not end{why}", names.join(", "));
             }
             Answer::Still { .. } => tokio::time::sleep(Duration::from_millis(500)).await,
         }

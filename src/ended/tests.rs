@@ -169,6 +169,22 @@ fn a_stranger_under_the_pane_s_name_is_still_there_and_not_to_be_ended() {
     assert!(why.to_string().contains("claude stop 7503a6f0"), "{why}");
 }
 
+/// `claude stop` takes no session without a job (a plain `claude` from the pane's shell).
+#[test]
+fn a_stranger_without_a_job_is_named_by_its_process() {
+    let f = Folder::new();
+    f.session(1003, PERSON, "interactive", "idle");
+    let held = f.held(1000);
+    let answer = judge(&held, false, &f.records().unwrap(), |_| true, |_| true);
+    let Answer::Still { elsewhere, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let why = may_end(&elsewhere, &[], SystemTime::now()).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("process 1003"), "{why}");
+    assert!(!why.contains("claude stop 7503"), "{why}");
+}
+
 /// A spare worker waits for work: it is no conversation.
 #[test]
 fn a_spare_worker_is_no_session() {
@@ -332,6 +348,18 @@ async fn end_stops_and_removes_a_session_moved_to_the_background() {
     let (f, _worker) = moved(S, "none", "idle");
     assert_eq!(end(&f.held(1)).await.unwrap(), Vec::<String>::new());
     assert_eq!(asked(&f), "stop b7dcd047\nrm b7dcd047\n");
+}
+
+/// An update may have removed the old process's executable.
+#[tokio::test]
+async fn end_says_why_stop_could_not_be_started() {
+    let (f, _worker) = moved(S, "none", "idle");
+    std::fs::remove_file(f.0.path().join("claude")).unwrap();
+    let why = end(&f.held(1)).await.unwrap_err().to_string();
+    assert!(
+        why.contains("did not end: `stop` could not be started"),
+        "{why}"
+    );
 }
 
 /// `rm` would delete its worktree.
