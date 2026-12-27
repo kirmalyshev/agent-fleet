@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -99,6 +99,8 @@ pub struct Hub {
     did: Arc<tokio::sync::Mutex<(crate::did::Tally, i64)>>,
     /// Whole-log folds this hub has run: the dedup tests count them.
     stats_folds: u64,
+    /// Events read into `freed` and `did`: a test counts what a second opening reads.
+    tally_reads: u64,
     /// What this machine can show of the leads' panes (#1397).
     local: panes::Local,
     /// The other machines that offer their panes (#2500).
@@ -386,6 +388,7 @@ impl Hub {
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
+            tally_reads: 0,
             local: panes::Local::default(),
             remote: Default::default(),
             pane_tokens: None,
@@ -651,6 +654,10 @@ impl Hub {
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
             .or_else(|| self.state.refuses_old_name(&raw_event))
+            .or_else(|| {
+                self.state
+                    .refuses_second_root(&raw_event, self.instance.as_deref())
+            })
         {
             return Err(Reject::Conflict(why));
         }
@@ -675,6 +682,15 @@ impl Hub {
         {
             return Err(Reject::BadRequest(format!(
                 "no agent {to:?}: it never came up or was asked for here"
+            )));
+        }
+        // No link carries it yet: logged, it would wait for ever with nobody told (#2570).
+        if let Known::MsgSent(m) = &e.body
+            && crate::agent_id::peer_of(&m.to).is_some()
+        {
+            return Err(Reject::BadRequest(format!(
+                "this hub cannot send across hubs yet: {:?} is not reached",
+                m.to
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -1593,12 +1609,35 @@ impl Hub {
             }
             None => open.by.as_str(),
         };
+        // "Already decided" never goes back to the operator (#2509): the one above the asker
+        // finds the decision and answers it.
+        let finder = (!approve
+            && host_of(open).is_none()
+            && crate::state::repeats::only_says_decided(answer))
+        .then(|| self.state.next_up(&open.by, |_| false))
+        .flatten();
+        if let Some(finder) = &finder {
+            text = format!(
+                "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
+            );
+        }
         let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
+        let find_msg = finder.as_ref().map(|finder| {
+            tell(
+                finder,
+                "FYI",
+                format!(
+                    "{} asked \"{}\" and the operator answered only \"{answer}\": find the decision (`agent-fleet decisions <words>`, the repository, the log) and answer {} with it; do not put it back to the operator",
+                    open.by, open.question, open.by
+                ),
+            )
+        });
         // The implementer's lead hears what the operator told it.
         let lead_msg = self
             .is_implementer(&open.by)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
+            .filter(|lead| finder.as_ref() != Some(lead))
             .map(|lead| {
                 tell(
                     &lead,
@@ -1622,7 +1661,7 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        let mut events: Vec<_> = [Some(msg), lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, Some(answered)]
             .into_iter()
             .flatten()
             .collect();
@@ -2347,10 +2386,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// binary that cannot start would leave no hub.
 async fn followable(exe: &Path) -> Result<(), Refusal> {
     // A Homebrew install has no clone: the version orders two builds.
-    let clone = Path::new(crate::update::CLONE);
+    let clone = crate::update::clone_dir();
     followable_with(
         exe,
-        crate::cmdline::homebrew().is_none().then_some(clone),
+        crate::cmdline::homebrew()
+            .is_none()
+            .then_some(clone.as_path()),
         crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )
@@ -2508,6 +2549,7 @@ pub async fn serve(
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
     book::start(&shared, db);
+    tokio::spawn(read_tallies(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
     if let Some(config) = phones
         && hub_file.is_some()
@@ -2681,11 +2723,13 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
+        .route("/decisions", get(get_decisions))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/assess", get(get_assess))
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
+        .route("/did/field", get(get_field))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -3567,10 +3611,14 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
 /// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
 async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
     let state = hub.lock().unwrap().state.clone();
-    if !accepts_gzip(&headers) {
-        return Json(state).into_response();
+    zipped_json(&headers, &state)
+}
+
+fn zipped_json<T: Serialize>(headers: &HeaderMap, value: &T) -> Response {
+    if !accepts_gzip(headers) {
+        return Json(value).into_response();
     }
-    let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
+    let body = serde_json::to_vec(value).map_err(|e| Reject::Internal(e.to_string()));
     match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
         Ok(body) => {
             let kind = [
@@ -3581,6 +3629,33 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
         }
         Err(r) => reject(r),
     }
+}
+
+#[derive(Deserialize)]
+struct Sought {
+    #[serde(default)]
+    q: String,
+    task: Option<String>,
+    asker: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// `GET /decisions` (#2509): the decisions that hold and match, off the decision book; a conflict
+/// while the book is being read.
+async fn get_decisions(AxState(hub): AxState<Shared>, Query(q): Query<Sought>) -> Response {
+    let hub = hub.lock().unwrap();
+    let book = match hub.book.read_or_retry() {
+        Ok(book) => book,
+        Err(why) => return reject(Reject::Conflict(why)),
+    };
+    let sought = crate::state::decisions::search::Sought {
+        words: &q.q,
+        task: q.task.as_deref(),
+        asker: q.asker.as_deref(),
+        all: q.all,
+    };
+    Json(book.search(&hub.state, &sought)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3648,12 +3723,32 @@ fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     Ok(json!(fold.finish(&state)))
 }
 
+/// Reads what `/disk` and `/did` answer from before the first page asks (#2572): after a start
+/// that first reading takes seconds on a long log, each later one only what is new.
+async fn read_tallies(hub: Shared) {
+    for (what, read) in [
+        ("/disk", read_freed(hub.clone()).await.err()),
+        ("/did", read_did(hub).await.err()),
+    ] {
+        if let Some(e) = read {
+            eprintln!("agent-fleet hub: {what} cannot be read: {e:#}");
+        }
+    }
+}
+
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
 /// that can carry a size, off the runtime; each later one only what was appended since.
-async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
+async fn get_disk(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    match read_freed(hub).await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn read_freed(hub: Shared) -> anyhow::Result<crate::freed::Report> {
     let kept = hub.lock().unwrap().freed.clone();
     let mut kept = kept.lock_owned().await;
-    let r = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (tally, read) = &mut *kept;
         let db = hub.lock().unwrap().db.clone();
         let types = crate::freed::TYPES;
@@ -3662,18 +3757,14 @@ async fn get_disk(AxState(hub): AxState<Shared>) -> Response {
             Some(db) => new_of(&Store::open_readonly(&db)?)?,
             None => new_of(&hub.lock().unwrap().store)?,
         };
+        hub.lock().unwrap().tally_reads += new.len() as u64;
         for (seq, e) in new {
             tally.add(&e);
             *read = seq;
         }
         Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
     })
-    .await;
-    match r {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
+    .await?
 }
 
 /// How many events `/did` decodes before it folds them and reads on: every tell of the log is
@@ -3682,10 +3773,44 @@ const DID_PAGE: usize = 20_000;
 
 /// What the fleet did (#2008). Like `/disk`: the first answer reads the event types it counts,
 /// by the type index and off the runtime, each later one only what was appended since.
-async fn get_did(AxState(hub): AxState<Shared>) -> Response {
+async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
+    match read_did(hub).await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
+    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+}
+
+/// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
+/// `/did` and the state. It carries what only the Inbox shows, so it is open to who reads that,
+/// and the page stores none of it.
+async fn get_field(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfDays>,
+) -> Response {
+    let days = q.days.unwrap_or(crate::did::field::DAYS);
+    let answer = read_tally(hub, move |tally, hub| {
+        let hub = hub.lock().unwrap();
+        tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
+    });
+    match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Reads what the log got since the last reader into the tally, and answers `of` it.
+async fn read_tally<T: Send + 'static>(
+    hub: Shared,
+    of: impl FnOnce(&crate::did::Tally, &Shared) -> T + Send + 'static,
+) -> anyhow::Result<T> {
     let kept = hub.lock().unwrap().did.clone();
     let mut kept = kept.lock_owned().await;
-    let r = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let (tally, read) = &mut *kept;
         let db = hub.lock().unwrap().db.clone();
         let own = db.as_deref().map(Store::open_readonly).transpose()?;
@@ -3697,6 +3822,7 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
                 None => page(&hub.lock().unwrap().store)?,
             };
             let last = new.len() < DID_PAGE;
+            hub.lock().unwrap().tally_reads += new.len() as u64;
             for (seq, e) in new {
                 tally.add(&e);
                 *read = seq;
@@ -3705,14 +3831,9 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
                 break;
             }
         }
-        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+        Ok::<_, anyhow::Error>(of(tally, &hub))
     })
-    .await;
-    match r {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
+    .await?
 }
 
 /// `GET /kept`: what disk sweeps kept (#1716), as the state holds it. A route of its own, so
@@ -3728,14 +3849,18 @@ struct OfDays {
 }
 
 /// `GET /tokens?days=<n>`: the Stats card, `null` when nothing is counted in those days.
-async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
+async fn get_tokens(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfDays>,
+) -> Response {
     let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
     let today = chrono::Utc::now().date_naive();
     let card = {
         let hub = hub.lock().unwrap();
         crate::tokens::report::card(&hub.state, today, days, &hub.prices)
     };
-    Json(card).into_response()
+    zipped_json(&headers, &card)
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.
@@ -4406,6 +4531,34 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_posted_to_or_as_another_hub_yet() {
+        let mut h = hub();
+        let tell = |kind, id: &str, to: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
+        };
+        let refused = h.submit(&tell(ActorKind::Agent, "agent:h/s/a", "peer:b/lead"));
+        assert!(matches!(refused, Err(Reject::BadRequest(_))), "{refused:?}");
+        for kind in [ActorKind::Hub, ActorKind::Agent, ActorKind::Human] {
+            let forged = h.submit(&tell(kind, "peer:b/lead", "coordinator"));
+            // Its id matches no kind a token posts, and `hub` writes no `msg.sent`.
+            assert!(forged.is_err(), "{kind:?}: {forged:?}");
+        }
+        assert!(h.state.peer_tells.is_empty());
+    }
+
+    #[test]
     fn a_pull_request_that_ends_takes_the_goals_waits_on_it_along() {
         let mut h = hub();
         let root = "agent:h/s/root";
@@ -4467,6 +4620,118 @@ mod tests {
         assert_eq!(h.events, events + 1, "no second goal.wait_ended");
         assert_eq!(open(&h), 1);
         assert!(post(&mut h, wait("o/r#1")).is_err());
+    }
+
+    /// The root `agent:a/s/coordinator`, up, whose host last reported `ago` ago.
+    fn root_on_host_a(h: &mut Hub, ago: chrono::Duration) {
+        let root = "agent:a/s/coordinator";
+        presence(h, root, Some(AgentState::Idle));
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "a", "disk_free": 1, "disk_total": 1, "agents": 1 }))
+        .unwrap();
+        let mut health = Envelope::new(host, "p", Known::HostHealth(health));
+        health.ts -= ago;
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+    }
+
+    /// A root coordinator asked for as `agent:<host>/s/<name>`.
+    fn root_asked(h: &mut Hub, host: &str, name: &str) -> Result<Accepted, Reject> {
+        let request = SpawnRequested {
+            name: name.into(),
+            agent: format!("agent:{host}/s/{name}"),
+            host: host.into(),
+            level: Some(Level::RootCoordinator),
+            ..spawn_request()
+        };
+        let e = Envelope::new(
+            agent("agent:a/s/me"),
+            "p",
+            Known::SpawnRequested(Box::new(request)),
+        );
+        h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    /// The root role said by `agent:<host>/s/<name>` itself.
+    fn root_said(h: &mut Hub, host: &str, name: &str) -> Result<Accepted, Reject> {
+        let who = format!("agent:{host}/s/{name}");
+        let e = declares(&who, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    /// #2494: a second root coordinator on another host is not started, asked for or said.
+    #[test]
+    fn a_second_root_on_another_host_is_refused() {
+        let mut h = hub();
+        h.instance = Some("work".into());
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        for got in [
+            root_asked(&mut h, "b", "coordinator"),
+            root_said(&mut h, "b", "coordinator"),
+        ] {
+            let Err(Reject::Conflict(why)) = got else {
+                panic!("not refused");
+            };
+            for part in [
+                "stop here and do nothing",
+                "agent:a/s/coordinator, on the computer a",
+                "type /exit in the old one's window",
+                "`agent-fleet --instance work ps` no longer lists it",
+                "`agent-fleet --instance work role agent:a/s/coordinator --clear --as agent:a/s/coordinator`",
+                "3 minutes after its last report",
+            ] {
+                assert!(why.contains(part), "no {part:?} in: {why}");
+            }
+        }
+    }
+
+    /// The rotation, the return after a restart and the move into a chat stay on one host.
+    #[test]
+    fn a_root_on_the_same_host_is_left_to_that_host() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        // The same agent again, then another id on its host while the old one is still listed.
+        assert!(root_said(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "a", "coordinator-2").is_ok());
+        assert!(root_said(&mut h, "a", "chat-coordinator").is_ok());
+    }
+
+    /// The old root's host is silent: a root elsewhere starts. The old one comes back: it still
+    /// holds its role and says so, but a new start on its host is refused.
+    #[test]
+    fn a_root_whose_host_is_silent_does_not_block_and_is_not_ended() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::minutes(4));
+        assert!(root_asked(&mut h, "b", "coordinator").is_ok());
+        presence(&mut h, "agent:b/s/coordinator", Some(AgentState::Idle));
+        assert!(root_said(&mut h, "b", "coordinator").is_ok());
+        assert!(root_said(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "a", "coordinator").is_err());
+        assert!(h.state.agents.contains_key("agent:b/s/coordinator"));
+    }
+
+    /// One asked for and not yet up counts too.
+    #[test]
+    fn two_roots_asked_for_at_once_on_two_hosts_are_one_too_many() {
+        let mut h = hub();
+        assert!(root_asked(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "b", "coordinator").is_err());
+    }
+
+    /// A write kept while the hub was away arrives late and is refused: it is that one write,
+    /// and what comes after it is taken.
+    #[test]
+    fn a_refused_late_root_does_not_block_what_follows() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        assert!(root_said(&mut h, "b", "coordinator").is_err());
+        let e = declares("agent:b/s/coordinator", Level::Implementer, None);
+        assert!(h.submit(&serde_json::to_value(e).unwrap()).is_ok());
     }
 
     #[test]
@@ -5140,6 +5405,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 Some(task),
             )
@@ -5292,6 +5558,7 @@ mod tests {
             "agent:h/s/b",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         );
         let release = write(
@@ -5349,6 +5616,7 @@ mod tests {
             (
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 "state",
             ),
@@ -5377,6 +5645,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Some(&first_id),
         );
@@ -5395,6 +5664,7 @@ mod tests {
         for body in [
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
             Known::DepAdded(Dep {
@@ -5574,6 +5844,7 @@ mod tests {
             "p",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1");
@@ -5638,6 +5909,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -5861,6 +6133,7 @@ mod tests {
             };
             let done = TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             };
             for body in [
                 Known::TaskCreated(created),
@@ -6180,6 +6453,39 @@ mod tests {
         assert_eq!(did().await, 2);
     }
 
+    /// #2572: what the hub read at its start, no page reads again; and it goes out gzipped.
+    #[tokio::test]
+    async fn an_opening_after_the_start_reading_reads_no_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let merged = serde_json::from_value(json!({
+            "id": "01J00000000000000000000001", "v": 1, "ts": "2026-03-02T10:00:00Z",
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p",
+            "type": "pr.state", "data": {"repo": "o/r", "pr": 1, "state": "merged"}
+        }))
+        .unwrap();
+        shared.lock().unwrap().store.append(&merged).unwrap();
+        read_tallies(shared.clone()).await;
+        let read = shared.lock().unwrap().tally_reads;
+        assert_eq!(read, 1, "/did counts `pr.state`, /disk does not");
+        let app = router_shared(shared.clone(), Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for path in ["/did", "/did/field", "/disk", "/tokens"] {
+            let got = reqwest::Client::new()
+                .get(format!("{base}{path}"))
+                .bearer_auth("tok")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(got.headers()[header::CONTENT_ENCODING], "gzip", "{path}");
+        }
+        assert_eq!(shared.lock().unwrap().tally_reads, read);
+    }
+
     /// #1716: `/kept` answers what the state holds of sweeps' kept items.
     #[tokio::test]
     async fn kept_is_what_the_state_holds() {
@@ -6340,6 +6646,7 @@ mod tests {
                 "p",
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(task);

@@ -50,6 +50,10 @@ pub(crate) struct Facts<'a> {
     /// The last session seen under the name is not the one proved the fleet's.
     pub(crate) moved: bool,
     pub(crate) spot: Spot,
+    /// Why its multiplexer would refuse to start it under its name, with the way by hand.
+    pub(crate) name: Option<String>,
+    /// The folder it worked in, when that is proved gone: what took its record with it.
+    pub(crate) gone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +81,12 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     }
     let record = match f.record {
         Read::Found(r) => r,
-        Read::Missing => return Cannot("it has no start record".into()),
+        Read::Missing => {
+            return Cannot(match &f.gone {
+                Some(folder) => format!("its folder is gone: {folder}"),
+                None => "it has no start record".into(),
+            });
+        }
         Read::Unreadable(why) => {
             return Cannot(format!("its start record cannot be read: {why}"));
         }
@@ -123,6 +132,10 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     }
     if record.mux != "herdr" {
         return Cannot(format!("on {} a return is not built yet", record.mux));
+    }
+    // Last: the way by hand is for one the fleet would have started itself.
+    if let Some(why) = &f.name {
+        return Cannot(why.clone());
     }
     Back(match f.spot {
         Spot::Shell => Way::SamePane,
@@ -220,7 +233,35 @@ mod tests {
             runs: Runs::No,
             moved: false,
             spot: Spot::Shell,
+            gone: None,
+            name: None,
         }
+    }
+
+    #[test]
+    fn one_the_multiplexer_will_not_name_is_said_unless_it_runs() {
+        let ok = of(|_| {});
+        let bad = || Facts {
+            name: Some("by hand".into()),
+            ..facts(&ok)
+        };
+        assert_eq!(decide(&bad()), Verdict::Cannot("by hand".into()));
+        // What keeps the fleet from starting it says so itself: the way by hand would not do.
+        let moved = Facts {
+            moved: true,
+            ..bad()
+        };
+        assert!(matches!(decide(&moved), Verdict::Cannot(why) if why.contains("last seen")));
+        let untold = Facts {
+            transcript: Some(false),
+            ..bad()
+        };
+        assert!(matches!(decide(&untold), Verdict::Cannot(why) if why.contains("no transcript")));
+        let runs = Facts {
+            runs: Runs::Yes,
+            ..bad()
+        };
+        assert_eq!(decide(&runs), Verdict::Back(Way::Runs));
     }
 
     #[test]
@@ -278,6 +319,16 @@ mod tests {
         assert!(matches!(decide(&facts(&not_asked)), Stays(_)));
         let agreed = of(|r| r.origin = Origin::TakenIn { may_return: true });
         assert_eq!(decide(&facts(&agreed)), Back(Way::SamePane));
+    }
+
+    #[test]
+    fn one_whose_folder_took_its_record_says_the_folder() {
+        let gone = Facts {
+            gone: Some("/w/tree".into()),
+            ..facts(&Read::Missing)
+        };
+        let why = "its folder is gone: /w/tree".to_string();
+        assert_eq!(decide(&gone), Verdict::Cannot(why));
     }
 
     #[test]

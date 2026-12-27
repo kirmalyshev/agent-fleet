@@ -5,25 +5,9 @@ use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
+use super::super::Opened;
+use super::super::server::{self, Failed};
 use super::{Server, quoted, words};
-
-/// What `open` found or left on the server.
-#[derive(Debug, PartialEq)]
-pub struct Opened {
-    pub url: String,
-    /// The branch it goes into.
-    pub target: String,
-    /// It was open before this call.
-    pub existed: bool,
-}
-
-/// Why a write has no answer to go by.
-enum Failed {
-    /// The server said no: nothing was written.
-    Refused(anyhow::Error),
-    /// Sent, or half sent: it may have been written.
-    Lost(anyhow::Error),
-}
 
 impl Server {
     async fn post(&self, path: &str, body: &Value) -> Result<(), Failed> {
@@ -34,31 +18,15 @@ impl Server {
             .collect();
         // Before anything is sent: a token that cannot be read is no lost answer.
         self.token().map_err(Failed::Refused)?;
-        let (status, text) = self.call(path, &[], Some(body)).await.map_err(|e| {
-            let unsent = e
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_connect);
-            match unsent {
-                true => Failed::Refused(e),
-                false => Failed::Lost(e),
-            }
-        })?;
-        if status.is_success() {
-            return Ok(());
-        }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(Failed::Refused(self.token_refused()));
-        }
-        let said = anyhow::anyhow!(
-            "{} answered {status} to ~api/{path}{}",
-            self.base,
-            words(&text, &sent)
-        );
-        // A 408 is a wait given up on, not a no.
-        match status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
-            true => Err(Failed::Refused(said)),
-            false => Err(Failed::Lost(said)),
-        }
+        let answer = self.call(path, &[], Some(body)).await;
+        server::judged(answer, |status, text| match status {
+            StatusCode::UNAUTHORIZED => self.token_refused(),
+            _ => anyhow::anyhow!(
+                "{} answered {status} to ~api/{path}{}",
+                self.base,
+                words(text, &sent)
+            ),
+        })
     }
 
     async fn user(&self) -> Result<(u64, String)> {
@@ -107,16 +75,13 @@ impl Server {
                     format!("{} listed a pull request with no number", self.base)
                 })?;
                 Ok(Opened {
-                    url: self.pull_url(number),
+                    url: self.pr_url(number),
+                    number,
                     target: p["targetBranch"].as_str().unwrap_or_default().to_string(),
                     existed: true,
                 })
             })
             .transpose()
-    }
-
-    fn pull_url(&self, number: u64) -> String {
-        format!("{}{}/~pulls/{number}", self.base, self.project)
     }
 
     /// The open pull request of `branch`, made if there is none. The server's `branch` must be
@@ -198,7 +163,7 @@ impl Server {
         let found = pulls.iter().find(|p| p["number"].as_u64() == Some(number));
         found
             .and_then(|p| p["id"].as_u64())
-            .with_context(|| format!("there is no pull request {}", self.pull_url(number)))
+            .with_context(|| format!("there is no pull request {}", self.pr_url(number)))
     }
 
     /// How many comments of `user` on the pull request `id` say `text`.
@@ -218,7 +183,7 @@ impl Server {
     pub async fn comment(&self, number: u64, text: &str) -> Result<String> {
         let (user, _) = self.user().await?;
         let id = self.pull_id(number).await?;
-        let url = self.pull_url(number);
+        let url = self.pr_url(number);
         // Counted first: the same words may stand there from before.
         let before = self.said(id, user, text).await?;
         let body = json!({ "requestId": id, "userId": user, "content": text });

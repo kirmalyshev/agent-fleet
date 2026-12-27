@@ -859,6 +859,23 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
     text
 }
 
+/// What the input box of the `kind` program in `target` holds unsent, read off the styled screen
+/// (`screen::box_text`). Nothing is typed there while it holds something a person may have typed:
+/// herdr appends a prompt to it and submits both.
+pub(crate) async fn box_text(
+    sock: &Mux,
+    target: &str,
+    kind: &str,
+) -> anyhow::Result<Option<String>> {
+    let params = json!({ "target": target, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = herdr_call(sock, "agent.read", params).await?;
+    let Some(screen) = got["read"]["text"].as_str() else {
+        anyhow::bail!("no read.text in the reply to agent.read");
+    };
+    Ok(crate::program::screen::box_text(kind, screen).filter(|t| !t.is_empty()))
+}
+
 /// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.
 pub(crate) async fn read_visible(sock: &Mux, target: &str) -> anyhow::Result<serde_json::Value> {
     herdr_call(

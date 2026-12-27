@@ -12,6 +12,7 @@ pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
 pub(crate) mod onboard;
+pub(crate) mod panes;
 pub(crate) mod peek;
 pub(crate) mod phones;
 pub(crate) mod prs;
@@ -99,6 +100,20 @@ pub(crate) enum PanesCmd {
     /// machine; the running host picks it up by itself.
     On { token_file: PathBuf },
     /// No longer. Open views end within a second.
+    Off,
+    /// Whether the board may type into them too. Off until turned on, after reading.
+    Typing {
+        #[command(subcommand)]
+        cmd: TypingCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TypingCmd {
+    /// Let the board type into this machine's coordinator and leads. It says who can then type
+    /// and asks for a `yes`, in a terminal of your own.
+    On,
+    /// No longer. Reading stays as it is.
     Off,
 }
 
@@ -308,9 +323,12 @@ pub(crate) enum Cmd {
         agreed: Vec<onboard::Agreed>,
         /// Make the hub, the host and, with tmux, its server services that start with the
         /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
-        /// that already runs is not moved yet.
+        /// that `setup` started in panes is moved, its agents at work.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
+        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
+        no_service: bool,
         /// Run the last test: one small task through the fleet, on the plan of the agent
         /// program. Needs `--agreed test-task`, now or in a run before.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
@@ -530,9 +548,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         now: bool,
     },
-    /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
-    /// without answering it.
+    /// Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it.
+    ///
+    /// The asker withdraws its own card once it is answered elsewhere: `ask withdraw <id>
+    /// --reason <why> --answer <what was said>`. `ls` lists the open asks, `show` prints one with
+    /// its choices. Before it raises, `ask` shows the earlier answers of the task and of like
+    /// words, and refuses a repeat without `--new-fact`.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
@@ -550,6 +571,11 @@ pub(crate) enum Cmd {
         /// repeatable. The operator's answer reaches its asker too.
         #[arg(long)]
         passes: Vec<String>,
+        /// What changed since this was asked or decided. It gets past the refusal of a second
+        /// card on the task within an hour, or of a question already answered, and past the
+        /// lead after an "already decided"; the card shows it.
+        #[arg(long = "new-fact", value_name = "WHAT CHANGED")]
+        new_fact: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -594,6 +620,15 @@ pub(crate) enum Cmd {
         /// [default: the task's issue].
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
+    },
+    /// Search what was decided: answered cards, what was written down from a chat, notes. Every
+    /// word has to match; only what still holds is shown. Look here before you ask.
+    Decisions {
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -671,6 +706,10 @@ pub(crate) enum Cmd {
         /// the agent is up, so a queued spawn does not carry it.
         #[arg(long, conflicts_with = "no_wait")]
         goal: Option<String>,
+        /// The work belongs to no goal: none is inherited, and a task that hangs on one is
+        /// taken off it.
+        #[arg(long, conflicts_with = "goal")]
+        no_goal: bool,
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
@@ -965,8 +1004,13 @@ pub(crate) enum Cmd {
         again: bool,
     },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
-    /// read yet), `read`, `dead-lettered` or `dropped`.
-    Sent,
+    /// read yet), `read`, `dead-lettered` or `dropped`. One to an agent of another hub is
+    /// `sent`, `delivered`, `read`, `answered` or `failed`.
+    Sent {
+        /// Every agent's tells to and from other hubs, the unanswered first.
+        #[arg(long)]
+        across: bool,
+    },
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
     Digest,
@@ -1457,6 +1501,15 @@ pub(crate) enum TaskCmd {
         /// The goal the task is for [default: the one goal of your own open tasks].
         #[arg(long)]
         goal: Option<String>,
+        /// The task belongs to no goal: none is inherited, and one that hangs on a goal is
+        /// taken off it.
+        #[arg(long, conflicts_with = "goal")]
+        no_goal: bool,
+    },
+    /// Take an open task off the goal it hangs on; it is not cancelled. Its owner, who made it,
+    /// a lead above either, the coordinator or the person.
+    OffGoal {
+        task: String,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {

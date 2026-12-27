@@ -1,6 +1,7 @@
 //! The built `agent-fleet` binary, run as the hub's follow check runs it.
 
 mod common;
+use common::ClosedHome as _;
 
 use common::{HubSocket, Watch, write_script};
 use std::path::Path;
@@ -251,7 +252,7 @@ fn init_brings_the_person_to_the_web_board() {
     let data = home.path().join("data");
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .arg("init")
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
         .env("AGENT_FLEET_HOME", &data)
         .env_remove("AGENT_FLEET_TOKEN_FILE")
@@ -306,7 +307,7 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     let command = |hub: &str, browser: Option<&std::path::Path>, instance: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.arg("ui")
-            .env("HOME", dir)
+            .closed_home(dir)
             .env("AGENT_FLEET_HOME", dir.join("data"))
             .env("AGENT_FLEET_TOKEN_FILE", &token)
             .env("AGENT_FLEET_HUB", hub)
@@ -439,7 +440,7 @@ fn ui_on_a_server_with_no_screen_prints_the_tunnel() {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
     cmd.arg("ui")
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
         .env("USER", "me");
@@ -474,7 +475,7 @@ fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_f
             cmd.env_remove(k);
         }
         cmd.args(args)
-            .env("HOME", dir)
+            .closed_home(dir)
             .env("AGENT_FLEET_CONFIG_DIR", dir)
             .env("PATH", dir)
             .output()
@@ -1887,7 +1888,7 @@ fn run_heavy_without_a_section_runs_at_once() {
     let home = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -1910,7 +1911,7 @@ fn run_heavy_without_a_section_runs_at_once() {
 fn lower_check_says_when_it_cannot_read() {
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["lower-check", "4294967295"])
-        .env("HOME", "/nonexistent")
+        .closed_home("/nonexistent")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1926,7 +1927,7 @@ fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
     std::fs::write(config.join("fleet.toml"), file).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
     c.args(["run", "--heavy", "--", "sh"])
-        .env("HOME", home)
+        .closed_home(home)
         .env("AGENT_FLEET_HOME", home.join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &config)
         .env_remove("AGENT_FLEET_INSTANCE");
@@ -2021,7 +2022,7 @@ fn run_heavy_queues_on_the_machine_dir() {
     std::fs::write(cfg.join("fleet.toml"), "brief = \"brief.md\"\n[heavy]\n").unwrap();
     let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2065,7 +2066,7 @@ fn a_nested_run_heavy_runs_inside_its_parents_admission() {
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy -- sh -c 'exit 7'"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2100,7 +2101,7 @@ fn a_nested_run_heavy_detach_is_refused() {
         .args(["run", "--heavy", "--", "sh", "-c"])
         .arg(r#""$BIN" run --heavy --detach -- sleep 30"#)
         .env("BIN", env!("CARGO_BIN_EXE_agent-fleet"))
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data"))
         .env("AGENT_FLEET_CONFIG_DIR", &cfg)
         .env_remove("AGENT_FLEET_INSTANCE")
@@ -2146,7 +2147,7 @@ fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
     }
     let out = waited(&home.path().join("data"))
         .args(["run", "--heavy", "--", "sh", "-c", "echo hi; exit 41"])
-        .env("HOME", home.path())
+        .closed_home(home.path())
         .env("AGENT_FLEET_HOME", home.path().join("data/instances/inst"))
         .env("AGENT_FLEET_INSTANCE", "inst")
         .env_remove("AGENT_FLEET_CONFIG_DIR")
@@ -2702,7 +2703,7 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
                 "o/r",
                 "--dry-run",
             ])
-            .env("HOME", home.path())
+            .closed_home(home.path())
             .env("AGENT_FLEET_CONFIG_DIR", home.path().join("config"))
             .env("AGENT_FLEET_HOME", &data)
             .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
@@ -2892,7 +2893,7 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     let command = |args: &[&str], pane: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.args(args)
-            .env("HOME", dir.path())
+            .closed_home(dir.path())
             .env("AGENT_FLEET_HOME", &data)
             .env("AGENT_FLEET_HOST", "h")
             .env("AGENT_FLEET_HUB", format!("http://{addr}"))
@@ -3261,4 +3262,175 @@ fn the_kill_guard_holds_in_a_marked_chat() {
         "tool_input": {"command": "git checkout x"}});
     let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// #2501: work that belongs to no goal is not hung on one, and a task hung wrongly is taken off
+/// by whoever may hang it there.
+#[test]
+fn a_task_is_kept_off_a_goal_and_taken_off_one() {
+    const LEAD: &str = "agent:h/s/lead";
+    let fleet = ReviewHub::start(&[]);
+    let run = |me: &str, args: &[&str]| {
+        let out = fleet.cli().args(["--as", me]).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), format!("{said}{err}"))
+    };
+    let ok = |args: &[&str]| {
+        let (ok, said) = run(LEAD, args);
+        assert!(ok, "{args:?}: {said}");
+        said
+    };
+    let goal_of = |task: &str| fleet.state()["tasks"][task]["goal"]["goal"].clone();
+    ok(&[
+        "goal",
+        "add",
+        "ship",
+        "it ships",
+        "--project",
+        "s",
+        "--new-project",
+    ]);
+    ok(&["task", "add", "task:s/1", "--goal", "ship"]);
+    assert_eq!(goal_of("task:s/1"), "goal:ship");
+    // The writer's own open work hangs on a goal: the next task would inherit it.
+    ok(&["task", "add", "task:s/2", "--no-goal"]);
+    assert!(goal_of("task:s/2").is_null());
+    ok(&["task", "add", "task:s/3"]);
+    assert_eq!(goal_of("task:s/3"), "goal:ship");
+
+    let (done, said) = run("agent:h/s/other", &["task", "off-goal", "task:s/1"]);
+    assert!(!done && said.contains("takes it off"), "{said}");
+    assert_eq!(goal_of("task:s/1"), "goal:ship");
+    let said = ok(&["task", "off-goal", "task:s/1"]);
+    assert!(said.contains("is off goal:ship"), "{said}");
+    assert!(goal_of("task:s/1").is_null());
+    assert!(ok(&["task", "off-goal", "task:s/1"]).contains("on no goal"));
+    // `task add --no-goal` of a task that hangs takes it off too.
+    ok(&["task", "add", "task:s/3", "--no-goal"]);
+    assert!(goal_of("task:s/3").is_null());
+
+    let (done, said) = run(
+        LEAD,
+        &["task", "add", "task:s/4", "--no-goal", "--goal", "ship"],
+    );
+    assert!(!done && said.contains("cannot be used with"), "{said}");
+}
+
+/// A server that answers as OneDev does of one project, whose open pull request 2 has `head`
+/// on its branch.
+fn onedev_of_one_pull(head: &'static str) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            let at = first.split(' ').nth(1).unwrap_or_default();
+            let body = if at == "/~api/users/me" {
+                r#"{"id":1,"name":"robot"}"#.to_string()
+            } else if at.ends_with("/comments") {
+                "[]".to_string()
+            } else if at == "/~api/pull-request-comments" {
+                "5".to_string()
+            } else if at.starts_with("/~api/pulls?") && at.contains("%222%22") {
+                r#"[{"id":7,"number":2,"status":"OPEN","sourceProjectId":2,"sourceBranch":"feat"}]"#
+                    .to_string()
+            } else if at.starts_with("/~api/pulls?") {
+                "[]".to_string()
+            } else if at.starts_with("/~api/projects?") {
+                r#"[{"id":2,"path":"team/app"}]"#.to_string()
+            } else {
+                format!(r#"{{"commitHash":"{head}"}}"#)
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// OneDev's updates of a pull request keep a head a force push threw away, so a `READY` and a
+/// verdict are taken at the head of now and at no other (#2141).
+#[test]
+fn a_ready_and_a_verdict_on_onedev_are_taken_only_at_the_head_of_now() {
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const GONE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    let url = onedev_of_one_pull(HEAD);
+    std::fs::create_dir_all(h.join("cfg")).unwrap();
+    std::fs::write(h.join("onedev-token"), "test").unwrap();
+    std::fs::write(
+        h.join("cfg/fleet.toml"),
+        format!(
+            "[forge.\"team/app\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = \"{}\"\n",
+            h.join("onedev-token").display()
+        ),
+    )
+    .unwrap();
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    // Any `gh` call fails the command that makes it.
+    let gh = h.join("gh");
+    write_script(&gh, "#!/bin/sh\necho 'gh was asked' >&2\nexit 1\n");
+    let run = |who: &str, args: &[&str]| {
+        let who = format!("agent:h/s/{who}");
+        let out = fleet
+            .cli()
+            .args(["--as", &who])
+            .args(args)
+            .env("AGENT_FLEET_GH", &gh)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), format!("{text}{err}"))
+    };
+    let ready = |reference: &str, sha: &str| {
+        let text = format!("done at {sha}");
+        run("me", &["tell", "lead", "READY", reference, &text])
+    };
+    let (ok, said) = ready("team/app#pr2", GONE);
+    assert!(
+        !ok && said.contains("does not name the PR's head"),
+        "{said}"
+    );
+    assert!(said.contains("READY team/app#pr2 "), "{said}");
+    let (ok, said) = ready("team/app#pr9", HEAD);
+    assert!(
+        !ok && said.contains("may not read that project's code"),
+        "{said}"
+    );
+    let (ok, said) = ready("team/app#pr2", HEAD);
+    assert!(ok, "{said}");
+
+    let (ok, said) = run("lead", &["verdict", "team/app#pr2", "READY", GONE]);
+    assert!(
+        !ok && said.contains("is not the head of team/app#pr2 now"),
+        "{said}"
+    );
+    let (ok, said) = run("lead", &["verdict", "team/app#pr2", "READY", HEAD]);
+    assert!(ok && said.contains("a person merges it at"), "{said}");
+    assert!(said.contains("/team/app/~pulls/2"), "{said}");
+
+    for target in ["team/app#pr2", "team/app#2"] {
+        let (ok, said) = run("lead", &["merge", target, HEAD]);
+        assert!(!ok && said.contains("write `required_jobs = "), "{said}");
+    }
+    let (ok, said) = run("lead", &["merge", "team/app", "--batch"]);
+    assert!(!ok && said.contains("/team/app/~pulls"), "{said}");
 }

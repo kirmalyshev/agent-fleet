@@ -124,9 +124,13 @@ fn read(screen: &str, now: DateTime<Utc>, _: chrono::FixedOffset) -> Option<Scre
 }
 
 /// Several queued messages read as an empty text: the hint says they are there.
-fn typed(ansi: &str) -> Option<bool> {
+fn typed(ansi: &str) -> Option<String> {
     let plain = plain(ansi);
-    queued_text(&plain).map(|t| !t.is_empty() || plain.contains("Press Enter to send queued"))
+    let mut text: String = queued_text(&plain)?.split_whitespace().collect();
+    if text.is_empty() && plain.contains("Press Enter to send queued") {
+        text.push_str("queued");
+    }
+    Some(text)
 }
 
 /// `❭` stays drawn while it works, then holding "Guide Devin while it works" under an `(esc`

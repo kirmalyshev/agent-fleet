@@ -2,10 +2,10 @@
 //! API: reads here, the writes in `writes`. The token is read from its file for each call and
 //! goes to that server and no other: no redirect is followed, and `http://` only to this machine.
 
-mod pulls;
+pub(crate) mod pulls;
 mod writes;
 #[cfg(test)]
-use writes::Opened;
+use super::Opened;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 
+use super::server::{self, words};
 use super::{Check, OPEN_PRS_LIMIT, OpenPr};
 
 /// The most one page of a list may ask for.
@@ -52,40 +53,7 @@ impl Server {
     /// `url` is the server and the project's path; `token_file` an absolute path, or one under
     /// `home` written `~/…`.
     pub fn new(url: &str, token_file: &str, home: Option<&Path>) -> Result<Self> {
-        let mut base = Url::parse(url).context("url is no address")?;
-        // Before anything that could quote the address back.
-        if !base.username().is_empty() || base.password().is_some() {
-            bail!("url holds a user or a password: name the token's file in token_file instead");
-        }
-        match base.scheme() {
-            "https" => {}
-            "http" if loopback(&base) => {}
-            "http" => {
-                bail!("url is http:// to another machine, which would send the token in clear")
-            }
-            other => bail!("url starts with {other}://, not https://"),
-        }
-        if base.query().is_some() || base.fragment().is_some() {
-            bail!("url has a query or a fragment");
-        }
-        let project = base.path().trim_matches('/').trim_end_matches(".git");
-        let named = |s: &str| {
-            !s.is_empty()
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        };
-        if !project.split('/').all(named) {
-            bail!("url names no project: write https://<server>/<project path>");
-        }
-        let project = project.to_string();
-        base.set_path("/");
-        let token_file = match (token_file.strip_prefix("~/"), home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            _ => PathBuf::from(token_file),
-        };
-        if !token_file.is_absolute() {
-            bail!("token_file is not an absolute path (or ~/…)");
-        }
+        let (base, project, token_file) = server::address(url, token_file, home)?;
         Ok(Self {
             base,
             project,
@@ -93,20 +61,23 @@ impl Server {
         })
     }
 
+    /// The page of the project's pull requests.
+    pub fn pulls_url(&self) -> String {
+        format!("{}{}/~pulls", self.base, self.project)
+    }
+
+    /// The page of the pull request `number`.
+    pub fn pr_url(&self, number: u64) -> String {
+        format!("{}{}/~pulls/{number}", self.base, self.project)
+    }
+
     pub fn token_file(&self) -> &Path {
         &self.token_file
     }
 
-    /// The token, read now. Errors name the file and never what is in it.
+    /// The token, read now.
     fn token(&self) -> Result<String> {
-        let at = self.token_file.display();
-        let text = std::fs::read_to_string(&self.token_file)
-            .with_context(|| format!("cannot read the token's file {at}"))?;
-        let token = text.trim();
-        if token.is_empty() || !token.chars().all(|c| c.is_ascii_graphic()) {
-            bail!("{at} holds no token: put one access token in it and nothing else");
-        }
-        Ok(token.to_string())
+        server::token(&self.token_file)
     }
 
     /// One call of `~api/<path>`, a `POST` when it has a body: the status and what was answered.
@@ -116,16 +87,13 @@ impl Server {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<(StatusCode, String)> {
-        let mut client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(match body {
+        let client = server::client(
+            &self.base,
+            match body {
                 Some(_) => WRITE_LIMIT,
                 None => LIMIT,
-            });
-        // A proxy would be sent the token of a plain http:// call.
-        if loopback(&self.base) {
-            client = client.no_proxy();
-        }
+            },
+        );
         let url = self.base.join(&format!("~api/{path}"))?;
         let client = client.build()?;
         let request = match body {
@@ -164,7 +132,7 @@ impl Server {
             bail!(
                 "{} answered {status} to ~api/{path}{}",
                 self.base,
-                words(&text, &[])
+                words(&text, &[&self.token()?])
             );
         }
         Ok(text)
@@ -257,7 +225,7 @@ impl Server {
             title: text(&pull["title"]),
             branch: text(&pull["sourceBranch"]),
             draft: pull["workInProgress"].as_bool() == Some(true),
-            url: format!("{}{}/~pulls/{number}", self.base, self.project),
+            url: self.pr_url(number),
             mergeable: mergeable.into(),
             checks,
             head: text(&preview["headCommitHash"]),
@@ -268,7 +236,7 @@ impl Server {
 
     /// The builds of the commit `sha` as checks: the newest of each job and, where the job ran
     /// with several parameter sets, of each set.
-    async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
+    pub(crate) async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
         let query = format!("\"Commit\" is \"{}:{sha}\"", self.project);
         let count = PAGE.to_string();
         let page = [
@@ -391,28 +359,9 @@ fn check(job: &str, build: &Value) -> Check {
     }
 }
 
-/// What a server said, to end a sentence with, as another program's words are written
-/// (`cmdline::foreign`): nothing of what was `sent` comes back.
-fn words(text: &str, sent: &[&str]) -> String {
-    let said = crate::cmdline::foreign(text.trim(), sent);
-    match said.is_empty() {
-        true => said,
-        false => format!(": {said}"),
-    }
-}
-
 /// `s` inside a quoted value of a OneDev query.
 fn quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn loopback(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default();
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost"
-        || host
-            .parse()
-            .is_ok_and(|a: std::net::IpAddr| a.is_loopback())
 }
 
 #[cfg(test)]

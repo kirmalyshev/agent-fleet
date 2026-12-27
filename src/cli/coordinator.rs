@@ -121,6 +121,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            if let Some(why) = root_elsewhere(cli).await {
+                bail!("{why}");
+            }
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;
@@ -304,6 +307,19 @@ pub(crate) fn herdr_socket() -> Result<std::path::PathBuf> {
         .as_str()
         .map(Into::into)
         .context("herdr status server names no socket")
+}
+
+/// Why no coordinator is started by hand here: one is up or starting on another computer
+/// (#2494). `None` also when the hub cannot be asked in time: it refuses the role then.
+async fn root_elsewhere(cli: &Cli) -> Option<String> {
+    let paths = crate::client::Paths::resolve(&cli.instance).ok()?;
+    let token_file = cli.token_file.clone().unwrap_or_else(|| paths.token());
+    let token = crate::client::read_token(&token_file).ok()?;
+    let url = cli.hub.clone().unwrap_or_else(|| paths.hub_url());
+    let client = crate::client::Client::new(&url, token, paths.spool());
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(5), client.state());
+    let state = asked.await.ok()?.ok()?;
+    state.second_root(&host_name(cli), chrono::Utc::now(), Some(&cli.instance))
 }
 
 /// What `doctor` finds of how this host's root coordinator was started (#1965). Nothing where
@@ -825,8 +841,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }
                     rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
+                    let lifted = red_main::lifted_rings;
+                    rings.extend(lifted(&state, slug, &branch, &ci.lifted, &spooled));
                     let night = red_main::night::rings;
                     rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
+                    let gone = red_main::gone::rings;
+                    rings.extend(gone(&state, slug, &branch, &ci.gone, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
@@ -1230,6 +1250,12 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             }
         });
+        // What a doorbell left unsent in the old session's box may name; unread: none is ours.
+        let tells: std::collections::BTreeSet<String> = ctx
+            .state()
+            .await
+            .map(|s| s.mail.into_keys().collect())
+            .unwrap_or_default();
         // Where the fresh session starts, for its start record.
         let at = match &folder {
             Some((path, _)) => path.clone(),
@@ -1247,6 +1273,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 rotate::FinishWatch {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
+                    tells: Some(&tells),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),

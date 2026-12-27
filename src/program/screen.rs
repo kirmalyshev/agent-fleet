@@ -38,7 +38,7 @@ pub(crate) struct ProgramScreen {
     pub input_box: fn(&str) -> bool,
     /// Whether the input box on an ANSI screen holds typed, unsent text; it answers `None` when
     /// it finds no box. No function: the fleet cannot read this program's box.
-    pub typed: Option<fn(&str) -> Option<bool>>,
+    pub typed: Option<fn(&str) -> Option<String>>,
     /// Whether a rule closes the input box: a status line that ticks below it is not input.
     pub box_closed: bool,
     pub lines: &'static Lines,
@@ -332,6 +332,16 @@ pub(super) fn last_said(screen: &str) -> Vec<&str> {
 /// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a
 /// program whose box the fleet cannot read.
 pub(crate) fn typed(kind: &str, ansi: &str) -> Option<bool> {
+    Program::of(kind)?.screen.typed?(ansi).map(|t| !t.is_empty())
+}
+
+/// What `kind`'s input box on `ansi` holds typed and unsent, white space dropped. `None` as
+/// `typed`, and for a read with no style in it: a suggestion cannot be told from typed text
+/// there, so nothing is held for it.
+pub(crate) fn box_text(kind: &str, ansi: &str) -> Option<String> {
+    if !ansi.contains('\u{1b}') {
+        return None;
+    }
     Program::of(kind)?.screen.typed?(ansi)
 }
 
@@ -352,7 +362,7 @@ pub(crate) fn through_box(kind: &str, ansi: &str) -> String {
     lines[..end].join("\n")
 }
 
-/// Whether the input box on `screen` (ANSI) holds text that is neither dim nor inverse. The box
+/// The text in the input box on `screen` (ANSI) that is neither dim nor inverse. The box
 /// starts at the line `start` finds in the plain lines, its text after one of `glyphs`, and it
 /// ends before the first line that `ends` it.
 pub(super) fn draft(
@@ -360,7 +370,7 @@ pub(super) fn draft(
     glyphs: &[char],
     start: impl Fn(&[String]) -> Option<usize>,
     ends: impl Fn(&str) -> bool,
-) -> Option<bool> {
+) -> Option<String> {
     let lines = styled_lines(screen);
     let plain: Vec<String> = lines
         .iter()
@@ -372,16 +382,17 @@ pub(super) fn draft(
         .zip(&plain[start..])
         .take_while(|(_, p)| !ends(p));
     let mut glyph_seen = false;
+    let mut typed = String::new();
     for (line, _) in body {
         for &(c, faint) in line {
             if !glyph_seen && glyphs.contains(&c) {
                 glyph_seen = true;
             } else if !faint && !c.is_whitespace() {
-                return Some(true);
+                typed.push(c);
             }
         }
     }
-    Some(false)
+    Some(typed)
 }
 
 /// A program's own alert icons — `✱`/`▲`/`✗`/`✓`, or `[i]`/`[!]`/`[X]`/`[~]` on a
@@ -644,6 +655,15 @@ pub(crate) fn plain(screen: &str) -> String {
 mod tests {
     use super::*;
     use crate::host::tests::DIALOG;
+
+    #[test]
+    fn a_read_with_no_style_holds_nothing_to_tell_by() {
+        let rule = "─".repeat(12);
+        let plain_read = format!("{rule}\n❯ Try the tests\n{rule}\n");
+        assert_eq!(box_text("claude", &plain_read), None);
+        let styled = format!("\x1b[0m{plain_read}");
+        assert_eq!(box_text("claude", &styled).as_deref(), Some("Trythetests"));
+    }
 
     #[test]
     fn retry_in_reads_compound_durations() {

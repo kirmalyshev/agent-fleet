@@ -24,6 +24,11 @@ pub(crate) const SETTING: &str = "panes.toml";
 /// In the host's data dir: how its connection to the hub stands, for `doctor`.
 pub(crate) const LINK: &str = "panes-link";
 pub(crate) const CONNECTED: &str = "connected";
+/// Who can read once reading is on, said wherever it is turned on. The guide and the protocol
+/// hold the same words, and a test compares them.
+pub(crate) const WHO_READS: &str = "Once reading of a machine is on, whoever holds the hub's \
+    shared token or a paired phone sees the screens of its coordinator and leads, with whatever \
+    stands on them, secrets included. Every agent on the hub's machine could too.";
 
 /// What the hub asks of a host: never a pane id, never a command.
 #[derive(Serialize, Deserialize)]
@@ -36,6 +41,60 @@ pub(crate) struct Open {
 #[derive(Deserialize)]
 struct Setting {
     remote: Option<String>,
+    /// `"on"`: the owner lets one type. A key of its own, which older releases pass over and
+    /// keep reading; any other value, of any kind, types nothing.
+    typing: Option<toml::Value>,
+}
+
+/// The words `panes typing on` asks a `yes` to, as the operator approved them.
+pub(crate) const TYPING_PRICE: &str = "
+From the board one can then type into this machine's coordinator and leads.
+What is typed there can run any command on this machine, as you.
+
+Who can type then:
+- you, on the board
+- a paired phone, or whoever else holds the hub's shared token
+- every agent on the hub's machine, as it can read that token
+- whoever controls the hub's machine
+
+Whoever holds this machine's pane token can pose as it and read what is typed.
+If the hub's address is plain http, what is typed crosses the network readable.
+
+Off again: agent-fleet panes typing off
+";
+
+/// Whether the machine's owner lets the board type here, too. Only the key of its own says so,
+/// beside reading turned on by name: `remote = "type"` never types.
+pub(crate) fn typing(config_dir: &Path) -> bool {
+    matches!(reading(config_dir), Ok(true))
+        && setting(config_dir).is_some_and(|s| {
+            s.remote.as_deref() == Some("read")
+                && s.typing.as_ref().and_then(|v| v.as_str()) == Some("on")
+        })
+}
+
+fn setting(config_dir: &Path) -> Option<Setting> {
+    let text = std::fs::read_to_string(config_dir.join(SETTING)).ok()?;
+    toml::from_str(&text).ok()
+}
+
+/// `agent-fleet panes typing on|off`. Off leaves reading as it is.
+pub(crate) fn turn_typing(config_dir: &Path, on: bool) -> Result<()> {
+    let reads = matches!(reading(config_dir), Ok(true));
+    let text = if on {
+        anyhow::ensure!(
+            reads && token(config_dir).is_some(),
+            "reading comes first: `agent-fleet panes on <token file>`"
+        );
+        "remote = \"read\"\ntyping = \"on\"\n"
+    } else if reads {
+        "remote = \"read\"\n"
+    } else {
+        // Nothing types here; a file that cannot be read is left for its owner.
+        return Ok(());
+    };
+    crate::files::write_private(config_dir, SETTING, text.as_bytes())?;
+    Ok(())
 }
 
 /// Whether the machine's owner lets its panes be read. No file says no.
@@ -49,7 +108,7 @@ pub(crate) fn reading(config_dir: &Path) -> Result<bool> {
     let said: Setting = toml::from_str(&text).with_context(|| file.display().to_string())?;
     match said.remote.as_deref() {
         None | Some("off") => Ok(false),
-        // Typing is a later step: it reads meanwhile, and `doctor` says so.
+        // "type" reads and no more: typing has a key and a command of its own.
         Some("read" | "type") => Ok(true),
         Some(other) => anyhow::bail!(
             "{}: remote = {other:?}; it is \"off\", \"read\" or \"type\"",
@@ -110,13 +169,15 @@ pub(crate) fn missing(config_dir: &Path, data_dir: &Path) -> Vec<String> {
     }
 }
 
-/// For an owner who wrote "type", which only reads.
+/// What `doctor` says of typing: that it is on, or that an owner who wrote "type" only reads.
 fn typing_word(config_dir: &Path) -> Vec<String> {
-    let asked = std::fs::read_to_string(config_dir.join(SETTING))
-        .ok()
-        .and_then(|t| toml::from_str::<Setting>(&t).ok())
-        .is_some_and(|s| s.remote.as_deref() == Some("type"));
-    let word = "remote = \"type\" only reads: typing will have a command of its own";
+    if typing(config_dir) {
+        return vec![
+            "typing from the board is on here: `agent-fleet panes typing off` ends it".into(),
+        ];
+    }
+    let asked = setting(config_dir).is_some_and(|s| s.remote.as_deref() == Some("type"));
+    let word = "remote = \"type\" only reads: `agent-fleet panes typing on` turns typing on";
     (asked.then(|| word.into())).into_iter().collect()
 }
 
@@ -221,6 +282,22 @@ mod tests {
         assert!(said(&muxes, "t7").await.contains("did not list"));
         for herdr in ["w1:t2", "t", "tab"] {
             assert!(said(&muxes, herdr).await.contains("no herdr session"));
+        }
+    }
+
+    #[test]
+    fn who_can_read_is_said_in_the_same_words_in_the_docs() {
+        // A quoted block's `>` and the line breaks are the page's own.
+        let flat = |t: &str| {
+            let words = t.split_whitespace().filter(|w| *w != ">");
+            words.collect::<Vec<_>>().join(" ")
+        };
+        assert!(WHO_READS.ends_with("Every agent on the hub's machine could too."));
+        for doc in [
+            include_str!("../docs/GUIDE.md"),
+            include_str!("../docs/PROTOCOL.md"),
+        ] {
+            assert!(flat(doc).contains(&flat(WHO_READS)));
         }
     }
 }

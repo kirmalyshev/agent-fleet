@@ -115,7 +115,7 @@ fn state(screen: &str) -> Option<AgentState> {
 }
 
 /// Its box: a rule, the prompt glyph, a rule below.
-fn typed(ansi: &str) -> Option<bool> {
+fn typed(ansi: &str) -> Option<String> {
     let rule = |l: &str| {
         let t = l.trim();
         t.starts_with(&"─".repeat(10)) && t.ends_with('─')

@@ -37,6 +37,12 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
     Ok((repo.to_string(), n))
 }
 
+/// [`parse_target`] for a command that names a pull request: `#pr<n>` is taken too, the form
+/// a tell writes where `#<n>` is an issue.
+pub fn parse_pr_target(s: &str) -> Result<(String, Option<u64>)> {
+    parse_target(&s.replacen("#pr", "#", 1))
+}
+
 /// The first keyword of the rule that hits, if any. Only the issue routes: `--scope` narrows the
 /// work and never picks the worker.
 fn rule_match(kws: &[String], issue: &Issue) -> Option<String> {

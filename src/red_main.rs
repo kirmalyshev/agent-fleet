@@ -2,7 +2,7 @@
 //! so a red branch is told to the leads and the coordinator, and `agent-fleet merge` takes only
 //! its fix. Read from GitHub each time: the only thing kept is the jobs of finished runs
 //! ([`Cache`]). A failed job is cleared by the same job passing on a newer commit, or by a whole
-//! green run.
+//! green run; so does a run started by hand that the same jobs passed in (#2555, [`by_hand`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,12 +14,15 @@ use serde_json::Value;
 use crate::event::{Level, MsgSent};
 
 mod filters;
+pub mod gone;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Red {
     pub workflow: String,
+    /// GitHub's id of the workflow of `run`; 0 when the list did not say.
+    pub workflow_id: u64,
     /// The newest green run's commit; `None` when none of the runs read is green.
     pub green: Option<String>,
     /// The commits whose failure still stands, newest first; never empty.
@@ -31,6 +34,8 @@ pub struct Red {
     pub jobs: Vec<String>,
     /// The newest unfinished run of a commit newer than the failed ones: it may clear this.
     pub waiting: Option<Waiting>,
+    /// A run by hand that may have mended this, when that could not be told.
+    pub unsure: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,12 +59,14 @@ impl Red {
             [] => "a green run".to_string(),
             jobs => format!("job `{}` to pass", jobs.join("`, `")),
         };
+        let unsure = self.unsure.as_ref().map(|u| format!("; {u}"));
         format!(
-            "{} failed at {}, waiting for {waits}, {}, {}",
+            "{} failed at {}, waiting for {waits}, {}, {}{}",
             self.workflow,
             short(&self.failed[0]),
             self.first(),
-            self.since()
+            self.since(),
+            unsure.unwrap_or_default()
         )
     }
 
@@ -94,6 +101,27 @@ impl Red {
     }
 }
 
+/// A red that a run started by hand took away.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lifted {
+    pub workflow: String,
+    /// The oldest commit whose failure stood.
+    pub first: String,
+    /// The run by hand.
+    pub by: u64,
+}
+
+impl Lifted {
+    pub fn says(&self) -> String {
+        format!(
+            "the red {} (first failed at {}) is lifted by run {}, started by hand",
+            self.workflow,
+            short(&self.first),
+            self.by
+        )
+    }
+}
+
 /// A run that failed only because GitHub cancelled a job before any of its steps ran (#320's
 /// proof): it says nothing about the commit.
 #[derive(Debug, PartialEq)]
@@ -107,12 +135,15 @@ pub struct Dropped {
 #[derive(Debug, Default, PartialEq)]
 pub struct Ci {
     pub red: Vec<Red>,
+    pub lifted: Vec<Lifted>,
     /// Newer than the failure or the green run that decided, so still owed a re-run.
     pub dropped: Vec<Dropped>,
     /// What was not read, where a failure could hide: said by whoever asked.
     pub unread: Vec<String>,
     /// Scheduled runs with something to say; only [`read_gated`] reads them.
     pub nights: Vec<night::Night>,
+    /// Notices whose workflow cannot turn green; only [`read_gated`] looks.
+    pub gone: Vec<gone::Finding>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -166,6 +197,166 @@ impl Cache {
         }
         Some(found)
     }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+/// The jobs that passed, of one run's push or by hand: what clears a failed job of that name.
+fn passed_in(jobs: &[Value]) -> impl Iterator<Item = String> + '_ {
+    jobs.iter()
+        .filter(|j| j["conclusion"] == "success")
+        .map(|j| text(j, "name").to_string())
+}
+
+/// Jobs that passed in a run by hand, by the push run they count against.
+type Passed = BTreeMap<u64, BTreeSet<String>>;
+
+/// Whether the commit `head` is `sha` or contains it.
+async fn contains(bin: &str, repo: &str, head: &str, sha: &str) -> Result<bool> {
+    if head == sha {
+        return Ok(true);
+    }
+    let status = crate::forge::compare_status(bin, repo, sha, head).await?;
+    Ok(matches!(status.as_str(), "ahead" | "identical"))
+}
+
+/// What a red is judged from, for the look at the runs by hand.
+struct Look<'a> {
+    bin: &'a str,
+    repo: &'a str,
+    cache: &'a Cache,
+    push: &'a Value,
+    pulls: &'a Value,
+    jobs: &'a BTreeMap<u64, Value>,
+}
+
+/// What one workflow's runs by hand do to its red.
+enum Hand {
+    /// The run that lifts it, and what that run passed for each push run before it.
+    Lifts(u64, Passed),
+    Holds,
+    CannotTell(String),
+}
+
+/// What the runs by hand `hand` do to `red` (#2555). One counts against the push runs whose
+/// latest attempt started before it and whose commit it has or contains, once every job still
+/// failed in those has passed in it, and never once a job of it failed or was cancelled: a job
+/// that was skipped, or that it lacks, keeps them all. Each run by itself, the newest that lifts
+/// first.
+async fn by_hand(look: &Look<'_>, red: &Red, hand: &[Value]) -> Hand {
+    let Look {
+        bin,
+        repo,
+        cache,
+        push,
+        pulls,
+        jobs,
+    } = *look;
+    let push = push.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut untold = None;
+    let ours = |h: &&Value| {
+        name_of(h) == red.workflow && matches!(h["conclusion"].as_str(), Some("success" | ""))
+    };
+    for h in hand.iter().filter(ours) {
+        let older: Vec<&Value> = push
+            .iter()
+            .filter(|r| name_of(r) == red.workflow)
+            .filter(|r| text(r, "startedAt") < text(h, "startedAt"))
+            .collect();
+        let stands = |r: &&&Value| red.failed.iter().any(|sha| sha == text(r, "headSha"));
+        let Some(newest) = older.iter().find(stands) else {
+            continue;
+        };
+        let by = id_of(h);
+        let cannot = |why: String| {
+            format!("whether run {by}, started by hand, mends it cannot be told: {why}")
+        };
+        // The branch only moves forward, so the newest of them stands for the older ones.
+        match contains(bin, repo, text(h, "headSha"), text(newest, "headSha")).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                untold.get_or_insert(cannot(format!("{e:#}")));
+                continue;
+            }
+        }
+        let found = cache.jobs(bin, repo, h).await;
+        let Some(all) = found.as_ref().and_then(listed) else {
+            untold.get_or_insert(cannot("its jobs were not read whole".into()));
+            continue;
+        };
+        if all
+            .iter()
+            .any(|j| failed(j) || j["conclusion"] == "cancelled")
+        {
+            continue;
+        }
+        if red.jobs.is_empty() {
+            untold.get_or_insert(cannot("the failed jobs are not known".into()));
+            continue;
+        }
+        let ok: BTreeSet<String> = passed_in(all).collect();
+        let mine: Passed = older.iter().map(|r| (id_of(r), ok.clone())).collect();
+        let older: Value = older.into_iter().cloned().collect();
+        let left = judge_with(&older, pulls, jobs, &mine);
+        if !left.iter().any(|r| r.workflow == red.workflow) {
+            return Hand::Lifts(by, mine);
+        }
+    }
+    untold.map_or(Hand::Holds, Hand::CannotTell)
+}
+
+/// `red` less what runs by hand lift of it; those that could not be judged are said on the red.
+async fn lift(look: &Look<'_>, branch: &str, mut red: Vec<Red>) -> (Vec<Red>, Vec<Lifted>) {
+    let Look {
+        bin,
+        repo,
+        push,
+        pulls,
+        jobs,
+        ..
+    } = *look;
+    let fields = "workflowName,conclusion,status,attempt,headSha,databaseId,startedAt";
+    let event = "workflow_dispatch";
+    let listed = crate::forge::runs_started_by(bin, repo, branch, event, fields, LISTED);
+    let hand = match listed.await {
+        Ok(hand) => hand,
+        Err(e) => {
+            for r in &mut red {
+                r.unsure = Some(format!("runs started by hand were not read: {e:#}"));
+            }
+            return (red, Vec::new());
+        }
+    };
+    let mut passed = Passed::new();
+    let mut lifted = Vec::new();
+    let mut unsure = BTreeMap::new();
+    for r in &red {
+        match by_hand(look, r, &hand).await {
+            Hand::Lifts(by, mine) => {
+                passed.extend(mine);
+                lifted.push(Lifted {
+                    workflow: r.workflow.clone(),
+                    first: r.failed.last().cloned().unwrap_or_default(),
+                    by,
+                });
+            }
+            Hand::CannotTell(why) => {
+                unsure.insert(r.workflow.clone(), why);
+            }
+            Hand::Holds => {}
+        }
+    }
+    if !lifted.is_empty() {
+        red = judge_with(push, pulls, jobs, &passed);
+        lifted.retain(|l| !red.iter().any(|r| r.workflow == l.workflow));
+    }
+    for r in &mut red {
+        r.unsure = unsure.remove(&r.workflow);
+    }
+    (red, lifted)
 }
 
 fn failed(run: &Value) -> bool {
@@ -229,6 +420,16 @@ fn since_green<'a>(push: &'a [Value], workflow: &str) -> (Vec<&'a Value>, Option
 /// going; cancelled, skipped or running proves nothing either way. A failed run whose jobs do
 /// not say what failed stands until a whole run is green.
 pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Red> {
+    judge_with(push, pulls, jobs, &Passed::new())
+}
+
+/// [`judge`] with what passed by hand.
+fn judge_with(
+    push: &Value,
+    pulls: &Value,
+    jobs: &BTreeMap<u64, Value>,
+    by_hand: &Passed,
+) -> Vec<Red> {
     let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
     let checks_prs: BTreeSet<String> = list(pulls).iter().map(|r| name_of(r).to_string()).collect();
     let runs = list(push);
@@ -240,6 +441,7 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
         let mut unknown = false;
         let mut stands = Vec::new();
         let mut run = 0;
+        let mut workflow_id = 0;
         let mut waiting = None;
         for r in newer {
             let found = jobs.get(&id_of(r));
@@ -251,12 +453,17 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
                 .filter(|j| failed(j) && !crate::merge::never_ran(j))
                 .map(name)
                 .collect();
-            let still: Vec<&String> = bad.iter().filter(|j| !passed.contains(*j)).collect();
+            let hand = by_hand.get(&id_of(r));
+            let still: Vec<&String> = bad
+                .iter()
+                .filter(|j| !passed.contains(*j) && !hand.is_some_and(|h| h.contains(*j)))
+                .collect();
             // A run that failed with nothing to say what did: as if it could not be read.
             let dark = failed(r) && bad.is_empty() && !found.is_some_and(no_job_failed);
             if dark || !still.is_empty() {
                 if stands.is_empty() {
                     run = id_of(r);
+                    workflow_id = r["workflowDatabaseId"].as_u64().unwrap_or_default();
                 }
                 stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
             } else if stands.is_empty() && waiting.is_none() && r["conclusion"] == "" {
@@ -270,16 +477,13 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
             }
             unknown |= dark;
             owed.extend(still.into_iter().cloned());
-            passed.extend(
-                all.into_iter()
-                    .flatten()
-                    .filter(|j| j["conclusion"] == "success")
-                    .map(name),
-            );
+            passed.extend(all.into_iter().flat_map(|jobs| passed_in(jobs)));
         }
         if !stands.is_empty() {
             out.push(Red {
+                unsure: None,
                 workflow,
+                workflow_id,
                 green,
                 failed: stands,
                 run,
@@ -371,7 +575,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             "--event",
             "push",
             "--json",
-            "workflowName,conclusion,status,attempt,headSha,databaseId,createdAt",
+            "workflowName,workflowDatabaseId,conclusion,status,attempt,headSha,databaseId,createdAt,startedAt",
         ],
         vec!["--branch".into(), branch.into()],
     )
@@ -446,11 +650,27 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             }
         }
     }
+    let mut red = judge(&push, &pulls, &jobs);
+    let mut lifted = Vec::new();
+    // Asked only of a red branch.
+    if !red.is_empty() {
+        let look = Look {
+            bin,
+            repo,
+            cache,
+            push: &push,
+            pulls: &pulls,
+            jobs: &jobs,
+        };
+        (red, lifted) = lift(&look, branch, red).await;
+    }
     Ok(Ci {
-        red: judge(&push, &pulls, &jobs),
+        red,
+        lifted,
         dropped,
         unread,
         nights: Vec::new(),
+        gone: Vec::new(),
     })
 }
 
@@ -481,6 +701,7 @@ pub async fn read_gated(
     {
         return Ok(None);
     }
+    gone::look(bin, repo, &branch, &mut ci, cache).await;
     Ok(Some((branch, ci)))
 }
 
@@ -641,6 +862,31 @@ fn checks(to: &str, reference: &str, text: String) -> MsgSent {
     }
 }
 
+/// One tell for each lifted red to whom was told of it, naming the run that did it.
+pub fn lifted_rings(
+    s: &crate::state::State,
+    repo: &str,
+    branch: &str,
+    lifted: &[Lifted],
+    spooled: &[MsgSent],
+) -> Vec<MsgSent> {
+    let reference = format!("{repo}@{branch}");
+    let mut out = Vec::new();
+    for l in lifted {
+        let workflow = format!(" {} failed at ", l.workflow);
+        let first = format!("first failed at {}", short(&l.first));
+        let text = format!("{branch} is no longer red: {}", l.says());
+        for to in recipients(s, repo) {
+            if told(s, spooled, to, &reference, &[&workflow, &first])
+                && !told(s, spooled, to, &reference, &[&l.says()])
+            {
+                out.push(checks(to, &reference, text.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// One tell to the coordinator for each dropped run: nothing checked that commit there.
 pub fn dropped_rings(
     s: &crate::state::State,
@@ -729,11 +975,13 @@ mod tests {
         assert_eq!(
             red(push),
             [Red {
+                workflow_id: 0,
                 workflow: "ci".into(),
                 green: Some("aaaaaaaaaa".into()),
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
                 run: 3,
                 jobs: Vec::new(),
+                unsure: None,
                 // The running one is the newest: it may clear this.
                 waiting: Some(Waiting {
                     run: 5,
@@ -757,12 +1005,14 @@ mod tests {
 
     fn reds() -> Vec<Red> {
         vec![Red {
+            workflow_id: 0,
             workflow: "ci".into(),
             green: Some("aaaaaaaaaa".into()),
             failed: vec!["cccccccccc".into()],
             run: 3,
             jobs: vec!["test".into()],
             waiting: None,
+            unsure: None,
         }]
     }
 
@@ -848,6 +1098,7 @@ mod tests {
             ),
         );
         let red = |workflow: &str| Red {
+            workflow_id: 0,
             workflow: workflow.into(),
             ..reds().remove(0)
         };
@@ -1210,6 +1461,8 @@ esac
                 r#"#!/bin/sh
 case "$*" in
   *"--event schedule"*) echo '[]' ;;
+  *"--event workflow_dispatch"*"--branch main"*) echo hand >> {at}/asked_hand; cat {at}/hand 2>/dev/null || echo '[]' ;;
+  *compare/*) a=${{2#*compare/}}; [ ! -d {at}/$a ] || exit 1; cat {at}/$a 2>/dev/null || echo ahead ;;
   *"--event push"*) cat {at}/push ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
@@ -1235,10 +1488,32 @@ esac
                     let mut r = run("ci", c, &format!("sha{id}"), *id);
                     r["status"] = status.into();
                     r["attempt"] = (*attempt).into();
+                    // A later attempt of a run starts after everything listed here.
+                    r["startedAt"] = format!("t{:03}", id + (attempt - 1) * 100).into();
                     r
                 })
                 .collect();
             std::fs::write(self.dir.path().join("push"), json!(runs).to_string()).unwrap();
+        }
+
+        /// Runs by hand of `ci`, newest first: `conclusion` (empty: still going), id, commit.
+        fn hand(&self, runs: &[(&str, u64, &str)]) {
+            let runs: Vec<Value> = runs
+                .iter()
+                .map(|(c, id, sha)| {
+                    let mut r = run("ci", c, sha, *id);
+                    r["status"] = if c.is_empty() {
+                        "in_progress"
+                    } else {
+                        "completed"
+                    }
+                    .into();
+                    r["attempt"] = 1.into();
+                    r["startedAt"] = format!("t{id:03}").into();
+                    r
+                })
+                .collect();
+            std::fs::write(self.dir.path().join("hand"), json!(runs).to_string()).unwrap();
         }
 
         fn jobs_of(&self, id: u64, of: &Value) {
@@ -1409,5 +1684,165 @@ esac
         let got = dropped_rings(&s, "o/r", "main", &ci.dropped, &[]);
         assert!(got[0].text.contains("gh run rerun 4 --failed -R o/r"));
         assert!(dropped_rings(&s, "o/r", "main", &ci.dropped, &got).is_empty());
+    }
+
+    /// A branch red by `build` of run 5, with these runs by hand, each with the jobs `of`.
+    fn red_with(hand: &[(&str, u64, &str)], of: &[(&str, &str)]) -> Gh {
+        let gh = Gh::new();
+        gh.push(&[("failure", 5, 1), ("success", 4, 1)]);
+        gh.jobs_of(5, &ran(&[("build", "failure"), ("web", "success")]));
+        for (_, id, _) in hand {
+            gh.jobs_of(*id, &ran(of));
+        }
+        gh.hand(hand);
+        gh
+    }
+
+    const BOTH: &[(&str, &str)] = &[("build", "success"), ("web", "success")];
+
+    #[tokio::test]
+    async fn a_run_by_hand_lifts_the_red_once_its_red_jobs_passed_and_is_named() {
+        // Green and ended, on the red commit and on a newer one; still going with a job to come.
+        let going: &[(&str, &str)] = &[("build", "success"), ("web", "")];
+        for (conclusion, sha, of) in [
+            ("success", "sha5", BOTH),
+            ("success", "newer", BOTH),
+            ("", "newer", going),
+        ] {
+            let gh = red_with(&[(conclusion, 9, sha)], of);
+            let ci = gh.read(&Cache::default()).await;
+            assert!(ci.red.is_empty(), "{:?}", ci.red);
+            assert_eq!(
+                ci.lifted[0].says(),
+                "the red ci (first failed at sha5) is lifted by run 9, started by hand"
+            );
+        }
+    }
+
+    /// A run by hand: its conclusion, id and jobs.
+    type Case<'a> = (&'a str, u64, &'a [(&'a str, &'a str)]);
+
+    #[tokio::test]
+    async fn a_run_by_hand_that_proves_less_lifts_nothing() {
+        let of = |a, b| [("build", a), ("web", b)];
+        let cases: [Case; 7] = [
+            ("failure", 9, BOTH),
+            ("cancelled", 9, BOTH),
+            ("", 9, &of("success", "failure")),
+            ("", 9, &of("success", "cancelled")),
+            ("success", 9, &of("skipped", "success")),
+            ("success", 9, &[("web", "success")]),
+            // Started before the red run.
+            ("success", 3, BOTH),
+        ];
+        for (conclusion, id, jobs) in cases {
+            let gh = red_with(&[(conclusion, id, "newer")], jobs);
+            let ci = gh.read(&Cache::default()).await;
+            assert_eq!(ci.red.len(), 1, "{conclusion} {id} {jobs:?}");
+            assert!(ci.lifted.is_empty() && ci.red[0].unsure.is_none());
+        }
+        // On an older head: the commit does not contain the red one.
+        let gh = red_with(&[("success", 9, "older")], BOTH);
+        std::fs::write(gh.dir.path().join("sha5...older"), "behind").unwrap();
+        assert_eq!(gh.read(&Cache::default()).await.red.len(), 1);
+    }
+
+    /// One job each in two runs is no one run that they passed in.
+    #[tokio::test]
+    async fn two_runs_by_hand_do_not_add_up() {
+        let gh = red_with(&[("success", 9, "newer"), ("success", 8, "newer")], BOTH);
+        gh.jobs_of(5, &ran(&[("build", "failure"), ("web", "failure")]));
+        gh.jobs_of(9, &ran(&[("build", "success")]));
+        gh.jobs_of(8, &ran(&[("web", "success")]));
+        assert_eq!(
+            gh.read(&Cache::default()).await.red[0].jobs,
+            ["build", "web"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_red_push_or_rerun_after_the_run_by_hand_counts_again() {
+        // A rerun of the old red run, started after the run by hand, red again.
+        let gh = red_with(&[("success", 9, "newer")], BOTH);
+        gh.push(&[("failure", 5, 2), ("success", 4, 1)]);
+        assert_eq!(gh.read(&Cache::default()).await.red.len(), 1);
+        // A newer push, red in another job: it alone is owed.
+        let gh = red_with(&[("success", 6, "sha5")], BOTH);
+        gh.push(&[("failure", 7, 1), ("failure", 5, 1), ("success", 4, 1)]);
+        gh.jobs_of(7, &ran(&[("build", "success"), ("web", "failure")]));
+        let ci = gh.read(&Cache::default()).await;
+        assert_eq!(
+            (ci.red[0].jobs.as_slice(), ci.red[0].failed.len()),
+            (&["web".to_string()][..], 1)
+        );
+        assert!(ci.lifted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_told_keeps_the_red_and_says_so() {
+        // The comparison, the run's jobs, and the red's own jobs.
+        let gh = red_with(&[("success", 9, "newer")], BOTH);
+        std::fs::create_dir(gh.dir.path().join("sha5...newer")).unwrap();
+        let unreadable = red_with(&[("success", 9, "newer")], BOTH);
+        std::fs::remove_file(unreadable.dir.path().join("9")).unwrap();
+        let dark = red_with(&[("success", 9, "newer")], BOTH);
+        std::fs::remove_file(dark.dir.path().join("5")).unwrap();
+        for gh in [gh, unreadable, dark] {
+            let ci = gh.read(&Cache::default()).await;
+            assert!(ci.lifted.is_empty());
+            let said = ci.red[0].says();
+            assert!(
+                said.contains("whether run 9, started by hand, mends it cannot be told"),
+                "{said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_green_branch_asks_for_no_run_by_hand() {
+        let gh = Gh::new();
+        gh.push(&[("success", 5, 1)]);
+        assert_eq!(gh.read(&Cache::default()).await, Ci::default());
+        assert!(!gh.dir.path().join("asked_hand").exists());
+    }
+
+    #[test]
+    fn a_lift_is_told_once_and_only_to_who_heard_of_the_red() {
+        let mut s = crate::state::State::default();
+        let id = "agent:h/s/root";
+        let up = json!({"agent": id, "host": "host:h", "state": "idle"});
+        let role = json!({"agent": id, "level": "root-coordinator"});
+        for body in [
+            Known::AgentUp(serde_json::from_value(up).unwrap()),
+            Known::AgentRole(serde_json::from_value(role).unwrap()),
+        ] {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            s.apply(&Envelope::new(by, "p", body).into_event());
+        }
+        let lifted = [Lifted {
+            workflow: "ci".into(),
+            first: "abcdef0123".into(),
+            by: 9,
+        }];
+        assert!(lifted_rings(&s, "o/r", "main", &lifted, &[]).is_empty());
+        let red = Red {
+            workflow_id: 0,
+            workflow: "ci".into(),
+            green: None,
+            failed: vec!["abcdef0123".into()],
+            run: 5,
+            jobs: Vec::new(),
+            waiting: None,
+            unsure: None,
+        };
+        let mut said = rings(&s, "o/r", "main", &[red], &[]);
+        let told = lifted_rings(&s, "o/r", "main", &lifted, &said);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].text.contains("lifted by run 9"), "{}", told[0].text);
+        said.extend(told);
+        assert!(lifted_rings(&s, "o/r", "main", &lifted, &said).is_empty());
     }
 }

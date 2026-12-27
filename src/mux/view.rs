@@ -199,6 +199,20 @@ impl View {
         }
     }
 
+    /// Whether the person at the pane's machine has it scrolled back, as of the last `size`. Only
+    /// herdr says; its writes bring the pane to its end first.
+    pub(crate) fn scrolled_back(&self) -> bool {
+        matches!(self, View::Herdr(v) if v.scrolled_back())
+    }
+
+    /// What to tell the page of it, when it is not what `said` holds: a viewer hears of it too,
+    /// though only a write scrolls.
+    pub(crate) fn back_word(&self, said: &mut bool) -> Option<String> {
+        let back = self.scrolled_back();
+        (back != std::mem::replace(said, back))
+            .then(|| serde_json::json!({ "type": "scrolled", "back": back }).to_string())
+    }
+
     /// Bytes as typed. The caller has just asked `occupied`, as for `paste` and `key`.
     pub(crate) async fn text(&self, text: &str) -> Result<(), String> {
         match self {
