@@ -58,6 +58,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
   // Hosts and the fleet itself
   host: ["the fleet", "The machine is over a limit (disk, memory or load), or no agent can start there (see the detail): new spawns go to other hosts until it passes. Under the disk floor the host deletes regenerable data itself."],
+  battery: ["you", "A machine runs on its battery at 20% or less. Plug it in: at 0% every agent on it stops at once.", true],
   swap: ["the host", "Swap in use over its limit; the detail names the largest holders. Reported only."],
   skipped: ["nobody", "`doctor` ran out of its time budget; the detail names what it did not check. Run it again when the machine is less busy."],
   away: ["you", "The coordinator sits in a T3 Code chat that the fleet has not read for ten minutes, so nobody hands out work; the detail says whether to open T3 Code or renew the token. Cards still reach this board.", true],
