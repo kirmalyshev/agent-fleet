@@ -86,6 +86,89 @@ pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a St
         .map(|(id, _)| id)
 }
 
+/// One machine's heavy queue (#2598), as `ps` and the board show it.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub(crate) struct Queue<'a> {
+    pub host: &'a str,
+    /// How many run; more than `running` names when the host says only the oldest.
+    pub count: usize,
+    pub running: Vec<QueueJob<'a>>,
+    /// The first place first.
+    pub waiting: Vec<QueueJob<'a>>,
+    /// What holds the first waiter.
+    pub next: Option<&'a str>,
+    /// An older host: `running` holds the oldest job at most.
+    pub oldest_only: bool,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub(crate) struct QueueJob<'a> {
+    pub pid: u32,
+    pub since: DateTime<Utc>,
+    /// Whose tree the job was started in.
+    pub agent: Option<&'a str>,
+    /// Its command line without the arguments (`heavy::harmless`).
+    pub scope: Option<String>,
+}
+
+/// Each machine whose heavy queue has a job running or waiting.
+pub(crate) fn queues(s: &State) -> Vec<Queue<'_>> {
+    let hosts: BTreeSet<&str> = (s.hosts.keys().map(String::as_str))
+        .chain(s.resources.values().map(|r| r.host.as_str()))
+        .collect();
+    let queue_of = |host: &str| -> Option<Queue<'_>> {
+        let (host, said) = match s.hosts.get_key_value(host) {
+            Some((host, said)) => (host.as_str(), Some(said)),
+            None => (
+                s.resources.values().find(|r| r.host == host)?.host.as_str(),
+                None,
+            ),
+        };
+        let held =
+            (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
+        let job = |pid, since, cwd: Option<&str>, scope: Option<&str>| QueueJob {
+            pid,
+            since,
+            agent: cwd.and_then(|c| agent_at(s, host, c)).map(String::as_str),
+            scope: scope.map(crate::heavy::harmless),
+        };
+        let oldest = held.and_then(|r| r.holder.as_ref());
+        let jobs = said.and_then(|h| h.heavy.as_ref());
+        let running: Vec<_> = match jobs {
+            Some(q) => (q.running.iter())
+                .map(|j| job(j.pid, j.since, j.cwd.as_deref(), j.scope.as_deref()))
+                .collect(),
+            None => (oldest.into_iter())
+                .map(|h| job(h.pid, h.since, h.cwd.as_deref(), h.scope.as_deref()))
+                .collect(),
+        };
+        let waiting: Vec<_> = (held.into_iter().flat_map(|r| &r.waiting))
+            .map(|w| job(w.pid, w.since, w.cwd.as_deref(), w.scope.as_deref()))
+            .collect();
+        // The report names not every job: an older host only the oldest, a newer one the first
+        // twenty. It counts them all.
+        let counted = said.and_then(|h| h.heavy_running).map_or(0, |n| n as usize);
+        let count = counted.max(running.len());
+        (count > 0 || !waiting.is_empty()).then(|| Queue {
+            host,
+            count,
+            running,
+            waiting,
+            next: jobs.and_then(|q| q.next.as_deref()),
+            oldest_only: jobs.is_none(),
+        })
+    };
+    hosts.into_iter().filter_map(queue_of).collect()
+}
+
+/// The best place (1 first) a job of `agent`'s has in a heavy queue, and how many wait there.
+pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
+    queues(s).iter().find_map(|q| {
+        let at = q.waiting.iter().position(|w| w.agent == Some(agent))?;
+        Some((at + 1, q.waiting.len()))
+    })
+}
+
 /// The agents holding or waiting for `resource` (on `host`, or on any), by their hold's cwd.
 fn holders(s: &State, resource: &str, host: Option<&str>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();

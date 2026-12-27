@@ -2113,7 +2113,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).\nNo host writes it yet: the hub and every host must read it first."
+              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598);\nabsent from an older host, one with no `[heavy]` section, or one that could not read it."
             },
             "heavy_running": {
               "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",

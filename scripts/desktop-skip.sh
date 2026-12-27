@@ -31,7 +31,8 @@ for file in $changed; do
   # What this job reads. A test holds it against what the code includes.
   case "$job $file" in
   *" desktop/"*.md) ;;
-  *" desktop/"* | *" rust-toolchain.toml" | *" .github/workflows/desktop.yml" | *" scripts/desktop-skip.sh")
+  *" desktop/"* | *" rust-toolchain.toml" | *" .github/workflows/desktop.yml" | *" scripts/desktop-skip.sh" | \
+    "linux scripts/apt-install.sh" | "bundle-linux scripts/apt-install.sh")
     run "it reads $file"
     ;;
   # The app's tests: the board's title, and the fleet's version.

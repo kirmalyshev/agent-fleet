@@ -19,7 +19,7 @@ env:
 jobs:
   binary:
     runs-on: macos-26-intel
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       AGENT_FLEET_PAGE: built
       TARGET: aarch64-apple-darwin
@@ -38,7 +38,7 @@ jobs:
       timeout-minutes: 8
       run: scripts/build-page.sh
     - name: Build
-      timeout-minutes: 25
+      timeout-minutes: 35
       run: |
         cargo install --locked --path . --root out --target "$TARGET"
     # It cannot run here: the host that installs it asks its `--version` (update.rs).

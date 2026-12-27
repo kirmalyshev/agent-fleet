@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::*;
+use crate::mask::{PROMPT_KEPT, REPLY_KEPT, kept};
 use crate::mux::herdr_call;
 use crate::state::State;
 
@@ -85,8 +86,8 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
     ))
 }
 
-/// The event id in a doorbell typed as a prompt, or nothing for any other prompt: the prompt
-/// text itself never leaves the machine.
+/// The event id in a doorbell typed as a prompt, or nothing for any other prompt: the signal
+/// carries no text. What a person typed is kept at the turn's end ([`queue_said`]).
 fn doorbell_id(prompt: &str) -> String {
     crate::tell::doorbell_id(prompt)
         .unwrap_or_default()
@@ -145,9 +146,10 @@ async fn emit(
     host: &str,
     signal: &str,
     detail: Option<String>,
-    transcript: &Path,
+    input: &Value,
     spooled: &AtomicBool,
 ) {
+    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let env = |k: &str| std::env::var(k).ok();
     let Some((agent, program)) = who_with(host, env, Some(&paths.dir)).await else {
         return;
@@ -160,11 +162,65 @@ async fn emit(
     queue_shown(paths, project, &agent);
     if signal == "turn_end" {
         queue_turn_read(paths, project, &agent, &program, transcript);
+        queue_said(paths, project, &agent, &program, input, |k| {
+            std::env::var(k).ok()
+        });
     }
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
     .await;
+}
+
+/// Spools what a person typed in `agent`'s pane in the turn that just ended, and the reply to
+/// it, as `said.kept` (#2509): masked before it touches the disk. Only for a pane the fleet
+/// started, which `AGENT_FLEET_PROJECT` marks, so another program of the person's is not read.
+fn queue_said(
+    paths: &Paths,
+    project: &str,
+    agent: &str,
+    program: &str,
+    input: &Value,
+    var: impl Fn(&str) -> Option<String>,
+) {
+    let ours = var("HERDR_ENV").as_deref() == Some("1") && var("AGENT_FLEET_PROJECT").is_some();
+    let read = crate::program::Program::of(program).and_then(|p| p.typed);
+    let (true, Some(read), true) = (ours, read, input.get("agent_id").is_none()) else {
+        return;
+    };
+    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+    let cursor = paths.dir.join("said").join(file_part(agent));
+    let from = crate::typed::read_up_to(&cursor, transcript);
+    let Some((typed, at)) = read(&paths.dir, transcript, from) else {
+        return;
+    };
+    if !typed.is_empty() {
+        let client =
+            crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+        let reply = input["last_assistant_message"].as_str().unwrap_or_default();
+        let typed = typed.iter().map(|t| (Speaker::Person, t.as_str()));
+        let reply = (!reply.trim().is_empty()).then_some((Speaker::Agent, reply));
+        for (speaker, text) in typed.chain(reply) {
+            let most = match speaker {
+                Speaker::Person => PROMPT_KEPT,
+                Speaker::Agent => REPLY_KEPT,
+            };
+            let text = kept(text, most);
+            let body = Known::SaidKept(SaidKept {
+                speaker,
+                chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+                text: Some(text),
+            });
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: agent.to_string(),
+            };
+            if client.queue(&Envelope::new(actor, project, body)).is_err() {
+                return;
+            }
+        }
+    }
+    crate::typed::save_read(&cursor, transcript, at);
 }
 
 /// Spools the `msg.read` of each tell `hook unread` handed `agent` that the transcript now shows.
@@ -287,8 +343,7 @@ fn cli_token(paths: &Paths, token_file: Option<&Path>) -> Option<String> {
 
 /// What a prompt a person typed adds to the turn (#2509): the agent's cards that are open for
 /// the operator, and how to withdraw one the message answers. `None` with none, for a doorbell,
-/// outside Claude Code, in a subagent, or with no hub inside [`HOOK_BUDGET`]. The prompt's text
-/// is not kept.
+/// outside Claude Code, in a subagent, or with no hub inside [`HOOK_BUDGET`].
 pub async fn card_reminder(
     paths: &Paths,
     hub: Option<&str>,
@@ -358,7 +413,6 @@ pub async fn hook(
     let Some((sig, detail)) = map(&input) else {
         return;
     };
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let _ = tokio::time::timeout(
         HOOK_BUDGET,
         emit(
@@ -369,7 +423,7 @@ pub async fn hook(
             host,
             &sig,
             detail,
-            transcript,
+            &input,
             &AtomicBool::new(false),
         ),
     )
@@ -763,7 +817,7 @@ pub async fn context_full(
             host,
             "context_full",
             Some(format!("context {:.0}% used", pct)),
-            Path::new(""),
+            &Value::Null,
             &spooled,
         ),
     )
@@ -832,6 +886,61 @@ pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turns_typed_words_and_reply_are_spooled_masked_for_a_fleet_pane_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let transcript = dir.path().join("t.jsonl");
+        let typed = crate::typed::tests::prompt("use password=hunter2 there");
+        std::fs::write(&transcript, typed).unwrap();
+        let input = json!({ "hook_event_name": "Stop", "transcript_path": transcript,
+            "last_assistant_message": "Done, TOKEN=abc123 is set." });
+        let spooled = || std::fs::read_to_string(paths.spool()).unwrap_or_default();
+        let run = |program: &str, fleet: bool, input: &Value| {
+            queue_said(&paths, "p", "agent:h/s/a", program, input, |k| match k {
+                "HERDR_ENV" => Some("1".into()),
+                "AGENT_FLEET_PROJECT" => fleet.then(|| "p".into()),
+                _ => None,
+            });
+        };
+        let mut sub = input.clone();
+        sub["agent_id"] = "x".into();
+        run("claude", false, &input);
+        run("codex", true, &input);
+        run("claude", true, &sub);
+        assert_eq!(spooled(), "");
+        run("claude", true, &input);
+        let lines = spooled();
+        assert!(
+            !lines.contains("hunter2") && !lines.contains("abc123"),
+            "{lines}"
+        );
+        let said: Vec<(String, String)> = lines
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|e| {
+                assert_eq!(e["type"], "said.kept");
+                let of = |k: &str| e["data"][k].as_str().unwrap().to_string();
+                (of("speaker"), of("text"))
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("person".into(), "use password=[masked] there".into()),
+                ("agent".into(), "Done, TOKEN=[masked] is set.".into()),
+            ]
+        );
+        // The turn is read once.
+        run("claude", true, &input);
+        assert_eq!(spooled(), lines);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(paths.spool()).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
 
     fn sig(input: Value) -> Option<String> {
         map(&input).map(|(s, _)| s)
