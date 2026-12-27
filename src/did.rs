@@ -12,11 +12,12 @@ use crate::agent_id::short;
 use crate::event::{ActorKind, Body, COORDINATOR, Event, Known, Level, PrPhase, Verdict};
 use crate::stats::Dist;
 
+pub mod field;
 mod waiting;
 pub use waiting::{On, Wait};
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
-pub const TYPES: [&str; 17] = [
+pub const TYPES: [&str; 18] = [
     "agent.down",
     "agent.renamed",
     "agent.role",
@@ -31,6 +32,7 @@ pub const TYPES: [&str; 17] = [
     "review.posted",
     "review.verdict",
     "task.assigned",
+    "task.created",
     "task.renamed",
     "task.state",
     "task.unassigned",
@@ -51,6 +53,9 @@ struct Pr {
     /// The first sign that it was reviewed: a `CHANGES`, a posted review or a merge by the fleet.
     reviewed: Option<DateTime<Utc>>,
     sent_back: bool,
+    /// The agent that told that `READY`, and the task it held then.
+    worker: Option<String>,
+    task: Option<String>,
 }
 
 impl Pr {
@@ -70,11 +75,24 @@ struct Asked {
     lead: Option<String>,
 }
 
+/// A question to the operator, as it was raised.
+#[derive(Debug, Clone)]
+struct Card {
+    id: String,
+    at: DateTime<Utc>,
+    by: String,
+    project: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Tally {
     /// By `owner/repo` in lower case and number.
     prs: BTreeMap<(String, u64), Pr>,
     asked: Vec<Asked>,
+    cards: Vec<Card>,
+    /// When each task was made, and the task each agent holds.
+    created: BTreeMap<String, DateTime<Utc>>,
+    holding: BTreeMap<String, String>,
     /// The operator's questions not closed yet, by their `ask.raised` ids.
     open: BTreeSet<String>,
     /// The operator's closed ones, by the day they closed: answered, and taken back unanswered.
@@ -131,7 +149,13 @@ impl Tally {
                 let at = e.ts;
                 if is("READY") {
                     if e.actor.kind == ActorKind::Agent {
-                        self.pr(&repo, n).ready.get_or_insert(at);
+                        let task = self.holding.get(&e.actor.id).cloned();
+                        let pr = self.pr(&repo, n);
+                        if pr.ready.is_none() {
+                            pr.ready = Some(at);
+                            pr.worker = Some(e.actor.id.clone());
+                            pr.task = task;
+                        }
                     }
                 } else {
                     let pr = self.pr(&repo, n);
@@ -162,6 +186,12 @@ impl Tally {
                 let operator = a.addressee.is_none();
                 if operator {
                     self.open.insert(e.id.clone());
+                    self.cards.push(Card {
+                        id: e.id.clone(),
+                        at: e.ts,
+                        by: e.actor.id.clone(),
+                        project: e.project.clone(),
+                    });
                 }
                 self.waiting.asked(&e.id, &e.actor.id, operator, e.ts);
                 self.asked.push(Asked {
@@ -181,11 +211,18 @@ impl Tally {
             Known::TaskAssigned(a) => {
                 if let Some(task) = &e.task {
                     self.waiting.task(task, Some(&a.agent), e.ts);
+                    self.holding.insert(a.agent.clone(), task.clone());
                 }
             }
             Known::TaskUnassigned(_) => {
                 if let Some(task) = &e.task {
                     self.waiting.task(task, None, e.ts);
+                    self.holding.retain(|_, held| held != task);
+                }
+            }
+            Known::TaskCreated(_) => {
+                if let Some(task) = &e.task {
+                    self.created.entry(task.clone()).or_insert(e.ts);
                 }
             }
             Known::TaskState(t) if t.state.is_terminal() => {
@@ -196,6 +233,7 @@ impl Tally {
             Known::TaskRenamed(t) => {
                 if let (Some(task), Some(to)) = (&e.task, &t.to) {
                     self.waiting.renamed_task(task, to);
+                    self.renamed_task(task, to);
                 }
             }
             Known::AgentRole(r) => {
@@ -228,6 +266,17 @@ impl Tally {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn renamed_task(&mut self, from: &str, to: &str) {
+        if let Some(at) = self.created.remove(from) {
+            self.created.insert(to.to_string(), at);
+        }
+        let held = self.holding.values_mut();
+        let done = self.prs.values_mut().filter_map(|p| p.task.as_mut());
+        for task in held.chain(done).filter(|t| *t == from) {
+            *task = to.to_string();
         }
     }
 
@@ -297,6 +346,14 @@ impl Tally {
     }
 
     fn rename(&mut self, from: &str, to: &str) {
+        let workers = self.prs.values_mut().filter_map(|p| p.worker.as_mut());
+        let askers = self.cards.iter_mut().map(|c| &mut c.by);
+        for agent in workers.chain(askers).filter(|a| *a == from) {
+            *agent = to.to_string();
+        }
+        if let Some(task) = self.holding.remove(from) {
+            self.holding.insert(to.to_string(), task);
+        }
         for lead in self.asked.iter_mut().filter_map(|a| a.lead.as_mut()) {
             if lead == from {
                 *lead = to.to_string();
