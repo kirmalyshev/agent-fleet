@@ -17,13 +17,17 @@ cargo build
 
 ## Build, test, lint
 
-Run all three before every commit. CI runs all three on Linux, and the tests on macOS.
+Before every commit, run `cargo fmt` and the tests of what you changed, by name:
 
 ```sh
 cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --bin agent-fleet <name>    # a test in src/
+cargo test --test <file> <name>        # a test in tests/
 ```
+
+The whole `cargo test` and `cargo clippy --all-targets -- -D warnings` run on GitHub at every push,
+on Linux, and the tests on macOS once it is on `main`. A change is ready when they are green there.
+Run `scripts/clippy-mac.sh`, and what GitHub cannot show, by hand.
 
 Each worktree builds into its own `target/` (cargo's default; retire removes it with the tree).
 Never point two worktrees at one target dir (`build.target-dir`, `CARGO_TARGET_DIR`): the test
@@ -371,8 +375,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 `main`, merge it into your branch. The PR body states:
 
 - **What changed and why**, and the issue it closes.
-- **Checks run**, with their results (`cargo fmt --check`, `clippy`, `cargo test`, any manual
-  run).
+- **Checks run**, with their results (`cargo fmt --check`, the tests you ran by name, clippy and
+  `cargo test` on GitHub at the head, any manual run).
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
 
