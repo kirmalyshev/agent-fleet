@@ -1324,6 +1324,22 @@ async fn swap(
         tells,
         data,
     } = watch;
+    // Noted while the pane surely holds it: it may be moved to the background during the wait
+    // below, and then the pane tells no session at all (#2409). The capture after the wait is
+    // the one that decides and says why it failed.
+    let early = match data {
+        Some(data) => ended::capture(sock, pane)
+            .await
+            .ok()
+            .flatten()
+            .map(|h| (data, h)),
+        None => None,
+    };
+    if let Some((data, held)) = &early {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -1467,7 +1483,8 @@ async fn swap(
     // Those waits can take minutes, and a session may have begun meanwhile: look once more.
     left.extend(still_ended(held.as_ref(), pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
-    // The last look before the start: the old one is proved ended.
+    // The last look before the start: the old one is proved ended. A note of an earlier moment
+    // that is another session stays, for the gates to ask.
     if let (Some(data), Some(held)) = (data, &held)
         && let Err(e) = ended::unproved::remove(data, held)
     {

@@ -365,6 +365,12 @@ mod tests {
             ..facts(&coordinator)
         };
         assert_eq!(decide(&unread), Verdict::Cannot("bad seat".into()));
+        // #2409: held with the reason, which the report says once.
+        let unproved = Facts {
+            seat: MayStart::Unproved("may still run".into()),
+            ..facts(&coordinator)
+        };
+        assert_eq!(decide(&unproved), Verdict::Cannot("may still run".into()));
     }
 
     #[test]

@@ -122,7 +122,7 @@ pub(crate) fn refusal(data_dir: &Path) -> Option<String> {
     }
     (!blocked.is_empty()).then(|| {
         format!(
-            "no second coordinator is started: {}. {LOOK_FIRST}. A record that stays wrong is \
+            "no second coordinator is started: {}; {LOOK_FIRST}. A record that stays wrong is \
              taken off by a person, in their own terminal: {FORGET}",
             blocked.join("; ")
         )
