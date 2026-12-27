@@ -27,6 +27,9 @@ pub(super) fn respawned(
         .any(|s| s.request.agent == agent && s.since > since && s.result().is_none_or(|r| r.ok))
 }
 
+/// How long a health report may not show what a started agent takes.
+const UNSEEN: chrono::Duration = chrono::Duration::minutes(5);
+
 /// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
 /// from the request's envelope. The answer's result and time live together on the terminal
 /// phase, and the host run lives on `Running`: no combination the machine cannot reach is
@@ -536,6 +539,24 @@ impl State {
             SpawnPhase::Requested => now - sp.since <= crate::state::REQUEST_MAX_AGE,
             SpawnPhase::Up { .. } | SpawnPhase::Failed { .. } | SpawnPhase::Expired { .. } => false,
         }
+    }
+
+    /// The spawns on `host` that its last health report, of `report`, may not show yet: waiting
+    /// for their answer, or started since the report or in the last `UNSEEN` (#2830). What keeps
+    /// memory and disk for them asks this.
+    pub(crate) fn unseen_spawns<'a>(
+        &'a self,
+        host: &'a str,
+        report: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> impl Iterator<Item = &'a Spawn> {
+        let cutoff = report.min(now - UNSEEN);
+        self.spawns.values().filter(move |sp| {
+            sp.request.host == host
+                && (self.spawn_pending(sp, now)
+                    || (sp.result().is_none_or(|r| r.ok)
+                        && sp.answered().unwrap_or(sp.since) > cutoff))
+        })
     }
 
     /// The spawns that hold a seat, one per agent, fleet-wide: those of up agents on any host,

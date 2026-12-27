@@ -1551,7 +1551,15 @@ async fn serve_with(
     release::run(host, state, &repos, warned).await;
     release::run_fixes(host, state, &repos, warned).await;
     release::run_clean(host, state, &repos, warned).await;
+    // The hosts this pass has given a reviewer its own tree: the snapshot does not show it, so
+    // the next one there waits for the next pass, which counts it (#2830).
+    let mut new_tree = HashSet::new();
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
+        if w.as_ref()
+            .is_ok_and(|w| w.request.worktree.is_none() && new_tree.contains(&w.request.host))
+        {
+            continue;
+        }
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
             && warned.contains(&e.said())
@@ -1625,6 +1633,7 @@ async fn serve_with(
         crate::handoff::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
+        let takes_tree = w.request.worktree.is_none().then(|| w.request.host.clone());
         let (agent, lead, why) = (
             w.request.agent.clone(),
             w.request.lead.clone(),
@@ -1636,6 +1645,7 @@ async fn serve_with(
         {
             continue;
         }
+        new_tree.extend(takes_tree);
         let why = crate::cmdline::unlogged(&why);
         eprintln!("agent-fleet host: review: spawn requested for {agent}: {why}");
         // The lead heard that none started: say that one does now (#1316).
@@ -2128,6 +2138,33 @@ mod tests {
                 .collect();
             self.seen = log.len();
             new
+        }
+    }
+
+    /// #2830: four reviews due at once on a host with disk for one tree: one reviewer starts, and
+    /// the pass after it counts that tree before a health report shows it.
+    #[tokio::test]
+    async fn four_due_reviews_on_a_host_with_room_for_one_start_one() {
+        for (rooms, second) in [(1, 0), (4, 1)] {
+            let mut s = worker("devin");
+            let floor = FleetConfig::parse(TOML).unwrap().limits().min_disk_free;
+            let mut h = crate::spawn::tests::machine_host(0.1);
+            h.disk_free = floor + rooms * crate::fleet_config::SPAWN_DISK + 1;
+            h.ts = Utc::now();
+            s.hosts.insert("h".into(), h);
+            for pr in 12..16 {
+                tell(&mut s, "READY", &format!("o/r#{pr}"), SHA);
+            }
+            // The worker is long up: its own start holds no disk.
+            s.spawns.clear();
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            let spawns = |w: &[(&str, String, String)]| w.iter().filter(|x| x.0 == "spawn").count();
+            assert_eq!(spawns(&t.tick(&s, 0).await), 1, "room for {rooms}");
+            for e in t.host.replica.lock().unwrap().all().unwrap() {
+                s.apply(&e);
+            }
+            assert_eq!(spawns(&t.tick(&s, 2).await), second, "room for {rooms}");
         }
     }
 

@@ -4333,7 +4333,12 @@ load per online core of its last `host.health` at or below fleet.toml `max_load_
 2.0), statvfs free bytes on the worktree volume at or above `min_disk_free_gb` (default 5),
 memory available at or above `min_memory_free_gb` (default 2), and — only when fleet.toml sets
 `max_swap_used_gb` — swap in use at or below it (off by default: cold swap says nothing about
-thrashing). The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
+thrashing). A spawn asks for the floor and 5 GB for its own tree and build, and that 5 GB is
+taken off the free space for each spawn on the host the last report may not show yet that gets
+a tree of its own: one waiting for its answer, or started since the report or in the last
+5 minutes. `room` keeps memory and disk for the same spawns, one in a given tree included. The host's review
+pass asks for at most one reviewer with a tree of its own per host; the others wait, unsaid, for
+the next pass, which counts it (#2830). The machine fleet.toml's `[doctor]` table (`heavy_rss_gb`, default 4, and `heavy_cpu_pct`,
 default 200) sets where `agent-fleet doctor` calls an agent or process group `heavy`, `temp_min_mb` (default 500) the smallest temp folder it lists as a `temp` finding (#1179), and its
 `swap_used_gb` (off unless set) the swap in use past which it reports a host (`swap`); `FleetConfig`
 denies unknown fields, so an older build refuses a machine file that carries `[doctor]`: set it only
