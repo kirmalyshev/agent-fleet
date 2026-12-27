@@ -202,6 +202,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
 |  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal (`task add --no-goal`, `task off-goal`). By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
+| said | `said.kept` | speaker (`person`, `agent`), chars (of the masked text), text? — words said in the pane of the writing agent (#2509), passwords and tokens masked before they leave the machine. Before it takes its lock the hub cuts the text to twice the limit, masks it again and cuts it to the limit (8 KiB of a person's, 4 KiB of an agent's), keeps it in a table `said` of its own and stores the event without `text`, so it can be forgotten; the event stays as long as the log. Read by nothing in `State`. No writer yet | envelope `task`? | agent |
 | decisions | `answer.marked` | decision (bool) — the answer is a decision, or only a question or a comment. By the asker, a lead above it, the coordinator or the person; once the person has said, only they change it ([Decisions](#decisions)) | re = the `ask.answered`, or the `ask.withdrawn` with `answer` | agent, human |
 |  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
 |  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
@@ -352,7 +353,9 @@ finished task, and terminal after terminal are refused. A terminal state by the 
 lead chain or the root coordinator closes an orphaned task — and one by the host serving its
 repository, on the same two outcomes; any other progress on one is refused.
 `submitted` on an orphaned task, naming the assignment in `re`, from a host, the last owner's lead
-chain or the root coordinator, takes it back to `queued` (#2576). Two write it, both only for a
+chain or the root coordinator, takes it back to `queued` (#2576). The task still says who held it
+last: the next owner is its successor, and that one, an implementer that delivered too, may take it
+again. Two write it, both only for a
 task that reads `working`, so that one waiting for input keeps saying so. A release by hand (`task
 rm --release`, the terminal screen's release) writes it right after its `task.unassigned`, reason
 `released`. And the host of the root coordinator writes it for a task whose last owner is gone for
@@ -851,6 +854,8 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
 | `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one declared no lead to one an agent reports to, or an `ask.raised` to one, under the name now of the lead declared of a lead level: that one, else the first above it, else `Others`) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). `answers` (`{open, days}`, each `{day, answered, back}`): the operator's questions by the day they closed, `answered` by an `ask.answered` or by a withdrawal that records an answer in chat (`answer`, else a `reason` that speaks of a chat), `back` by another withdrawal, none for one whose `reason` says it was replaced; `open` is those not closed now. Absent from a hub from before, whose `questions` to the operator are every card raised. UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/did/field?days=<n>` | the rows the Stats page draws (#2573), `n` 7 when absent and at most 31, UTC: `from`, `to`, `since` (the first day of `changes`, `questions`, `tokens`), `changes` (`{repo, pr, at, title?, task_title?, team?, sent_back}`: the merged PRs; `title` the PR's own, as `pr.state` said it; `task_title` of the one task its `READY` sender held at the first `READY`, absent when it held none or more than one, `team` the lead that sender counts under, as in `/did`), `questions` (`{id, at, by, project, team?, text?}`: the operator's; `text` only while the Inbox lists the question; one withdrawn as replaced is not counted, the one in its place is), `firsts` (`{task, title, url?, team?, minutes}`: the tasks whose first change went in during the period, from their creation to it, longest first), `tokens` (`total`, `cells` `{day, team?, project?, output}`, `teams` and `projects` `{name?, output, price?, models: [{model, output, price?}]}`; `price` in the words of `stats --tokens`) and `left_out` (rows a list lost at 5000, by list name). An absent `title`, `team` or `text` is one nothing says: a reader shows it so. It carries what the Inbox shows, so a reader stores none of it. Token as for `/disk`; gzipped as `/did` |
+| `GET` | `/said` | what was said in panes (#2509): `id`?, `agent`?, `day`? (UTC), the newest 500, oldest first, each `{event, text}`; `text` null when forgotten. The shared token reads all; a host's token only with `agent` naming one of that host, as the hub cannot tell its agents apart |
+| `POST` | `/said/forget` | `{id?, day?, agent?}`, at least one, all that are given have to match: deletes the texts and overwrites them in the file, the events stay; `{forgotten, cleared}`; `cleared` false: a reader stood in the way of emptying the write-ahead file, so run it again. Shared token only. A copy of the log made before still has them |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
 | `GET` | `/decisions` | the decisions that hold and match (#2509), off the decision book: `q` (words), `task`?, `asker`?, `all`? (every word has to match; else two shared words, with `asker` only among its own questions and the task's project; everything of `task` matches). At most 20, the task's first, then by shared words, then newest: `id`, `ask`?, `at`, `project`, `task`?, `whose` (`operator`, `chat`, `agent`), `by`, `asker`?, `question`?, `words`. 409 while the book is being read |
 | `GET` | `/assess` | the finished tasks as `assess` reads them (#2198): title, repository, start, end at the merge or completion, `--expect`, pull requests, issue; `?repo=owner/name` gives that repository's alone; after 5 min the old answer is given once more while they are read again |
@@ -2707,6 +2712,67 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 
+**Moving the coordinator (#2227).** `agent-fleet coordinator move --to t3code` is a person's
+command at a terminal: it checks, asks for a `yes` that says what the chat asks and that the
+fleet acts in T3 Code once, and writes the seat
+`agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
+live host run the command's build, the agents are in herdr, no rotation or crash return is under
+way, and the T3 Code app runs, started outside a terminal pane: the process that listens on its
+port is read (`/proc` on Linux, `sysctl` and `lsof` on a Mac; an empty answer is one that cannot be read), at
+the yes and again by the host
+before the old coordinator is ended. The chat's claim counts only from a shell with no pane mark,
+without `--as`, after a hook of the chat's folder ran in it. The running host does the rest and
+is the only writer of the seat from then on:
+
+| Seat | The host does | Next |
+| --- | --- | --- |
+| `agreed` | checks T3 Code answers, waits for rest, keeps what tells its session apart, `/exit`; then watches the old one's pane until it has held nobody for 30 s and proves the session ended (below) | `old_ended`; `home` if T3 Code does not answer, it never rests or the proof fails, or, once asked, its exit dialog stays open or it rests 10 min more (a failed `/exit` call is watched like a sent one) |
+| `old_ended` | pane closed; writes the chat's folder and a one-time word, launches the chat (see below) | `starting`; `returning`; `home`, with no coordinator, where the old one runs again |
+| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 30 min |
+| `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
+
+**The old one has ended for good** before a chat starts, by the proof of `coordinator rotate`
+(#2409, below): the empty pane alone says nothing of a session the program can move to the
+background. Before `/exit` the host keeps the session's identity in the move's notes; where that
+cannot be told, or whether it already runs elsewhere, nothing is typed and the coordinator stays
+in herdr. One that only its pane views is ended as `rotate` ends it, without `/exit`. An answer
+that is not "ended" once the pane is empty, and a list of sessions that stays open after it ended,
+give the move up with no chat and no coordinator: the standing leads get a `BLOCKED` with what
+to do. It is asked once more right before the chat starts: a session that runs again by then starts no chat.
+
+A `seated` chat is listed by the host's re-read of every 30 s, so `ps` can lack it that long. Nothing
+that starts a coordinator goes by the list (on the way back `coordinator <program>` takes only the
+host's own start, which names the move's attempt): `setup`, `coordinator <program>`, a spawn of the root,
+the return after a crash and rotation ask the seat. `setup --remove` takes nothing away until the
+coordinator is back in a pane.
+
+So a root coordinator is started by none of those while the seat is elsewhere, on this host. There
+is no seat on **another** host: there the hub refuses the root role and a root spawn while this one
+is listed (#2494, under `agent.role`), and `coordinator <program>` asks the hub before it starts.
+In the up to 30 s in which a newly seated chat is not listed, nothing there stops one; `doctor`
+names it (finding `role`, "a second root coordinator is up").
+
+**The chat asks before it acts.** It is launched with T3 Code's tool `t3_thread_launch` in
+`runtimeMode: approval-required` (`t3 thread start` has no flag for the mode and gives full
+access). The launch needs `orchestration:operate`, so the host makes a session for it alone after
+the yes, holds its token in memory only, and revokes it when the call ends, however it ends; the
+session's id is in the data dir until then, so a host that died ends it when it runs again, and the
+token ends by itself 5 min after it was made. **No call of the fleet changes a chat's mode or
+answers a request for permission**, with that token or any other.
+
+`/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
+line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
+named only while that server answers, or the pane still carries the name; else it is left open and
+the log says so.
+
+`coordinator move --to herdr` is the way back and asks no build; it refuses while the chat is at
+work or in a question (a T3 Code that does not answer refuses nothing). `coordinator rotate` is
+refused while the seat is anything but `home`, and a chat that gives up waiting to be seated (90 s)
+takes its claim back. The host's stored T3 Code token reads only, and its session is revoked when the file
+is removed. `coordinator-move.log` in the
+data dir says what the host did; a state that stands for 45 min is a `coordinator-move` finding
+of `doctor`. Before a rollback to an older agent-fleet, move back first.
+
 **Tells into the coordinator's chat (#2227).** While the seat file says `seated`, the host makes
 `coordinator-chat/.claude/settings.json` in its data dir (the T3 Code project of the chat): the
 coordinator's hooks, calling the program by the path that outlives an update, the instance's
@@ -2714,8 +2780,7 @@ variables, and `hook answered`; written again at a host start when it differs. W
 works its `hook unread` hands it the tells. While it is **proved idle** (`t3_thread_list` says
 `waitingForInput: false`, `t3_thread_read` says `pendingRequestCount: 0`, both say it is at rest;
 a missing field proves nothing) the host sends one line for all waiting tells with
-`t3 thread send <thread> -`, the line on stdin (the MCP token may not write to a full-access
-chat), and writes `msg.delivered`
+`t3 thread send <thread> -`, the line on stdin (the fleet's stored token only reads), and writes `msg.delivered`
 only once the chat's messages show it. A send with no clear answer is looked for in the messages
 before anything is sent again. Nothing else is ever sent: a text into an open question answers
 it. A question that opens between the look and the send is answered by the line; `hook answered`
@@ -4701,9 +4766,11 @@ A host runs the binary `cargo install --path <clone>` built from its own clone. 
 the clone's commit (`build.rs`, `git rev-parse HEAD`) and the clone's path (`CARGO_MANIFEST_DIR`);
 `host.health` reports the commit, `agent-fleet ps` shows it, `agent-fleet --version` prints it
 after the version (#2003: `AGENT_FLEET_RELEASE`, which the update sets when it builds a release,
-else the highest release tag on the built commit, else `Cargo.toml`'s; the version is only shown,
-and a commit tagged after it was built keeps the old number until the next release, so the commit
-beside it is what counts), and `doctor` reports `build` when live hosts disagree, or agree on a
+else the highest release tag on the built commit. A build that is neither is no release and says
+so, `0.1.5+main`: the highest release tag among its commit's ancestors, or `Cargo.toml`'s number
+where none is to be seen, then `+main`. No such number is read as a release. The version is only
+shown, and a commit tagged after it was built keeps its number until it is built again, so the
+commit beside it is what counts), and `doctor` reports `build` when live hosts disagree, or agree on a
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is

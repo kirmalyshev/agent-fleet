@@ -1370,6 +1370,13 @@ impl Client {
         }
     }
 
+    /// The hub's build; `None` from a hub that does not say it.
+    pub(crate) async fn hub_build(&self) -> Result<Option<String>> {
+        let res = self.get("/state").await?;
+        let build = res.headers().get("x-agent-fleet-build");
+        Ok(build.and_then(|b| b.to_str().ok()).map(String::from))
+    }
+
     /// `GET /decisions` (#2509): the decisions that hold and match. An error from a hub that
     /// has no such route, or while it reads its book.
     pub async fn decisions(
@@ -1384,6 +1391,13 @@ impl Client {
         let res = self
             .get_with("/decisions", limit, |_, r| r.query(&query))
             .await?;
+        Ok(res.json().await?)
+    }
+
+    /// `GET /said` (#2509): the records, each `{event, text}`.
+    pub async fn said(&self, which: &[(&str, &str)]) -> Result<Vec<Value>> {
+        let limit = Duration::from_secs(30);
+        let res = self.get_with("/said", limit, |_, r| r.query(which)).await?;
         Ok(res.json().await?)
     }
 

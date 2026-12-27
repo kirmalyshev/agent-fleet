@@ -138,7 +138,9 @@ test('the leads’ answers the hub refuses are said in its words, not waited for
     await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
 
-const note = (id: string, words: string) => ({id, words, project: 'storefront', question: 'Pay by invoice: keep it?', task: {id: 'task:acme/storefront/41', title: 'Invoice payment'}, by: agent('checkout-lead'), said: 'chat' as const, at: new Date().toISOString(), canUndo: false});
+// One time for all: notes of equal time are drawn in the order given, and a later one would be first.
+const NOTED_AT = new Date().toISOString();
+const note = (id: string, words: string) => ({id, words, project: 'storefront', question: 'Pay by invoice: keep it?', task: {id: 'task:acme/storefront/41', title: 'Invoice payment'}, by: agent('checkout-lead'), said: 'chat' as const, at: NOTED_AT, canUndo: false});
 
 test('new notes are one quiet line of the Inbox, with nothing to press there', () =>
   at('inbox', COMPUTER, async tab => {
