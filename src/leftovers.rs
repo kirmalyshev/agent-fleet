@@ -269,10 +269,9 @@ fn gives_up(
     }
 }
 
-/// The checks of `retire --worktree <path> --give-up` that are not the retire's own: the tree
-/// still has no owner, the caller may give it up, and nothing in it is unsaved or unpushed.
-/// `data_dir` holds the host's record.
-pub fn may_give_up(
+/// The checks of a give-up on the host's record: the tree still has no owner and the caller may
+/// give it up. `data_dir` holds the record.
+fn may_on_record(
     s: &State,
     host: &str,
     data_dir: &Path,
@@ -299,7 +298,36 @@ pub fn may_give_up(
     {
         return Err(format!("{tree} has an owner now, or is not in the scan"));
     }
-    clean_and_pushed(Path::new(&tree))
+    Ok(())
+}
+
+/// The checks of `retire --worktree <path> --give-up` that are not the retire's own: those of
+/// the record, and nothing in the tree unsaved or unpushed.
+#[cfg(test)]
+pub fn may_give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    path: &str,
+    caller: Option<&str>,
+) -> Result<(), String> {
+    may_on_record(s, host, data_dir, path, caller)?;
+    clean_and_pushed(Path::new(&crate::scan::real(path)))
+}
+
+/// How long one pass waits, for all its asks of leads together, to hear what a give-up would
+/// refuse.
+const HINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a give-up of `tree` would refuse now; `None` too once `until` is past.
+async fn refusal_by(tree: &str, until: tokio::time::Instant) -> Option<String> {
+    if tokio::time::Instant::now() >= until {
+        return None;
+    }
+    tokio::time::timeout_at(until, proven_aside(tree))
+        .await
+        .ok()?
+        .err()
 }
 
 /// How old a `giveup.requested` may be and still be carried out: one that waited for its host
@@ -318,7 +346,12 @@ pub async fn give_up(
     caller: Option<&str>,
 ) -> (bool, String) {
     let tree = crate::scan::real(path);
-    let cleared = match may_give_up(s, host, data_dir, &tree, caller) {
+    // No pane is closed for a tree that stays.
+    let may = match may_on_record(s, host, data_dir, &tree, caller) {
+        Ok(()) => proven_aside(&tree).await.map(drop),
+        Err(why) => Err(why),
+    };
+    let cleared = match may {
         Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
         Err(why) => Err(why),
     };
@@ -484,8 +517,40 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
 }
 
 /// Nothing is lost with the tree (`sweep::deletions`).
+#[cfg(test)]
 fn clean_and_pushed(tree: &Path) -> Result<(), String> {
-    crate::sweep::deletions::prove(tree, SystemTime::now()).map(drop)
+    proven(tree).map(drop)
+}
+
+/// The proof that nothing is lost with `tree`: what the default branch of `origin` or a merged PR
+/// head holds is not (#2441). It asks git, and GitHub: never on the runtime's thread.
+fn proven(tree: &Path) -> Result<crate::sweep::deletions::Proof, String> {
+    let mut landed: Vec<String> = crate::sweep::deletions::default_branch(tree)
+        .into_iter()
+        .collect();
+    let unread = match crate::retire::merged_pr_heads(tree) {
+        Ok(heads) => {
+            landed.extend(heads);
+            None
+        }
+        Err(e) => Some(e),
+    };
+    crate::sweep::deletions::prove_landed(tree, SystemTime::now(), &landed).map_err(|why| {
+        match &unread {
+            None => why,
+            Some(e) => format!(
+                "{why} (the merged PRs could not be read: {e}, so only the default branch counted)"
+            ),
+        }
+    })
+}
+
+/// [`proven`] off the runtime.
+async fn proven_aside(tree: &str) -> Result<crate::sweep::deletions::Proof, String> {
+    let at = PathBuf::from(tree);
+    tokio::task::spawn_blocking(move || proven(&at))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
@@ -494,10 +559,9 @@ async fn still_removable(
     tree: &str,
     left: &[u32],
 ) -> Result<crate::sweep::deletions::Proof, String> {
-    let path = Path::new(tree);
-    let proof = crate::sweep::deletions::prove(path, SystemTime::now())?;
+    let proof = proven_aside(tree).await?;
     if !proof.clean() {
-        let probe = crate::sweep::real_probe(path).await?;
+        let probe = crate::sweep::real_probe(Path::new(tree)).await?;
         if probe.holders.iter().any(|pid| !left.contains(pid)) {
             return Err(format!("{tree} has a process in it"));
         }
@@ -640,8 +704,8 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
         true => format!(
             "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
              Look inside: if nothing in it is needed, run `agent-fleet retire --worktree {path} \
-             --give-up` there, or with `--host {host}` from another machine. It takes no unsaved or unpushed work; the operator gets a card \
-             for what stays."
+             --give-up` there, or with `--host {host}` from another machine. It takes no unsaved or unpushed work (a change the default branch or a merged \
+             PR already holds is neither), and a refusal names the files; the operator gets a card for what stays."
         ),
     }
 }
@@ -823,16 +887,25 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             return eprintln!("agent-fleet host: {}: {err}", file.display());
         }
     }
+    let hints_until = tokio::time::Instant::now() + HINT_WAIT;
     for step in steps {
         let event = match step {
-            Step::Ask { to, path, lead } => host.presence(Known::MsgSent(MsgSent {
-                to,
-                kind: "OWNERLESS".into(),
-                text: ask_text(&path, name, lead),
-                reference: path,
-                closes: Vec::new(),
-                group: None,
-            })),
+            Step::Ask { to, path, lead } => {
+                let mut text = ask_text(&path, name, lead);
+                // The one told to give it up hears now what would refuse (#2441). The host's
+                // loop waits for the pass: past its deadline the tells go without it.
+                if lead && let Some(why) = refusal_by(&path, hints_until).await {
+                    text += &format!(" As it is now, that is refused: {why}.");
+                }
+                host.presence(Known::MsgSent(MsgSent {
+                    to,
+                    kind: "OWNERLESS".into(),
+                    text,
+                    reference: path,
+                    closes: Vec::new(),
+                    group: None,
+                }))
+            }
             Step::Raise(paths) => {
                 seen.raising = Some(tokio::spawn(raise(host.clone(), paths)));
                 continue;
@@ -959,6 +1032,18 @@ mod tests {
         };
         let (steps, _) = plan(&both, l, Some(&pending), t0 + Duration::days(1));
         assert!(steps.is_empty(), "not under the operator's hand: {steps:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_past_its_deadline_asks_without_the_hint() {
+        let (_d, _co, tree) =
+            crate::sweep::deletions::tests::tree_at("t", crate::sweep::deletions::tests::ago(7200));
+        std::fs::write(tree.join("src/a"), "mine\n").unwrap();
+        let path = tree.display().to_string();
+        let now = tokio::time::Instant::now();
+        assert_eq!(refusal_by(&path, now).await, None);
+        let later = now + std::time::Duration::from_secs(600);
+        assert!(refusal_by(&path, later).await.unwrap().contains("src/a"));
     }
 
     #[test]

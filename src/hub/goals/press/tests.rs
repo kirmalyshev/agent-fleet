@@ -800,3 +800,76 @@ fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
     let said = Some(json!("the decisions cannot be read: no file"));
     assert_eq!(shown(&h), [said.clone(), said]);
 }
+
+/// The fleet of the view's tests over a log on disk, the book read; `closed` then holds commits.
+fn held_bed() -> crate::hub::commit::tests::Bed {
+    let bed = crate::hub::commit::tests::bed();
+    let mut h = bed.hub.lock().unwrap();
+    h.state = Log::new().s;
+    let state = h.state.clone();
+    h.take_book(state, Default::default(), None).unwrap();
+    drop(h);
+    bed
+}
+
+/// #2649: the book is a check, so it is fed at the fold: of two strikes, or two marks, that
+/// exclude each other, the second sees the first while it waits for its commit.
+#[tokio::test]
+async fn the_second_of_two_strikes_or_marks_is_refused_while_the_first_waits() {
+    let bed = held_bed();
+    let mut h = bed.hub.lock().unwrap();
+    lead_says(&mut h, created(false));
+    let note = lead_says(
+        &mut h,
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "yes".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        }),
+    );
+    bed.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let strike = json!({"do": "strike", "note": note});
+    press(&mut h, "p1", now(), strike.clone()).unwrap();
+    why(press(&mut h, "p2", now(), strike));
+    assert!(!h.store.waiting().is_empty());
+    drop(h);
+    bed.closed.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// #2649: what the hub remembers beside the state falls with a failed commit: the press is
+/// taken again, not answered as written already.
+#[tokio::test]
+async fn a_press_whose_commit_failed_is_taken_again() {
+    use std::sync::atomic::Ordering;
+    let bed = held_bed();
+    proposed_goal(&mut bed.hub.lock().unwrap());
+    while !bed.hub.lock().unwrap().store.waiting().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    bed.closed.store(true, Ordering::SeqCst);
+    bed.fail.store(true, Ordering::SeqCst);
+    {
+        let mut h = bed.hub.lock().unwrap();
+        press(&mut h, "p1", now(), not_a_goal()).unwrap();
+        assert_eq!(h.goal_presses.taken.len(), 1);
+        // Something for the commit that fails: a held close writes nothing yet.
+        h.clear_note("x").unwrap();
+    }
+    bed.closed.store(false, Ordering::SeqCst);
+    while bed.hub.lock().unwrap().progress.borrow().failed == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    bed.fail.store(false, Ordering::SeqCst);
+    crate::hub::commit::tests::until_open(&bed).await;
+    let mut h = bed.hub.lock().unwrap();
+    assert!(h.goal_presses.taken.is_empty());
+    // A held close is no event: the person was answered, and it stays.
+    assert_eq!(h.goal_presses.held.len(), 1);
+    // The fleet of this test is in no log, so the rebuilt state may refuse it: not as a
+    // press written already.
+    let again = press(&mut h, "p1", now(), not_a_goal());
+    assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
+}

@@ -30,6 +30,12 @@ Three rules carry the design:
   single sequencer for the task-ownership writes (`task.assigned`, `task.unassigned` and
   `task.state`). It binds a specific
   address (default `127.0.0.1:7710`) and refuses `0.0.0.0` / `::`.
+  Writes that arrive while it commits go into the next commit together, outside its lock (#2649):
+  each is checked against those still waiting, but sent to the stream and answered only once it is
+  on the disk. `/state` and the board may show one a commit early. A commit that fails refuses
+  every write in it and behind it (500, send again), and the hub reads its state from the log anew.
+  It then takes no new write (500; an event already in the log is still a duplicate) until a commit
+  of its own goes through, tried after 1 s and, if that keeps flapping, up to 60 s apart.
 - **Host agent** (`agent-fleet host`): one per machine and herdr session. It publishes presence from
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
@@ -980,6 +986,12 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 (`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
+A host can be up here while its agents belong to another hub, so a tell may come from an agent
+this hub knows nothing of (#2634). `read`, `hook unread` and the ring then name the sender by its
+full id and `(of another hub)`. `tell` to that id is refused, naming the ref of its newest tell:
+the way back is a comment there. `tell <short name>` goes to the agent of this hub, and says so
+when an agent of another hub by that name told the caller.
+
 ```
 [fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
@@ -1153,9 +1165,10 @@ rotation, which first sends a doorbell left unsent and waits out its turn.
 
 **Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
 pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
-above them; the program's own reader in `src/program/claude.rs`), no tell is typed, held as a box
+above the first; or, at the bottom of the screen, the list's own input box, empty, over a footer
+ending `? for shortcuts`, or any box over a footer beginning `enter to create`), no tell is typed, held as a box
 with text is; the nudge, the rotation's `/exit` and `restart`'s leave the pane alone. No key is
-pressed to leave the list. A list whose headings are off the screen is not recognised.
+pressed to leave the list. A screen that shows neither is not recognised.
 
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
@@ -1210,7 +1223,7 @@ and neither is a change to wake on (#2097).
 
 Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
 `[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
-as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that `merge` does not merge there yet and a line starting with `/` is sent escaped, since GitLab runs such a line as a command. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that a line starting with `/` is sent escaped, since GitLab runs such a line as a command, and that its `merge` takes only a branch of the same project that holds its base, judges every job of every pipeline of the head (the builds OneDev runs on the preview run there on the head) and pushes only when GitLab itself says `mergeable`. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
@@ -1831,7 +1844,7 @@ how many worktrees may hold any of a set of resources at once.
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
-| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
+| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles, and files that 10 or more worked worktrees change, aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `missing` | a connected checkout whose `.agent-fleet/rebuild.sh` at the default branch has a line `# needs-bun: <file>` (#1989), and neither this shell's `PATH` nor `$BUN_INSTALL` (else `~/.bun`) holds the Bun that `packageManager` in that file names: `agent-fleet merge` here cannot rebuild the built files. The script is read, never run. A host service that merges has a `PATH` of its own, which this does not see. Reported only |
 | `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
@@ -2533,6 +2546,17 @@ the host re-reads it each minute.
   list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
   and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
+- Untagged images (#2473), `[sweep] docker_untagged = true` (the machine's fleet.toml;
+  default off), on a host whose daemon is local: a due sweep removes each image of `docker image ls --filter dangling=true` that no container (`ps -a`)
+  uses, that was made over 24 h ago and has been listed at every sweep for 24 h
+  (`docker-untagged.json` in the host's data dir; unreadable, unwritable or a clock that went
+  back: none goes), whose comment is `buildkit.dockerfile.v0` and that has no
+  tag and no digest, with `docker image rm --no-prune` and no `-f`. The other old ones are
+  kept lines with their size. Containers that cannot be read: none goes. Freed is the change of
+  `docker system df`'s image total. Without the key none goes, `docker-untagged.json` is kept
+  all the same, and at most once in 24 h one kept line gives how many would go, the sum of
+  their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
+  record that cannot be read or written makes no line.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -2814,6 +2838,36 @@ first message as a positional argument, with no Claude settings; `--pane` is ref
 `coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
 replaces a different program with Claude.
 
+**A new session starts only when the old one has ended for good** (#2409). Claude Code can move a
+pane's session to a daemon (`←`, `/background`, "Move to background"), where it goes on under a
+new id, so a pane at its shell, or a gone process, proves nothing. Just before `/exit` rotate keeps
+the pane's process, its start and the session it says it holds (`sessions/<pid>.json` under
+`CLAUDE_CONFIG_DIR`, else `~/.claude`), and afterwards follows the moves from that session in the
+program's records: `daemon/roster.json` (a `slash` worker that names the old transcript) and
+`jobs/<id>/state.json` (`movedFromSessionId`). A session a person started (`--resume`,
+`--fork-session`, `/fork`) is not a move. Nor may any other live session carry the pane's identity
+(its pane in the same server, or `AGENT_FLEET_AGENT`): it writes to the hub as that agent (#2617),
+and Claude Code gives every background session the environment of the pane that started its daemon,
+so it may have been started anywhere. It is named with the `claude stop` a person can type, and
+never ended. A spare worker of the program's daemon that has taken work is such a session, though
+the daemon still calls it spare: it has `jobs/<id>/state.json`, a waiting one has none, and what
+cannot be read is not "waiting". The proof is asked again right before the new session starts. A record that is there and cannot be read is not proof.
+What the program moved on is ended, once at rest, with `claude stop` and then `claude rm` (not for
+a session that may have a worktree, nor where a shell's environment cannot be read), and the
+records are read again. Nothing is ended while a session is in a turn past the exit wait, while
+a shell it started is younger than 10 minutes or still writing, or when a person holds the session
+itself; rotate then fails at once, naming why. A pane that only views a moved session gets no
+`/exit`. What rests on less is said beside the result: a pane whose program showed no record of
+itself, and the quiet shells that were ended or may run on. A rotation whose finishing process
+died before `OldGone` proves nothing: what is told then says to look with `claude agents` first,
+and only then gives the start command. Not yet asked by the move to another multiplexer, `setup --remove` or `restart`.
+
+Before anything is begun, rotate looks at what the pane shows. Claude Code's list of its sessions
+has no input box, and words typed there start a session of its own (#2617): nothing is typed
+there. Rotate refuses, saying so, unless the records prove that the pane's session moved to the
+background: then that session is ended and the list closed, without `/exit`. Else the input box must hold no unsent words (#2566), then
+the record of the old session is kept, then `/exit` is typed.
+
 `[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both
 `coordinator` with a program and `coordinator rotate` start the session in; absent, it starts where
 the shell stands. With `--pane` and in a rotation `cd` is typed into the pane's shell, and the start
@@ -2848,6 +2902,12 @@ calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0),
 (30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.
+
+The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
+`free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
+owner (#2576). It is said once per free stretch of the lead; `lead_offers.json` in the host's
+data dir keeps what was said, and an entry goes once something has waited on the lead again or
+the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
@@ -4611,8 +4671,32 @@ when that path's `origin` is the repository the program names, else the built-in
 With no clone at the path, the host takes nothing: where a record names one, it says why, as below
 for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
 it asks and tells nothing, and answers a request `failed` with the reason.
-Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
-write it only once every host runs a release that knows the key.
+The host writes it before a downloaded program takes its place.
+
+**A downloaded program** (#2374). From a clone of the repository that publishes, two kinds of host
+take a program made on GitHub instead of building, and need no seat in the heavy queue for it:
+
+| Host | File | Attested by `gh attestation verify` as signed by |
+|---|---|---|
+| Linux x86_64 following `main` | on `linux-<commit>`, the newest among the last 5 commits that have one | `rust.yml` on `refs/heads/main` |
+| Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
+
+Both name the commit as signer and source and refuse a self-hosted runner, and the program's
+`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+before anything is fetched: the release's ref is a branch, so this is what makes its workflow
+`main`'s. A Mac following `main` builds.
+
+With no file the host builds; a host of `main` first waits for it 40 minutes from when there was a
+commit to take. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
+so. When the check cannot be made (GitHub or its trust root does not answer, `gh` cannot write its
+copy), nothing is installed or built, the next look tries again, and after an hour `doctor` says so
+in `gh`'s words. **A refusal by `gh`** (the signature, or what the certificate claims) removes the
+file, answers `failed` with "the downloaded program failed its check" and tells the root
+coordinator. The commit is listed in `agent-fleet.refused` beside the program: its file is not
+fetched again and it is not built; `agent-fleet self-update` builds it all the same. A download
+waits for the load limit as a build does.
+`[update] download = false` makes
+the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
 again each few seconds; `main`, the default, is what the paragraph above says), a host takes the
@@ -4761,8 +4845,12 @@ The update is hardened:
 host takes that release of that commit and nothing else, whatever `follow` says, an older one too,
 from its own 5-minute check, with no request through the hub. It takes it only while the remote
 still has a tag of that version on that commit and the commit is on `origin/main` (a macOS host:
-with its `build-<commit>` tag too); else it takes nothing and says why. It builds it like any
-update, in a tree of the update's own where the clone's head is another commit, so the clone is
+with its `build-<commit>` tag too); else it takes nothing and says why. A release whose commit
+holds `98f21e70` (#2625, the program that reads `agent-fleet.clone`: 0.1.6 and later) comes as its
+ready program, checked as any download, unless `download = false`; with no program there, or no
+answer about it, the host builds it, as it does an older release, whose downloaded program would
+find no clone and never update again. A build is like any
+update's, in a tree of the update's own where the clone's head is another commit, so the clone is
 not moved back, and keeps `<exe>.prev`. It compares commits, never version numbers: a build of
 `main` that says `0.1.5+main` is not release 0.1.5. A request that names another commit while the
 host runs the held one is answered `failed`, `this machine holds release ..`, which is not a

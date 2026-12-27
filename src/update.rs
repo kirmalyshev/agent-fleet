@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,8 +21,12 @@ use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::{HostUpdate, State};
 
+mod download;
+
+use download::{Download, Got, Source};
+
 /// The file beside the program that names its clone, for a program not built on this machine
-/// (#2374). Nothing writes it yet.
+/// (#2374): written before a downloaded one takes its place.
 const CLONE_RECORD: &str = "agent-fleet.clone";
 
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
@@ -34,6 +38,8 @@ pub(crate) const COMPILED_CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
 /// What `COMPILED_CLONE` above is read with: a commit without it is not built from the updater's
 /// own tree, since that binary would take the tree, which is removed, for its clone.
 const NAMES_ITS_CLONE: &str = "option_env!(\"AGENT_FLEET_CLONE\")";
+/// The first commit whose program reads `CLONE_RECORD` (#2625): 0.1.6 and later hold it.
+const READS_CLONE: &str = "98f21e709d91b523a4f0c2e33239b7aacb95062a";
 
 /// What the record beside the program says, checked or not.
 pub(crate) fn recorded_clone() -> Option<PathBuf> {
@@ -52,7 +58,43 @@ fn record_in(record: &Path) -> Option<PathBuf> {
 /// The clone this program updates itself from: the recorded one, when its `origin` is the
 /// repository the program names, else the path compiled in.
 pub(crate) fn clone_dir() -> PathBuf {
-    believed(recorded_clone(), Path::new(COMPILED_CLONE))
+    static BELIEVED: Mutex<Option<Believed>> = Mutex::new(None);
+    let compiled = Path::new(COMPILED_CLONE);
+    let Ok(exe) = crate::cmdline::this_exe() else {
+        return compiled.into();
+    };
+    let mut kept = BELIEVED.lock().unwrap_or_else(|e| e.into_inner());
+    kept_clone(&mut kept, &exe.with_file_name(CLONE_RECORD), compiled)
+}
+
+/// The record's time and the clone it was believed to name.
+type Believed = (std::time::SystemTime, PathBuf);
+
+/// Only a believed record is kept: a `git` that failed once is asked again.
+fn kept_clone(kept: &mut Option<Believed>, record: &Path, compiled: &Path) -> PathBuf {
+    let Ok(changed) = std::fs::metadata(record).and_then(|m| m.modified()) else {
+        return compiled.into();
+    };
+    if let Some((at, clone)) = kept
+        && *at == changed
+    {
+        return clone.clone();
+    }
+    let clone = believed(record_in(record), compiled);
+    *kept = (clone != compiled).then(|| (changed, clone.clone()));
+    clone
+}
+
+/// Names `clone` beside `exe`, whole or not at all.
+fn record_clone(exe: &Path, clone: &Path) -> Result<()> {
+    let clone = clone
+        .canonicalize()
+        .with_context(|| format!("find {}", clone.display()))?;
+    let record = exe.with_file_name(CLONE_RECORD);
+    let tmp = record.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, format!("{}\n", clone.display()))
+        .and_then(|()| std::fs::rename(&tmp, &record))
+        .with_context(|| format!("write {}", record.display()))
 }
 
 fn believed(recorded: Option<PathBuf>, compiled: &Path) -> PathBuf {
@@ -305,6 +347,20 @@ impl Takes {
 /// How long such a host is behind with no published build to take before it says so: a build
 /// takes the macOS job, which waits its turn.
 const PUBLISH_WAIT: chrono::Duration = chrono::Duration::hours(2);
+/// How long a host of `main` waits for CI's program before it builds. CI publishes it once the
+/// Linux checks are green: 14 min after the push at half, 37.5 at nine in ten (27 green runs of
+/// one day; 6 to 8 min with GitHub's queue empty).
+const PROGRAM_WAIT: chrono::Duration = chrono::Duration::minutes(40);
+/// How many published commits are asked for a program.
+const PROGRAMS_ASKED: usize = 5;
+/// How a failed check of a downloaded program begins its error. Not tried again for that commit.
+pub(crate) const BAD_PROGRAM: &str = "the downloaded program failed its check";
+/// The same, for a commit refused earlier: nothing is fetched and nobody is told again.
+const REFUSED_BEFORE: &str = "the downloaded program failed its check before";
+/// The file beside the program that lists the commits whose program was refused, one to a line.
+const REFUSED_RECORD: &str = "agent-fleet.refused";
+/// How an error begins when GitHub did not answer about a program: no failed try.
+pub(crate) const NOT_FETCHED: &str = "the program was not fetched";
 /// How often a host looks whether it is behind `origin/main`.
 const CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a finished update looks for the work in flight to end.
@@ -637,7 +693,7 @@ async fn update_waiting(
     takes: Takes,
 ) -> Result<Outcome> {
     let no_queue = None::<std::future::Ready<Result<Held>>>;
-    update_seated(clone, exe, running, wait, takes, no_queue).await
+    update_seated(clone, exe, running, wait, takes, no_queue, None).await
 }
 
 /// Looks for what to take and builds it. With a `seat` the build waits for it: the clone's lock
@@ -649,8 +705,15 @@ async fn update_seated(
     wait: Duration,
     takes: Takes,
     seat: Option<impl Future<Output = Result<Held>>>,
+    program: Option<&Download>,
 ) -> Result<Outcome> {
     let mut found = look(clone, running, wait, &takes).await?;
+    // Needs no seat: nothing is compiled. The clone's lock is held meanwhile.
+    if let (Look::Build { head, .. }, Some(program)) = (&found, program)
+        && let Some(taken) = take_program(program, clone, exe, running, &takes, head).await?
+    {
+        return Ok(taken);
+    }
     // Given back when this returns, whatever the second look finds.
     let mut held = None;
     if let (Look::Build { .. }, Some(seat)) = (&found, seat) {
@@ -850,16 +913,8 @@ async fn install(
         Ok(()) => reports(&new, &head).await,
         err => err,
     };
-    let done = built.and_then(|()| {
-        // The new binary has proved nothing past `--version` yet: keep the old one reachable.
-        let prev = exe.with_file_name(format!(
-            "{}.prev",
-            exe.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        // No rollback copy, no update.
-        keep_prev(exe, &prev, true)?;
-        std::fs::rename(&new, exe).with_context(|| format!("move the build to {}", exe.display()))
-    });
+    // The new binary has proved nothing past `--version` yet: the old one stays reachable.
+    let done = built.and_then(|()| swap(exe, &new));
     clean(&root);
     done?;
     Ok(Outcome::Replaced(head))
@@ -1070,13 +1125,19 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
 }
 
 /// What `settled` reads of this host's answer to a request: one that got no seat in the heavy
-/// queue, or met a hold, reads as never answered, so it is asked again and is no failed try.
-fn answered_ok(r: Option<&HostUpdate>) -> Option<bool> {
-    r.filter(|r| {
-        !r.error()
-            .is_some_and(|e| e.starts_with(NO_SEAT) || e.starts_with(HELD))
-    })
-    .map(|r| r.ok())
+/// queue, met a hold, or got no answer about a program, reads as never answered: it is asked
+/// again and is no failed try.
+fn answered_ok(r: Option<&HostUpdate>, target: &str) -> Option<bool> {
+    let r = r.filter(|r| {
+        !r.error().is_some_and(|e| {
+            e.starts_with(NO_SEAT) || e.starts_with(HELD) || e.starts_with(NOT_FETCHED)
+        })
+    })?;
+    // A downloaded program may be of an older commit: the one asked for is still to take.
+    if matches!(r, HostUpdate::Updated { commit: Some(commit) } if commit != target) {
+        return None;
+    }
+    Some(r.ok() || r.error().is_some_and(|e| e.starts_with(BAD_PROGRAM)))
 }
 
 /// [`settled`] for `target` from the fold. A request for it counts only when no later one, for
@@ -1100,7 +1161,7 @@ fn settled_for(s: &State, me: &str, target: &str) -> bool {
     settled(
         mine()
             .filter(|u| u.target.as_deref() == Some(target) && left.is_none_or(|l| u.since > l))
-            .map(|u| (u.since, answered_ok(u.results.get(me)))),
+            .map(|u| (u.since, answered_ok(u.results.get(me), target))),
     )
 }
 
@@ -1150,6 +1211,8 @@ trait Io {
     async fn gate_running(&self) -> Option<String>;
     /// The machine's heavy queue, when it has one.
     fn queue(&self) -> Option<Queue>;
+    /// Whether this machine can check a downloaded program; said for `doctor` when it cannot.
+    fn can_check(&self, _can: bool) {}
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
     fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.
@@ -1166,6 +1229,10 @@ trait Io {
 struct HostIo(Arc<Host>);
 
 impl Io for HostIo {
+    fn can_check(&self, can: bool) {
+        self.0.can_check(can);
+    }
+
     fn due_for(&self, target: Option<&str>) {
         *self.0.update_target.lock().unwrap() = target.map(str::to_string);
     }
@@ -1451,6 +1518,218 @@ struct Ctx<'a> {
     /// How often the timer looks at `origin/main`.
     check_every: Duration,
     takes: Takes,
+    /// Where a program made on GitHub is taken from, when this host takes one (#2374).
+    program: Option<Download>,
+}
+
+/// The download of this machine's program, when one is published for it and `clone` is of the
+/// repository that does (a fork's host builds its own). A Mac of `main` has none.
+fn program_of(clone: &Path, takes: &Takes) -> Option<Download> {
+    let asset = crate::platform::FACTS.download?;
+    if *takes == Takes::Published {
+        return None;
+    }
+    let ours = crate::fleet_config::slug_from_url(env!("CARGO_PKG_REPOSITORY"))?;
+    crate::fleet_config::slug_of(clone).filter(|its| its.eq_ignore_ascii_case(&ours))?;
+    Some(Download {
+        gh: crate::forge::program().into(),
+        web: "https://github.com".into(),
+        api: "https://api.github.com".into(),
+        slug: ours,
+        asset,
+        reads_clone: READS_CLONE.into(),
+    })
+}
+
+fn refused(exe: &Path) -> HashSet<String> {
+    let list = std::fs::read_to_string(exe.with_file_name(REFUSED_RECORD)).unwrap_or_default();
+    list.lines().map(String::from).collect()
+}
+
+fn refuse(exe: &Path, commit: &str) {
+    use std::io::Write;
+    let record = exe.with_file_name(REFUSED_RECORD);
+    let written = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&record)
+        .and_then(|mut f| writeln!(f, "{commit}"));
+    if let Err(e) = written {
+        eprintln!("agent-fleet host: update: write {}: {e}", record.display());
+    }
+}
+
+/// What there is to download.
+enum Found {
+    Program(Source),
+    /// The newest release's program was refused: nothing of that commit is taken.
+    Refused(String),
+    None,
+}
+
+/// The program to take after `running`: the newest release's, or the newest among the last few
+/// commits of `main` that CI published one of. Only a commit of `main` is named, and none whose
+/// program was refused.
+async fn find_program(
+    program: &Download,
+    clone: &Path,
+    running: Option<&str>,
+    takes: &Takes,
+    refused: &HashSet<String>,
+) -> Result<Found> {
+    let candidates = match takes {
+        // `newest_release` passes over a tag that is not on `main`: nothing of it is fetched.
+        // Only a program that finds its clone by `agent-fleet.clone` (#2625): an older one, taken
+        // as a file, would find none and never update again. So an older release is built.
+        Takes::Held { hold, built } => {
+            let reads = ancestor(clone, &program.reads_clone, &hold.commit).await;
+            match reads.unwrap_or(false) {
+                true => {
+                    let commit = held_commit(clone, hold, *built).await?;
+                    vec![Source::of_release(&hold.release, &commit)]
+                }
+                false => Vec::new(),
+            }
+        }
+        Takes::Release { built } => newest_release(clone, running, *built)
+            .await?
+            .map(|(version, commit)| Source::of_release(&version, &commit))
+            .into_iter()
+            .collect(),
+        _ => {
+            let published = tagged_commits(clone, "linux-").await?;
+            main_commits(clone)
+                .await?
+                .lines()
+                .take_while(|c| Some(*c) != running)
+                .filter(|c| published.contains(*c))
+                .take(PROGRAMS_ASKED)
+                .map(Source::of_main)
+                .collect::<Vec<_>>()
+        }
+    };
+    for of in candidates {
+        if refused.contains(&of.commit) {
+            match takes {
+                Takes::Release { .. } => return Ok(Found::Refused(of.commit)),
+                _ => continue,
+            }
+        }
+        // A held host goes back too, and `look` has seen that the commits differ.
+        if !matches!(takes, Takes::Held { .. })
+            && let Some(running) = running
+            && !(ancestor(clone, running, &of.commit).await?
+                && binary_change(clone, running, &of.commit).await)
+        {
+            continue;
+        }
+        if program.has(&of).await? {
+            return Ok(Found::Program(of));
+        }
+    }
+    Ok(Found::None)
+}
+
+/// Downloads and installs the program there is. `None`: none to take or nothing to check it with,
+/// so the old way, a build. An error: GitHub did not answer (the next look tries again), or the
+/// check failed; nothing is built either way.
+async fn take_program(
+    program: &Download,
+    clone: &Path,
+    exe: &Path,
+    running: Option<&str>,
+    takes: &Takes,
+    head: &str,
+) -> Result<Option<Outcome>> {
+    if !program.usable().await {
+        eprintln!("agent-fleet host: update: builds: this gh cannot check a downloaded program");
+        return Ok(None);
+    }
+    let refused = refused(exe);
+    let found = find_program(program, clone, running, takes, &refused).await;
+    let before = |commit: &str| {
+        anyhow!(
+            "{REFUSED_BEFORE}: of {}; nothing is built for it, and `agent-fleet self-update` builds",
+            short(Some(commit))
+        )
+    };
+    // A held release with no answer about its program is built: the hold does not wait for one.
+    let held = matches!(takes, Takes::Held { .. });
+    let found = match found {
+        Err(e) if held => {
+            eprintln!("agent-fleet host: update: builds: {e:#}");
+            return Ok(None);
+        }
+        found => found.map_err(|e| anyhow!("{NOT_FETCHED}: {e:#}"))?,
+    };
+    let of = match found {
+        Found::Program(of) => of,
+        Found::Refused(commit) => return Err(before(&commit)),
+        Found::None if refused.contains(head) => return Err(before(head)),
+        Found::None => return Ok(None),
+    };
+    let commit = of.commit.clone();
+    let dir = exe.parent().context("the binary has no directory")?;
+    let root = dir.join(format!(".agent-fleet-update-{}", std::process::id()));
+    clean(&root);
+    std::fs::create_dir_all(&root).with_context(|| format!("make {}", root.display()))?;
+    let new = root.join(program.asset);
+    let done = match program.fetch(&of, &new).await {
+        Got::File => match reports_written(&new, &commit).await {
+            // The record first: the program that replaces this one has no clone of its own.
+            Ok(()) => record_clone(exe, clone)
+                .and_then(|()| swap(exe, &new))
+                .map(|()| Some(Outcome::Replaced(commit.clone()))),
+            // Attested, and it does not run here: built, as before.
+            Err(e) => {
+                eprintln!("agent-fleet host: update: builds: {e:#}");
+                Ok(None)
+            }
+        },
+        Got::Missing(why) => {
+            eprintln!("agent-fleet host: update: builds: {why}");
+            Ok(None)
+        }
+        Got::Unreached(why) if held => {
+            eprintln!("agent-fleet host: update: builds: {why}");
+            Ok(None)
+        }
+        Got::Unreached(why) => Err(anyhow!("{NOT_FETCHED}: {why}")),
+        Got::Bad(why) => {
+            refuse(exe, &commit);
+            Err(anyhow!(
+                "{BAD_PROGRAM}: of {}, {why}. It was removed and nothing is built for it; `agent-fleet self-update` builds",
+                short(Some(&commit))
+            ))
+        }
+    };
+    clean(&root);
+    done
+}
+
+/// `reports` of a file this process just wrote: it is "busy" for as long as a child another thread
+/// forked meanwhile still holds it open.
+async fn reports_written(new: &Path, head: &str) -> Result<()> {
+    for _ in 0..50 {
+        match reports(new, head).await {
+            Err(e) if format!("{e:#}").contains("Text file busy") => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            done => return done,
+        }
+    }
+    reports(new, head).await
+}
+
+/// Puts `new` in place of `exe`, the old one kept as `<exe>.prev`.
+fn swap(exe: &Path, new: &Path) -> Result<()> {
+    let prev = exe.with_file_name(format!(
+        "{}.prev",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    // No rollback copy, no update.
+    keep_prev(exe, &prev, true)?;
+    std::fs::rename(new, exe).with_context(|| format!("move the build to {}", exe.display()))
 }
 
 impl Timer {
@@ -1597,6 +1876,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         check_every: CHECK_EVERY,
         // Nothing is taken from here on.
         takes: Takes::here(UpdateConfig::default()),
+        program: None,
     };
     let_work_end(&io, &c, "a Homebrew upgrade".into(), None, false).await;
     restart(&host, exe)
@@ -1671,7 +1951,9 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             (Some(_), _) if c.takes.holds(c.running) => Err(anyhow!(c.takes.held_words())),
             (_, Ok(exe)) => {
                 let seat = io.queue().map(|q| seat_in(io, q, c.clone, c.due));
-                update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes.clone(), seat).await
+                let program = c.program.as_ref();
+                let takes = c.takes.clone();
+                update_seated(c.clone, exe, c.running, LOCK_WAIT, takes, seat, program).await
             }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
@@ -1700,6 +1982,9 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             Err(err) => {
                 let why = tail(&format!("{err:#}"));
                 io.note(format!("update: failed: {why}"));
+                if why.starts_with(BAD_PROGRAM) && !why.starts_with(REFUSED_BEFORE) {
+                    io.warn(format!("{}: {why}", c.me)).await;
+                }
                 (
                     UpdateOutcome::Failed {
                         running: c.running.map(String::from),
@@ -1777,10 +2062,15 @@ async fn remote_tags(clone: &Path, pattern: &str) -> Result<BTreeMap<String, Str
 /// The commits with a published build: `publish` in CI releases each as `build-<commit>`, a tag on
 /// that commit (a draft has none).
 async fn built_commits(clone: &Path) -> Result<HashSet<String>> {
-    Ok(remote_tags(clone, "refs/tags/build-*")
+    tagged_commits(clone, "build-").await
+}
+
+/// The commits a tag `<prefix><commit>` of `origin` marks.
+async fn tagged_commits(clone: &Path, prefix: &str) -> Result<HashSet<String>> {
+    Ok(remote_tags(clone, &format!("refs/tags/{prefix}*"))
         .await?
         .into_iter()
-        .filter(|(name, commit)| name.strip_prefix("build-") == Some(commit.as_str()))
+        .filter(|(name, commit)| name.strip_prefix(prefix) == Some(commit.as_str()))
         .map(|(_, commit)| commit)
         .collect())
 }
@@ -1966,6 +2256,36 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             // `DUE_OVER_LOAD` the request goes out over the limit (#2374). A person's
             // `agent-fleet update` is not held back.
             let mut over = String::new();
+            if let Some(program) = &c.program {
+                let can = program.usable().await;
+                io.can_check(can);
+                if can {
+                    let refused = c.exe.as_ref().map(|e| refused(e)).unwrap_or_default();
+                    match find_program(program, c.clone, c.running, &c.takes, &refused).await {
+                        // CI is still at it. A release has its file from the start.
+                        Ok(Found::None)
+                            if c.takes == Takes::Head && Utc::now() - due < PROGRAM_WAIT =>
+                        {
+                            io.order(OrderEvent::Clear).await;
+                            io.note(format!(
+                                "update: {} is {}; waiting for CI's program of it, at most {} min",
+                                c.takes.newest(),
+                                short(Some(&target)),
+                                PROGRAM_WAIT.num_minutes()
+                            ));
+                            return;
+                        }
+                        Ok(_) => {}
+                        // A held release with no answer about its program is built.
+                        Err(_) if matches!(c.takes, Takes::Held { .. }) => {}
+                        // The next look tries again.
+                        Err(e) => {
+                            io.order(OrderEvent::Clear).await;
+                            return eprintln!("agent-fleet host: update check: {e:#}");
+                        }
+                    }
+                }
+            }
             if let Some(why) = io.overloaded() {
                 if io.queue().is_none() || Utc::now() - due < DUE_OVER_LOAD {
                     // Nothing is asked for, so merges have nothing to wait for.
@@ -2102,10 +2422,14 @@ pub async fn update_loop(host: Arc<Host>) {
             .as_deref()
             .map_or(Ok(Default::default()), crate::fleet_config::update_config);
         let clone = clone_dir();
+        let program;
         let takes = match round(config, recorded_clone().as_deref(), &clone) {
             Round::Take(config) => {
                 told = None;
-                Takes::here(config)
+                let download = config.download != Some(false);
+                let takes = Takes::here(config);
+                program = download.then(|| program_of(&clone, &takes)).flatten();
+                takes
             }
             Round::Say(why) => {
                 take_nothing(&io, &me, COMMIT, &why, &mut told).await;
@@ -2128,6 +2452,7 @@ pub async fn update_loop(host: Arc<Host>) {
             gate_drain_max: GATE_DRAIN_MAX,
             check_every: CHECK_EVERY,
             takes,
+            program,
         };
         tick(&io, &c, &mut updates).await;
         timer(&io, &c, &mut timer_state).await;
@@ -2525,6 +2850,7 @@ chmod +x "$root/bin/agent-fleet"
             LOCK_WAIT,
             Takes::Head,
             Some(seat),
+            None,
         );
         let job = Other::new();
         let comes = async {
@@ -2589,15 +2915,17 @@ chmod +x "$root/bin/agent-fleet"
             error: Some(error.into()),
         };
         assert_eq!(
-            answered_ok(Some(&failed("cargo install: boom"))),
+            answered_ok(Some(&failed("cargo install: boom")), "t"),
             Some(false)
         );
         let no_seat = failed(&format!("{NO_SEAT} in 20 min: held by load"));
-        assert_eq!(answered_ok(Some(&no_seat)), None);
-        assert_eq!(answered_ok(None), None);
+        assert_eq!(answered_ok(Some(&no_seat), "t"), None);
+        assert_eq!(answered_ok(None, "t"), None);
         let now = Utc::now();
         let tries = [&no_seat, &no_seat, &no_seat, &no_seat];
-        assert!(!settled(tries.iter().map(|r| (now, answered_ok(Some(r))))));
+        assert!(!settled(
+            tries.iter().map(|r| (now, answered_ok(Some(r), "t")))
+        ));
     }
 
     /// The build waits for its seat without the clone's lock, takes the newest commit then, runs
@@ -2626,7 +2954,8 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 *newest.borrow_mut() = sh(&origin, &["rev-parse", "HEAD"]);
                 seat_in(&io, q.clone(), &clone, None).await
             };
-            let done = update_seated(&clone, &exe, None, LOCK_WAIT, Takes::Head, Some(seat)).await;
+            let done =
+                update_seated(&clone, &exe, None, LOCK_WAIT, Takes::Head, Some(seat), None).await;
             match done {
                 Ok(o) => assert_eq!(o, Outcome::Replaced(newest.borrow().clone())),
                 Err(e) => assert!(fails, "{e:#}"),
@@ -2651,6 +2980,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             LOCK_WAIT,
             Takes::Head,
             Some(never),
+            None,
         )
         .await;
         assert_eq!(done.unwrap(), Outcome::Current(running.clone()));
@@ -2669,6 +2999,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             LOCK_WAIT,
             Takes::Head,
             Some(seat),
+            None,
         )
         .await;
         assert!(format!("{:#}", done.unwrap_err()).contains("uncommitted"));
@@ -3179,6 +3510,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             gate_drain_max: Duration::from_secs(60),
             check_every: Duration::ZERO,
             takes: Takes::Head,
+            program: None,
         }
     }
 
@@ -3558,7 +3890,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             commit: None,
             error: Some(error.into()),
         };
-        assert_eq!(answered_ok(Some(&failed)), None);
+        assert_eq!(answered_ok(Some(&failed), "t"), None);
     }
 
     /// A target answered ok before the host was taken back from it is asked again: else a hold
@@ -3697,6 +4029,433 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         assert!(why.contains(CLONE_RECORD) && why.contains("gone"), "{why}");
         let wrong = round(Err(anyhow::anyhow!("[update] is wrong")), None, &none);
         assert_eq!(wrong, Round::Say("[update] is wrong".into()));
+    }
+
+    /// GitHub as a download sees it: each path's body, else 404; and a `gh` that says what
+    /// `verdict` holds of a check.
+    struct Hub {
+        program: Download,
+        files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        verdict: PathBuf,
+    }
+
+    async fn github(dir: &Path) -> Hub {
+        let files: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> = Default::default();
+        let served = files.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let found = served.lock().unwrap().get(uri.path()).cloned();
+            async move {
+                match found {
+                    Some(body) => (axum::http::StatusCode::OK, body),
+                    None => (axum::http::StatusCode::NOT_FOUND, Vec::new()),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (gh, verdict) = (dir.join("gh"), dir.join("verdict"));
+        std::fs::write(&verdict, "").unwrap();
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *--help) echo '--bundle --signer-workflow --signer-digest --source-ref --source-digest'; exit 0;; esac\necho \"$*\" >>\"$0.asked\"\n[ -s '{0}' ] || exit 0\ncat '{0}' >&2\nexit 1\n",
+                verdict.display()
+            ),
+        );
+        Hub {
+            program: Download {
+                gh,
+                web: at.clone(),
+                api: at,
+                slug: "o/r".into(),
+                asset: "agent-fleet-test",
+                reads_clone: String::new(),
+            },
+            files,
+            verdict,
+        }
+    }
+
+    impl Hub {
+        /// The program of `commit` on the release `tag`, and its attestation.
+        fn attach(&self, tag: &str, commit: &str) {
+            let body = format!("#!/bin/sh\necho agent-fleet 0.1.0 {commit}\n").into_bytes();
+            let digest: String = ring::digest::digest(&ring::digest::SHA256, &body)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let mut files = self.files.lock().unwrap();
+            files.insert(
+                format!("/o/r/releases/download/{tag}/agent-fleet-test"),
+                body,
+            );
+            files.insert(
+                format!("/repos/o/r/attestations/sha256:{digest}"),
+                br#"{"attestations":[{"bundle":{"mediaType":"m"}}]}"#.to_vec(),
+            );
+        }
+    }
+
+    async fn download(
+        clone: &Path,
+        exe: &Path,
+        running: &str,
+        hub: &Hub,
+        takes: Takes,
+    ) -> Result<Outcome> {
+        let no_queue = None::<std::future::Ready<Result<Held>>>;
+        let program = Some(&hub.program);
+        update_seated(
+            clone,
+            exe,
+            Some(running),
+            LOCK_WAIT,
+            takes,
+            no_queue,
+            program,
+        )
+        .await
+    }
+
+    /// A release of `origin` that can be built, main past it, and a clone at main. Returns the
+    /// release's commit and main's.
+    fn released(origin: &Path, clone: &Path, version: &str) -> (String, String) {
+        let source = format!("// {NAMES_ITS_CLONE}\n");
+        commit_file(origin, "src/main.rs", &source, "two");
+        let release = sh(origin, &["rev-parse", "HEAD"]);
+        tag(origin, version);
+        commit_file(origin, "src/other.rs", "\n", "three");
+        sh(clone, &["pull", "-q"]);
+        (release, sh(origin, &["rev-parse", "HEAD"]))
+    }
+
+    /// A held release whose program reads the clone record is taken as its ready program.
+    #[tokio::test]
+    async fn a_held_release_that_reads_its_clone_is_downloaded() {
+        let (t, origin, clone, exe) = fixture_with(&noting());
+        let (release, main) = released(&origin, &clone, "0.1.6");
+        let mut hub = github(t.path()).await;
+        hub.program.reads_clone = release.clone();
+        hub.attach("0.1.6", &release);
+        let takes = held("0.1.6", &release);
+        let done = download(&clone, &exe, &main, &hub, takes).await.unwrap();
+        assert_eq!(done, Outcome::Replaced(release.clone()));
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&release));
+        assert!(exe.with_file_name(CLONE_RECORD).exists());
+        assert!(!exe.with_file_name("release").exists(), "nothing built");
+    }
+
+    /// An older program, taken as a file, would find no clone and never update again.
+    #[tokio::test]
+    async fn a_held_release_that_does_not_read_its_clone_is_built() {
+        let (t, origin, clone, exe) = fixture_with(&noting());
+        let (release, main) = released(&origin, &clone, "0.1.5");
+        let mut hub = github(t.path()).await;
+        hub.program.reads_clone = main.clone();
+        hub.attach("0.1.5", &release);
+        let takes = held("0.1.5", &release);
+        let done = download(&clone, &exe, &main, &hub, takes).await.unwrap();
+        assert_eq!(done, Outcome::Replaced(release));
+        let built = std::fs::read_to_string(exe.with_file_name("release")).unwrap();
+        assert_eq!(built.trim(), "0.1.5");
+    }
+
+    #[tokio::test]
+    async fn a_held_release_with_no_program_or_no_answer_is_built() {
+        for answers in [true, false] {
+            let (t, origin, clone, exe) = fixture_with(&noting());
+            let (release, main) = released(&origin, &clone, "0.1.6");
+            let mut hub = github(t.path()).await;
+            hub.program.reads_clone = release.clone();
+            if !answers {
+                hub.program.web = "http://127.0.0.1:1".into();
+                hub.program.api = "http://127.0.0.1:1".into();
+            }
+            let takes = held("0.1.6", &release);
+            let done = download(&clone, &exe, &main, &hub, takes).await.unwrap();
+            assert_eq!(done, Outcome::Replaced(release), "answers {answers}");
+            assert!(exe.with_file_name("release").exists(), "answers {answers}");
+        }
+    }
+
+    /// CI's `linux-<commit>` of the commit `origin` is at.
+    fn program_published(origin: &Path) -> String {
+        let commit = sh(origin, &["rev-parse", "HEAD"]);
+        sh(origin, &["tag", "-f", &format!("linux-{commit}")]);
+        commit
+    }
+
+    /// #2374: the program takes the running one's place, with its clone named first, and the old
+    /// one, which reads its compiled path, still finds it after going back.
+    #[tokio::test]
+    async fn a_checked_download_is_swapped_in_with_its_clone_recorded() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let built = program_published(&origin);
+        let hub = github(t.path()).await;
+        hub.attach(&format!("linux-{built}"), &built);
+        let before = std::fs::read(&exe).unwrap();
+        assert_eq!(
+            download(&clone, &exe, &running, &hub, Takes::Head)
+                .await
+                .unwrap(),
+            Outcome::Replaced(built.clone())
+        );
+        assert!(std::fs::read_to_string(&exe).unwrap().contains(&built));
+        assert_eq!(
+            std::fs::read(exe.with_file_name("agent-fleet.prev")).unwrap(),
+            before
+        );
+        let record = exe.with_file_name(CLONE_RECORD);
+        assert_eq!(record_in(&record), Some(clone.canonicalize().unwrap()));
+        // What `.prev` reads: its compiled path, which is this clone.
+        assert_eq!(clone_from_record(&record, &clone), clone);
+        let asked = std::fs::read_to_string(t.path().join("gh.asked")).unwrap();
+        for flag in [
+            "--repo o/r",
+            "--signer-workflow o/r/.github/workflows/rust.yml",
+            "--source-ref refs/heads/main",
+            &format!("--signer-digest {built}"),
+            &format!("--source-digest {built}"),
+            "--deny-self-hosted-runners",
+        ] {
+            assert!(asked.contains(flag), "{flag}: {asked}");
+        }
+    }
+
+    fn clone_from_record(record: &Path, compiled: &Path) -> PathBuf {
+        kept_clone(&mut None, record, compiled)
+    }
+
+    /// CI builds one program at a time, so the newest published commit may have none.
+    #[tokio::test]
+    async fn the_newest_commit_with_a_program_is_taken() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let with = program_published(&origin);
+        commit_file(&origin, "src/main.rs", "fn main() { }\n", "three");
+        program_published(&origin);
+        let hub = github(t.path()).await;
+        hub.attach(&format!("linux-{with}"), &with);
+        assert_eq!(
+            download(&clone, &exe, &running, &hub, Takes::Head)
+                .await
+                .unwrap(),
+            Outcome::Replaced(with)
+        );
+    }
+
+    /// A failed check installs nothing and builds nothing: the fake cargo would have replaced it.
+    #[tokio::test]
+    async fn a_download_that_fails_its_check_is_neither_installed_nor_built() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let built = program_published(&origin);
+        let hub = github(t.path()).await;
+        hub.attach(&format!("linux-{built}"), &built);
+        std::fs::write(
+            &hub.verdict,
+            "Error: verifying with issuer \"sigstore.dev\"",
+        )
+        .unwrap();
+        let before = std::fs::read(&exe).unwrap();
+        let err = download(&clone, &exe, &running, &hub, Takes::Head)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.starts_with(BAD_PROGRAM), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
+        assert!(!exe.with_file_name(CLONE_RECORD).exists());
+        let left = std::fs::read_dir(exe.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".agent-fleet-update-")
+            })
+            .count();
+        assert_eq!(left, 0, "the refused file is removed");
+        // Once: not fetched again, not built, and not told as a new failure.
+        let again = download(&clone, &exe, &running, &hub, Takes::Head)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{again:#}").starts_with(REFUSED_BEFORE),
+            "{again:#}"
+        );
+        let asked = std::fs::read_to_string(t.path().join("gh.asked")).unwrap();
+        assert_eq!(asked.lines().count(), 1, "{asked}");
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
+    }
+
+    /// #2374: a host following releases takes the release's own file, checked against the
+    /// release's run; a tag off `main` is not even fetched.
+    #[tokio::test]
+    async fn a_releases_own_file_is_taken_and_a_release_off_main_is_refused() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let released = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", "0.2.0"]);
+        sh(&origin, &["checkout", "-q", "-b", "side"]);
+        commit_file(&origin, "src/main.rs", "fn main() { loop {} }\n", "side");
+        let off = sh(&origin, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", "0.3.0"]);
+        sh(&origin, &["checkout", "-q", "main"]);
+        let hub = github(t.path()).await;
+        hub.attach("0.3.0", &off);
+        hub.attach("0.2.0", &released);
+        let takes = Takes::Release { built: false };
+        assert_eq!(
+            download(&clone, &exe, &running, &hub, takes).await.unwrap(),
+            Outcome::Replaced(released.clone())
+        );
+        let asked = std::fs::read_to_string(t.path().join("gh.asked")).unwrap();
+        assert_eq!(asked.lines().count(), 1, "{asked}");
+        for flag in [
+            "--signer-workflow o/r/.github/workflows/release-build.yml",
+            "--source-ref refs/heads/release-candidate/0.2.0",
+            &format!("--signer-digest {released}"),
+            &format!("--source-digest {released}"),
+        ] {
+            assert!(asked.contains(flag), "{flag}: {asked}");
+        }
+    }
+
+    /// GitHub out of reach is no failed check and no build: the next look tries again.
+    #[tokio::test]
+    async fn an_unreached_github_installs_and_builds_nothing_and_is_asked_again() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let built = program_published(&origin);
+        let hub = github(t.path()).await;
+        hub.attach(&format!("linux-{built}"), &built);
+        std::fs::write(&hub.verdict, "dial tcp: lookup api.github.com").unwrap();
+        let before = std::fs::read(&exe).unwrap();
+        let err = download(&clone, &exe, &running, &hub, Takes::Head)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.starts_with(NOT_FETCHED), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
+        let failed = HostUpdate::Failed {
+            commit: None,
+            error: Some(err),
+        };
+        assert_eq!(answered_ok(Some(&failed), &built), None);
+    }
+
+    /// The words are `gh` 2.108's. With no network or an unwritable home it checks nothing.
+    #[tokio::test]
+    async fn only_a_refusal_of_gh_is_a_failed_check() {
+        let none =
+            "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized";
+        for (said, refused) in [
+            (none, false),
+            ("context deadline exceeded", false),
+            ("Error: expected something else", false),
+            ("Error: verifying with issuer \"sigstore.dev\"", true),
+            (
+                "Error: expected SourceRepositoryRef to be refs/heads/main, got refs/heads/x",
+                true,
+            ),
+            (
+                "Error: expected BuildSignerDigest to be 1111, got 0ba9",
+                true,
+            ),
+            (
+                "Error: expected SourceRepositoryDigest to be 1111, got 0ba9",
+                true,
+            ),
+        ] {
+            let (t, origin, clone, exe) = fixture();
+            let running = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let built = program_published(&origin);
+            let hub = github(t.path()).await;
+            hub.attach(&format!("linux-{built}"), &built);
+            std::fs::write(&hub.verdict, said).unwrap();
+            let err = download(&clone, &exe, &running, &hub, Takes::Head)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            let begins = if refused { BAD_PROGRAM } else { NOT_FETCHED };
+            assert!(err.starts_with(begins), "{said}: {err}");
+        }
+    }
+
+    /// No file, or no way to check one: built, as before.
+    #[tokio::test]
+    async fn with_no_program_or_no_way_to_check_it_the_host_builds() {
+        for case in ["no file", "no gh"] {
+            let (t, origin, clone, exe) = fixture();
+            let running = sh(&clone, &["rev-parse", "HEAD"]);
+            newer(&origin);
+            let built = program_published(&origin);
+            let mut hub = github(t.path()).await;
+            if case != "no file" {
+                hub.attach(&format!("linux-{built}"), &built);
+            }
+            if case == "no gh" {
+                hub.program.gh = t.path().join("none");
+            }
+            assert_eq!(
+                download(&clone, &exe, &running, &hub, Takes::Head)
+                    .await
+                    .unwrap(),
+                Outcome::Replaced(built.clone()),
+                "{case}"
+            );
+            assert!(!exe.with_file_name(CLONE_RECORD).exists(), "{case}: built");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_is_done_with_and_an_older_program_leaves_the_target_open() {
+        let bad = HostUpdate::Failed {
+            commit: None,
+            error: Some(format!("{BAD_PROGRAM}: of abc")),
+        };
+        assert_eq!(answered_ok(Some(&bad), "t"), Some(true));
+        let updated = |c: &str| HostUpdate::Updated {
+            commit: Some(c.into()),
+        };
+        assert_eq!(answered_ok(Some(&updated("t")), "t"), Some(true));
+        assert_eq!(answered_ok(Some(&updated("older")), "t"), None);
+    }
+
+    #[test]
+    fn a_believed_clone_is_kept_until_the_record_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join(CLONE_RECORD);
+        let compiled = Path::new("/compiled/in");
+        let mut kept = None;
+        assert_eq!(kept_clone(&mut kept, &record, compiled), compiled);
+        let dir = t.path().join("ours");
+        std::fs::create_dir(&dir).unwrap();
+        sh(&dir, &["init", "-q"]);
+        sh(
+            &dir,
+            &["remote", "add", "origin", env!("CARGO_PKG_REPOSITORY")],
+        );
+        std::fs::write(&record, dir.display().to_string()).unwrap();
+        assert_eq!(kept_clone(&mut kept, &record, compiled), dir);
+        // Not asked again: the clone's `origin` is not read while the record stands.
+        sh(&dir, &["remote", "remove", "origin"]);
+        assert_eq!(kept_clone(&mut kept, &record, compiled), dir);
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&record)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(kept_clone(&mut kept, &record, compiled), compiled);
     }
 
     #[test]
@@ -5083,6 +5842,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                     repos: Vec::new(),
                     mux_down: None,
                     away: None,
+                    no_check: None,
                     claude_untrusted: None,
                     commit: commit.map(String::from),
                     behind_since: None,
