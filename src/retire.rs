@@ -3756,7 +3756,7 @@ async fn earlier_pane(
 
 /// Restart's checks before it types into a pane, here before one is closed: nothing typed and
 /// unsent, nothing running, and a screen that can be read.
-async fn pane_quiet(
+pub(crate) async fn pane_quiet(
     mux: &Mux,
     up: &crate::state::Agent,
     pane: &str,

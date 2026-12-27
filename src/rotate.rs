@@ -2076,6 +2076,87 @@ fn is_lead(state: &State, id: &str) -> bool {
         .is_some_and(|r| r.level == crate::event::Level::DomainLead)
 }
 
+/// A lead that read the ask to hand itself over has this long before its host may do it.
+pub const FORCE_AFTER: chrono::Duration = LEAD_HOLD;
+
+/// And it must have rested this long at the moment.
+pub const FORCE_REST: chrono::Duration = chrono::Duration::minutes(15);
+
+/// Why the log forbids handing lead `id` over by force (#2506): the ask read, at rest since, no
+/// answer and no person's words unread, no person's words within the hour. `Ok`: when it read
+/// the ask of this session.
+pub fn force_refusal(
+    state: &State,
+    id: &str,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, &'static str> {
+    use crate::tell::MailState;
+    let Some(a) = state.agents.get(id) else {
+        return Err("it is not up");
+    };
+    let session = state.session_of(id).unwrap_or_default();
+    let asked = lead_rotate_ref(&session);
+    let read = state
+        .mail
+        .values()
+        .filter(|m| m.msg.to == id && m.msg.kind == "ROTATE" && m.msg.reference == asked)
+        .filter_map(|m| match m.state() {
+            MailState::Read { at, .. } => Some(*at),
+            _ => None,
+        })
+        .min();
+    let Some(read) = read else {
+        return Err("it has not read the ask to hand itself over");
+    };
+    let at_rest = matches!(
+        a.state,
+        crate::event::AgentState::Idle | crate::event::AgentState::Done
+    );
+    if !at_rest || a.since < read || now - a.since < FORCE_REST || now - read < FORCE_AFTER {
+        return Err("it has not been at rest since it read the ask");
+    }
+    let mine = |to: &str| to == id || state.recipient(to) == Some(id);
+    for m in state.mail.values().filter(|m| mine(&m.msg.to)) {
+        let persons = m.msg.from.starts_with("human:");
+        if persons && now - m.msg.since < chrono::Duration::hours(1) {
+            return Err("a person spoke to it within the hour");
+        }
+        if matches!(m.state(), MailState::Sent | MailState::Delivered { .. })
+            && (persons || ["ANSWER", "APPROVED", "DECISION"].contains(&m.msg.kind.as_str()))
+        {
+            return Err("it has an answer it has not read");
+        }
+    }
+    Ok(read)
+}
+
+/// The domain-leads on `host` that are past their `limit` or worn out by compactions and have a
+/// spawn a handoff may move.
+pub fn leads_worn(
+    state: &State,
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    limit: &dyn Fn(&str) -> u64,
+) -> Vec<String> {
+    let worn = |id: &str| {
+        sizes.get(id).is_some_and(|c| c.tokens >= limit(id)) || compacted_out(state, id).is_some()
+    };
+    state
+        .agents
+        .iter()
+        .filter(|(id, a)| {
+            a.host == host
+                && is_lead(state, id)
+                && state.coordinator() != Some(id.as_str())
+                && state.spawn_of(id).is_some_and(|sp| {
+                    crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Worn)
+                })
+                && worn(id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// Whether a lead's handover is open anywhere on the hub: its replacement is asked for and has
 /// not come or failed. The coordinator is not asked meanwhile.
 pub fn lead_handover_open(state: &State) -> bool {
@@ -4616,6 +4697,71 @@ mod tests {
             "the exact command, quoted: {err}"
         );
         assert!(handover_path(d.path()).exists());
+    }
+
+    /// #2506: each thing the log knows stops a forced handover, and without them it goes.
+    #[test]
+    fn a_forced_handover_wants_the_ask_read_rest_and_nothing_unread() {
+        use crate::state::Msg;
+        use crate::tell::{Mail, MailState};
+        let now = Utc::now();
+        let ago = |m: i64| now - chrono::Duration::minutes(m);
+        let lead = "agent:h/s/lead";
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: lead.into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: lead.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        );
+        let mut up = up.into_event();
+        up.ts = ago(30);
+        let mut base = State::default();
+        base.apply(&up);
+        let msg = |from: &str, kind: &str, reference: &str, sent: i64| Msg {
+            from: from.into(),
+            to: lead.into(),
+            kind: kind.into(),
+            reference: reference.into(),
+            text: "t".into(),
+            since: ago(sent),
+        };
+        let asked = lead_rotate_ref(&base.session_of(lead).unwrap_or_default());
+        let read = |mail: Mail, at: i64| Mail::read(mail.msg, lead.into(), ago(at));
+        let ask = Mail::sent(msg("host:h", "ROTATE", &asked, 100));
+        let mut s = base.clone();
+        s.mail.insert("1".into(), ask.clone());
+        let why = |s: &State| force_refusal(s, lead, now).err().unwrap_or("forced");
+        assert!(why(&s).contains("has not read the ask"), "{}", why(&s));
+        s.mail.insert("1".into(), read(ask.clone(), 30));
+        assert!(
+            why(&s).contains("at rest since"),
+            "read too lately: {}",
+            why(&s)
+        );
+        s.mail.insert("1".into(), read(ask, 90));
+        assert_eq!(force_refusal(&s, lead, now), Ok(ago(90)));
+        let with = |mail: Mail| {
+            let mut s = s.clone();
+            s.mail.insert("2".into(), mail);
+            why(&s)
+        };
+        let answer = Mail::sent(msg("agent:h/s/x", "ANSWER", "r", 200));
+        assert!(with(answer.clone()).contains("answer it has not read"));
+        assert_eq!(with(read(answer, 1)), "forced");
+        let spoke = Mail::sent(msg("human:board", "NOTE", "r", 5));
+        assert!(with(read(spoke, 1)).contains("a person spoke"));
+        let mut working = s.clone();
+        working.agents.get_mut(lead).unwrap().state = AgentState::Working;
+        assert!(why(&working).contains("at rest since"));
+        assert!(!matches!(s.mail["1"].state(), MailState::Sent));
     }
 
     fn coordinator_state(host: &str, kind: Option<&str>) -> State {

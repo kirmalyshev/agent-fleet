@@ -156,6 +156,7 @@ installers goes there.
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/ended/unproved.rs` | The data-dir list of earlier coordinators whose end is not proved (#2409): no second one is started while one may still run; `coordinator forget` is a person's way out. |
 | `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
+| `src/host/force.rs` | The forced handover of a lead (#2506): what only this machine knows forbids it, and the pass. |
 | `src/host/seat_move.rs` | The host's side of the move: reads the facts, ends the old coordinator, starts the chat, or starts the coordinator where it was. |
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |

@@ -4662,6 +4662,25 @@ it gives no sample to the ring times. `quiet_to_leads` is a new key of `[tells]`
 machine only once every agent-fleet there runs a build that knows it (an older one refuses the
 whole file), and take it out before a rollback.
 
+### The forced handover of a lead
+
+With `[coordinator] force_lead_handover = true` (off unless set), a host hands a domain lead over
+itself (#2506), to the lead's own profile, when the lead is past `rotate_at_tokens` or worn out by
+compactions and all of this holds:
+
+1. it read the `ROTATE` ask of its present session, an hour ago or more;
+2. it has been idle or done since, for 15 minutes or more;
+3. no person's words reached it within the hour, by a tell or typed in its pane;
+4. it has no answer, and no person's tell, that it has not read;
+5. its prompt line holds no unsent draft, its screen shows no background shell, and no job it
+   detached runs.
+
+What cannot be read refuses: a program that cannot tell a person's words from others (only one
+with that read is ever handed over), a pane whose screen cannot be read, no turn of the lead read
+for a person's words since it read the ask. The replacement is told that there is no handover
+note. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
+the machine knows it (an older one refuses the whole file), and take it out before a rollback.
+
 ### fleet.toml per key
 
 Each key is taken from the first that has it: the machine's section for the repository

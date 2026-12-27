@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+mod force;
 pub(crate) mod handover;
 pub(crate) mod orphans;
 mod panes;
@@ -276,6 +277,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// The forced handovers refused and said, so each reason is said once (#2506).
+    force_said: Mutex<HashSet<(String, &'static str)>>,
     /// The agents a program was started for since the start records were last looked at.
     programs_started: Mutex<std::collections::BTreeSet<String>>,
     proofs: starts::Proofs,
@@ -758,6 +761,7 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
+            force_said: Default::default(),
             power: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
@@ -1600,6 +1604,7 @@ impl Host {
                     if self.cfg.scratch.is_none() {
                         self.quota_once(&mut quotas).await;
                         self.rotate_once(&mut rotate_cfg_warned).await;
+                        self.force_handovers().await;
                     }
                 }
             }

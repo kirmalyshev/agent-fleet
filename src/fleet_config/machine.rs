@@ -342,6 +342,10 @@ pub struct CoordinatorConfig {
     /// Absent: `DEFAULT_ROTATE_AT_TOKENS` (#1168).
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
+    /// A lead that read the ask to hand itself over, did not, and sits at rest is handed over by
+    /// its host (#2506), where nothing of it would be lost. Off unless set.
+    #[serde(default)]
+    pub force_lead_handover: bool,
     /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
     /// Absent: the program's own default, which the operator's settings may set to another.
     #[serde(default)]

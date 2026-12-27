@@ -195,6 +195,12 @@ fn queue_said(
         return;
     };
     if !typed.is_empty() {
+        // A forced handover asks this (#2506).
+        let heard = heard_file(&cursor);
+        if let Some(dir) = heard.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(heard, "");
         let client =
             crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
@@ -641,7 +647,14 @@ fn with_context(out: Option<String>, text: &str) -> String {
 }
 
 /// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
-fn file_part(name: &str) -> String {
+/// Beside the read cursor `said/<agent>`: written when a person typed in the pane.
+pub(crate) fn heard_file(cursor: &Path) -> std::path::PathBuf {
+    let mut name = cursor.as_os_str().to_owned();
+    name.push(".heard");
+    name.into()
+}
+
+pub(crate) fn file_part(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {

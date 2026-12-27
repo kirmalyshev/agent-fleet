@@ -116,6 +116,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
+# force_lead_handover = true     # a lead that read the ask to hand itself over, did not, and is at
+#                                # rest for an hour is handed over by its host, unless something
+#                                # of it would be lost. Off unless set. An older binary refuses the
+#                                # whole file: remove it before a rollback
 # rotate_at_tokens = 200000      # context tokens at which the host asks the coordinator to rotate
 #                                # and domain-leads to hand over; default 150000 for the
 #                                # coordinator, 250000 for a lead. A repository's own fleet.toml
