@@ -120,7 +120,7 @@ Other flags:
 
 ## To have it start with the computer
 
-Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+On Linux, and only if the person wants it. Tell them what becomes a service (a
 program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
 With it, all of their services start with the computer too. The coordinator does not come back by
 itself: after a restart `agent-fleet setup` is still needed. Say that before they answer. After
