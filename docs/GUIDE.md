@@ -875,7 +875,8 @@ follow = "releases"   # default: "main"
 ```
 
 It then takes the newest release after the commit it runs, a merge alone changes nothing on it, and
-it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove the table before
+it never goes back to an older one. It downloads the release's program instead of building it, when
+`gh` can check who made it ([details](PROTOCOL.md#self-update)). Remove the table before
 rolling the machine back to a binary from before this setting: that one refuses the file.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:

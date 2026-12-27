@@ -4608,8 +4608,27 @@ when that path's `origin` is the repository the program names, else the built-in
 With no clone at the path, the host takes nothing: where a record names one, it says why, as below
 for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
 it asks and tells nothing, and answers a request `failed` with the reason.
-Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
-write it only once every host runs a release that knows the key.
+The host writes it before a downloaded program takes its place.
+
+**A downloaded program** (#2374). From a clone of the repository that publishes, two kinds of host
+take a program made on GitHub instead of building, and need no seat in the heavy queue for it:
+
+| Host | File | Attested by `gh attestation verify` as signed by |
+|---|---|---|
+| Linux x86_64 following `main` | on `linux-<commit>`, the newest among the last 5 commits that have one | `rust.yml` on `refs/heads/main` |
+| Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
+
+Both name the commit as signer and source and refuse a self-hosted runner, and the program's
+`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+before anything is fetched: the release's ref is a branch, so this is what makes its workflow
+`main`'s. A Mac following `main` builds.
+
+With no file the host builds; a host of `main` first waits for it 20 minutes from when there was a
+commit to take. With no `gh` that can check, it builds, and `doctor` says so. When GitHub does not
+answer, nothing is installed or built and the next look tries again. **A check that fails** removes
+the file, answers `failed` with "the downloaded program failed its check", tells the root
+coordinator, and that commit is neither asked for again nor built. `[update] download = false` makes
+the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
 again each few seconds; `main`, the default, is what the paragraph above says), a host takes the

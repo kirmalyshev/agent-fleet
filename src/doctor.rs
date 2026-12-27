@@ -2750,8 +2750,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             // such tries, unanswered ones among them, have gone on for `UPDATE_NO_SEAT`.
             let no_seat = |u: &crate::state::Update| {
                 u.results.get(host).is_none_or(|r| {
-                    r.error()
-                        .is_some_and(|e| e.starts_with(crate::update::NO_SEAT))
+                    r.error().is_some_and(|e| {
+                        e.starts_with(crate::update::NO_SEAT)
+                            || e.starts_with(crate::update::NOT_FETCHED)
+                    })
                 })
             };
             let mut asked = u.since;
@@ -3061,6 +3063,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.away {
             out.push(finding("away", name, why.clone()));
         }
+        if let Some(why) = &h.no_check {
+            out.push(finding("update", format!("host:{name}"), why.clone()));
+        }
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3240,6 +3245,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4374,6 +4380,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -4462,6 +4469,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4544,6 +4552,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -4610,6 +4619,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -4693,6 +4703,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -4757,6 +4768,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -5376,6 +5388,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
@@ -5457,6 +5470,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -5544,6 +5558,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -7239,6 +7254,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

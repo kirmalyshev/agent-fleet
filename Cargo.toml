@@ -37,6 +37,8 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "defau
 getrandom = "0.4"
 subtle = "2"
 blake2 = "0.11"
+# SHA-256 of a downloaded program (#2374); TLS compiles it already.
+ring = "0.17"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]

@@ -35,6 +35,7 @@ dependencies = [
  "qrcode",
  "ratatui",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix 1.1.5",
  "schemars",

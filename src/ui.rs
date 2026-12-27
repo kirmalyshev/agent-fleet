@@ -1500,6 +1500,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
