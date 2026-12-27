@@ -252,6 +252,10 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
     if *again {
         return read_again(ctx, &me).await;
     }
+    // Reading marks the tells as read: a write (#2619).
+    if let Some(why) = crate::whose::refusal() {
+        bail!(why);
+    }
     ack_shown(ctx, &me).await?;
     let mut state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();

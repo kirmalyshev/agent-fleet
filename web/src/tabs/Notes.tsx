@@ -1,6 +1,6 @@
 // "What you told your leads" (#2584): what a lead wrote down as said by the person, the newest
 // open on the goals page and all of them behind "All notes". "That is wrong" takes one back.
-import {useEffect, useState} from 'react';
+import {useEffect, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -12,9 +12,11 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from '../answers.ts';
+import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
 import {postPress} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Failed, usePress} from './GoalActs.tsx';
 import {Dim, Words} from './goalParts.tsx';
@@ -27,8 +29,11 @@ export const NOTES_ADDRESS = '#goals/notes';
 /** `task:owner/repo/12` as `owner/repo#12`. */
 const taskName = (id: string) => id.replace(/^task:/, '').replace(/\/(\d+)$/, '#$1');
 
-function about(n: Note): string {
-  if (n.task) return `About ${taskName(n.task.id)}${n.task.title ? `, ${n.task.title}` : ''}`;
+function about(n: Note): ReactNode {
+  if (n.task) {
+    const name = taskName(n.task.id);
+    return <>About {n.task.url ? <ExtLink href={n.task.url} type="supporting">{name}</ExtLink> : name}{n.task.title ? `, ${n.task.title}` : ''}</>;
+  }
   return n.goal ? `About the goal: ${n.goal.text}` : `About all of ${n.project}`;
 }
 
@@ -81,8 +86,13 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const undo = usePress(token);
   const tell = usePress(token);
-  const [right, setRight] = useState('');
-  const [isSaying, setSaying] = useState(told !== undefined);
+  const place = wordsPlace('note', note.id);
+  const right = useKept().cards[place]?.draft ?? '';
+  const [isSaying, setSaying] = useState(told !== undefined || !!right);
+  const say = () => {
+    const sent = cardOf(place);
+    void tell.send({do: 'tell', note: note.id, words: right.trim()}, () => wordsArrived(place, sent));
+  };
   const who = short(note.by);
   return (
     <VStack gap={2} hAlign="start">
@@ -95,9 +105,9 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
       {tell.state.at === 'done' ? <Dim>{toldSays(tell.state.told, 'was told', 'were told')}</Dim> : isSaying && (
         <HStack gap={2} vAlign="end" wrap="wrap" style={{alignSelf: 'stretch', maxWidth: 560}}>
           <StackItem size="fill" style={{minWidth: 200}}>
-            <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={setRight} />
+            <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={draft => keepWords(place, draft ? {draft} : null)} />
           </StackItem>
-          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => void tell.send({do: 'tell', note: note.id, words: right.trim()})} />
+          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={say} />
         </HStack>
       )}
       <Failed press={tell} />

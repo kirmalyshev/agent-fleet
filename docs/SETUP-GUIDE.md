@@ -301,7 +301,8 @@ runs and who asked for it. Read that to them before they answer.
 The program itself stays installed, and so do services made by hand.
 
 - While agents run, it takes nothing away, names them and says how to end each: the person asks
-  the coordinator, or, with none up, closes its pane with the printed command.
+  the coordinator, which asks for their yes, or, with none up, closes its pane with the printed
+  command.
 - When herdr still holds workspaces of agents that are gone, it names each with the command that
   closes it. A close ends what runs there: ask the person first.
 - While the coordinator runs, it needs a yes typed in a terminal. Ask the person to run the command

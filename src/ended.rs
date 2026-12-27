@@ -135,7 +135,7 @@ fn var(env: &[u8], key: &str) -> Option<String> {
 /// its sessions, and the pane at its shell is the whole proof.
 pub(crate) async fn capture(sock: &Mux, pane: &str) -> Result<Option<Held>> {
     match shell_of(sock, pane).await? {
-        Some(shell) => held_in(shell),
+        Some(shell) => held_of(shell),
         None => Ok(None),
     }
 }
@@ -153,7 +153,7 @@ pub(crate) async fn shell_of(sock: &Mux, pane: &str) -> Result<Option<u32>> {
 }
 
 /// The session held under `shell`: it reads the process table, so it blocks.
-pub(crate) fn held_in(shell: u32) -> Result<Option<Held>> {
+pub(crate) fn held_of(shell: u32) -> Result<Option<Held>> {
     held_under(shell, &platform::processes())
 }
 
@@ -211,6 +211,80 @@ pub(crate) fn elsewhere(held: &Held) -> Result<bool> {
         Answer::Ended => Ok(false),
         Answer::Unknown(why) => bail!(why),
     }
+}
+
+/// [`capture`], where a pane that is gone holds no session.
+async fn held_in(sock: &Mux, pane: &str) -> Result<Option<Held>> {
+    match capture(sock, pane).await {
+        Err(e) if crate::mux::mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => Ok(None),
+        held => held,
+    }
+}
+
+/// Why the end of a session that is to be replaced is not proved.
+#[derive(Debug)]
+pub(crate) enum NotProved {
+    /// A session is seen to run on.
+    Stands(anyhow::Error),
+    /// Nothing could be told: a record, or the pane's processes, cannot be read.
+    Unread(anyhow::Error),
+}
+
+impl NotProved {
+    pub(crate) fn why(self) -> anyhow::Error {
+        match self {
+            NotProved::Stands(why) | NotProved::Unread(why) => why,
+        }
+    }
+}
+
+/// Before the session in `pane` is replaced: what would refuse its end and does not pass by
+/// itself, as a turn or a shell does. That is a session which is not the pane's own and writes
+/// under its name, or records that cannot be read. Only looks. Returns what tells the pane's
+/// session apart now, for [`end_moved`]: the pane may not tell it later.
+pub(crate) async fn in_the_way(sock: &Mux, pane: &str) -> Result<Option<Held>, NotProved> {
+    let held = held_in(sock, pane).await.map_err(NotProved::Unread)?;
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let found = match ask(&held, false) {
+        Answer::Still { elsewhere, .. } => {
+            let strangers: Vec<_> = elsewhere.into_iter().filter(|o| o.stranger).collect();
+            may_end(&strangers, &[], SystemTime::now()).map_err(NotProved::Stands)
+        }
+        Answer::Ended => Ok(()),
+        Answer::Unknown(why) => Err(NotProved::Unread(anyhow::anyhow!(why))),
+    };
+    found.map(|()| Some(held))
+}
+
+/// Ends what the program moved out of `pane`, waiting `turn` for one that is in a turn. A
+/// session still in its pane is left alone: closing the pane ends it. Both sessions are asked
+/// about: the one `noted` before the replacement was started, and the one the pane tells now. A
+/// session moved in between leaves a pane that tells none, or another.
+pub(crate) async fn end_moved(
+    sock: &Mux,
+    pane: &str,
+    noted: Option<&Held>,
+    turn: Duration,
+) -> Result<Vec<String>, NotProved> {
+    let now = held_in(sock, pane).await.map_err(NotProved::Unread)?;
+    let mut left = Vec::new();
+    for held in noted.into_iter().chain(&now) {
+        if !elsewhere(held).map_err(NotProved::Unread)? {
+            continue;
+        }
+        let ended = async {
+            let more = finish_off(held, false, turn, Duration::from_secs(1)).await?;
+            // Asked of a pane that still runs, `finish_off` leaves the last word to its caller.
+            if elsewhere(held)? {
+                bail!("it still runs outside its pane");
+            }
+            Ok(more)
+        };
+        left.extend(ended.await.map_err(NotProved::Stands)?);
+    }
+    Ok(left)
 }
 
 /// Ends what the program moved on, waiting `turn` for one that is in a turn, and proves that

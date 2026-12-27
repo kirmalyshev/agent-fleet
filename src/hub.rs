@@ -652,6 +652,9 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
+        if let Some(why) = self.state.refuses_order(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
         if matches!(e.body, Known::SaidKept(_)) {
@@ -1515,13 +1518,6 @@ impl Hub {
             }
             _ => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
         };
-        // A person may answer a question for an agent at any time (#1750), on the board or not.
-        if open.addressee.is_none() && !self.state.inbox().iter().any(|i| i.id == ask) {
-            return Err(Reject::Forbidden(format!(
-                "{} has no declared role; its lead answers for it",
-                open.by
-            )));
-        }
         let answer = answer.trim();
         if answer.is_empty() {
             return Err(Reject::BadRequest("the answer is empty".into()));
@@ -2077,6 +2073,43 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
+/// How often the hub looks for due tasks.
+const DUE_POLL: Duration = Duration::from_secs(60);
+
+async fn ring_due_forever(hub: Shared) {
+    loop {
+        tokio::time::sleep(DUE_POLL).await;
+        hub.lock().unwrap().ring_due(chrono::Utc::now());
+    }
+}
+
+impl Hub {
+    /// Writes each ring a due task asks for (#2656). The hub is the one writer, so an owner on
+    /// any host hears it once; the fold reads back from the log who has.
+    fn ring_due(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        for ring in self.state.due_rings(now) {
+            let actor = event::Actor {
+                kind: ActorKind::Hub,
+                id: "hub".into(),
+            };
+            let tell = Known::MsgSent(event::MsgSent {
+                to: ring.to,
+                // Every host that runs rings it; with no `re` it marks no question as rung.
+                kind: crate::state::STILL_WAITING.into(),
+                reference: ring.task.clone(),
+                text: ring.text,
+                closes: Vec::new(),
+                group: None,
+            });
+            let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
+            e.ts = now;
+            if let Err(why) = self.append(e.into_event()) {
+                self.complain(format_args!("cannot ring a due task: {why:?}"));
+            }
+        }
+    }
+}
+
 async fn send_due_forever(hub: Shared) {
     loop {
         let all = {
@@ -2465,7 +2498,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// as this one or built on it (not a rollback; unknown refuses), and it can run this hub's log
 /// (`hub --check`, read-only, with this hub's own arguments): replacing the only hub with a
 /// binary that cannot start would leave no hub.
-async fn followable(exe: &Path) -> Result<(), Refusal> {
+async fn followable(exe: &Path, config: Option<&Path>) -> Result<(), Refusal> {
+    // The commit the machine holds; a table that cannot be read holds none, so older is refused.
+    let held = config
+        .and_then(|d| crate::fleet_config::update_config(d).ok())
+        .and_then(|c| c.hold)
+        .map(|h| h.commit);
     // A Homebrew install has no clone: the version orders two builds.
     let clone = crate::update::clone_dir();
     followable_with(
@@ -2474,6 +2512,7 @@ async fn followable(exe: &Path) -> Result<(), Refusal> {
             .is_none()
             .then_some(clone.as_path()),
         crate::cmdline::COMMIT,
+        held.as_deref(),
         CHECK_LIMIT,
     )
     .await
@@ -2483,13 +2522,17 @@ async fn followable_with(
     exe: &Path,
     clone: Option<&Path>,
     running: Option<&str>,
+    held: Option<&str>,
     limit: Duration,
 ) -> Result<(), Refusal> {
     // It did not run, or not in time: nothing is proved either way.
     let says = crate::update::binary_says(exe)
         .await
         .map_err(|e| Refusal::Retry(format!("{e:#}")))?;
+    // An older build is followed only when it is the very commit the machine holds (#2003).
+    let goes_back = held.is_some_and(|h| says.split_whitespace().last() == Some(h));
     match clone {
+        _ if goes_back => {}
         Some(clone) => crate::update::can_follow(clone, running, &says).await?,
         None => version_follows(crate::cmdline::VERSION, running, &says)?,
     }
@@ -2574,7 +2617,9 @@ pub async fn serve(
     hub.local.data = db.parent().map(Path::to_owned);
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
-    let own_prices = crate::fleet_config::machine_dir(&instance)
+    let config_dir = crate::fleet_config::machine_dir(&instance);
+    let own_prices = config_dir
+        .clone()
         .map(|d| crate::fleet_config::prices_override(&d))
         .transpose()
         .and_then(|own| crate::prices::Table::load(own.flatten()));
@@ -2625,6 +2670,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    tokio::spawn(ring_due_forever(shared.clone()));
     tokio::spawn(look_at_own_host_forever(shared.clone()));
     book::start(&shared, db);
     tokio::spawn(read_tallies(shared.clone()));
@@ -2647,8 +2693,8 @@ pub async fn serve(
                 BINARY_POLL,
                 RETRY,
                 move || {
-                    let exe = check.clone();
-                    async move { followable(&exe).await }
+                    let (exe, config) = (check.clone(), config_dir.clone());
+                    async move { followable(&exe, config.as_deref()).await }
                 },
                 move || {
                     // A kept `/board` is answered now, not cut off by the replacement.
@@ -4271,12 +4317,36 @@ mod tests {
         crate::write_script(&f.exe, &body);
     }
 
+    /// #2003: an older build is followed only when it is the very commit the machine holds, and
+    /// the number it prints (`0.1.5+main`) proves nothing.
+    #[tokio::test]
+    async fn an_older_build_is_followed_only_when_it_is_the_held_commit() {
+        let f = follow_fx();
+        let limit = Duration::from_secs(5);
+        script(&f, &f.old, 0, 0);
+        let follows = |held: Option<String>| {
+            let f = &f;
+            async move {
+                followable_with(&f.exe, Some(&f.clone), Some(&f.new), held.as_deref(), limit).await
+            }
+        };
+        follows(Some(f.old.clone())).await.unwrap();
+        for held in [None, Some(f.new.clone()), Some(f.old[..7].to_string())] {
+            let e = follows(held.clone()).await.unwrap_err();
+            assert!(matches!(e, Refusal::Definite(_)), "{held:?}: {}", e.why());
+        }
+        // The check still stands in the way of a held build that cannot run this log.
+        script(&f, &f.old, 1, 0);
+        let e = follows(Some(f.old.clone())).await.unwrap_err();
+        assert!(e.why().contains("cannot run this hub's log"), "{}", e.why());
+    }
+
     #[tokio::test]
     async fn the_new_binary_must_pass_the_check_with_the_hubs_own_arguments_to_be_followed() {
         let f = follow_fx();
         let limit = Duration::from_secs(5);
         script(&f, &f.new, 0, 0);
-        followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
+        followable_with(&f.exe, Some(&f.clone), Some(&f.old), None, limit)
             .await
             .unwrap();
         let said = std::fs::read_to_string(&f.argv).unwrap();
@@ -4286,7 +4356,7 @@ mod tests {
         );
         // The check fails: definite, and it says why.
         script(&f, &f.new, 1, 0);
-        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), limit)
+        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.old), None, limit)
             .await
             .unwrap_err();
         assert!(
@@ -4299,6 +4369,7 @@ mod tests {
             &f.exe,
             Some(&f.clone),
             Some(&f.old),
+            None,
             Duration::from_millis(300),
         )
         .await
@@ -4313,9 +4384,15 @@ mod tests {
     async fn an_older_build_is_refused_before_it_is_ever_asked_to_check_the_log() {
         let f = follow_fx();
         script(&f, &f.old, 0, 0);
-        let e = followable_with(&f.exe, Some(&f.clone), Some(&f.new), Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let e = followable_with(
+            &f.exe,
+            Some(&f.clone),
+            Some(&f.new),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, Refusal::Definite(_)), "{e:?}");
         assert!(!f.argv.exists(), "the check was not run");
     }
@@ -7449,6 +7526,7 @@ console.log("ok");
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
+                held: None,
                 renames: true,
                 succeeds: true,
                 scanned_at: None,
@@ -8065,10 +8143,8 @@ console.log("ok");
         .task("task:p/2");
         let gid = ghost.id.clone();
         h.submit(&serde_json::to_value(ghost).unwrap()).unwrap();
-        assert!(matches!(
-            h.answer(&gid, "a", false, None),
-            Err(Reject::Forbidden(_))
-        ));
+        // No coordinator is up: its question is the person's, and they may answer it (#2714).
+        h.answer(&gid, "a", false, None).unwrap();
     }
 
     #[test]
@@ -8215,6 +8291,7 @@ console.log("ok");
         let chat = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
+            standing: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -8268,6 +8345,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8341,6 +8419,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -8454,6 +8533,7 @@ console.log("ok");
         let body = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("yes".into()),
             reason: "r".into(),
+            standing: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8468,6 +8548,7 @@ console.log("ok");
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "stale".into(),
+                standing: None,
             }),
         )
         .re(ask);
@@ -9395,6 +9476,8 @@ console.log("ok");
         let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        let role = declares(lead, Level::DomainLead, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
         presence(&mut h, root, Some(AgentState::Idle));
         let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
             let body = Known::MsgSent(event::MsgSent {
@@ -9423,6 +9506,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9620,6 +9704,10 @@ console.log("ok");
         let (root, lead, chat) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/chat/abc");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        for asker in [lead, "agent:h/s/gone"] {
+            let role = declares(asker, Level::DomainLead, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        }
         presence(&mut h, root, Some(AgentState::Idle));
         let now = chrono::Utc::now();
         assert!(h.given(now).get("chats").is_none(), "nothing of a chat");
@@ -9668,6 +9756,7 @@ console.log("ok");
             let words = Known::AskWithdrawn(AskWithdrawn {
                 answer: Some("blue".into()),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -10686,7 +10775,13 @@ console.log("ok");
         ));
         assert_eq!(h.attach_image(&by_host, PNG, &own).unwrap(), "1.png");
 
-        // An ask outside the Inbox (an agent with no declared role) takes none.
+        // An ask outside the Inbox takes none: one of an agent with no role, while a coordinator
+        // is up to answer it (#2714).
+        lead_asks(&mut h, "agent:h/s/rc", Level::RootCoordinator);
+        let up = json!({"id": crate::event::new_id(), "v": 1, "ts": chrono::Utc::now(),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "agent.up",
+            "data": {"agent": "agent:h/s/rc", "host": "h", "state": "idle"}});
+        h.submit(&up).unwrap();
         let ghost = Envelope::new(
             agent("agent:h/s/ghost"),
             "p",
@@ -10889,5 +10984,74 @@ console.log("ok");
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
+    }
+
+    /// #2656: the hub rings a due task once, also after a restart over the same log, and its tell
+    /// marks no question as rung. A journal line changes nothing a ring or a wake reads.
+    #[test]
+    fn a_due_task_is_rung_once_also_after_a_restart_and_marks_no_ask_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        let actor = |id: &str| Actor {
+            kind: match id.starts_with("host:") {
+                true => ActorKind::Host,
+                false => ActorKind::Agent,
+            },
+            id: id.into(),
+        };
+        let post = |h: &mut Hub, id: &str, task: Option<&str>, data: Value| {
+            let body: Known = serde_json::from_value(data).unwrap();
+            let mut e = Envelope::new(actor(id), "p", body);
+            e.task = task.map(str::to_string);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        };
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        for agent in [root, lead] {
+            let up = json!({"type": "agent.up",
+                "data": {"agent": agent, "host": "h", "state": "idle"}});
+            post(&mut h, "host:h", None, up);
+        }
+        let role = json!({"type": "agent.role",
+            "data": {"agent": root, "level": "root-coordinator"}});
+        post(&mut h, root, None, role);
+        let task = Some("task:p/1");
+        let title = json!({"type": "task.created", "data": {"title": "renew"}});
+        post(&mut h, root, task, title);
+        let ask = json!({"type": "ask.raised", "data": {"question": "which?"}});
+        post(&mut h, lead, task, ask);
+        let before = h.state.clone();
+        let line = json!({"type": "journal.noted", "data": {"text": "a line"}});
+        post(&mut h, lead, task, line);
+        assert!(h.state.asks == before.asks && h.state.msgs() == before.msgs());
+        assert!(h.state.tasks == before.tasks);
+        let now = chrono::Utc::now();
+        let ago = (now - chrono::Duration::days(3)).to_rfc3339();
+        post(
+            &mut h,
+            root,
+            task,
+            json!({"type": "task.due", "data": {"due": ago}}),
+        );
+        let asks = h.state.asks.clone();
+        let events = h.events;
+        h.ring_due(now);
+        h.ring_due(now);
+        assert_eq!(h.events, events + 1);
+        assert_eq!(h.state.asks, asks, "no ask is taken as rung");
+        let tells: Vec<_> = h.state.msgs().into_values().cloned().collect();
+        assert!(
+            tells
+                .iter()
+                .any(|m| m.to == root && m.reference == "task:p/1"),
+            "{tells:?}"
+        );
+        drop(h);
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        // A clock that stepped back asks for a ring the log has.
+        h.ring_due(now - chrono::Duration::minutes(30));
+        assert_eq!(h.events, events + 1);
+        h.ring_due(now + chrono::Duration::days(1));
+        assert_eq!(h.events, events + 2);
     }
 }

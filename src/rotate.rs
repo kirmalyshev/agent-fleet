@@ -1363,9 +1363,10 @@ async fn swap(
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
     // A list of sessions has no input box: nothing is typed there, so there is none to clear.
-    let listed = screen(sock, pane)
-        .await
-        .is_ok_and(|t| session_list(Some(&kind), &t));
+    let shown = screen(sock, pane).await.with_context(|| {
+        format!("read {pane} before /exit; the old session was not told to exit and is still the coordinator")
+    })?;
+    let listed = session_list(Some(&kind), &shown);
     // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
     if !listed {
         clear_box(sock, pane, &kind, tells)
@@ -3116,6 +3117,8 @@ mod tests {
         answered: Mutex<bool>,
         /// The program's list of sessions is on the screen.
         list: bool,
+        /// Screen reads that fail before herdr answers one.
+        unreadable: Mutex<usize>,
         /// What stands unsent in the input box until an `enter`.
         boxed: Mutex<Option<String>>,
         /// `agent.send_keys`, in order.
@@ -3224,6 +3227,11 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
+            let mut unreadable = self.unreadable.lock().unwrap();
+            if *unreadable > 0 {
+                *unreadable -= 1;
+                return json!({ "error": { "code": "busy", "message": "try again" } });
+            }
             let rule = "─".repeat(20);
             let boxed = self.boxed.lock().unwrap().clone();
             if self.list {
@@ -3294,6 +3302,26 @@ mod tests {
             format!("{why:#}").contains("list of its sessions"),
             "{why:#}"
         );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    /// Nothing can be said of a screen that was not read, the list least of all.
+    #[tokio::test]
+    async fn nothing_is_typed_while_the_screen_cannot_be_read() {
+        let pane = Pane {
+            unreadable: Mutex::new(1),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{why:#}").contains("before /exit"), "{why:#}");
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert!(fake.keys.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);

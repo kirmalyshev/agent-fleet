@@ -136,6 +136,7 @@ mod update_restart;
 mod version;
 mod wakes;
 mod watch;
+mod whose;
 mod worktree;
 
 use std::collections::BTreeMap;
@@ -1343,6 +1344,32 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             );
             println!("{report}");
         }
+        Cmd::Doctor {
+            left_out: Some(name),
+            why,
+            ..
+        } => {
+            if cli::remote_board::fleet_agent_here(&ctx).await? {
+                bail!(
+                    "--left-out silences what `doctor` says of this machine: only a person or the coordinator, ask them"
+                );
+            }
+            let dir = fleet_config::machine_dir(&ctx.cli.instance)
+                .context("this instance has no config folder")?;
+            let by = ctx
+                .me()
+                .await
+                .map_or_else(|_| "a person".to_string(), |a| a.id);
+            let why = why.as_deref().unwrap_or_default();
+            let at = now.format("%F %R UTC").to_string();
+            let marked = shipped::leave_out(&dir, name, why, &by, &at)?;
+            if marked.is_empty() {
+                println!("{name}: nothing new to leave out");
+            }
+            for passage in marked {
+                println!("left out of {name}: {passage}");
+            }
+        }
         Cmd::Doctor { json, apply, .. } => {
             let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
@@ -1469,6 +1496,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     &state,
                     &crate::fleet_config::leads(&d)?,
                 ));
+                f.extend(doctor::hold_findings(&state, &ctx.host_name(), &d, now));
                 f.extend(doctor::tick_findings(
                     &state,
                     &ctx.host_name(),
@@ -1773,6 +1801,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
+        Cmd::DismissRed { .. } => return cli::merges::dismiss_red(&ctx).await,
         Cmd::Said { .. } => return cli::said::said(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,

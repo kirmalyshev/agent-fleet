@@ -122,6 +122,16 @@ impl Mux {
         !self.is_chat(pane)
     }
 
+    /// Whether it names the shell of every terminal pane: Orca knows none for a terminal made
+    /// before this host started.
+    pub(crate) fn names_every_shell(&self) -> bool {
+        match self {
+            Mux::Herdr(_) | Mux::Tmux(_) => true,
+            Mux::Joined(j) => j.agents.names_every_shell(),
+            Mux::Orca(_) | Mux::T3Code(_) => false,
+        }
+    }
+
     /// The messages of the taken chat in `pane`, to see whether a line sent there arrived.
     pub(crate) async fn chat_messages(&self, pane: &str) -> Option<String> {
         match self {
