@@ -1,10 +1,11 @@
 //! #2567: a tmux server a retired agent left in its scratch, with what its panes run.
 //!
 //! `scan::fleet_pids` spares every multiplexer by its name, so that a person's own is never
-//! signalled. This is the one way past that, and it is narrow: the server's own socket and
-//! folder lie in the scratch of an agent the hub's record says is retired, nobody is attached,
-//! and every process under it is a waiting shell or a program of that scratch. Any doubt and
-//! any failed read keeps the whole server, which is then named, not ended.
+//! signalled. This is the one way past that, and it is narrow: the server stands in the scratch
+//! of an agent the hub's record says is retired, the kernel says the socket it listens on lies
+//! there and nobody is connected to it, and every process under it is a waiting shell or a
+//! program of that scratch. Any doubt and any failed read keeps the whole server, which is then
+//! named, not ended. Where the kernel does not tell sockets (macOS), every such server stays.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -14,8 +15,8 @@ use chrono::Utc;
 
 use crate::agent_id::short;
 use crate::kill::ScratchDir;
-use crate::platform::Proc;
-use crate::scan::{Leftover, Procs, inside};
+use crate::platform::{Listening, Proc};
+use crate::scan::{Attrib, Leftover, Marks, Procs, inside, mark_owner, marks_of_env};
 use crate::state::State;
 
 /// What the proof reads of a process beside the table. A test gives its own.
@@ -25,6 +26,7 @@ pub(crate) struct Look<'a> {
     /// The kernel's program file, as the scratch rule asks it.
     pub exe: &'a (dyn Fn(u32) -> Option<(String, bool)> + Send + Sync),
     pub owner: &'a (dyn Fn(u32) -> Option<u32> + Send + Sync),
+    pub listening: &'a (dyn Fn(u32) -> Option<Vec<Listening>> + Send + Sync),
     pub uid: u32,
 }
 
@@ -42,6 +44,7 @@ fn look() -> Look<'static> {
         environ: &crate::platform::environ,
         exe: &crate::scan::exe_of,
         owner: &crate::platform::owner,
+        listening: &crate::platform::listening,
         // SAFETY: getuid has no precondition and cannot fail.
         uid: unsafe { libc::getuid() },
     }
@@ -119,12 +122,11 @@ fn shell_script(argv: &[String]) -> Option<&str> {
 }
 
 /// The environment of `pid` if it may be stopped at all: the user's own, identified, read,
-/// not kept, and not marked another live agent's.
+/// not kept, and claimed by no live agent.
 fn stoppable(
     pid: u32,
     p: &Proc,
-    agent: &str,
-    live: &HashSet<String>,
+    claimed: &dyn Fn(u32, &Proc, &[u8]) -> bool,
     kept: &dyn Fn(u32) -> bool,
     look: &Look<'_>,
 ) -> Result<Vec<u8>, String> {
@@ -140,8 +142,7 @@ fn stoppable(
     if kept(pid) || p.service.is_some() {
         return Err(format!("pid {pid} is kept"));
     }
-    let mark = crate::scan::marks_of_env(&env).agent;
-    if mark.is_some_and(|a| a != agent && live.contains(&a)) {
+    if claimed(pid, p, &env) {
         return Err(format!("pid {pid} is a live agent's"));
     }
     Ok(env)
@@ -152,8 +153,7 @@ fn prove(
     procs: &Procs,
     server: u32,
     dir: &ScratchDir,
-    agent: &str,
-    live: &HashSet<String>,
+    claimed: &dyn Fn(u32, &Proc, &[u8]) -> bool,
     kept: &dyn Fn(u32) -> bool,
     look: &Look<'_>,
 ) -> Result<Vec<Leftover>, String> {
@@ -161,11 +161,23 @@ fn prove(
     if !p.cwd.as_deref().is_some_and(|c| inside(c, &dir.real)) {
         return Err("its folder is not in the scratch".into());
     }
-    let env = stoppable(server, p, agent, live, kept, look)?;
-    let own = socket(&(look.argv)(server), &env, look.uid).ok_or("its socket cannot be told")?;
-    let Some(own) = dir.place(&own) else {
-        return Err("its socket is outside the scratch".into());
-    };
+    // The kernel's word for the socket: what the arguments and environment give is where tmux
+    // was asked to listen, not where it does.
+    let sockets = (look.listening)(server).ok_or("this system does not tell its socket")?;
+    if sockets.is_empty() {
+        return Err("it listens on no socket that can be seen".into());
+    }
+    let mut own = Vec::new();
+    for s in &sockets {
+        own.push(
+            dir.place(&s.path)
+                .ok_or("its socket is outside the scratch")?,
+        );
+        if s.connected > 0 {
+            return Err("somebody is connected to its socket".into());
+        }
+    }
+    stoppable(server, p, claimed, kept, look)?;
     let under: HashSet<u32> = procs.tree(server).into_iter().collect();
     // A client that joined before the folder went stays connected, so the table is asked.
     for (&pid, c) in &procs.0 {
@@ -180,7 +192,7 @@ fn prove(
         let Some(theirs) = theirs else {
             return Err(format!("the socket of tmux pid {pid} cannot be told"));
         };
-        if theirs == own || dir.place(&theirs).as_ref() == Some(&own) {
+        if own.contains(&dir.place(&theirs).unwrap_or(theirs)) {
             return Err(format!("tmux pid {pid} is on its socket"));
         }
     }
@@ -191,7 +203,7 @@ fn prove(
             continue;
         }
         if pid != server {
-            stoppable(pid, c, agent, live, kept, look)?;
+            stoppable(pid, c, claimed, kept, look)?;
             let ours = crate::sweep::bare_shell(c)
                 || (look.exe)(pid).is_some_and(|(x, _)| inside(&x, &dir.real))
                 || shell_script(&(look.argv)(pid)).is_some_and(|s| dir.place(s).is_some());
@@ -210,9 +222,9 @@ fn prove(
     Ok(them)
 }
 
-/// The agents of this host and session, retired by the hub's record and with none of their
-/// name up, that have a tmux server standing in their scratch under `base`.
-fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, String)> {
+/// The tmux servers standing in the scratch under `base` of an agent of this host and session
+/// with none of its name up, and whether the hub's record says a retire removed it.
+fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, String, bool)> {
     let mut out = Vec::new();
     for (&pid, p) in &procs.0 {
         // A server has panes; a client has nothing under it.
@@ -235,11 +247,10 @@ fn servers(state: &State, prefix: &str, base: &str, procs: &Procs) -> Vec<(u32, 
         };
         let agent = format!("agent:{host}/{session}/{name}");
         let named = state.renamed.get(&agent).unwrap_or(&agent);
-        if agent.starts_with(prefix)
-            && (state.retire_removed(&agent) || state.retire_removed(named))
-            && !state.agents.keys().any(|a| short(a) == name || a == named)
+        if agent.starts_with(prefix) && !state.agents.keys().any(|a| short(a) == name || a == named)
         {
-            out.push((pid, agent));
+            let retired = state.retire_removed(&agent) || state.retire_removed(named);
+            out.push((pid, agent, retired));
         }
     }
     out
@@ -256,12 +267,43 @@ fn judge(
 ) -> Vec<(u32, String, Verdict)> {
     let fleet = crate::scan::Fleet::of(state, host, session, &[]);
     let base_real = crate::scan::real(&base.to_string_lossy());
+    let trees = state
+        .assigned_worktree_details(host)
+        .into_iter()
+        .filter(|a| !a.in_place && fleet.live.contains(a.agent.as_str()))
+        .filter_map(|a| {
+            Some((
+                crate::scan::real(a.worktree.as_deref()?),
+                a.agent.to_string(),
+            ))
+        })
+        .collect();
+    let marks = |pid| (look.environ)(pid).map(|e| marks_of_env(&e));
+    let attrib = Attrib::of(state, host, procs, trees, marks);
+    // Everything that spares a process elsewhere: the broad owner, the pane mark by itself (a
+    // job mark hides it there), and a detached job's record, its leader alive or not.
+    let claimed = |pid: u32, p: &Proc, env: &[u8]| {
+        let up = |a: &String| fleet.live.contains(a);
+        let pane = Marks {
+            agent: None,
+            pane: marks_of_env(env).pane,
+        };
+        attrib.owner(procs, pid).as_ref().is_some_and(up)
+            || mark_owner(&pane, &attrib.panes, &attrib.spawned, p.started)
+                .as_ref()
+                .is_some_and(up)
+            || state
+                .detached
+                .values()
+                .any(|d| d.host == host && up(&d.agent) && (d.pid == pid || p.pgid == Some(d.pid)))
+    };
+    let kept = |pid| crate::scan::keep_covers_for_automation(state, procs, host, pid, Utc::now());
     let mut out = Vec::new();
-    for (server, agent) in servers(state, &fleet.prefix, &base_real, procs) {
-        let kept =
-            |pid| crate::scan::keep_covers_for_automation(state, procs, host, pid, Utc::now());
+    for (server, agent, retired) in servers(state, &fleet.prefix, &base_real, procs) {
         let proved = match ScratchDir::of(base, &agent) {
-            Some(dir) => prove(procs, server, &dir, &agent, &fleet.live, &kept, look),
+            // The hub drops a retire `SPAWN_KEPT` after its request: from then on, said only.
+            _ if !retired => Err("the hub's state holds no retire of it".into()),
+            Some(dir) => prove(procs, server, &dir, &claimed, &kept, look),
             None => Err("the scratch folder's own path cannot be proved".into()),
         };
         let verdict = proved.map_or_else(Verdict::Kept, Verdict::Ended);

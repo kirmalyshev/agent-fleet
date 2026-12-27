@@ -127,15 +127,6 @@ fn units() -> Services {
         .unwrap_or_default()
 }
 
-/// The user `pid` runs as, `None` when it cannot be told.
-pub fn owner(pid: u32) -> Option<u32> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "uid=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
-}
-
 pub fn started(pid: u32) -> Option<DateTime<Utc>> {
     let out = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -216,6 +207,14 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
 /// `argc` argv strings, then the environment to the blob's end.
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
+pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
+    None
+}
+
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size = 0usize;

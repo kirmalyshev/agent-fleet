@@ -16,6 +16,7 @@ struct Fx {
     env: HashMap<u32, Option<Vec<u8>>>,
     exe: HashMap<u32, String>,
     owner: HashMap<u32, u32>,
+    listening: Option<Vec<Listening>>,
 }
 
 fn words(all: &[&str]) -> Vec<String> {
@@ -46,6 +47,7 @@ impl Fx {
             env: HashMap::new(),
             exe: HashMap::new(),
             owner: HashMap::new(),
+            listening: None,
         };
         let socket = format!("{scratch}/t/s.sock");
         fx.add(
@@ -54,6 +56,10 @@ impl Fx {
             "tmux: server",
             &["tmux", "-S", &socket, "new-session"],
         );
+        fx.listening = Some(vec![Listening {
+            path: socket.clone(),
+            connected: 0,
+        }]);
         fx.add(11, 10, "bash", &["-bash"]);
         let script = format!("{scratch}/bin/claude");
         fx.add(12, 10, "claude", &["/bin/bash", &script]);
@@ -81,11 +87,13 @@ impl Fx {
         let environ = |pid| self.env.get(&pid).cloned().flatten();
         let exe = |pid| self.exe.get(&pid).map(|x| (x.clone(), false));
         let owner = |pid| self.owner.get(&pid).copied();
+        let listening = |_| self.listening.clone();
         let look = Look {
             argv: &argv,
             environ: &environ,
             exe: &exe,
             owner: &owner,
+            listening: &listening,
             uid: 1000,
         };
         judge(&self.state, "h", "s", &self.base, &self.procs, &look)
@@ -124,20 +132,53 @@ fn a_program_of_the_scratch_is_nobodys() {
 #[test]
 fn any_doubt_keeps_the_whole_server_and_names_it() {
     type Change = fn(&mut Fx);
-    let cases: [(&str, Change, &str); 14] = [
+    let cases: [(&str, Change, &str); 17] = [
         (
-            "its socket is in /tmp",
-            |f| {
-                f.argv.insert(10, words(&["tmux", "new-session"]));
-            },
+            // `TMUX_TMPDIR` named a folder that was not there, so tmux went to /tmp.
+            "its arguments say the scratch and the kernel says /tmp",
+            |f| f.listening.as_mut().unwrap()[0].path = "/tmp/tmux-1000/default".into(),
             "outside the scratch",
         ),
         (
-            "a title over its arguments",
+            "a system that does not tell sockets",
+            |f| f.listening = None,
+            "does not tell",
+        ),
+        (
+            "no socket seen",
+            |f| f.listening = Some(Vec::new()),
+            "no socket",
+        ),
+        (
+            "a connection the table of processes does not show",
+            |f| f.listening.as_mut().unwrap()[0].connected = 1,
+            "connected",
+        ),
+        (
+            "a live agent's pane mark beside the retired agent's job mark",
             |f| {
-                f.argv.insert(10, words(&["tmux:", "server"]));
+                let mut up = crate::spawn::tests::live_agent();
+                up.pane = Some("p1".into());
+                f.state.agents.insert("agent:h/s/other".into(), up);
+                let env = format!("AGENT_FLEET_JOB={AGENT}\0HERDR_SESSION=s\0HERDR_PANE_ID=p1");
+                f.env.insert(11, Some(env.into_bytes()));
             },
-            "cannot be told",
+            "live agent",
+        ),
+        (
+            "a live agent's detached job",
+            |f| {
+                let up = crate::spawn::tests::live_agent();
+                f.state.agents.insert("agent:h/s/other".into(), up);
+                let job = serde_json::json!({
+                    "agent": "agent:h/s/other", "host": "h", "pid": 900, "started": Utc::now(),
+                    "since": Utc::now() });
+                f.state
+                    .detached
+                    .insert("d1".into(), serde_json::from_value(job).unwrap());
+                f.procs.0.get_mut(&11).unwrap().pgid = Some(900);
+            },
+            "live agent",
         ),
         (
             "a client is attached",
@@ -230,15 +271,6 @@ fn any_doubt_keeps_the_whole_server_and_names_it() {
             },
             "live agent",
         ),
-        (
-            "its socket's label in a folder outside",
-            |f| {
-                f.argv
-                    .insert(10, words(&["tmux", "-L", "x", "new-session"]));
-                f.env.insert(10, Some(b"TMUX_TMPDIR=/tmp".to_vec()));
-            },
-            "outside the scratch",
-        ),
     ];
     for (name, change, why) in cases {
         let mut fx = Fx::new();
@@ -253,8 +285,14 @@ fn any_doubt_keeps_the_whole_server_and_names_it() {
 #[test]
 fn only_a_retired_agents_reparented_server_is_looked_at() {
     type Change = fn(&mut Fx);
-    let cases: [(&str, Change); 4] = [
-        ("not retired", |f| f.state.retires.clear()),
+    // The hub drops the entry `SPAWN_KEPT` after the retire's request: named, never ended.
+    let mut gone = Fx::new();
+    gone.state.retires.clear();
+    match gone.judged().as_slice() {
+        [(10, _, Verdict::Kept(said))] => assert!(said.contains("no retire"), "{said}"),
+        other => panic!("{other:?}"),
+    }
+    let cases: [(&str, Change); 3] = [
         ("one of its name is up again", |f| {
             let up = crate::spawn::tests::live_agent();
             f.state.agents.insert("agent:h/other/t-1".into(), up);
