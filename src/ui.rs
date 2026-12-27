@@ -107,7 +107,11 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
         if running == 0 && waiting.is_empty() {
             continue;
         }
-        let _ = writeln!(out, "\nHEAVY {host}: {running} run, {} wait", waiting.len());
+        let _ = writeln!(
+            out,
+            "\nHEAVY {host}: {running} run, {} wait for the machine",
+            waiting.len()
+        );
         let mut line = |what: &str, since, pid: u32, cwd: Option<&str>, scope: Option<&str>| {
             let who = cwd
                 .and_then(|c| agent_at(s, host, c))
@@ -338,7 +342,8 @@ pub fn ps_in(
             "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} {}",
             match (a.state, heavy_place(s, id)) {
                 (AgentState::Done | AgentState::Idle, Some((n, of))) => {
-                    format!("waits for the machine, place {n} of {of}")
+                    // Short, for the column; the HEAVY part says what it waits for.
+                    format!("waits {n}/{of}")
                 }
                 (AgentState::Done, None) if a.bg_job => "done (bg job)".to_string(),
                 _ => state_name(a.state),
@@ -1933,6 +1938,100 @@ mod tests {
         }
         let old = out.lines().find(|l| l.contains("h:old")).unwrap();
         assert!(!old.contains("until"), "{old}");
+    }
+
+    /// #2598: the heavy queue as an older host says it, then as a host that writes all of it,
+    /// and a waiting agent's place in `ps`.
+    #[test]
+    fn the_heavy_queue_names_its_jobs_and_a_waiting_agents_place() {
+        use serde_json::{Value, json};
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut n = 0;
+        let mut say = |s: &mut State, actor: (&str, &str), ty: &str, data: Value| {
+            n += 1;
+            let e = json!({
+                // A host's report counts only when newer than the one before.
+                "id": format!("01J{n:023}"), "v": 1, "ts": now + chrono::Duration::seconds(n),
+                "actor": {"kind": actor.0, "id": actor.1}, "project": "p",
+                "type": ty, "data": data
+            });
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let host = ("host", "host:h");
+        let (waits, works) = ("agent:h/s/a", "agent:h/s/b");
+        for (agent, state, tree) in [(waits, "done", "/w/a"), (works, "working", "/w/b")] {
+            let up = json!({"agent": agent, "host": "h", "state": state});
+            say(&mut s, ("agent", agent), "agent.up", up);
+            s.first_cwd.insert(agent.into(), tree.into());
+        }
+        let hold = |pid: u32, cwd: &str| {
+            json!({"host": "h", "resource": "heavy", "pid": pid, "since": now,
+                   "cwd": cwd, "scope": "cargo test"})
+        };
+        say(&mut s, host, "resource.taken", hold(1, "/w/b"));
+        // Twelve wait: the third is `a`'s, the fourth `b`'s.
+        for pid in 2..14 {
+            let cwd = match pid {
+                4 => "/w/a/web",
+                5 => "/w/b",
+                _ => "/w/none",
+            };
+            say(&mut s, host, "resource.waiting", hold(pid, cwd));
+        }
+        let health = json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 2,
+                            "heavy_running": 7});
+        say(&mut s, host, "host.health", health.clone());
+
+        let out = heavy(&s, now);
+        assert!(
+            out.contains("HEAVY h: 7 run, 12 wait for the machine"),
+            "{out}"
+        );
+        let oldest = out.lines().find(|l| l.contains("runs (oldest)")).unwrap();
+        assert!(
+            oldest.contains(" b ") && oldest.contains("cargo test"),
+            "{out}"
+        );
+        assert!(
+            out.contains("this host names only the oldest running job"),
+            "{out}"
+        );
+
+        assert_eq!(heavy_place(&s, waits), Some((3, 12)));
+        let out = ps(&s, now, &Default::default());
+        let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(row(waits).contains(" waits 3/12 "), "{out}");
+        assert!(row(works).contains(" working "), "{out}");
+        assert!(
+            out.contains("HEAVY h:") && !out.contains("RESOURCE "),
+            "{out}"
+        );
+
+        let mut whole = health.clone();
+        whole["heavy"] = json!({"running": [
+            {"pid": 1, "since": now, "cwd": "/w/b", "scope": "cargo test"},
+            {"pid": 90, "since": now, "cwd": "/w/a", "scope": "bun test"},
+            {"pid": 91, "since": now, "scope": "cargo build"}
+        ], "next": "next is held by memory"});
+        say(&mut s, host, "host.health", whole);
+        let out = heavy(&s, now);
+        assert!(out.contains("3 run, 12 wait"), "{out}");
+        for (who, scope) in [
+            (" b ", "cargo test"),
+            (" a ", "bun test"),
+            ("pid 91", "cargo build"),
+        ] {
+            let found = |l: &str| l.contains("runs ") && l.contains(who) && l.contains(scope);
+            assert!(out.lines().any(found), "{who}: {out}");
+        }
+        assert!(out.contains("next: next is held by memory"), "{out}");
+        assert!(!out.contains("names only the oldest"), "{out}");
+
+        // A later report without it clears it.
+        say(&mut s, host, "host.health", health);
+        assert_eq!(s.hosts["h"].heavy, None);
+        assert!(heavy(&s, now).contains("7 run"), "{}", heavy(&s, now));
     }
 
     #[test]
