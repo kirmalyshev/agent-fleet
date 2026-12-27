@@ -1560,6 +1560,13 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// PreToolUse hook of the coordinator's chat: allows a command of the fleet's that only
+    /// looks, and says nothing of any other. Always exits 0.
+    Look {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
     /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
     Mail {

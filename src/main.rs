@@ -447,6 +447,24 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 std::process::exit(0);
             }
+            HookCmd::Look { .. } => {
+                let mut input = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                let var = |k: &str| std::env::var(k).ok();
+                // In the seated chat alone, as every hook of its folder.
+                if let Some(paths) = &paths
+                    && seat::coordinator_chat(&paths.dir, var).is_some()
+                    && let Ok(own) = cmdline::this_exe()
+                    && let Some(out) =
+                        chat_folder::look(&input, &own, std::env::var_os("PATH").as_deref())
+                {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout().lock(),
+                        format!("{out}\n").as_bytes(),
+                    );
+                }
+                std::process::exit(0);
+            }
             HookCmd::Mail { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
