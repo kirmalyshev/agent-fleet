@@ -1,5 +1,6 @@
-//! `agent-fleet merge` on OneDev refuses, and pushes nothing (#2141). The server is a stand-in
-//! that answers from a bare repository and notes every attempt to push to it.
+//! `agent-fleet merge` on OneDev and on GitLab refuses, and pushes nothing (#2141). The server is
+//! a stand-in that answers from a bare repository and notes every attempt to push to it. A file
+//! in its folder changes what it says of the merge request.
 
 #![cfg(unix)]
 
@@ -41,12 +42,14 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
         for mut c in listener.incoming().flatten() {
             let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
             let first = lines.next().and_then(Result::ok).unwrap_or_default();
-            while lines
-                .next()
-                .and_then(Result::ok)
-                .is_some_and(|l| !l.is_empty())
-            {}
-            seen.lock().unwrap().push(first.clone());
+            let headers: Vec<String> = lines
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .collect();
+            seen.lock()
+                .unwrap()
+                .push(format!("{first} | {}", headers.join(" | ")));
             let at = first.split(' ').nth(1).unwrap_or_default();
             let tip = |branch: &str| {
                 sh(
@@ -56,6 +59,13 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             };
             let (status, body) = if at.contains("git-receive-pack") {
                 ("401 Unauthorized", String::new())
+            } else if at.starts_with("/api/v4/") {
+                let tried = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a.contains("git-receive-pack"));
+                ("200 OK", gitlab(&t, at, tried))
             } else if at == "/~api/users/me" {
                 ("200 OK", r#"{"id":1,"name":"robot"}"#.into())
             } else if at.starts_with("/~api/pulls?") {
@@ -103,6 +113,58 @@ fn post(addr: &str, token: &str, event: &str) {
     );
 }
 
+/// What the stand-in answers as a GitLab does.
+/// With a file `lands`, a push that was tried reads as arrived, its answer lost, and the branch
+/// as one that got another commit meanwhile.
+fn gitlab(t: &Path, at: &str, tried: bool) -> String {
+    let tip = |branch: &str| {
+        sh(
+            t,
+            &format!("git -C origin.git rev-parse refs/heads/{branch}"),
+        )
+    };
+    let has = |name: &str| t.join(name).exists();
+    if at == "/api/v4/user" {
+        r#"{"id":1,"username":"robot"}"#.into()
+    } else if at == "/api/v4/projects/team%2Fapp" {
+        r#"{"id":2,"default_branch":"base","merge_method":"merge"}"#.into()
+    } else if at.ends_with("/merge_ref") {
+        r#"{"commit_id":"made"}"#.into()
+    } else if at == "/api/v4/projects/team%2Fapp/merge_requests/2" {
+        let projects = if has("fork") {
+            r#""source_project_id":9,"target_project_id":2,"#
+        } else if has("unnamed") {
+            ""
+        } else {
+            r#""source_project_id":2,"target_project_id":2,"#
+        };
+        let status = if has("draft") {
+            "draft_status"
+        } else {
+            "mergeable"
+        };
+        let state = if has("merged") { "merged" } else { "opened" };
+        format!(
+            r#"{{"iid":2,"state":"{state}",{projects}"sha":"{}","source_branch":"feat","target_branch":"base","detailed_merge_status":"{status}"}}"#,
+            tip("feat")
+        )
+    } else if let Some(branch) = at.strip_prefix("/api/v4/projects/2/repository/branches/") {
+        let at = match (tried && has("lands"), branch) {
+            (true, "base") => sh(t, "git -C origin.git rev-parse refs/merge-requests/2/merge"),
+            (true, _) => "9".repeat(40),
+            (false, _) => tip(branch),
+        };
+        format!(r#"{{"commit":{{"id":"{at}"}}}}"#)
+    } else if at.contains("/statuses?") {
+        let status = if has("red") { "failed" } else { "success" };
+        format!(r#"[{{"name":"check: [a]","status":"{status}"}}]"#)
+    } else if at.contains("/notes") {
+        "[]".into()
+    } else {
+        "{}".into()
+    }
+}
+
 struct Fleet {
     /// Ends the hub and removes the folder: before `home`.
     _watch: Watch,
@@ -128,6 +190,8 @@ impl Fleet {
             ("AGENT_FLEET_TOKEN_FILE", path("token")),
             ("AGENT_FLEET_HUB", format!("http://{}", self.addr)),
             ("AGENT_FLEET_HOST", "h".into()),
+            // A preview that stays wrong is read 5 times: the pauses are what this shortens.
+            ("AGENT_FLEET_TEST_TICK_MS", "10".into()),
         ]
     }
 
@@ -159,6 +223,11 @@ impl Fleet {
     /// A hub, a stand-in server, and pull request 2 of `team/app`, approved at its head. Its
     /// gate runs `during`, a shell script, when there is one.
     fn start() -> Self {
+        Self::on("onedev")
+    }
+
+    /// The same on a server of the `kind`.
+    fn on(kind: &str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let t = home.path();
         sh(
@@ -187,13 +256,21 @@ impl Fleet {
             "git commit -q --allow-empty -m feat && git push -q origin HEAD:refs/heads/feat HEAD:refs/pulls/2/head",
         );
         let head = sh(&t.join("app"), "git rev-parse HEAD");
+        let merge_at = match kind {
+            "gitlab" => "refs/merge-requests/2",
+            _ => "refs/pulls/2",
+        };
+        sh(
+            &t.join("app"),
+            &format!("git push -q origin HEAD:{merge_at}/head"),
+        );
         let merge = sh(
             &t.join("app"),
             "git commit-tree -p HEAD~1 -p HEAD -m merge 'HEAD^{tree}'",
         );
         sh(
             &t.join("app"),
-            &format!("git push -q origin {merge}:refs/pulls/2/merge && git reset -q --hard HEAD~1"),
+            &format!("git push -q origin {merge}:{merge_at}/merge && git reset -q --hard HEAD~1"),
         );
         let (url, asked) = server(t);
         std::fs::create_dir_all(t.join("cfg")).unwrap();
@@ -201,7 +278,7 @@ impl Fleet {
         std::fs::write(
             t.join("cfg/fleet.toml"),
             format!(
-                "[repos]\n\"team/app\" = \"{0}/app\"\n[forge.\"team/app\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = \"{0}/onedev-token\"\nrequired_jobs = [\"check\"]\n",
+                "[repos]\n\"team/app\" = \"{0}/app\"\n[forge.\"team/app\"]\nkind = \"{kind}\"\nurl = \"{url}/team/app\"\ntoken_file = \"{0}/onedev-token\"\nrequired_jobs = [\"check\"]\n",
                 t.display()
             ),
         )
@@ -257,6 +334,20 @@ impl Fleet {
         self.run("lead", &["merge", "team/app#pr2", &self.head])
     }
 
+    /// A header in the checkout for the very address the fleet pushes to.
+    fn own_header_at_the_push_address(&self) {
+        let fleet_toml = std::fs::read_to_string(self.at().join("cfg/fleet.toml")).unwrap();
+        let url = fleet_toml
+            .lines()
+            .find_map(|l| l.strip_prefix("url = "))
+            .unwrap()
+            .trim_matches('"');
+        sh(
+            &self.at().join("app"),
+            &format!("git config 'http.{url}.extraHeader' 'Authorization: Basic cGVyc29u'"),
+        );
+    }
+
     /// Whether git came to the server to push.
     fn pushed(&self) -> bool {
         let asked = self.asked.lock().unwrap();
@@ -275,9 +366,23 @@ fn a_refused_push_is_said_and_no_credential_helper_is_asked() {
         asked.display()
     );
     sh(&fleet.at().join("app"), &helper);
+    // A header of the person's own for this server, which must not go along.
+    fleet.own_header_at_the_push_address();
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("the push was refused"), "{said}");
     assert!(fleet.pushed(), "{said}");
+    let signed: Vec<String> = fleet
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a.contains("git-receive-pack"))
+        .cloned()
+        .collect();
+    for push in signed {
+        assert_eq!(push.matches(" | ").count(), 1, "{push}");
+        assert!(push.ends_with("Authorization: Bearer test"), "{push}");
+    }
     assert!(!asked.exists(), "a credential helper was asked: {said}");
 }
 
@@ -348,4 +453,133 @@ fn a_hold_that_arrives_while_the_gate_runs_stops_the_push() {
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("an unread HOLD"), "{said}");
     assert!(!fleet.pushed(), "{said}");
+}
+
+/// The control of the next one: all is well on GitLab too, and the push is tried.
+#[test]
+fn a_merge_on_gitlab_that_all_is_well_with_is_pushed() {
+    let fleet = Fleet::on("gitlab");
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("the push was refused"), "{said}");
+    assert!(fleet.pushed(), "{said}");
+}
+
+#[test]
+fn what_gitlab_alone_refuses_is_not_pushed() {
+    for (flag, words) in [
+        ("fork", "comes from a fork"),
+        ("unnamed", "comes from a fork, or names no project"),
+        ("red", "is failure"),
+        ("draft", "cannot be merged: draft_status"),
+    ] {
+        let fleet = Fleet::on("gitlab");
+        std::fs::write(fleet.at().join(flag), "").unwrap();
+        let (ok, said) = fleet.merge();
+        assert!(!ok && said.contains(words), "{flag}: {said}");
+        assert!(!fleet.pushed(), "{flag}: {said}");
+    }
+    // The base has a commit the branch does not hold.
+    let fleet = Fleet::on("gitlab");
+    let app = fleet.at().join("app");
+    let other = sh(
+        &app,
+        "git commit-tree -p origin/base -m other 'origin/base^{tree}'",
+    );
+    sh(&app, &format!("git push -q origin {other}:refs/heads/base"));
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("the branch is behind base"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+#[test]
+fn a_merge_request_that_is_merged_is_said_to_be_so() {
+    let fleet = Fleet::on("gitlab");
+    std::fs::write(fleet.at().join("merged"), "").unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(ok && said.contains("was already MERGED (head "), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+/// Nothing more is pushed for it: the merge stands, and the commit that missed it is named.
+#[test]
+fn a_commit_that_came_after_the_last_look_is_said_not_to_have_landed() {
+    let fleet = Fleet::on("gitlab");
+    std::fs::write(fleet.at().join("lands"), "").unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(ok && said.contains("MERGED at "), "{said}");
+    assert!(
+        said.contains("feat has newer commits (it is at 99999999) which did not land"),
+        "{said}"
+    );
+}
+
+/// GitLab builds the head, so its merge has to hold the head's files.
+#[test]
+fn a_merge_of_another_tree_is_not_pushed() {
+    let fleet = Fleet::on("gitlab");
+    let app = fleet.at().join("app");
+    // A tree with a file, which the head's has not.
+    let wrong = sh(
+        &app,
+        &format!(
+            "blob=$(echo x | git hash-object -w --stdin) && tree=$(printf '100644 blob %s\\tx\\n' $blob | git mktree) && git commit-tree -p origin/base -p {} -m m $tree",
+            fleet.head
+        ),
+    );
+    sh(
+        &app,
+        &format!("git push -qf origin {wrong}:refs/merge-requests/2/merge"),
+    );
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("is not the head's"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+/// The rewrites a person has for their own pushes, often to SSH, take nothing of the fleet's.
+#[test]
+fn a_rewrite_of_the_address_in_the_checkout_does_not_move_the_push() {
+    // GitLab's push address ends in `.git`.
+    for (kind, suffix, exact) in [
+        ("onedev", "", false),
+        ("onedev", "", true),
+        ("gitlab", ".git", false),
+        ("gitlab", ".git", true),
+    ] {
+        let fleet = Fleet::on(kind);
+        let mark = fleet.at().join("ssh-ran");
+        let ssh = fleet.at().join("ssh.sh");
+        std::fs::write(&ssh, format!("touch {}\nexit 1\n", mark.display())).unwrap();
+        let toml = std::fs::read_to_string(fleet.at().join("cfg/fleet.toml")).unwrap();
+        let url = toml.lines().find_map(|l| l.strip_prefix("url = ")).unwrap();
+        let url = url.trim_matches('"');
+        let prefix = match exact {
+            true => format!("{url}{suffix}"),
+            false => url.trim_end_matches("team/app").to_string(),
+        };
+        sh(
+            &fleet.at().join("app"),
+            &format!(
+                "git config 'url.git@one.invalid:.insteadOf' '{prefix}' && git config 'url.git@two.invalid:.pushInsteadOf' '{prefix}'"
+            ),
+        );
+        let out = fleet
+            .command()
+            .args([
+                "--as",
+                "agent:h/s/lead",
+                "merge",
+                "team/app#pr2",
+                &fleet.head,
+            ])
+            .env("GIT_SSH_COMMAND", format!("sh {}", ssh.display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!mark.exists(), "{said}");
+        match exact {
+            true => assert!(said.contains("git's settings rewrite"), "{said}"),
+            false => assert!(said.contains("the push was refused"), "{said}"),
+        }
+        assert_eq!(fleet.pushed(), !exact, "{said}");
+    }
 }
