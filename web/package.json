@@ -9,7 +9,7 @@
     "build": "bun run --bun astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && bun run --bun tsc && bun run --bun vite build",
     "test": "bun test/shards.ts all",
     "test:shard": "bun test/shards.ts",
-    "picture:disk": "bun test/diskPicture.ts"
+    "picture:stats": "bun test/statsPicture.ts"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.36",

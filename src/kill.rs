@@ -571,6 +571,25 @@ pub fn is_agent_program(t: &Table, pid: u32) -> bool {
     agents().contains(&name(t, pid))
 }
 
+/// Whether the process `me` is a person's own command (#2674): at a terminal, with its parents
+/// readable up to the first one (init, or in a container the one `docker exec` started) and no
+/// agent program among them. The environment is not asked, so
+/// unsetting it changes nothing. A rule of good faith, not a lock. `Err` says which failed.
+pub(crate) fn person(t: &Table, me: u32, terminal: bool) -> Result<(), &'static str> {
+    if !terminal {
+        return Err("standard input is not a terminal");
+    }
+    let above = ancestors(t, me);
+    let top = above.last().copied().unwrap_or(me);
+    if t.get(&top).is_none_or(|p| p.ppid != 0) {
+        return Err("this command's parent processes cannot be read up to the first one");
+    }
+    if above.iter().any(|&p| is_agent_program(t, p)) {
+        return Err("an agent program is among this command's parent processes");
+    }
+    Ok(())
+}
+
 /// An agent: a known agent program, or whatever a pane's shell runs.
 fn is_agent(t: &Table, pid: u32) -> bool {
     agents().contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
@@ -3195,5 +3214,60 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod person_tests {
+    use super::*;
+
+    /// A table of `(pid, parent, program)`.
+    fn table(rows: &[(u32, u32, &str)]) -> Table {
+        rows.iter()
+            .map(|&(pid, ppid, name)| {
+                let p = Proc {
+                    ppid,
+                    name: name.into(),
+                    args: None,
+                    service: None,
+                };
+                (pid, p)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_person_is_at_a_terminal_with_no_agent_program_above() {
+        let own = [
+            (1, 0, "init"),
+            (2, 1, "tmux: server"),
+            (3, 2, "zsh"),
+            (4, 3, "agent-fleet"),
+        ];
+        assert_eq!(person(&table(&own), 4, true), Ok(()));
+        // A shell `docker exec` started has no parent in its container.
+        let exec = [(7, 0, "bash"), (4, 7, "agent-fleet")];
+        assert_eq!(person(&table(&exec), 4, true), Ok(()));
+        let why =
+            |rows: &[(u32, u32, &str)], terminal| person(&table(rows), 4, terminal).unwrap_err();
+        assert!(why(&own, false).contains("terminal"));
+        // A `!` line of an agent program, and a pane of a server an agent started.
+        let bang = [
+            (1, 0, "init"),
+            (2, 1, "claude"),
+            (3, 2, "bash"),
+            (4, 3, "agent-fleet"),
+        ];
+        assert!(why(&bang, true).contains("agent program"));
+        let server = [
+            (1, 0, "init"),
+            (2, 1, "codex"),
+            (3, 2, "herdr"),
+            (4, 3, "agent-fleet"),
+        ];
+        assert!(why(&server, true).contains("agent program"));
+        // A parent that cannot be read.
+        assert!(why(&own[1..], true).contains("cannot be read"));
+        assert!(why(&[(1, 0, "init"), (4, 3, "agent-fleet")], true).contains("cannot be read"));
     }
 }

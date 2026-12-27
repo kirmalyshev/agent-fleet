@@ -225,6 +225,102 @@ where
     }
 }
 
+/// Whether this command is a person's own (#2674); `Err` says why it is taken for an agent's.
+fn person() -> Result<(), String> {
+    use std::io::IsTerminal;
+    let table = crate::kill::names().map_err(|e| format!("the processes cannot be read: {e:#}"))?;
+    let terminal = std::io::stdin().is_terminal();
+    crate::kill::person(&table, std::process::id(), terminal).map_err(str::to_string)
+}
+
+/// Whether the machine's fleet.toml lets agents retire by hand. Unread counts as not.
+fn by_agents(ctx: &Ctx) -> bool {
+    let file = crate::fleet_config::machine_dir(&ctx.cli.instance).map(|d| d.join("fleet.toml"));
+    let cfg = file
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| crate::fleet_config::FleetConfig::parse(&s).ok());
+    matches!(
+        cfg.and_then(|c| c.retire),
+        Some(crate::fleet_config::Retire::Table(t)) if t.by_agents
+    )
+}
+
+/// What a refusal tells whoever ran the command.
+const PERSON: &str = "A person runs it in a terminal of their own, outside every agent.";
+
+/// The hub's state, never the local copy: an agent's retire is refused while the hub is away.
+async fn hub_state(ctx: &Ctx) -> Result<State> {
+    let client = ctx.client()?;
+    client.state().await.context(
+        "nothing was retired: an agent's retire is checked against the hub, which does not answer",
+    )
+}
+
+/// Refuses an agent's `retire <agent>` without the person's yes.
+async fn gate(
+    ctx: &Ctx,
+    agent: &str,
+    by: &str,
+    card: Option<&str>,
+    decide: Option<retire::Decide>,
+) -> Result<()> {
+    let Err(why) = person() else {
+        return Ok(());
+    };
+    if by_agents(ctx) {
+        return Ok(());
+    }
+    if matches!(decide, Some(retire::Decide::Delete)) {
+        bail!(
+            "nothing was retired: a yes to retiring an agent is no yes to deleting its unsaved \
+             work; use --decide=keep or --decide=stash ({why}). {PERSON}"
+        );
+    }
+    let state = hub_state(ctx).await?;
+    if state.retires_setup_probe(by, agent) {
+        return Ok(());
+    }
+    let refused = match card {
+        Some(card) => match state.card_to_retire(card, agent) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
+        None => "an agent retires another only with the person's yes".into(),
+    };
+    bail!(
+        "nothing was retired: {refused} ({why}). Close its task and the cleanup takes the agent. \
+         If it has to go by hand: agent-fleet ask retire {agent} '<why>', then agent-fleet retire \
+         {agent} --card <id>. {PERSON}"
+    )
+}
+
+/// Refuses an agent's `retire --worktree` of the tree an agent is in.
+async fn gate_tree(ctx: &Ctx, tree: &str) -> Result<()> {
+    let Err(why) = person() else {
+        return Ok(());
+    };
+    if by_agents(ctx) {
+        return Ok(());
+    }
+    let state = hub_state(ctx).await?;
+    let real = std::fs::canonicalize(tree).ok();
+    let real = real
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or(tree);
+    let host = ctx.host_name();
+    let held = [tree, real]
+        .into_iter()
+        .find_map(|t| state.agent_in_tree(&host, t));
+    match held {
+        Some(agent) => bail!(
+            "nothing was retired: {tree} is the tree of {agent}, and an agent retires another \
+             only by `agent-fleet retire {agent} --card <id>` ({why}). {PERSON}"
+        ),
+        None => Ok(()),
+    }
+}
+
 pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     let Cmd::Retire {
         agent,
@@ -235,6 +331,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         result,
         give_up,
         host: on,
+        card,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -247,6 +344,9 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
             return give_up_there(ctx, on, wt).await;
         }
         let state = ctx.state().await?;
+        if !*give_up {
+            gate_tree(ctx, wt).await?;
+        }
         if *give_up {
             let host = ctx.host_name();
             let caller = crate::signal::who(&host).await.map(|(agent, _)| agent);
@@ -308,6 +408,11 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         &ctx.cli.project,
         &me.id,
     )?;
+    // As given: `ask_id` names open questions, and this one has its answer.
+    let card = card.clone();
+    if !*pane_only {
+        gate(ctx, &req.agent, &me.id, card.as_deref(), *decide).await?;
+    }
     let target_agent = req.agent.clone();
     let target_host = req.host.clone();
     // A handoff-replaced incarnation is not the standing lead — the role moved with
@@ -327,7 +432,8 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     if let Some(why) = retire::unheard(&state, &target_agent, &target_host, chrono::Utc::now()) {
         bail!("{agent}: {why}");
     }
-    let e = Envelope::new(me, &project, body);
+    let mut e = Envelope::new(me, &project, body);
+    e.re = card;
     let (ty, id) = (e.body.type_name(), e.id.clone());
     // The hub's append order is the life-pinning order: a spooled request the host has
     // not seen is not a retire this command can wait on, so it is sent or refused here.
