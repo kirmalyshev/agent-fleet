@@ -4883,7 +4883,7 @@ A handshake message is at most 512 bytes. After message 4 each direction carries
 transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
 included.
 
-**A pane on another machine** (#2500) is read only. The host dials the hub with a pane token
+**A pane on another machine** (#2500) is read, and typed into where its owner says so. The host dials the hub with a pane token
 (`mint-token panes:<host>`, a line `panes:<host> <token>` in `pane-tokens` beside the token table,
 read at each connection; it is no scope: every other path answers `401`, and the two paths above
 answer `401` to the shared and `host:` tokens). The host offers only while its `panes.toml` says
@@ -4891,7 +4891,16 @@ answer `401` to the shared and `host:` tokens). The host offers only while its `
 first frame and each second after. On `/board/pane` the hub upgrades and sends first
 `{"type":"machine","host","typing":false,"why"}` and `answers`, then the host's
 `terminal.frame`, `refused` and `gone` messages; nothing else of a host passes. The hub answers
-`probe` itself and refuses every other input, which no host receives. `gone` with `"final": true`
+`probe` itself and refuses every other input, which no host receives. Except when the host says
+`{"type":"typing","on":true}` as the first message of the view: then the hub sends a second
+`machine` with `"typing":true`, `composes` and, where the program has one, `newline`; passes the
+browser's `text`, `paste`, `key` and `send` (without files) to that host, each with its `n`; and
+passes the host's `typed`. The host answers for them as a pane of the hub's own does; `file`, a
+`send` with files, `history`, `fit` and `release` the hub refuses itself, without a number. Before
+each one it passes on, the agent is still that one, the phone still paired and the host's pane
+token still there, or the view ends. The hub logs once a view that the board or a paired phone
+typed, never what. An older host never says it types and so gets no input; an older hub drops the
+word. `gone` with `"final": true`
 is not tried again; without it the page retries. At most 4 views a host; a host has 10 s to answer;
 the hub holds one message of at most 4 MiB a view, and ends one whose browser takes nothing for
 30 s. Nothing shown is logged or kept. Once reading of a machine is on, whoever holds the hub's

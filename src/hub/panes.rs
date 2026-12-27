@@ -345,7 +345,7 @@ async fn open(
 }
 
 /// What the browser may send: never a pane id, never a command.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Input {
     /// Bytes as typed.
@@ -391,8 +391,9 @@ enum Input {
 }
 
 /// One message and the page's number for it: `typed` and `refused` name it back.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Sent {
+    #[serde(skip_serializing_if = "Option::is_none")]
     n: Option<u64>,
     #[serde(flatten)]
     input: Input,
@@ -408,7 +409,7 @@ fn printable(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Arrow {
     Up,

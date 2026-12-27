@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{CHECK, STALLED, Seat, replaced};
+use super::{CHECK, Input, STALLED, Seat, Sent, replaced};
 use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
@@ -255,10 +255,7 @@ pub(super) async fn view(mut browser: WebSocket, hub: Shared, seat: Seat, ping: 
     let (stage, socket) = asking(&stage, &mut browser, came).await;
     let stage = match socket {
         Some((host, token)) => {
-            let by = match seat.peer {
-                Some(_) => "a paired phone",
-                None => "the board",
-            };
+            let by = by(&seat);
             eprintln!("agent-fleet hub: {by} opened a view of {}", seat.agent);
             let stage = live(&stage, &mut browser, host, &token, &hub, &seat, ping).await;
             eprintln!("agent-fleet hub: the view of {} by {by} ended", seat.agent);
@@ -273,6 +270,14 @@ pub(super) async fn view(mut browser: WebSocket, hub: Shared, seat: Seat, ping: 
     }
     let _ = browser.send(Message::Close(None)).await;
     drop(place);
+}
+
+/// Who has a view, as the hub's log names them.
+fn by(seat: &Seat) -> &'static str {
+    match seat.peer {
+        Some(_) => "a paired phone",
+        None => "the board",
+    }
 }
 
 async fn say(socket: &mut WebSocket, text: String) -> Option<()> {
@@ -290,18 +295,20 @@ fn probed(text: &str) -> Option<String> {
 
 #[derive(Debug, PartialEq)]
 enum Passed {
+    Typed,
     Frame,
     Refused,
     Gone,
 }
 
-/// What a host's message is, when it is one a read view may show.
-fn passed(text: &str) -> Option<Passed> {
+/// What a host's message is, when it is one the page may get: `typed` only of a host that types.
+fn passed(text: &str, types: bool) -> Option<Passed> {
     #[derive(Deserialize)]
     struct Kind<'a> {
         r#type: &'a str,
     }
     match serde_json::from_str::<Kind>(text).ok()?.r#type {
+        "typed" if types => Some(Passed::Typed),
         "terminal.frame" => Some(Passed::Frame),
         "refused" => Some(Passed::Refused),
         "gone" => Some(Passed::Gone),
@@ -309,7 +316,44 @@ fn passed(text: &str) -> Option<Passed> {
     }
 }
 
-/// Every other input of the browser's, refused under its number.
+/// A host's first message on a view, when its owner lets one type there.
+fn says_it_types(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|v| v["type"] == "typing" && v["on"] == true)
+}
+
+/// What opens the page's controls, said before the view's first frame.
+fn typing_opens(seat: &Seat) -> Vec<String> {
+    let mut said = vec![
+        json!({ "type": "machine", "host": seat.host, "typing": true }),
+        json!({ "type": "composes" }),
+    ];
+    if let Some(text) = seat.newline {
+        said.push(json!({ "type": "newline", "text": text }));
+    }
+    said.iter().map(Value::to_string).collect()
+}
+
+/// What of the browser's goes to a host that types, built anew from what was understood: words,
+/// keys and the composer's message. A file is a path on this machine, a size would be the
+/// owner's terminal's, and history is not built. The host answers for what it gets, in order;
+/// what the hub refuses carries no number, which would settle the ones still on their way.
+fn forwarded(text: &str) -> Result<String, String> {
+    let sent: Sent = serde_json::from_str(text).map_err(|_| "the hub does not know that")?;
+    let why = match &sent.input {
+        Input::Text { .. } | Input::Paste { .. } | Input::Key { .. } => None,
+        Input::Send { files, .. } if files.is_empty() => None,
+        Input::Send { .. } | Input::File { .. } => Some("no file can be sent there"),
+        Input::History { .. } => Some("there is no history of a pane there"),
+        Input::Fit { .. } | Input::Release => Some("a pane there cannot be resized"),
+        Input::Probe => Some("the hub answers that itself"),
+    };
+    match why {
+        Some(why) => Err(why.into()),
+        None => serde_json::to_string(&sent).map_err(|e| e.to_string()),
+    }
+}
+
+/// An input of the browser's for a host that does not type, refused under its number.
 fn refusal(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
     let mut said = json!({ "type": "refused", "reason": "typing there is not built yet" });
@@ -335,7 +379,8 @@ async fn asking(
             () = &mut limit => break (Step::End(End::NoAnswer), None),
             said = browser.recv() => match said {
                 Some(Ok(Message::Text(text))) => {
-                    if let Some(answer) = probed(&text)
+                    // No host has said it types yet: input is refused, not dropped.
+                    if let Some(answer) = probed(&text).or_else(|| refusal(&text))
                         && say(browser, answer).await.is_none()
                     {
                         break (Step::End(End::Browser), None);
@@ -359,6 +404,23 @@ async fn live(
     ping: Duration,
 ) -> Stage {
     let tokens = hub.lock().unwrap().pane_tokens.clone();
+    let taken_away = || {
+        let held = tokens.as_deref().and_then(|t| Tokens::pane_host(t, token));
+        (held.as_deref() != Some(seat.host.as_str()))
+            .then(|| End::Final("that host's pane token was taken away".into()))
+    };
+    // Why nothing more may pass between this browser and that pane.
+    let over = || {
+        if let Some(why) = replaced(hub, seat) {
+            return Some(End::Final(why));
+        }
+        if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
+            return Some(End::Browser);
+        }
+        taken_away()
+    };
+    // The host says that it types first or never: the page decides its look before a frame.
+    let (mut first, mut types, mut typed) = (true, false, false);
     let mut check = tokio::time::interval(CHECK);
     let mut beat = tokio::time::interval_at((Instant::now() + ping).into(), ping);
     // Pings sent and not yet followed by anything heard: the browser's, then the host's.
@@ -368,9 +430,20 @@ async fn live(
             said = host.recv() => match said {
                 Some(Ok(Message::Text(text))) => {
                     host_quiet = 0;
+                    if std::mem::take(&mut first) && says_it_types(&text) {
+                        types = true;
+                        let mut stalled = false;
+                        for said in typing_opens(seat) {
+                            stalled = stalled || say(browser, said).await.is_none();
+                        }
+                        if stalled {
+                            break End::Stalled;
+                        }
+                        continue;
+                    }
                     // Nothing else of a host reaches the page: not a word that would have it
                     // offer typing, from whoever holds that host's token.
-                    let Some(kind) = passed(&text) else { continue };
+                    let Some(kind) = passed(&text, types) else { continue };
                     if say(browser, text.as_str().to_string()).await.is_none() {
                         break End::Stalled;
                     }
@@ -384,8 +457,28 @@ async fn live(
             said = browser.recv() => match said {
                 Some(Ok(Message::Text(text))) => {
                     browser_quiet = 0;
-                    // Answered here: no keystroke leaves the hub for another machine.
-                    let answer = probed(&text).or_else(|| refusal(&text));
+                    let answer = match probed(&text) {
+                        Some(answer) => Some(answer),
+                        // No keystroke leaves the hub for a host that does not type.
+                        None if !types => refusal(&text),
+                        None => match forwarded(&text) {
+                            Ok(input) => {
+                                if let Some(end) = over() {
+                                    break end;
+                                }
+                                // Who, once a view; never what.
+                                if !std::mem::replace(&mut typed, true) {
+                                    let by = by(seat);
+                                    eprintln!("agent-fleet hub: {by} typed into {}", seat.agent);
+                                }
+                                if say(&mut host, input).await.is_none() {
+                                    break End::Lost;
+                                }
+                                None
+                            }
+                            Err(why) => Some(super::refused(&why)),
+                        },
+                    };
                     if let Some(answer) = answer
                         && say(browser, answer).await.is_none()
                     {
@@ -396,16 +489,8 @@ async fn live(
                 _ => break End::Browser,
             },
             _ = check.tick() => {
-                if let Some(why) = replaced(hub, seat) {
-                    break End::Final(why);
-                }
-                if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
-                    break End::Browser;
-                }
-                if tokens.as_deref().and_then(|t| Tokens::pane_host(t, token)).as_deref()
-                    != Some(seat.host.as_str())
-                {
-                    break End::Final("that host's pane token was taken away".into());
+                if let Some(end) = over() {
+                    break end;
                 }
             }
             _ = beat.tick() => {
@@ -614,14 +699,41 @@ mod tests {
             r#"{"type":"history","text":"x"}"#,
             "not json",
         ] {
-            assert_eq!(passed(said), None, "{said}");
+            assert_eq!(passed(said, true), None, "{said}");
         }
+        let typed = r#"{"type":"typed","n":1}"#;
+        assert_eq!(passed(typed, false), None);
+        assert_eq!(passed(typed, true), Some(Passed::Typed));
         assert_eq!(
-            passed(r#"{"type":"gone","reason":"x"}"#),
+            passed(r#"{"type":"gone","reason":"x"}"#, false),
             Some(Passed::Gone)
         );
         let frame = r#"{"type":"terminal.frame","bytes":""}"#;
-        assert_eq!(passed(frame), Some(Passed::Frame));
+        assert_eq!(passed(frame, false), Some(Passed::Frame));
+    }
+
+    #[test]
+    fn only_words_keys_and_the_composers_message_go_to_a_host() {
+        for said in [
+            r#"{"type":"text","text":"a","n":1}"#,
+            r#"{"type":"paste","text":"a\nb","n":2}"#,
+            r#"{"type":"key","key":"up","n":3}"#,
+            r#"{"type":"send","text":"a","files":[],"anyway":false,"n":4}"#,
+        ] {
+            let got: Value = serde_json::from_str(&forwarded(said).unwrap()).unwrap();
+            assert_eq!(got, serde_json::from_str::<Value>(said).unwrap());
+        }
+        for said in [
+            r#"{"type":"send","text":"a","files":["f"],"n":1}"#,
+            r#"{"type":"file","file":"f"}"#,
+            r#"{"type":"history"}"#,
+            r#"{"type":"fit","cols":80,"rows":24}"#,
+            r#"{"type":"release"}"#,
+            r#"{"type":"typing","on":true}"#,
+            "not json",
+        ] {
+            assert!(forwarded(said).is_err(), "{said}");
+        }
     }
 
     #[test]
