@@ -1102,6 +1102,7 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
     ));
     let name = path.display().to_string();
     if let Err(e) = git(checkout, &["worktree", "add", "--detach", &name, &remote]).await {
+        // lint-allow(proof): what a failed `worktree add` left at the path this run made up
         let _ = tokio::fs::remove_dir_all(&path).await;
         bail!("git worktree add {remote} in {}: {e}", checkout.display());
     }
