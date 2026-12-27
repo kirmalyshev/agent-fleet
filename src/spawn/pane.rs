@@ -111,6 +111,7 @@ pub(super) async fn brief_send(
     pane: &str,
 ) -> Result<Brief> {
     let sock = &host.cfg.mux;
+    crate::typed::note(&host.cfg.data_dir, brief);
     let wait = |until: &[&str], ms: u64| {
         herdr_call(
             sock,

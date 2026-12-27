@@ -674,6 +674,7 @@ async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
 }
 
 async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
+    crate::typed::note(&host.cfg.data_dir, text);
     herdr_call(
         &host.cfg.mux,
         "agent.prompt",

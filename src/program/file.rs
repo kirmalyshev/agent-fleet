@@ -78,6 +78,7 @@ const CAREFUL: Program = Program {
     cache_dir: None,
     ends_turn_with: None,
     turn_prompt: None,
+    typed: None,
     newline: None,
     screen: ProgramScreen {
         blocking: None,

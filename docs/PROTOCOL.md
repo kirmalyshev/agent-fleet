@@ -202,7 +202,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
 |  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal (`task add --no-goal`, `task off-goal`). By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |
-| said | `said.kept` | speaker (`person`, `agent`), chars (of the masked text), text? — words said in the pane of the writing agent (#2509), passwords and tokens masked before they leave the machine. Before it takes its lock the hub cuts the text to twice the limit, masks it again and cuts it to the limit (8 KiB of a person's, 4 KiB of an agent's), keeps it in a table `said` of its own and stores the event without `text`, so it can be forgotten; the event stays as long as the log. Read by nothing in `State`. No writer yet | envelope `task`? | agent |
+| said | `said.kept` | speaker (`person`, `agent`), chars (of the masked text), text? — words said in the pane of the writing agent (#2509), passwords and tokens masked before they leave the machine. Before it takes its lock the hub cuts the text to twice the limit, masks it again and cuts it to the limit (8 KiB of a person's, 4 KiB of an agent's), keeps it in a table `said` of its own and stores the event without `text`, so it can be forgotten; the event stays as long as the log. Read by nothing in `State`. `hook signal` writes it at a turn's end (below) | envelope `task`? | agent |
 | decisions | `answer.marked` | decision (bool) — the answer is a decision, or only a question or a comment. By the asker, a lead above it, the coordinator or the person; once the person has said, only they change it ([Decisions](#decisions)) | re = the `ask.answered`, or the `ask.withdrawn` with `answer` | agent, human |
 |  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
 |  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
@@ -2643,8 +2643,17 @@ Devin CLI and Codex match where their hook payloads share the shape.
 | `PostCompaction` (Devin CLI), `PostCompact` (Claude Code), not `trigger: manual` | `compacted` |
 | `Stop` | `turn_end` |
 | `PreCompact` `trigger: manual`, `SessionStart` | `context_reset` (a ring typed before it is no longer `taken`, #811; wire `SessionStart` to `agent-fleet hook signal || true` to get it for `/clear` and resume) |
-| `UserPromptSubmit` | `prompt` (`detail` = the event id when the prompt is an agent-fleet doorbell, else none; the prompt text is never sent). For a prompt that is no doorbell, under Claude Code, with a card of the agent open for the operator, it also prints `additionalContext` naming the card and `ask withdraw` (#2509) |
+| `UserPromptSubmit` | `prompt` (`detail` = the event id when the prompt is an agent-fleet doorbell, else none; the signal carries no text). For a prompt that is no doorbell, under Claude Code, with a card of the agent open for the operator, it also prints `additionalContext` naming the card and `ask withdraw` (#2509) |
 | statusline `context_window.used_percentage` ≥ 90 | `context_full`, once per session (deduped in `claude-context-full.json` next to `claude-rate-limits.json`, keyed by `session_id`) |
+
+**What is kept of a pane (#2509).** On `Stop`, in a pane the fleet started (`HERDR_ENV` and
+`AGENT_FLEET_PROJECT`), for a program that says how (Claude Code), `hook signal` reads from the
+session's transcript what a person typed since its last read, a line queued behind a running turn
+too, and writes a `said.kept` for each and one for `last_assistant_message`. Passwords and tokens
+are masked before the text reaches the spool. Not kept: a turn with no typed words, doorbells,
+slash and `!` commands, subagents, headless runs, what a host typed itself (noted in `typed.log`),
+the coordinator in a chat with no pane, an adopted agent, and the words of a turn that was
+interrupted until the next turn ends.
 
 `StopFailure`'s `detail` is `error_details` plus the first line of `last_assistant_message`.
 `prompt` and `turn_end` mark a new episode: they clear the stored signal instead of storing

@@ -31,6 +31,7 @@ pub(super) const PROGRAM: Program = Program {
     // Its own reader when its `Stop` means a turn that ran to its end and its transcript tells
     // a typed prompt from a queued one.
     turn_prompt: None,
+    typed: None,
     // `Some` once its own documents or a live run show which bytes make a new line in its box.
     newline: None,
     screen: ProgramScreen {
