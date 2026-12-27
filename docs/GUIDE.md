@@ -1716,8 +1716,8 @@ does not close another agent's card that has a command, comes from a host, or is
 deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
 settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
 What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
-agent before it raises a question: a second card on a task within an hour, or a question already
-answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
+agent before it raises a question: a repeated question, or a second card within an hour on an
+issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
 you answer only "already decided", the agent's lead is told to find the decision, so it does not
 come back to you.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its

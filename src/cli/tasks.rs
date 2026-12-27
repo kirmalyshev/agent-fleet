@@ -1009,7 +1009,8 @@ where
                 && new_fact.is_none()
             {
                 let me = ctx.me().await?.id;
-                if let Some((told, _)) = s.told_it_was_decided(&me, now) {
+                let task = ctx.task_id(task);
+                if let Some(told) = s.told_it_was_decided(&task, &me, question, now) {
                     addressee = s.next_up(&me, |_| false);
                     match &addressee {
                         Some(to) => eprintln!(
@@ -1239,8 +1240,11 @@ async fn look_back(
         }
         return Ok(());
     }
-    let why = if let Some((id, _)) = s.recent_card(task, now) {
-        Some(format!("{task} had a card within the last hour ({id})"))
+    let why = if let Some((id, open)) = s.repeated_card(task, &me, question, now) {
+        Some(match open {
+            true => format!("this question is still open on the board ({id})"),
+            false => format!("{task} had an answered card within the last hour ({id})"),
+        })
     } else {
         found
             .iter()
@@ -2056,6 +2060,33 @@ mod tests {
             "{tells:?}"
         );
 
+        // A lead's standing task takes questions that have nothing to do with each other: a
+        // second one passes while the first is open, and after it is answered.
+        let standing = |question: &'static str| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", ME, "--project", "r", "ask", "task:r/lead", question]);
+            args.extend(["--rule", "money", "--why", "It costs."]);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, Utc::now(), |_, _, _| async { Ok(None) }).await }
+        };
+        standing("Renew the domain for another year?")
+            .await
+            .unwrap();
+        standing("Buy a second build machine?").await.unwrap();
+        let open = standing("Buy a second build machine?").await.unwrap_err();
+        assert!(open.to_string().contains("still open"), "{open}");
+        let renew = raised().await[3].0.clone();
+        answer(renew, "yes").await;
+        standing("Which payment card do we use?").await.unwrap();
+        let again = standing("Renew that domain for two years?")
+            .await
+            .unwrap_err();
+        assert!(again.to_string().contains("answered card"), "{again}");
+
         let found = client
             .decisions(&Sought {
                 words: "API user account",
@@ -2229,11 +2260,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let seed = Client::new(&hub_base, "tok".into(), data.join("spool.jsonl"));
-        // A task for each card: a second one within the hour is refused (#2509).
-        let tasks = std::sync::atomic::AtomicU32::new(1);
         let make_ctx = |q: &str, extra: &[&str]| {
-            let n = tasks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let task = format!("task:r/{n}");
             let mut args = vec!["agent-fleet", "--hub", &hub_base, "--token-file"];
             args.push(token.to_str().unwrap());
             args.extend([
@@ -2242,7 +2269,7 @@ mod tests {
                 "--project",
                 "r",
                 "ask",
-                &task,
+                "task:r/1",
                 q,
                 "--rule",
                 "product choice",
@@ -2379,11 +2406,7 @@ mod tests {
         let token = dir.path().join("token");
         std::fs::write(&token, "tok").unwrap();
         let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
-        // A task for each card: a second one within the hour is refused (#2509).
-        let tasks = std::sync::atomic::AtomicU32::new(1);
         let make_ctx = |q: &str, extra: &[&str]| {
-            let n = tasks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let task = format!("task:r/{n}");
             let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
             args.push(token.to_str().unwrap());
             args.extend([
@@ -2392,7 +2415,7 @@ mod tests {
                 "--project",
                 "r",
                 "ask",
-                &task,
+                "task:r/1",
                 q,
                 "--rule",
                 "product choice",
@@ -2687,7 +2710,7 @@ mod tests {
         let now = Utc::now();
         ask(&run(worker, &[]), now).await.unwrap();
         ask(&run(root, &[]), now).await.unwrap();
-        // A second card on the task within the hour names what changed (#2509).
+        // The same question while its card is open names what changed (#2509).
         let mut again = vec!["--lead", "agent:h/s/x", "--ref", "o/r#9"];
         again.extend(["--new-fact", "another PR"]);
         let named = run(root, &again);
