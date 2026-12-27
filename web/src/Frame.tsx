@@ -76,7 +76,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'GivenGoalLine'>; width?: number}> = {
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'GivenGoalLine' | 'Lightbox' | 'CommandMenu'>; width?: number}> = {
   tree: {View: 'TreeTab'},
   agents: {View: 'Agents'},
   worktrees: {View: 'WorktreesTab'},
@@ -335,7 +335,7 @@ export function Frame({
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
   // What stands in the Inbox for goals fills it too: then there is no prompt, and Start new stays.
-  const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0) + (live.data?.goals?.counts.proposed ?? 0);
+  const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0) + (live.data?.goals?.noted.length ?? 0) + (live.data?.goals?.counts.proposed ?? 0) + Number(!!live.data?.goals?.decisionsFailed);
   const isPromptPage =
     tab === 'inbox' && !!live.data && !goalsAsk && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];

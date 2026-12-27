@@ -363,15 +363,16 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet looks (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds, each parameter set of a job on its own), and an agent can
-open a pull request and comment on one (below). In the machine's `fleet.toml`:
+The fleet lists its pull requests (`dev prs`, with their conflicts and builds, each parameter set
+of a job on its own), and agents open, review, judge and merge them (below). In the machine's
+`fleet.toml`:
 
 ```toml
 [forge."team/app"]
 kind = "onedev"
 url = "https://git.example.org/team/app"   # the server and the project's path
 token_file = "~/.config/agent-fleet/onedev-token"
+required_jobs = ["check"]   # what a merge wants green; without it nothing is merged
 ```
 
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
@@ -391,9 +392,27 @@ Two commands write there, both under the token's account:
 A write is never sent twice: where the answer is lost, the server is asked whether it arrived. On a
 GitHub repository both refuse; use `gh`.
 
-No pull request is reviewed or merged there by the fleet yet. And when it
-is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
-a review is merged by a person.
+A pull request there is written `team/app#pr3`: `team/app#3` is an issue. A spawned agent's brief
+says so. Its `READY` and its review go as on GitHub, with two differences: a `READY` and a verdict
+are taken only at the head the pull request has now, and the account of the token must be able to
+read the project's code. No command reads an issue's or a pull request's text there, so a reviewer works from the commits.
+
+`agent-fleet merge team/app#pr3 <sha>` merges one pull request at a time (no `--batch`), and only
+with a merge commit: a pull request set to squash or rebase is refused. Set its strategy to Create
+Merge Commit (for new ones: the project's settings, Pull Request, Default Merge Strategy). It takes
+the server's preview commit of the merge, whose two parents have to be the base as it is and the
+reviewed head, and pushes it to the base branch, never by force: that one ref, with no hook of the
+checkout, no tag or submodule along and no credential helper. Before that:
+
+- every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
+  other build of the commit is green too; a build not run, running or cancelled refuses;
+- the `[merge] gate` of the base branch's fleet.toml runs on that commit;
+- a submodule pin the merge moves needs `--allow-pin-rewind=<reason>`; `[merge] label_checks` refuse.
+
+`required_jobs` is your word: OneDev keeps the required jobs in its branch protection, which only an
+account that manages the project may read, so the two are not compared. The server's own rules
+still hold at the push, and its refusal is shown as it words it; a branch that requires a review
+is merged by a person. A fleet older than this one ignores `required_jobs` and merges nothing there.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
@@ -507,6 +526,11 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | `.agent-fleet/retire.sh` | no `retire` key applies | on retire, `$1` the worktree; not on a closed pane |
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
 | `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
+
+Before these, the host fast-forwards a connected checkout that is only behind its default
+branch, so a script merged since runs. It does so only on the default branch, with nothing
+uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
+process working in it. Else it leaves the checkout and tells the repository's lead once a head.
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -847,12 +871,18 @@ server, with the `PATH` of your login shell, and turns lingering on, so that all
 with the computer. A unit that stops after five faults in five minutes stays down, and `setup
 --check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
-fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
+fleet's settings. On a fleet that `setup` started
+in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
+them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+<unit>`. Before you go back to an older version of the program, run `setup --no-service`: an older
+`setup` does not know this move, and its `--remove` leaves the services running. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
 (`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
 restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit
 starts the server: the host waits for it, a spawn asked meanwhile waits too and is refused, with the
-command, while the unit is down.
+command, while the unit is down. A start while another server answers on the fleet's socket is
+skipped, and the host starts the unit once that server is gone: to have it stay off, `systemctl
+--user disable` it, as `stop` on a unit that does not run leaves no trace.
 
 **By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
@@ -1353,6 +1383,8 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
+cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
 A scheduled run that fails there is told to the same agents and holds nothing.
@@ -1607,6 +1639,33 @@ panes go one way; the other chord turns them. The focused pane has a border, tak
 shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
+
+**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+the hub's shows no terminal until its owner turns that on, per machine:
+
+```sh
+# on the hub's machine
+agent-fleet mint-token panes:<that host's name> --out panes.token
+# copy panes.token to the other machine, and there
+agent-fleet panes on panes.token
+```
+
+The running host picks it up by itself. `agent-fleet panes off` there ends open views within a
+second (a view waiting on a stalled line notices when the line moves, or after 30 s, and nothing
+more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens:
+
+> Once reading of a machine is on, whoever holds the hub's shared token or a paired phone sees the
+> screens of its coordinator and leads, with whatever stands on them, secrets included. Every agent
+> on the hub's machine could too.
+
+The token posts nothing and reads
+nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
+line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
+carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
+an `https` hub address with the public certificate authorities only, and these two sockets take no
+proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
+have a command of its own.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
@@ -2122,9 +2181,15 @@ branch, so a PR cannot change the rules that route it).
    it with `agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, which logs the
    `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. The host
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
-   (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
-   is an ordinary implementer, and its review and verdict do not count until it is named. `agent-fleet spawn
-   <owner/repo> --reviews <owner/repo>#<pr>` starts a reviewer and names it in one step. Without the event,
+   (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
+   and `merge` owes it no review: a lead or the root decides. Any other reviewer started by hand
+   with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
+   until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
+   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   and not named, may give the verdict and nothing more, and only at the commit its task title
+   names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
+   count: where the worker's profile has `review`, `merge` still waits for that reviewer.
+   Without the event,
    or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
@@ -2178,6 +2243,38 @@ it refuses agents, panes, the fleet's own daemons and your own ancestors, and si
 agent's process only when the watch reported it hung and a sample confirms it is idle. So an
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
+
+## After the multiplexer's server ends
+
+When the server of the multiplexer ends, the agents in it end with it. The host lists those that
+were up and says in its log who of them can be resumed, and `agent-fleet doctor --comeback` says
+the same before anything happens. By default it starts none of them. To have it start them:
+
+```toml
+# the machine's fleet.toml
+[comeback]
+start = true
+```
+
+herdr resumes sessions by itself too unless its own config says otherwise, and starts them without
+the fleet's settings. Turn that off where the switch is on; `agent-fleet doctor` says when it is
+not:
+
+```toml
+# herdr's config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+A program you started yourself, outside the fleet, then does not come back by itself either.
+
+It then resumes them one after the other, the coordinator first, then leads, then those with open
+work, in the folder and with the arguments they had. It waits while the machine is short of memory
+or too loaded, and it does not start an agent whose session may still run somewhere. Those it
+does not bring back are named to their leads, and on a card if no lead is up.
+
+Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
+older build refuses a fleet.toml with a key it does not know.
 
 ## Restarting agents after an update
 
@@ -2281,7 +2378,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table. Run it where the hub runs |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
 | `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |

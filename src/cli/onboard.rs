@@ -23,6 +23,7 @@ mod made;
 mod proof;
 mod run;
 mod session;
+mod shift;
 mod skill;
 mod steps;
 
@@ -578,6 +579,10 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     ]);
     let mut stopped = units::failed(&ctx.cli.instance);
     stopped.extend(stray_server(&ctx.cli.instance).await);
+    // A move between panes and services, or a removal, that a run did not finish.
+    if let Some(what) = shift::unfinished(run::stands(&ctx.paths.dir)?) {
+        stopped.push(fix(named(what)));
+    }
     if !stopped.is_empty() {
         report.0.push(("Services", stopped));
     }

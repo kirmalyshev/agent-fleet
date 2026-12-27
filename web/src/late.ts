@@ -1,5 +1,7 @@
-// What the first drawing does not need: every tab but the Inbox (#2090, #2166). One module,
-// which the bundler gives a file of its own.
+// What the first drawing does not need (#2090, #2166): every tab but the Inbox, and what only an
+// act shows. One module, which the bundler gives a file of its own.
+export {Lightbox} from '@astryxdesign/core/Lightbox';
+export {CommandMenu} from './CommandMenu.tsx';
 export {GoalsTab} from './tabs/Goals.tsx';
 export {GivenGoalLine, GoalsInbox} from './tabs/InboxGoals.tsx';
 export {TreeTab} from './tabs/Tree.tsx';

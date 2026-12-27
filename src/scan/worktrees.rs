@@ -89,13 +89,25 @@ pub fn parse_status(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The config file herdr reads: `HERDR_CONFIG_PATH`, else `herdr/config.toml` in the user's
+/// config folder.
+pub fn herdr_config() -> Option<PathBuf> {
+    match std::env::var_os("HERDR_CONFIG_PATH") {
+        Some(file) => Some(PathBuf::from(file)),
+        None => Some(herdr_config_in(&crate::tmpdir::home()?)),
+    }
+}
+
+fn herdr_config_in(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("herdr/config.toml")
+}
+
 /// herdr's worktree directory: `[worktrees] directory` in its config, else `~/.herdr/worktrees`.
 pub fn herdr_worktrees() -> Option<PathBuf> {
     let home = crate::tmpdir::home()?;
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("herdr/config.toml");
-    let config = std::fs::read_to_string(config).unwrap_or_default();
+    let config = std::fs::read_to_string(herdr_config_in(&home)).unwrap_or_default();
     Some(herdr_dir(&config, &home))
 }
 

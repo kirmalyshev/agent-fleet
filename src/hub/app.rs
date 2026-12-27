@@ -12,11 +12,10 @@ use super::{FNV_START, Page, fnv1a};
 
 /// Each file the build gives (web/vite.config.ts, `CHUNKS`). They import one another by relative
 /// name, so none needs rewriting.
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 4] = [
     ("main.js", include_str!("../board-app/main.js")),
     ("tabs.js", include_str!("../board-app/tabs.js")),
     ("term.js", include_str!("../board-app/term.js")),
-    ("lazy.js", include_str!("../board-app/lazy.js")),
     (
         "rolldown-runtime.js",
         include_str!("../board-app/rolldown-runtime.js"),
@@ -31,7 +30,7 @@ pub(super) static BUILD: LazyLock<String> = LazyLock::new(|| {
     format!("{hash:016x}")
 });
 
-static PAGES: LazyLock<[Page; 5]> = LazyLock::new(|| FILES.map(|(_, text)| Page::new(text)));
+static PAGES: LazyLock<[Page; 4]> = LazyLock::new(|| FILES.map(|(_, text)| Page::new(text)));
 
 /// Open like the page: no data. Another build's hash is not found: the page then says to reload.
 pub(super) async fn app_file(
@@ -50,4 +49,23 @@ pub(super) async fn app_file(
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FILES;
+
+    /// A chunk the build stops giving stays in the repository until someone removes it.
+    #[test]
+    fn the_built_directory_holds_the_embedded_files_and_no_other() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/board-app");
+        let mut held: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        held.sort();
+        let mut named: Vec<&str> = FILES.iter().map(|(name, _)| *name).collect();
+        named.sort_unstable();
+        assert_eq!(held, named);
+    }
 }

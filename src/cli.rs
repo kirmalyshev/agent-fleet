@@ -95,6 +95,15 @@ impl Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PanesCmd {
+    /// Let them be read. It takes the file `mint-token panes:<this machine>` wrote on the hub's
+    /// machine; the running host picks it up by itself.
+    On { token_file: PathBuf },
+    /// No longer. Open views end within a second.
+    Off,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
     Hub {
@@ -111,13 +120,20 @@ pub(crate) enum Cmd {
         check: bool,
     },
     /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
-    /// agents on that host), into the hub's token table. Run it where the hub runs.
+    /// agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing
+    /// and only lets that host show its panes. Run it where the hub runs.
     MintToken {
-        /// `host:<name>` or `agent:<name>`.
+        /// `host:<name>`, `agent:<name>` or `panes:<name>`.
         scope: String,
         /// A new file (mode 0600) to write the token to; copy it to that host.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Whether the board on the hub may show the panes of this machine's coordinator and leads,
+    /// read only. Off until turned on; run it on the machine whose panes they are.
+    Panes {
+        #[command(subcommand)]
+        cmd: PanesCmd,
     },
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
@@ -293,9 +309,12 @@ pub(crate) enum Cmd {
         agreed: Vec<onboard::Agreed>,
         /// Make the hub, the host and, with tmux, its server services that start with the
         /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
-        /// that already runs is not moved yet.
+        /// that `setup` started in panes is moved, its agents at work.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
+        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
+        no_service: bool,
         /// Run the last test: one small task through the fleet, on the plan of the agent
         /// program. Needs `--agreed test-task`, now or in a run before.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
@@ -741,6 +760,11 @@ pub(crate) enum Cmd {
         /// is not read, so over ssh only what the operator gave up goes.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
+        /// With --give-up: the tree is on this other host. Asks that host through the hub, waits
+        /// for its answer and prints it; the path is that machine's. It judges the asker by the
+        /// same record: the agent of this pane, else this machine's host. --as is not read.
+        #[arg(long, requires = "give_up", value_name = "HOST")]
+        host: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
@@ -1309,6 +1333,29 @@ pub(crate) enum PrCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
+    /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
+    /// coordinator, or a lead for its own goals and projects. It is no approval.
+    Decide {
+        /// The goal, the question where one was asked, and what the person said. `-` for the
+        /// last reads it from the standard input.
+        #[arg(required = true, num_args = 1..=3)]
+        words: Vec<String>,
+        /// It holds for the whole project, not one goal: give no goal.
+        #[arg(long)]
+        whole_project: bool,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long, requires = "whole_project")]
+        new_project: bool,
+        /// The earlier decision that no longer holds.
+        #[arg(long, value_name = "DECISION")]
+        changes: Option<String>,
+        /// Your own earlier note that this one puts right.
+        #[arg(long, value_name = "DECISION")]
+        corrects: Option<String>,
+        /// The Start new text's event id, where the words are quoted from it.
+        #[arg(long)]
+        re: Option<String>,
+    },
     /// Write down a goal: a lead, the coordinator or the person.
     ///
     /// Without --project: the project of your open work, else of this folder's repository. The
@@ -1482,6 +1529,18 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
+    /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
+    #[command(group = clap::ArgGroup::new("as").required(true))]
+    Mark {
+        ask: String,
+        /// It is only a question or a comment: it leaves the decisions.
+        #[arg(long, group = "as")]
+        comment: bool,
+        /// It is a decision.
+        #[arg(long, group = "as")]
+        decision: bool,
+    },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

@@ -79,6 +79,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   /** The `/board` requests as they came: their query. */
   const asked: string[] = [];
   let isDown = false;
+  /** Set by `holdBoard`: what every `/board` request waits for before it is answered. */
+  let gate: Promise<void> | null = null;
   let items = inbox();
   let version = 0;
   let isUnreachable = false;
@@ -132,6 +134,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       const held = request.headers['if-none-match'];
       const until = Date.now() + (keeps ? Number(searchParams.get('wait')) * 1000 : 0);
       while (held === `"${version}"` && Date.now() < until && !isDown && !reply.destroyed) await new Promise(done => setTimeout(done, 20));
+      // Here, after any wait: a request already open is held like a new one (#2525).
+      if (gate) await gate;
       if (isDown) return request.socket.destroy();
       const etag = `"${version}"`;
       if (held === etag) return reply.writeHead(304, waits).end();
@@ -198,6 +202,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     posts,
     delivered,
     item: find,
+    /** No `/board` request is answered until the returned function is called. */
+    holdBoard() {
+      let release!: () => void;
+      gate = new Promise(done => (release = done));
+      return () => {
+        gate = null;
+        release();
+      };
+    },
     /** The hub sends a pending answer now, as at its deadline: the board is another one. */
     send(id: string) {
       deliver(id, find(id).pending!.held);

@@ -277,7 +277,7 @@ jobs:
     - name: The committed page is fresh
       if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-csp.txt ../src/board-app/main.js ../src/board-app/tabs.js ../src/board-app/term.js ../src/board-app/lazy.js ../src/board-app/rolldown-runtime.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-csp.txt ../src/board-app/main.js ../src/board-app/tabs.js ../src/board-app/term.js ../src/board-app/rolldown-runtime.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
@@ -298,7 +298,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # Room for both tries of both halves of Install WebKit, and the tests.
-    timeout-minutes: 18
+    timeout-minutes: 21
     defaults:
       run:
         working-directory: web
@@ -333,8 +333,9 @@ jobs:
       env:
         PLAYWRIGHT_TRY_SECONDS: "150"
       run: ../scripts/playwright-install.sh --with-deps webkit
+    # 6: twice the usual; green runs took 126 to 175 s, and 187 s broke a limit of 3.
     - name: Tests
-      timeout-minutes: 3
+      timeout-minutes: 6
       env:
         AGENT_FLEET_REQUIRE_WEBKIT: "1"
       run: bun run test:shard -- webkit

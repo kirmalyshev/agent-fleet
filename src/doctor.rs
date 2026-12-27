@@ -151,7 +151,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -227,6 +227,47 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
         )],
         _ => Vec::new(),
     }
+}
+
+/// `comeback`: the return after a crash waits for room (#2215).
+pub fn comeback_findings(waits: Option<String>) -> Vec<Finding> {
+    waits
+        .into_iter()
+        .map(|why| finding("comeback", "return", why))
+        .collect()
+}
+
+/// `comeback`: the return after a crash is on and herdr, by `config`, resumes sessions by itself
+/// too (#2215): it does so unless the file says `false`, also when it says nothing or is not there.
+pub fn herdr_resume_finding(on: bool, config: &std::path::Path) -> Option<Finding> {
+    if !on {
+        return None;
+    }
+    let file = config.display();
+    let cannot = |why: String| {
+        format!("whether herdr resumes sessions by itself cannot be told: {file}: {why}")
+    };
+    let said = match std::fs::read_to_string(config) {
+        Ok(text) => text.parse::<toml::Table>().map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    let key = said.map(|t| {
+        let session = t.get("session");
+        session
+            .and_then(|s| s.get("resume_agents_on_restore"))
+            .cloned()
+    });
+    let detail = match key {
+        Ok(Some(toml::Value::Boolean(false))) => return None,
+        Ok(None | Some(toml::Value::Boolean(true))) => format!(
+            "the return after a crash is on and herdr resumes sessions by itself too: set \
+             `resume_agents_on_restore = false` under `[session]` in {file}"
+        ),
+        Ok(Some(_)) => cannot("`resume_agents_on_restore` is no true or false".into()),
+        Err(why) => cannot(why),
+    };
+    Some(finding("comeback", "herdr", detail))
 }
 
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
@@ -1568,6 +1609,14 @@ pub fn cache_findings(s: &State, host: &str, root: &std::path::Path) -> Vec<Find
                 .filter(|e| !crate::cache::in_use(s, &e.agent))
                 .map(|e| cache_finding(e, "")),
         )
+        .collect()
+}
+
+/// What is missing for this machine's panes to be read on the board (#2500).
+pub fn panes_findings(host: &str, missing: Vec<String>) -> Vec<Finding> {
+    let subject = format!("{host}:panes");
+    (missing.into_iter())
+        .map(|m| finding("panes", subject.clone(), m))
         .collect()
 }
 
@@ -3078,6 +3127,43 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn herdr_that_resumes_by_itself_is_a_finding_while_the_return_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let said = |on| herdr_resume_finding(on, &file).map(|f| f.detail);
+        // No file: herdr's default is on.
+        let got = said(true).unwrap();
+        assert!(got.contains("resume_agents_on_restore = false"), "{got}");
+        assert!(got.contains(file.to_str().unwrap()), "{got}");
+        assert_eq!(said(false), None);
+        for (text, part) in [
+            ("", Some("resumes sessions by itself too")),
+            ("[session]\n", Some("resumes sessions by itself too")),
+            (
+                "[session]\nresume_agents_on_restore = true\n",
+                Some("resumes sessions by itself too"),
+            ),
+            ("[session]\nresume_agents_on_restore = false\n", None),
+            (
+                "[session]\nresume_agents_on_restore = 0\n",
+                Some("cannot be told"),
+            ),
+            ("[session\n", Some("cannot be told")),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let got = said(true);
+            match part {
+                Some(part) => assert!(got.as_deref().is_some_and(|g| g.contains(part)), "{got:?}"),
+                None => assert_eq!(got, None, "{text}"),
+            }
+        }
+        // There and not readable as a file.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(said(true).unwrap().contains("cannot be told"));
+    }
+
     /// #2399: a scan time that stands still is a finding; a host that is down, silent or too old
     /// to send one is not.
     #[test]

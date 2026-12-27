@@ -6,8 +6,72 @@
 use std::collections::BTreeSet;
 
 use crate::event::{MAX_REACHED, over_goal_limit};
-use crate::state::{Asked, Goal, GoalPhase};
+use crate::state::{Answers, Asked, Goal, GoalPhase};
 use crate::*;
+
+/// The goal, question and answer of `goal decide`.
+fn note(words: &[String], whole_project: bool) -> Result<(Option<String>, Option<String>, String)> {
+    let (goal, rest) = match (whole_project, words) {
+        (true, rest) => (None, rest),
+        (false, [goal, rest @ ..]) => (Some(goal_id(goal)), rest),
+        (false, []) => (None, words),
+    };
+    match rest {
+        [answer] => Ok((goal, None, answer.clone())),
+        [question, answer] => Ok((goal, Some(question.clone()), answer.clone())),
+        _ => bail!(
+            "goal decide <goal> [\"<question>\"] \"<answer>\", or with --whole-project no goal"
+        ),
+    }
+}
+
+async fn decide(
+    ctx: &Ctx,
+    (goal, question, answer): (Option<String>, Option<String>, String),
+    said: &str,
+    (changes, corrects): (Option<String>, Option<String>),
+    new_project: bool,
+) -> Result<()> {
+    let me = ctx.me().await?;
+    let client = ctx.client()?;
+    let state = client.state().await.map_err(|err| {
+        anyhow::anyhow!("hub unreachable ({err}); a note is refused, not spooled")
+    })?;
+    // A goal's note is of the goal's project.
+    let project = match &goal {
+        None => writers_project(ctx, &state, &me.id, new_project).await?,
+        Some(id) => {
+            let held = state.goals.get(id);
+            held.with_context(|| format!("no goal {id}"))?
+                .project
+                .clone()
+        }
+    };
+    // A note of no goal went to a project the writer may not have typed: a refusal says which.
+    let whole = goal.is_none().then(|| {
+        let from = taken_from(&state, &me.id, &project, ctx.cli.project_given);
+        format!("not written down for the project `{project}` (from {from})")
+    });
+    let body = DecisionNoted {
+        words: crate::cli::chat::words_or_stdin(answer)?,
+        question,
+        goal,
+        said: said.into(),
+        corrects,
+        changes,
+    };
+    let e = Envelope::new(me, &project, Known::DecisionNoted(body));
+    let written = client.write_exclusive_id(&e).await;
+    let written = match whole {
+        Some(whole) => written.context(whole),
+        None => written,
+    };
+    match written? {
+        (true, id) => println!("written down already: {id}"),
+        (false, id) => println!("decision.noted {id}"),
+    }
+    Ok(())
+}
 
 /// `x` or `goal:x`.
 pub(crate) fn goal_id(name: &str) -> String {
@@ -102,6 +166,14 @@ fn listed(state: &State, mine: Option<&str>) -> String {
         if let Some(known) = &g.words.known {
             out += &format!("  known when: {known}\n");
         }
+        if let Some(said) = &g.said {
+            out += &format!("  lead said: {}\n", said.text);
+        }
+        let c = state.goal_counts(id);
+        out += &format!(
+            "  tasks: {} done, {} in work, {} blocked, {} not started\n",
+            c.done, c.in_work, c.blocked, c.not_started
+        );
         for (wait, w) in &g.waits {
             out += &format!("  waits on {}: {} ({wait})\n", w.on, w.what);
         }
@@ -117,6 +189,17 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
     let state = ctx.state().await?;
     print!("{}", listed(&state, me.as_ref().map(|a| a.id.as_str())));
     Ok(())
+}
+
+/// Whether `agent`, the goal's lead, has confirmed `version`, the newest one.
+fn confirmed_by(state: &State, goal: &str, agent: &str, version: u32) -> bool {
+    state.goals.get(goal).is_some_and(|g| {
+        let theirs = Answers::Confirmed {
+            lead: agent.into(),
+            version,
+        };
+        g.words.version == version && *g.answers() == theirs
+    })
 }
 
 /// The proposal to close that `goal return` answers.
@@ -135,16 +218,12 @@ fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -
         return match folder {
             Some(folder) if connected => Ok(folder.into()),
             _ => bail!(
-                "which project? A coordinator's goal is for a lead: name it with --project, or \
+                "which project? What a coordinator writes is for a lead's project: name it with --project, or \
                  stand in the folder of a connected repository"
             ),
         };
     }
-    let mine: BTreeSet<&str> = (state.tasks.iter())
-        .filter(|(_, t)| t.owner() == Some(me) && !t.state().is_terminal())
-        .filter_map(|(id, _)| Some(id.strip_prefix("task:")?.split_once('/')?.0))
-        .filter(|p| *p != "default")
-        .collect();
+    let mine = open_work(state, me);
     match (mine.len(), folder) {
         (1, _) => Ok(mine.into_iter().collect()),
         (0, Some(folder)) => Ok(folder.into()),
@@ -156,6 +235,27 @@ fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -
             "which project? Your open work is in several ({}): name it with --project",
             Vec::from_iter(mine).join(", ")
         ),
+    }
+}
+
+/// The projects of `me`'s open tasks.
+fn open_work<'a>(state: &'a State, me: &str) -> BTreeSet<&'a str> {
+    (state.tasks.iter())
+        .filter(|(_, t)| t.owner() == Some(me) && !t.state().is_terminal())
+        .filter_map(|(id, _)| Some(id.strip_prefix("task:")?.split_once('/')?.0))
+        .filter(|p| *p != "default")
+        .collect()
+}
+
+/// Where [`writers_project`] took `project` from, to say with a refusal of it.
+fn taken_from(state: &State, me: &str, project: &str, typed: bool) -> &'static str {
+    let work = open_work(state, me);
+    if typed {
+        "--project"
+    } else if !state.is_root(me) && work.len() == 1 && work.contains(project) {
+        "your open work"
+    } else {
+        "this folder"
     }
 }
 
@@ -314,6 +414,20 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let Cmd::Goal { cmd } = &ctx.cli.cmd else {
         unreachable!()
     };
+    if let GoalCmd::Decide {
+        words,
+        whole_project,
+        new_project,
+        changes,
+        corrects,
+        re,
+    } = cmd
+    {
+        let note = note(words, *whole_project)?;
+        let said = re.as_deref().unwrap_or("chat");
+        let of = (changes.clone(), corrects.clone());
+        return decide(ctx, note, said, of, *new_project).await;
+    }
     let me = ctx.me().await?;
     let client = ctx.client()?;
     let state = client.state().await.map_err(|err| {
@@ -324,6 +438,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     // The project of a goal being added.
     let mut added = None;
     let (goal, body) = match cmd {
+        GoalCmd::Decide { .. } => unreachable!("answered above"),
         GoalCmd::Add {
             name,
             text,
@@ -381,6 +496,11 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         }
         GoalCmd::Confirm { goal, version } => {
             let goal = goal_id(goal);
+            // A lead's own new goal is confirmed as it is created: asking again is no error.
+            if confirmed_by(&state, &goal, &me.id, *version) {
+                println!("{goal} is confirmed already at version {version}");
+                return Ok(());
+            }
             let confirmed = GoalConfirmed {
                 goal: goal.clone(),
                 version: *version,
@@ -546,6 +666,34 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_note_of_no_goal_says_where_its_project_came_from() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        leads(&mut s, lead);
+        assert_eq!(taken_from(&s, lead, "shop", false), "this folder");
+        own(&mut s, lead, "task:web/1");
+        assert_eq!(taken_from(&s, lead, "web", false), "your open work");
+        assert_eq!(taken_from(&s, lead, "web", true), "--project");
+    }
+
+    #[test]
+    fn ask_mark_with_no_flag_names_both() {
+        let why = crate::cli::Cli::try_parse_from(["agent-fleet", "ask", "mark", "a"]);
+        let why = why.err().unwrap().to_string();
+        assert!(
+            why.contains("--comment") && why.contains("--decision"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn decide_takes_the_flag_its_refusal_names() {
+        let said = ["agent-fleet", "goal", "decide", "--whole-project", "yes"];
+        let flags = ["--project", "shop", "--new-project"];
+        crate::cli::Cli::try_parse_from(said.iter().chain(&flags)).unwrap();
+    }
+
+    #[test]
     fn a_project_nothing_has_is_refused_with_the_nearest_names() {
         let mut s = State::default();
         leads(&mut s, "agent:h/s/lead");
@@ -611,6 +759,16 @@ mod tests {
         assert!(
             listed(&s, Some(lead)).contains("goal:a in p (version 1, open, lead agent:h/s/lead)")
         );
+        let said = Known::GoalSaid(GoalSaid {
+            goal: "goal:b".into(),
+            text: "halfway".into(),
+        });
+        says(&mut s, lead, said, None);
+        let all = listed(&s, Some(lead));
+        assert!(all.contains("lead said: halfway"), "{all}");
+        assert!(all.contains("1 in work"), "{all}");
+        assert!(confirmed_by(&s, "goal:a", lead, 1));
+        assert!(!confirmed_by(&s, "goal:a", "agent:h/s/other", 1));
         assert!(
             brief_head(&s, "goal:b", true)
                 .unwrap()
