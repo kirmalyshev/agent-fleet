@@ -49,9 +49,10 @@ decision from them.
   `agent-fleet ps`), pass `--host`. Choose one where agents can start: `ps` says
   `no agent can start here` beside a host whose multiplexer is not running. `spawn` itself
   refuses or queues a host over its limits, and refuses one where no agent can start.
-  A spawn that answers `queued` has started nothing yet: tell the person at once, in plain
-  words, that the work waits, why, with its numbers, and that it starts by itself if there is
-  room within 2 hours.
+  A spawn that answers `queued` has started nothing yet. Where the person asked for this work
+  and waits for it, say so in the same answer, in plain words: that it waits, why, with its
+  numbers, and that it starts by itself if there is room within 2 hours. For other work say
+  it only when it was not started in that time.
 - Say which task. For work that came as a `TASK` from the board, send every agent you start or
   give it to `agent-fleet tell <agent> GO <id> "<the work>"`, where `<id>` is the event id or the
   `press:` ref `agent-fleet read` showed with that `TASK`: the board then shows the agent under the task. A
