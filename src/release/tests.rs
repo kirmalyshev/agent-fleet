@@ -135,8 +135,6 @@ fn every_job_of_the_rust_workflow_is_judged_or_said_not_to_be() {
     let others = [
         "publish",       // it needs the Mac job, which is asked for by itself
         "prune-caches",  // cleans up
-        "mac-program",   // a program a host downloads (#2374); `build-macos` checks the Mac
-        "attach-mac",    // puts that file on the build release
         "linux-program", // publishes what `binary` built, after the checks asked for here
     ];
     let mut judged = [&LINUX[..], &MAC, &others].concat();
