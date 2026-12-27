@@ -139,7 +139,15 @@ fn gate_output(
         t.join("bin").display(),
         std::env::var("PATH").unwrap()
     );
-    let out = Command::new("sh")
+    let mut cmd = Command::new("sh");
+    // These tests run inside a gate, which has its own settings of these.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with("AGENT_FLEET_REPLAY_") || name.starts_with("AGENT_FLEET_GATE_") {
+            cmd.env_remove(name);
+        }
+    }
+    let out = cmd
         .arg("scripts/merge-gate.sh")
         .arg(head)
         .current_dir(work)
