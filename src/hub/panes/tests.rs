@@ -1316,7 +1316,7 @@ async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
         if said == json!({"type": "typed", "n": 1}) {
             break;
         }
-        assert_eq!(said["type"], "frame", "{said}");
+        assert_eq!(said["type"], "terminal.frame", "{said}");
     }
     assert!(!rig.calls().is_empty());
 
