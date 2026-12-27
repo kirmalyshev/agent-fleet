@@ -122,7 +122,8 @@ impl Host {
             update_last: false,
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
-            min_battery: 30,
+            // A return never waits for the battery.
+            min_battery: 0,
         })
     }
 

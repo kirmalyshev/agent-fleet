@@ -201,9 +201,6 @@ impl Measure {
 /// Whether the machine has room for one more heavy thing, by the queue's own floor and load
 /// ceiling; `Err` says what is short. For work that is no queue job, as a return after a crash.
 pub(crate) fn room(rule: &Rule, m: &Measure) -> std::result::Result<(), String> {
-    if let Some(charge) = m.battery_low(rule) {
-        return Err(format!("power (on battery at {charge}%)"));
-    }
     if m.under_floor(rule) {
         return Err(match m.memory_free {
             Some(free) => format!(
@@ -1012,12 +1009,9 @@ struct Ticket {
     scope: Option<String>,
 }
 
-/// The command lines that wait for the machine, oldest first.
-pub(crate) fn waiting(root: &Path) -> Vec<String> {
-    tickets(root)
-        .into_iter()
-        .map(|t| t.scope.unwrap_or_else(|| "?".into()))
-        .collect()
+/// How many wait for the machine.
+pub(crate) fn waiting(root: &Path) -> usize {
+    tickets(root).len()
 }
 
 impl Ticket {
@@ -2771,15 +2765,16 @@ mod tests {
             100 + RELEASE_AFTER_S
         ));
         assert!(low.why(&rule()).contains("min_battery_percent = 0"));
-        assert!(room(&rule(), &low).is_err());
+        // Only the queue asks the battery: an agent's return after a crash does not.
+        assert!(room(&rule(), &at_charge(Some(5))).is_ok());
         for fine in [None, Some(30), Some(80)] {
-            assert!(room(&rule(), &at_charge(fine)).is_ok(), "{fine:?}");
+            assert!(at_charge(fine).battery_low(&rule()).is_none(), "{fine:?}");
         }
         let off = Rule {
             min_battery: 0,
             ..rule()
         };
-        assert!(room(&off, &at_charge(Some(1))).is_ok());
+        assert!(at_charge(Some(1)).battery_low(&off).is_none());
         let build = Sleeper::new();
         let other = tempfile::tempdir().unwrap();
         assert!(ONE_AT_A_TIME.builds_last());

@@ -17,8 +17,6 @@ const LOOK: std::time::Duration = std::time::Duration::from_secs(60);
 /// What was told, in the host's data dir: a restart, or a wake from hibernation, says nothing
 /// twice.
 const TOLD: &str = "battery.json";
-/// The most waiting commands a tell names.
-const NAMED: usize = 3;
 
 /// The furthest the coordinator was told of one stretch on battery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,18 +57,14 @@ impl Told {
     }
 }
 
-/// The tell of a move to `to`: its kind and text.
-fn said(host: &str, to: Told, power: Power, waiting: &[String]) -> (&'static str, String) {
-    let held = match waiting.len() {
+/// The tell of a move to `to`: its kind and text. It gives the number of what waits and no
+/// command line: an argument can be a token, and the hub keeps every tell.
+fn said(host: &str, to: Told, power: Power, waiting: usize) -> (&'static str, String) {
+    let held = match waiting {
         0 => "nothing waits in the heavy queue".to_string(),
-        n => {
-            let named: Vec<String> = waiting
-                .iter()
-                .take(NAMED)
-                .map(|w| format!("`{w}`"))
-                .collect();
-            format!("{n} waiting in the heavy queue: {}", named.join(", "))
-        }
+        n => format!(
+            "{n} waiting in the heavy queue (`agent-fleet run --heavy --list` there shows them)"
+        ),
     };
     let charge = power.percent;
     match to {
@@ -81,7 +75,7 @@ fn said(host: &str, to: Told, power: Power, waiting: &[String]) -> (&'static str
         Told::Low | Told::Critical => (
             "BLOCKED",
             format!(
-                "BATTERY on {host}: on battery at {charge}%; {held}. Plug it in: at 0% every \\
+                "BATTERY on {host}: on battery at {charge}%; {held}. Plug it in: at 0% every \
                  agent on it stops at once. Running jobs are not stopped."
             ),
         ),
@@ -124,8 +118,8 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
             .heavy_root
             .as_deref()
             .map(crate::heavy::waiting)
-            .unwrap_or_default();
-        let (kind, text) = said(&host.cfg.host, to, power, &waiting);
+            .unwrap_or(0);
+        let (kind, text) = said(&host.cfg.host, to, power, waiting);
         // Not sent: said again at the next look.
         if host
             .tell_ref(crate::event::COORDINATOR.into(), kind, "battery", text)
@@ -183,13 +177,24 @@ mod tests {
     }
 
     #[test]
-    fn a_tell_says_the_charge_and_what_waits() {
-        let waiting = ["cargo test".to_string()];
-        let (kind, text) = said("h", Told::Low, on(20), &waiting);
+    fn a_tell_says_the_charge_and_how_many_wait() {
+        let (kind, text) = said("h", Told::Low, on(20), 2);
         assert_eq!(kind, "BLOCKED");
-        assert!(
-            text.contains("at 20%") && text.contains("1 waiting in the heavy queue: `cargo test`"),
-            "{text}"
+        assert_eq!(
+            text,
+            "BATTERY on h: on battery at 20%; 2 waiting in the heavy queue (`agent-fleet run \
+             --heavy --list` there shows them). Plug it in: at 0% every agent on it stops at \
+             once. Running jobs are not stopped."
+        );
+        let ac = Power {
+            on_battery: false,
+            percent: 41,
+        };
+        let (kind, text) = said("h", Told::Nothing, ac, 0);
+        assert_eq!(kind, "INFO");
+        assert_eq!(
+            text,
+            "BATTERY on h: AC is back, at 41%; nothing waits in the heavy queue."
         );
     }
 }

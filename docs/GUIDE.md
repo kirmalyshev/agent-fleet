@@ -1124,10 +1124,15 @@ once per job. It stops nothing. macOS and Linux alike.
 
 With `[heavy]` set, no job of the heavy queue starts while the machine runs on its battery under
 30%. A job that waits says so, and starts once the machine is on AC or charged to 30%. Jobs that
-run are not stopped, and an agent coming back after a crash waits too. The host tells the coordinator once at 20%, once at 10%, and after those
-once when AC is back. A desktop, a machine on AC and one whose power cannot be read never wait; a
-mouse's or a phone's battery is not the machine's. Change the level, or set 0 to turn it off, in
-the machine's `fleet.toml` (remove the line before a rollback: an older binary refuses the file):
+run are not stopped, and an agent coming back after a crash does not wait: what it then builds
+waits in the queue. A desktop, a machine on AC and one whose power cannot be read never wait; a
+mouse's or a phone's battery is not the machine's.
+
+The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
+after those once when AC is back. This happens without `[heavy]` too.
+
+Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
+line before a rollback: an older binary refuses the file):
 
 ```toml
 [heavy]
