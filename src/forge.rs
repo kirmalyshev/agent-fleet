@@ -19,6 +19,7 @@ pub mod gitlab;
 pub mod onedev;
 mod open;
 mod reads;
+mod remote;
 mod server;
 mod writes;
 
@@ -26,8 +27,9 @@ pub use github::orphans::{
     close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
     orphan_pr_now,
 };
-pub use open::{Check, OpenPr, Pr};
+pub use open::{Check, OpenPr, Opened, Pr};
 pub use reads::*;
+pub use remote::Remote;
 pub use writes::*;
 
 /// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
@@ -66,27 +68,24 @@ pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
     match to_ask(repo) {
         Forge::GitHub => open_prs_now(repo, mine),
         Forge::None => Ok(Vec::new()),
-        Forge::Elsewhere => match sources().onedev(repo)? {
+        Forge::Elsewhere => match sources().remote(repo)? {
             Some(server) => server.open_prs(mine).await,
-            None => match sources().gitlab(repo)? {
-                Some(server) => server.open_prs(mine).await,
-                None => Ok(Vec::new()),
-            },
+            None => Ok(Vec::new()),
         },
     }
 }
 
-/// The server a pull request or a comment of `repo` is written to: a OneDev one. On GitHub the
-/// fleet has no command of its own for it, and `gh` is named instead.
-pub fn writes_to(repo: &str, gh: &str) -> Result<onedev::Server> {
-    if let Some(server) = sources().onedev(repo)? {
+/// The server a pull request or a comment of `repo` is written to. On GitHub the fleet has no
+/// command of its own for it, and `gh` is named instead.
+pub fn writes_to(repo: &str, gh: &str) -> Result<Remote> {
+    if let Some(server) = sources().remote(repo)? {
         return Ok(server);
     }
     match to_ask(repo) {
         Forge::GitHub => bail!("{repo} is on GitHub: use `{gh}`"),
         Forge::None => require_github(repo).map(|()| unreachable!("it has no forge")),
         Forge::Elsewhere => bail!(
-            "{repo} names no server the fleet writes to: fleet.toml needs [forge.\"{repo}\"] with kind = \"onedev\""
+            "{repo} names no server the fleet writes to: fleet.toml needs [forge.\"{repo}\"] with kind = \"onedev\" or \"gitlab\""
         ),
     }
 }
@@ -185,7 +184,7 @@ pub fn open_heads_now(
 /// How a PR that left the open list ended: `None` while it is still open. A number that is no
 /// pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
-    match sources().onedev(repo)? {
+    match sources().remote(repo)? {
         Some(server) => within(15, server.ended_pr(repo, pr)).await,
         None => github::ended_pr(gh, repo, pr).await,
     }
@@ -195,6 +194,11 @@ pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
 /// names none.
 pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
     sources().onedev(repo).ok().flatten()
+}
+
+/// The server the settings name for `repo`, of either kind, if they do.
+pub fn remote_of(repo: &str) -> Option<Remote> {
+    sources().remote(repo).ok().flatten()
 }
 
 /// The jobs the settings name for merges of `repo`; empty when they name none.
@@ -218,9 +222,9 @@ pub fn settings_file() -> String {
 }
 
 /// Refuses a repository whose pull requests the fleet cannot read: one on neither GitHub nor a
-/// OneDev server the settings name.
+/// server the settings name.
 pub fn require_pulls(repo: &str) -> Result<()> {
-    match sources().onedev(repo)? {
+    match sources().remote(repo)? {
         Some(_) => Ok(()),
         None => require_github(repo),
     }
@@ -228,7 +232,7 @@ pub fn require_pulls(repo: &str) -> Result<()> {
 
 /// The page of the pull request `<repo>#<n>`.
 pub fn pr_url(repo: &str, n: u64) -> String {
-    match onedev_of(repo) {
+    match remote_of(repo) {
         Some(server) => server.pr_url(n),
         None => format!("https://github.com/{repo}/pull/{n}"),
     }
@@ -236,15 +240,15 @@ pub fn pr_url(repo: &str, n: u64) -> String {
 
 /// The ref a fetch of the head of the pull request `n` of `repo` asks for.
 pub fn pr_ref(repo: &str, n: u64) -> String {
-    match onedev_of(repo) {
-        Some(_) => format!("refs/pulls/{n}/head"),
+    match remote_of(repo) {
+        Some(server) => server.pr_ref(n),
         None => format!("pull/{n}/head"),
     }
 }
 
 /// How a tell writes the pull request `n` of `repo`: `#pr<n>` where `#<n>` is an issue.
 pub fn pr_name(repo: &str, n: u64) -> String {
-    match onedev_of(repo) {
+    match remote_of(repo) {
         Some(_) => format!("{repo}#pr{n}"),
         None => format!("{repo}#{n}"),
     }
@@ -256,7 +260,7 @@ pub fn numbered_apart(repos: &[String]) -> Option<Vec<String>> {
     let s = sources();
     let mut apart = Vec::new();
     for repo in repos {
-        if s.onedev(repo).ok()?.is_some() {
+        if s.remote(repo).ok()?.is_some() {
             apart.push(repo.clone());
         }
     }
@@ -290,7 +294,7 @@ pub struct PrCommits {
 
 /// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
 pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
-    match sources().onedev(repo).ok()? {
+    match sources().remote(repo).ok()? {
         Some(server) => within(15, async { Ok(server.not_a_pr(n).await) })
             .await
             .ok()?,
@@ -300,7 +304,7 @@ pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
 
 /// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
 pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
-    match sources().onedev(repo)? {
+    match sources().remote(repo)? {
         Some(server) => within(10, server.pr_open(pr)).await,
         None => github::pr_open(gh, repo, pr).await,
     }
@@ -308,15 +312,15 @@ pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
 
 /// The head and commits of `<repo>#<pr>`, within 10 s.
 pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
-    match sources().onedev(repo)? {
+    match sources().remote(repo)? {
         Some(server) => within(10, server.pr_commits(pr)).await,
         None => github::pr_commits(gh, repo, pr).await,
     }
 }
 
-/// The head of `<repo>#<pr>` where a OneDev server has it; `None` for every other repository.
-async fn onedev_head(repo: &str, pr: u64) -> Result<Option<String>> {
-    match sources().onedev(repo)? {
+/// The head of `<repo>#<pr>` where a server of the settings has it; `None` for every other repository.
+async fn server_head(repo: &str, pr: u64) -> Result<Option<String>> {
+    match sources().remote(repo)? {
         Some(server) => Ok(Some(within(10, server.pr_commits(pr)).await?.head)),
         None => Ok(None),
     }
@@ -326,7 +330,7 @@ async fn onedev_head(repo: &str, pr: u64) -> Result<Option<String>> {
 async fn within<T>(secs: u64, read: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(std::time::Duration::from_secs(secs), read)
         .await
-        .with_context(|| format!("OneDev did not answer within {secs} s"))?
+        .with_context(|| format!("the server did not answer within {secs} s"))?
 }
 
 /// Whether `error`, of a call above, says there is no such repository, or none this account
@@ -569,7 +573,7 @@ async fn gitlab_looked(
         false,
         repo,
         format!(
-            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests. Agents do not open, review or merge them yet{cannot}",
+            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests. Agents open and review them; `agent-fleet merge` does not merge there yet{cannot}",
             found.user
         ),
     ));
@@ -620,6 +624,14 @@ impl Sources {
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         onedev_server(entry, home.as_deref()).map(Some)
+    }
+
+    /// The server of `repo`'s entry, of whichever kind it is.
+    fn remote(&self, repo: &str) -> Result<Option<Remote>> {
+        if let Some(server) = self.onedev(repo)? {
+            return Ok(Some(Remote::OneDev(server)));
+        }
+        Ok(self.gitlab(repo)?.map(Remote::GitLab))
     }
 
     /// The server of `repo`'s entry of kind `gitlab`, when it has one.

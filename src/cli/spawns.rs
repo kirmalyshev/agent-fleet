@@ -553,10 +553,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {
             format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
         }
-        _ if crate::forge::onedev_of(&repo).is_some() => {
-            format!("{brief}\n\n{}", crate::brief::onedev(&repo))
-        }
-        _ => brief,
+        _ => match crate::forge::remote_of(&repo) {
+            Some(server) => format!("{brief}\n\n{}", crate::brief::server(&repo, &server)),
+            None => brief,
+        },
     };
     if brief.trim().is_empty() {
         bail!("the brief is empty");

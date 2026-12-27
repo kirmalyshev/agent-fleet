@@ -377,7 +377,7 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
     });
     let own = repo.and_then(|r| Some((r, r.split_once('/')?.1)));
     // Where `#<n>` is an issue, the form to use is `#pr<n>`.
-    let mark = match own.and_then(|(slug, _)| crate::forge::onedev_of(slug)) {
+    let mark = match own.and_then(|(slug, _)| crate::forge::remote_of(slug)) {
         Some(_) => "#pr",
         None => "#",
     };
@@ -405,7 +405,7 @@ fn ready_unmatched(reference: &str, repo: Option<&str>) -> String {
 fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<String, String> {
     let last = state::sha_of(said);
     let name = crate::forge::pr_name(slug, pr);
-    let place = match crate::forge::onedev_of(slug) {
+    let place = match crate::forge::remote_of(slug) {
         Some(_) => "the server",
         None => "GitHub",
     };
@@ -599,7 +599,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         };
         let gh = crate::forge::program();
         match crate::forge::not_a_pr(&gh, &slug, n).await {
-            Some(crate::forge::NotAPr::Number) if crate::forge::onedev_of(&slug).is_some() => {
+            Some(crate::forge::NotAPr::Number) if crate::forge::remote_of(&slug).is_some() => {
                 anyhow::bail!(
                     "READY refused: the server shows no pull request {slug}#pr{n}: there is none, or the token the settings name may not read that project's code"
                 )
@@ -615,7 +615,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         let head = match crate::merge::live_head(&gh, &slug, n).await {
             Ok(head) => Some(head),
             // Nothing else there tells a head from one a force push threw away.
-            Err(why) if crate::forge::onedev_of(&slug).is_some() => {
+            Err(why) if crate::forge::remote_of(&slug).is_some() => {
                 anyhow::bail!("READY refused: the head of {slug}#pr{n} cannot be read: {why}")
             }
             Err(_) => None,

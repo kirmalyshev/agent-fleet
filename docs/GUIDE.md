@@ -416,8 +416,11 @@ is merged by a person. A fleet older than this one ignores `required_jobs` and m
 
 ### A repository on GitLab
 
-So far the fleet only reads it: `dev prs` lists its open merge requests with their conflicts and
-jobs. Agents do not open, review or merge them yet.
+`dev prs` lists its open merge requests with their conflicts and jobs, and agents open, review and
+judge them as on OneDev above: `pr open` and `pr comment`, `group/app#pr3` for the merge request
+(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. `agent-fleet merge`
+does not merge there yet: a person does. A line of a comment or a description that starts with `/`
+is sent with a `\` before it, since GitLab would run it as a command of the token's account.
 
 ```toml
 [forge."group/app"]
@@ -426,11 +429,12 @@ url = "https://gitlab.example.org/group/app"   # the server and the project's pa
 token_file = "~/.config/agent-fleet/gitlab-token"
 ```
 
-The token needs the scope `read_api` and at least the role Reporter. `token_file` is read as for
+To read, the token needs the scope `read_api` and at least the role Reporter; to open and comment,
+the scope `api` and at least the role Developer. `token_file` is read as for
 OneDev above, `agent-fleet doctor` checks it, and it names what a merge by the fleet will not do as
 the project is set: required squash, fast-forward only, merge trains. A job that failed reads as
 red even where its pipeline passes without it (`allow_failure`); a manual job nobody started, and
-that the pipeline does not wait for, is left out. A merge request from a fork shows no checks. A
+that the pipeline does not wait for, is left out. A commit with 100 builds or more shows no checks. A merge request from a fork shows no checks. A
 GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
 `url` is read as the project's.
 
