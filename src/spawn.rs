@@ -7708,6 +7708,54 @@ profile = "devin"
         );
     }
 
+    /// #2698: the host stopped between the ok and `finish_up`; the next pass moves the tasks and
+    /// closes the replaced pane, once, and leaves alone one that got work since.
+    #[tokio::test]
+    async fn a_handoff_nobody_finished_is_finished_by_a_later_pass_once() {
+        for at_work in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = json!({"result": {"agent":
+                {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+            let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+            let old = "agent:h/s/dv-7";
+            let mut r = req(None);
+            r.replaces = Some(old.into());
+            r.name = "dv-7-2".into();
+            r.agent = "agent:h/s/dv-7-2".into();
+            let up = |agent: &str| {
+                let up = crate::event::AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                };
+                Envelope::new(host_actor(), "p", Known::AgentUp(up)).into_event()
+            };
+            // Ids are made in order: the old one came up before it was asked to be replaced.
+            let [spawned, spawn_ok] = spawned_old(old);
+            let old_up = up(old);
+            let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone())))
+                .into_event();
+            let mut answered = replacement_answered(&asked, &r);
+            // Long enough ago that the spawn's own finish is not at it.
+            answered.ts = chrono::Utc::now() - chrono::Duration::minutes(3);
+            for e in [spawned, spawn_ok, old_up, asked, answered, up(&r.agent)] {
+                write_replayed(&host, &e).await;
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+            let mut state = host.client.state().await.unwrap();
+            if at_work {
+                state.told.insert(old.into(), chrono::Utc::now());
+            }
+            down_once_closed(&host, &stub, old);
+            host.successions(&state, &mut HashMap::new()).await;
+            host.successions(&state, &mut HashMap::new()).await;
+            let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
+            assert_eq!(closes, usize::from(!at_work), "{:?}", stub.calls());
+        }
+    }
+
     /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is
     /// reported as unchecked, not as nothing left behind.
     #[tokio::test]
