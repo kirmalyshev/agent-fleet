@@ -516,6 +516,8 @@ struct Runner<'a, H: Hub> {
     expect: Option<String>,
     /// The commits of this batch's merges, oldest first.
     commits: Vec<String>,
+    /// `[merge] ends_older_runs` of the base, as the newest check read it.
+    ends: Vec<String>,
     report: String,
     /// The PRs of the newest red stack.
     red: Vec<u64>,
@@ -575,6 +577,7 @@ pub(crate) async fn run<H: Hub>(
         stack: BTreeMap::new(),
         expect: None,
         commits: Vec::new(),
+        ends: Vec::new(),
         report: String::new(),
         red: Vec::new(),
         alone: 0,
@@ -726,6 +729,7 @@ impl<H: Hub> Runner<'_, H> {
         let heads = heads.join(" ");
         let a = self.s.ask(pr, tip, state);
         let cfg = super::base_config(self.s.gh, self.s.repo, &self.base, self.s.machine).await?;
+        self.ends = cfg.merge.ends_older_runs;
         let gate = cfg.merge.gate.context("the [merge] gate is gone")?;
         let said = std::sync::Mutex::new(Vec::<String>::new());
         let say = |l: String| {
@@ -788,7 +792,8 @@ impl<H: Hub> Runner<'_, H> {
         // Not the first of the lot, and never the newest.
         if let [_, .., old, new] = &self.commits[..] {
             let of = (old.as_str(), new.as_str());
-            super::old_runs::end(self.s.gh, self.s.repo, of, self.s.tick, self.say).await;
+            let (gh, repo) = (self.s.gh, self.s.repo);
+            super::old_runs::end(gh, repo, of, &self.ends, self.s.tick, self.say).await;
         }
         let tip = fetch(&self.co, &self.base, &[]).await?;
         if tree_of(&self.co, &tip).await? != after {
@@ -982,6 +987,8 @@ mod tests {
         dir: tempfile::TempDir,
         /// The configured gate: `merge-gate.sh` is the one that replays for a reducer PR.
         gate: &'static str,
+        /// `[merge] ends_older_runs` of the machine.
+        ends: &'static [&'static str],
         gh: String,
         work: PathBuf,
         hub: Memory,
@@ -1132,12 +1139,13 @@ case "$*" in
     for n in 1 2 3 4; do
       [ "$(cat $d/merged$n 2>/dev/null)" = "$c" ] || continue
       [ "$(cat $d/unlisted 2>/dev/null)" = "$n" ] && continue
-      l="{\"id\":${n}0,\"workflow_id\":1,\"status\":\"in_progress\"}"
+      l="{\"id\":${n}0,\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"in_progress\"}"
       # A workflow with a `paths` filter, which only this commit started.
-      [ "$(cat $d/filtered 2>/dev/null)" = "$n" ] && l="$l,{\"id\":${n}1,\"workflow_id\":2,\"status\":\"queued\"}"
+      { [ -f $d/two ] || [ "$(cat $d/filtered 2>/dev/null)" = "$n" ]; } &&
+        l="$l,{\"id\":${n}1,\"workflow_id\":2,\"name\":\"Phone app\",\"status\":\"queued\"}"
     done
     echo "{\"workflow_runs\":[$l]}" ;;
-  "api repos/o/r/actions/runs/"?0/jobs*)
+  "api repos/o/r/actions/runs/"??/jobs*)
     c=success; [ -f $d/job_failed ] && c=failure
     echo "{\"total_count\":1,\"jobs\":[{\"name\":\"test\",\"conclusion\":\"$c\"}]}" ;;
   "api -X POST repos/o/r/actions/runs/"*/cancel)
@@ -1150,6 +1158,7 @@ esac
             Self {
                 gh: gh.display().to_string(),
                 gate: "gate.sh",
+                ends: &["Rust"],
                 dir,
                 work,
                 hub,
@@ -1159,6 +1168,7 @@ esac
         async fn run(&self) -> (Result<Ran>, Vec<String>) {
             let machine = Config {
                 gate: Some(self.gate.into()),
+                ends_older_runs: self.ends.iter().map(|n| n.to_string()).collect(),
                 ..Config::default()
             };
             let work = self.work.clone();
@@ -1389,16 +1399,39 @@ esac
 
     /// A lot of `n`, with `file` saying `what` to the fake: the runs it cancelled, and its lines.
     async fn old_runs(n: u64, file: &str, what: &str) -> (Vec<String>, String) {
+        let (cancelled, said, _) = old_runs_of(&["Rust", "Phone app"], n, file, what).await;
+        (cancelled, said)
+    }
+
+    /// [`old_runs`] under `ends_older_runs = ends`, with the calls `gh` got.
+    async fn old_runs_of(
+        ends: &'static [&'static str],
+        n: u64,
+        file: &str,
+        what: &str,
+    ) -> (Vec<String>, String, String) {
         let prs: Vec<(u64, &str)> = [(1, "a"), (2, "b"), (3, "c"), (4, "d")]
             .into_iter()
             .take(n as usize)
             .collect();
-        let f = Fleet::new(&prs);
+        let mut f = Fleet::new(&prs);
+        f.ends = ends;
         std::fs::write(f.dir.path().join(file), what).unwrap();
         let (_, said) = f.run().await;
+        let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         let cancelled = std::fs::read_to_string(f.dir.path().join("cancelled"));
         let cancelled = cancelled.unwrap_or_default();
-        (cancelled.lines().map(Into::into).collect(), said.join("\n"))
+        let cancelled = cancelled.lines().map(Into::into).collect();
+        (cancelled, said.join("\n"), calls)
+    }
+
+    #[tokio::test]
+    async fn only_the_named_workflows_runs_are_ended_and_none_named_asks_nothing() {
+        let (cancelled, _, calls) = old_runs_of(&[], 3, "two", "").await;
+        assert_eq!(cancelled, [""; 0]);
+        assert!(!calls.contains("actions/runs?head_sha"), "{calls}");
+        assert_eq!(old_runs_of(&["Rust"], 3, "two", "").await.0, ["20"]);
+        assert_eq!(old_runs(3, "two", "").await.0, ["20", "21"]);
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 //! Each merge of a lot starts the base's push runs, and the gate has passed the lot's tip: the
-//! batch cancels the runs of a merge of its own once it has merged over it (#2696). The first and
-//! the newest keep theirs. Nothing here fails a batch: what cannot be done is said, and the run
+//! batch cancels the runs of a merge of its own once it has merged over it (#2696), of the
+//! workflows `[merge] ends_older_runs` names alone. The first and the newest merge keep theirs. Nothing here fails a batch: what cannot be done is said, and the run
 //! goes on.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 
 use crate::forge::{cancel_run, push_runs, run_jobs};
 
@@ -27,6 +28,7 @@ async fn try_end(
     gh: &str,
     repo: &str,
     (old, newer): (&str, &str),
+    named: &[String],
     wait: Duration,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
@@ -45,7 +47,12 @@ async fn try_end(
             return Ok(());
         }
     }
-    for run in before.iter().filter(|r| r["status"] != "completed") {
+    let ends = |r: &&Value| named.iter().any(|n| r["name"] == n.as_str());
+    for run in before
+        .iter()
+        .filter(|r| r["status"] != "completed")
+        .filter(ends)
+    {
         let workflow = &run["workflow_id"];
         if !after.iter().any(|r| r["workflow_id"] == *workflow) {
             continue;
@@ -66,10 +73,14 @@ pub(super) async fn end(
     gh: &str,
     repo: &str,
     commits: (&str, &str),
+    named: &[String],
     wait: Duration,
     say: &(dyn Fn(String) + Sync),
 ) {
-    if let Err(e) = try_end(gh, repo, commits, wait, say).await {
+    if named.is_empty() {
+        return;
+    }
+    if let Err(e) = try_end(gh, repo, commits, named, wait, say).await {
         say(format!("batch: {}'s runs go on: {e:#}", commits.0));
     }
 }
