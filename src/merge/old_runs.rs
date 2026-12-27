@@ -6,29 +6,18 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
 
-use crate::forge::github::text;
-
-/// The push runs GitHub lists for `commit`.
-async fn runs(gh: &str, repo: &str, commit: &str) -> Result<Vec<Value>> {
-    let path = format!("repos/{repo}/actions/runs?head_sha={commit}&event=push&per_page=100");
-    let said: Value = serde_json::from_str(&text(gh, &["api", &path]).await?)?;
-    let runs = said["workflow_runs"].as_array();
-    Ok(runs.context("no list of runs")?.clone())
-}
+use crate::forge::{cancel_run, push_runs, run_jobs};
 
 /// Cancels one run, unless a job of it has failed: that red must stay readable. `false`: left.
 async fn cancel(gh: &str, repo: &str, run: u64) -> Result<bool> {
-    let of = format!("repos/{repo}/actions/runs/{run}");
-    let path = format!("{of}/jobs?per_page=100");
-    let said: Value = serde_json::from_str(&text(gh, &["api", &path]).await?)?;
+    let said = run_jobs(gh, repo, run).await?;
     let jobs = said["jobs"].as_array().context("no list of jobs")?;
     let all = said["total_count"].as_u64() == Some(jobs.len() as u64);
     if !all || jobs.iter().any(crate::red_main::failed) {
         return Ok(false);
     }
-    text(gh, &["api", "-X", "POST", &format!("{of}/cancel")]).await?;
+    cancel_run(gh, repo, run).await?;
     Ok(true)
 }
 
@@ -41,13 +30,13 @@ async fn try_end(
     wait: Duration,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
-    let mut after = runs(gh, repo, newer).await?;
+    let mut after = push_runs(gh, repo, newer).await?;
     if after.is_empty() {
         // GitHub lists a push's run a moment after the push.
         tokio::time::sleep(wait).await;
-        after = runs(gh, repo, newer).await?;
+        after = push_runs(gh, repo, newer).await?;
     }
-    let before = runs(gh, repo, old).await?;
+    let before = push_runs(gh, repo, old).await?;
     for (commit, listed) in [(newer, &after), (old, &before)] {
         if listed.is_empty() {
             say(format!(
