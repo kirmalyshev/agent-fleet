@@ -471,6 +471,11 @@ const PATHS: &[(&str, Option<&str>)] = &[
         "/decisions",
         Some("for the command line; the board has its own decisions page"),
     ),
+    (
+        "/said",
+        Some("what was typed in panes; no page shows it yet"),
+    ),
+    ("/said/forget", Some("done at the hub's machine")),
     ("/phones/pair", Some("pairing is done at the hub's machine")),
     (
         "/phones/devices",

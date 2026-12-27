@@ -1,7 +1,7 @@
 //! The host's pass that gives back the work of an owner that is gone for good (#2576): its
 //! `working` task goes back to `submitted`, for somebody to claim. Only the host of the root
-//! coordinator does it. A task released by hand does not wait for this: the hub puts it back
-//! with the release.
+//! coordinator does it. A task released by hand does not wait for this: the command that releases
+//! it puts it back.
 
 use std::sync::Arc;
 use std::time::Instant;
