@@ -287,3 +287,51 @@ fn the_sender_is_told_once_of_a_question_nobody_answered() {
         .collect();
     assert_eq!(told, [LEAD]);
 }
+
+#[test]
+fn a_name_from_the_other_hub_holds_no_control_character() {
+    assert!(is_name("s-12"));
+    for bad in [
+        "a\u{1b}[2J",
+        "a\u{7}",
+        "a\u{0}b",
+        "a\u{9b}",
+        "a b",
+        "a/b",
+        "",
+    ] {
+        assert!(!is_name(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_refused_receipt_goes_again_each_time_later() {
+    let (mut peers, mut now) = (Peers::default(), Instant::now());
+    assert!(peers.refuse("t", Receipt::Delivered, now), "said once");
+    assert!(peers.held_back("t", Receipt::Delivered, now));
+    assert!(
+        !peers.held_back("t", Receipt::Read, now),
+        "a new one goes at once"
+    );
+    let second = Duration::from_secs(1);
+    assert!(!peers.held_back("t", Receipt::Delivered, now + second));
+    for _ in 0..40 {
+        now += REFUSED_AGAIN;
+        assert!(
+            !peers.refuse("t", Receipt::Delivered, now),
+            "not said again"
+        );
+    }
+    assert!(peers.held_back("t", Receipt::Delivered, now + REFUSED_AGAIN - second));
+    assert!(!peers.held_back("t", Receipt::Delivered, now + REFUSED_AGAIN));
+}
+
+#[test]
+fn a_dial_that_keeps_failing_the_same_way_is_said_once() {
+    let mut peers = Peers::default();
+    assert!(peers.dial_failed("b", "refused"));
+    assert!(!peers.dial_failed("b", "refused"));
+    assert!(peers.dial_failed("b", "timed out"));
+    peers.failing.remove("b");
+    assert!(peers.dial_failed("b", "timed out"), "after the link was up");
+}

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection};
@@ -37,6 +37,8 @@ const SILENT: Duration = Duration::from_secs(45);
 /// How long one frame waits for its reply.
 const REPLY: Duration = Duration::from_secs(10);
 const REDIAL: Duration = Duration::from_secs(5);
+/// The longest a refused receipt waits before it goes again.
+const REFUSED_AGAIN: Duration = Duration::from_secs(3600);
 /// Unread tells of one peer this hub holds before it takes no more.
 const MAX_WAITING: usize = 200;
 /// The project of the events this hub writes for a peer.
@@ -87,6 +89,39 @@ pub(super) struct Peers {
     /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
     /// the far hub's table ignores a repeat.
     receipted: BTreeMap<String, Receipt>,
+    /// The receipts the far hub refused: which, how often, and not to go again before when.
+    refused: BTreeMap<String, (Receipt, u32, Instant)>,
+    /// What the last dial of each peer failed with, until a link to it is up.
+    failing: BTreeMap<String, String>,
+}
+
+impl Peers {
+    /// The far hub said no to a receipt. It may yet take it (it logs a tell only after this hub
+    /// took it), so it goes again, each time later. True the first time.
+    fn refuse(&mut self, id: &str, what: Receipt, now: Instant) -> bool {
+        let tries = match self.refused.get(id) {
+            Some((was, tries, _)) if *was == what => tries + 1,
+            _ => 0,
+        };
+        let wait = Duration::from_secs(1 << tries.min(20)).min(REFUSED_AGAIN);
+        self.refused
+            .insert(id.to_string(), (what, tries, now + wait));
+        tries == 0
+    }
+
+    /// Whether this receipt still waits out a refusal.
+    fn held_back(&self, id: &str, what: Receipt, now: Instant) -> bool {
+        self.refused
+            .get(id)
+            .is_some_and(|(was, _, until)| *was == what && now < *until)
+    }
+
+    /// Whether a failed dial says something the last one did not.
+    fn dial_failed(&mut self, peer: &str, why: &str) -> bool {
+        self.failing
+            .insert(peer.to_string(), why.to_string())
+            .is_none_or(|was| was != why)
+    }
 }
 
 /// Takes a link's place in the hub and gives it up however the link ends.
@@ -131,11 +166,11 @@ async fn carry<S, M, E>(
         pending: Pending::default(),
         next: Arc::default(),
     };
-    hub.lock()
-        .unwrap()
-        .peers
-        .links
-        .insert(peer.clone(), link.clone());
+    {
+        let mut hub = hub.lock().unwrap();
+        hub.peers.failing.remove(&peer);
+        hub.peers.links.insert(peer.clone(), link.clone());
+    }
     eprintln!("agent-fleet hub: the link to hub {peer} is up");
     let seat = Seat { hub, peer, link };
     let mut tick = tokio::time::interval(PING);
@@ -219,7 +254,8 @@ fn why(r: Reject) -> String {
 
 /// A short name as it crosses: one word, no path.
 fn is_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 100 && !name.contains(|c: char| c == '/' || c.is_whitespace())
+    let bad = |c: char| c == '/' || c.is_whitespace() || c.is_control();
+    !name.is_empty() && name.len() <= 100 && !name.contains(bad)
 }
 
 impl Hub {
@@ -342,6 +378,8 @@ impl Hub {
     fn peer_owed(&mut self) -> Vec<(Link, String, Receipt)> {
         let tells = &self.state.peer_tells;
         self.peers.receipted.retain(|id, _| tells.contains_key(id));
+        self.peers.refused.retain(|id, _| tells.contains_key(id));
+        let now = Instant::now();
         tells
             .iter()
             .filter(|(_, p)| !p.outgoing())
@@ -353,8 +391,9 @@ impl Hub {
                     PeerPhase::Sent | PeerPhase::Answered { .. } => return None,
                 };
                 let link = self.peers.links.get(p.peer())?;
-                (self.peers.receipted.get(id) != Some(&what))
-                    .then(|| (link.clone(), id.clone(), what))
+                (self.peers.receipted.get(id) != Some(&what)
+                    && !self.peers.held_back(id, what, now))
+                .then(|| (link.clone(), id.clone(), what))
             })
             .collect()
     }
@@ -619,7 +658,10 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
                 let (hub, entry) = (hub.clone(), to.clone());
                 let task = dials.spawn(async move {
                     if let Err(e) = dial(&hub, &entry).await {
-                        eprintln!("agent-fleet hub: cannot dial hub {}: {e:#}", entry.name);
+                        let why = format!("{e:#}");
+                        if hub.lock().unwrap().peers.dial_failed(&entry.name, &why) {
+                            eprintln!("agent-fleet hub: cannot dial hub {}: {why}", entry.name);
+                        }
                     }
                     tokio::time::sleep(REDIAL).await;
                 });
@@ -640,9 +682,18 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
                     what,
                 })
                 .await;
-            // Refused or lost: it goes again.
-            if taken.is_ok() {
-                hub.lock().unwrap().peers.receipted.insert(id, what);
+            match taken {
+                Ok(()) => {
+                    hub.lock().unwrap().peers.receipted.insert(id, what);
+                }
+                Err(Failed::Refused(why)) => {
+                    let mut hub = hub.lock().unwrap();
+                    if hub.peers.refuse(&id, what, Instant::now()) {
+                        eprintln!("agent-fleet hub: a receipt for {id} was refused: {why:?}");
+                    }
+                }
+                // No reply: it goes again.
+                Err(Failed::Lost) => {}
             }
         }
         drop(hub);
