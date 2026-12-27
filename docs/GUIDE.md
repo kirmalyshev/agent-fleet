@@ -757,6 +757,15 @@ and in the task's details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed
 
+Closing an agent removes its scratch folder, but not a repository in it that could be somebody's
+work: one whose remote is an address or a path outside the temp dirs. The folder is then moved to
+`.held` beside the sessions' folders, and each such repository is removed only when the host proves
+it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
+stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
+told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
+needed, then delete the folder. A repository with no remote, or one in a temp dir, is taken for a
+test's and goes with the folder.
+
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
 in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after

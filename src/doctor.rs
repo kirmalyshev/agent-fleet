@@ -813,6 +813,14 @@ pub fn leftover_finding(sums: String) -> Finding {
     finding("tmp", "leftover-scratch", sums)
 }
 
+/// `tmp`: each scratch folder kept from a closed agent, with what keeps it (#2567).
+pub fn held_findings(host: &str, base: &std::path::Path) -> Vec<Finding> {
+    crate::sweep::proof::held_records(base, host)
+        .into_iter()
+        .map(|(_, agent, words)| finding("tmp", agent, words))
+        .collect()
+}
+
 /// `tmp`: each scratch dir on this machine's disk (`base/<session>/<name>`, see `tmpdir`), in a
 /// session `host`'s agents or spawns use, that holds files, with its size, named as `host`'s
 /// agent. One whose agent is not up says so: nothing removed it (a pane closed while no host ran,
@@ -953,11 +961,17 @@ pub async fn scratchpad_findings(
             ),
             Err(e) => format!("owner unproven: {e}"),
         };
+        // #2567: by name alone.
+        let secrets = crate::sweep::proof::secret_names(&pad);
+        let secrets = match secrets.is_empty() {
+            true => String::new(),
+            false => format!("holds env or secret files: {}; ", secrets.join(", ")),
+        };
         out.push(finding(
             "scratchpad",
             pad.display().to_string(),
             format!(
-                "{}{}; {owner}",
+                "{secrets}{}{}; {owner}",
                 if exact { "" } else { "at least " },
                 mb(b / 1024)
             ),
