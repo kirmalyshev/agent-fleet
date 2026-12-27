@@ -2,8 +2,12 @@
 //! overloaded lead for each new verdict on it: a verdict is said once in a case, which ends when
 //! the lead has been inside its limits for `SAME_CASE`. Only the host of the root coordinator
 //! says it. What was said stands in `lead_advice.json` in the data dir.
+//!
+//! The same pass rings the coordinator about work for a free lead (`lead_advice::offers`, #2576),
+//! once per free stretch of a lead: `lead_offers.json` holds what it was told. While no host has
+//! room nothing is said, and the stretch is not used up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Known, MsgSent};
 use crate::fleet_config::LeadLimits;
 use crate::host::Host;
-use crate::lead_advice::{Advice, Verdict};
+use crate::lead_advice::{Advice, Offer, Offers, Verdict};
 use crate::state::State;
 
 /// The kind of the tell.
@@ -61,7 +65,7 @@ fn plan(due: Vec<Advice>, mut ledger: Ledger, now: DateTime<Utc>) -> (Vec<Advice
 /// The ledger in `file`, and whether it has to be written whatever it holds: one that does not
 /// parse is said once and started anew, at the price of one repeated tell. One that cannot be
 /// read is an error.
-fn read(file: &Path) -> std::io::Result<(Ledger, bool)> {
+fn read<T: Default + serde::de::DeserializeOwned>(file: &Path) -> std::io::Result<(T, bool)> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
@@ -71,9 +75,55 @@ fn read(file: &Path) -> std::io::Result<(Ledger, bool)> {
         Ok(ledger) => (ledger, false),
         Err(err) => {
             eprintln!("agent-fleet host: {}: {err}; started anew", file.display());
-            (Ledger::default(), true)
+            (T::default(), true)
         }
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Told {
+    task: String,
+    at: DateTime<Utc>,
+}
+
+/// By lead id: what the coordinator was rung about in the lead's free stretch.
+type Rung = BTreeMap<String, Told>;
+
+/// `rung` without the stretches that are over: something waited on the lead since, or the lead
+/// is not remembered at all.
+fn still_free(mut rung: Rung, s: &State, now: DateTime<Utc>) -> Rung {
+    rung.retain(|lead, told| {
+        s.agents.may_be_remembered(lead, now)
+            && !s
+                .lead_load
+                .waits
+                .iter()
+                .any(|w| w.lead == *lead && w.since > told.at)
+    });
+    rung
+}
+
+/// The offers to ring about now, and what stands as told after it.
+fn ring(
+    s: &State,
+    limits: &dyn Fn(Option<&str>) -> LeadLimits,
+    rung: Rung,
+    room: bool,
+    now: DateTime<Utc>,
+) -> (Vec<Offer>, Rung) {
+    // Work nobody can start: nothing is said and nothing counts as said.
+    if !room {
+        return (Vec::new(), rung);
+    }
+    let mut rung = still_free(rung, s, now);
+    let told: BTreeSet<String> = rung.keys().cloned().collect();
+    let taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
+    let say = crate::lead_advice::offers(s, limits, &told, &taken, now).offers;
+    for o in &say {
+        let task = o.task.clone();
+        rung.insert(o.lead.clone(), Told { task, at: now });
+    }
+    (say, rung)
 }
 
 /// Whether any host has room for another agent, by what `room` reads.
@@ -82,9 +132,9 @@ pub(crate) fn has_room(s: &State, now: DateTime<Utc>) -> bool {
     rooms.is_empty() || rooms.iter().any(|r| r.heavy + r.light > 0)
 }
 
-/// What is advised now, by this machine's `[lead_limits]`; a config that does not read is said
-/// and the defaults stand.
-pub(crate) fn advised(s: &State, config_dir: Option<&Path>) -> Vec<Advice> {
+/// This machine's `[lead_limits]` by repository; a config that does not read is said and the
+/// defaults stand.
+fn limits(config_dir: Option<&Path>) -> impl Fn(Option<&str>) -> LeadLimits {
     let limits = match config_dir.map(crate::fleet_config::lead_limits) {
         Some(Ok(l)) => l,
         Some(Err(err)) => {
@@ -93,12 +143,32 @@ pub(crate) fn advised(s: &State, config_dir: Option<&Path>) -> Vec<Advice> {
         }
         None => Default::default(),
     };
-    let of = |r: Option<&str>| {
+    move |r: Option<&str>| {
         r.and_then(|r| limits.iter().find(|(k, _)| k.eq_ignore_ascii_case(r)))
             .map_or_else(LeadLimits::default, |(_, l)| *l)
-    };
+    }
+}
+
+/// What is advised now.
+pub(crate) fn advised(s: &State, config_dir: Option<&Path>) -> Vec<Advice> {
     let now = Utc::now();
-    crate::lead_advice::advice(s, &of, has_room(s, now), now)
+    crate::lead_advice::advice(s, &limits(config_dir), has_room(s, now), now)
+}
+
+/// What `doctor` shows of work for free leads.
+pub(crate) fn offered(s: &State, config_dir: Option<&Path>) -> Offers {
+    let (none, now) = (BTreeSet::new(), Utc::now());
+    let mut found = crate::lead_advice::offers(s, &limits(config_dir), &none, &none, now);
+    found.no_room = !has_room(s, now);
+    found
+}
+
+/// Replaces `file` with `value`, whole or not at all.
+fn save(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, file)
 }
 
 pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
@@ -112,8 +182,13 @@ pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     else {
         return;
     };
+    advise(host, s, root).await;
+    offer(host, s, root).await;
+}
+
+async fn advise(host: &Arc<Host>, s: &State, root: &str) {
     let file = host.cfg.data_dir.join("lead_advice.json");
-    let (before, anew) = match read(&file) {
+    let (before, anew) = match read::<Ledger>(&file) {
         Ok(read) => read,
         Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
     };
@@ -121,33 +196,53 @@ pub(crate) async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     let now = Utc::now();
     let (say, after) = plan(due, before.clone(), now);
     // Saved first: a pass that cannot remember what it said says nothing.
-    if anew || after != before {
-        let tmp = file.with_extension("json.tmp");
-        let saved = serde_json::to_vec_pretty(&after)
-            .map_err(std::io::Error::other)
-            .and_then(|b| std::fs::write(&tmp, b))
-            .and_then(|()| std::fs::rename(&tmp, &file));
-        if let Err(err) = saved {
-            return eprintln!("agent-fleet host: {}: {err}", file.display());
-        }
+    if (anew || after != before)
+        && let Err(err) = save(&file, &after)
+    {
+        return eprintln!("agent-fleet host: {}: {err}", file.display());
     }
     for a in say {
         let mut to = vec![root.to_string()];
         if a.lead != root {
             to.push(a.lead.clone());
         }
+        let reference = format!("leads:{}", crate::agent_id::short(&a.lead));
         for to in to {
-            host.publish(host.presence(Known::MsgSent(MsgSent {
-                to,
-                kind: ADVICE.into(),
-                reference: format!("leads:{}", crate::agent_id::short(&a.lead)),
-                text: a.text(),
-                closes: Vec::new(),
-                group: None,
-            })))
-            .await;
+            tell(host, to, reference.clone(), a.text()).await;
         }
     }
+}
+
+async fn offer(host: &Arc<Host>, s: &State, root: &str) {
+    let file = host.cfg.data_dir.join("lead_offers.json");
+    let (before, anew) = match read::<Rung>(&file) {
+        Ok(read) => read,
+        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+    };
+    let limits = limits(host.cfg.config_dir.as_deref());
+    let now = Utc::now();
+    let (say, after) = ring(s, &limits, before.clone(), has_room(s, now), now);
+    if (anew || after != before)
+        && let Err(err) = save(&file, &after)
+    {
+        return eprintln!("agent-fleet host: {}: {err}", file.display());
+    }
+    for o in say {
+        let reference = format!("free:{}", crate::agent_id::short(&o.lead));
+        tell(host, root.to_string(), reference, o.text()).await;
+    }
+}
+
+async fn tell(host: &Arc<Host>, to: String, reference: String, text: String) {
+    host.publish(host.presence(Known::MsgSent(MsgSent {
+        to,
+        kind: ADVICE.into(),
+        reference,
+        text,
+        closes: Vec::new(),
+        group: None,
+    })))
+    .await;
 }
 
 #[cfg(test)]
@@ -186,11 +281,81 @@ mod tests {
     }
 
     #[test]
+    fn work_is_rung_once_until_something_waited_on_the_lead_again() {
+        let at =
+            |m: i64| DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000) + Duration::minutes(m);
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let mut told = Rung::new();
+        told.insert(
+            lead.into(),
+            Told {
+                task: "task:r/1".into(),
+                at: at(0),
+            },
+        );
+        assert!(
+            still_free(told.clone(), &s, at(1)).is_empty(),
+            "a lead nothing remembers is no stretch"
+        );
+        let up = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": at(0),
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "type": "agent.up",
+            "data": {"agent": lead, "host": "h", "state": "idle"}});
+        s.apply(&serde_json::from_value(up).unwrap());
+        assert_eq!(still_free(told.clone(), &s, at(1)), told, "it stands");
+        let wait = serde_json::json!({"lead": lead, "who": "a", "kind": "READY", "since": at(2)});
+        s.lead_load
+            .waits
+            .push(serde_json::from_value(wait).unwrap());
+        assert!(still_free(told, &s, at(3)).is_empty(), "a new stretch");
+    }
+
+    #[test]
+    fn with_no_room_nothing_is_said_and_the_offer_is_kept() {
+        let start = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let mut put = |by: &str, kind: &str, task: Option<&str>, data: serde_json::Value| {
+            let actor = by.split(':').next().unwrap();
+            let mut e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": start,
+                "actor": {"kind": actor, "id": by}, "project": "r", "type": kind, "data": data});
+            if let Some(task) = task {
+                e["task"] = serde_json::json!(task);
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let up = serde_json::json!({"agent": lead, "host": "h", "state": "idle"});
+        put("host:h", "agent.up", None, up);
+        let role = serde_json::json!({"agent": lead, "level": "domain-lead"});
+        put("host:h", "agent.role", None, role);
+        let spawn = serde_json::json!({"name": "a", "agent": "agent:h/s/a", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "a", "profile": "claude", "brief": "b",
+            "lead": lead, "why": "w"});
+        put(lead, "spawn.requested", None, spawn);
+        let report = serde_json::json!({"agent": "agent:h/s/a", "host": "h", "state": "idle"});
+        put("host:h", "agent.up", None, report);
+        let role =
+            serde_json::json!({"agent": "agent:h/s/a", "level": "implementer", "lead": lead});
+        put("host:h", "agent.role", None, role);
+        let title = serde_json::json!({"title": "t"});
+        put(lead, "task.created", Some("task:r/1"), title);
+
+        let limits = |_: Option<&str>| LeadLimits::default();
+        let now = start + Duration::hours(1);
+        let (say, rung) = ring(&s, &limits, Rung::new(), false, now);
+        assert_eq!((say.len(), rung.len()), (0, 0));
+        let (say, rung) = ring(&s, &limits, rung, true, now);
+        assert_eq!(say.len(), 1, "room again");
+        let (say, _) = ring(&s, &limits, rung, true, now);
+        assert!(say.is_empty(), "said once");
+    }
+
+    #[test]
     fn a_ledger_that_does_not_parse_is_started_anew() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lead_advice.json");
-        assert_eq!(read(&file).unwrap(), (Ledger::new(), false));
+        assert_eq!(read::<Ledger>(&file).unwrap(), (Ledger::new(), false));
         std::fs::write(&file, "{not json").unwrap();
-        assert_eq!(read(&file).unwrap(), (Ledger::new(), true));
+        assert_eq!(read::<Ledger>(&file).unwrap(), (Ledger::new(), true));
     }
 }

@@ -254,6 +254,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .as_ref()
         .zip(caller.as_deref())
         .map(|(s, a)| standin::Owner::of(s, &host, a, base.as_deref()));
+    // A real agent program on a trial server of the caller's own is proven here alone (#2571).
+    let owner = match kill::agent_of(&t, me) {
+        Some(agent) => owner.map(|o| {
+            o.trial(standin::Trial {
+                caller: agent,
+                data: ctx.paths.dir.clone(),
+                session_of: transcripts::session_held,
+            })
+        }),
+        None => owner,
+    };
     let agent_named: std::collections::HashSet<u32> = t
         .keys()
         .copied()
@@ -261,17 +272,36 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         .collect();
     let named = |p: u32| agent_named.contains(&p);
     let mut standins: std::collections::HashMap<u32, (u32, standin::Member)> = Default::default();
+    let mut trial_servers: std::collections::HashSet<u32> = Default::default();
     if let Some(owner) = &owner {
         for &pid in pids {
             if let Some(tree) = standin::holding(&live, pid, owner, &named) {
-                standins.extend(tree.members.iter().map(|&m| (m.pid, (tree.server, m))));
+                // In a trial only its agent programs take the new way, and its server when
+                // nothing but they and what they started would end with it.
+                let server = tree.server;
+                let programs = || tree.members.iter().filter(|m| named(m.pid));
+                let only_programs = tree.members.iter().all(|m| {
+                    let under = |a: &standin::Member| live.tree(a.pid).contains(&m.pid);
+                    m.pid == server || programs().any(under)
+                });
+                let new_way = |p: u32| named(p) || (p == server && only_programs);
+                if tree.trial && only_programs {
+                    trial_servers.insert(server);
+                }
+                standins.extend(
+                    tree.members
+                        .iter()
+                        .filter(|m| !tree.trial || new_way(m.pid))
+                        .map(|&m| (m.pid, (server, m))),
+                );
             }
         }
     }
     for &pid in standins.keys() {
         homes.marked.insert(pid);
+        // A server the proof covers loses the multiplexer's refusal with its programs.
         if let Some(p) = t.get_mut(&pid)
-            && named(pid)
+            && (named(pid) || trial_servers.contains(&pid))
         {
             p.name = "stand-in".into();
         }
@@ -411,6 +441,12 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
                 if let Some(hint) = kill::daemon_hint(&t, pid) {
                     why = format!("{why}; {hint}");
+                }
+                if let Some(owner) = &owner
+                    && named(pid)
+                    && let Some(no) = standin::why_not(&live, pid, owner, &named)
+                {
+                    why = format!("{why}; not a trial of yours: {no}; ask your lead");
                 }
                 if let Some(Err(no)) = in_pad.get(&pid) {
                     why = format!("{why}; not a throwaway of your session: {no}");

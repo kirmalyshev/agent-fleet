@@ -89,3 +89,44 @@ async fn one_ref_goes_out_and_no_hook_runs() {
     );
     assert!(!t.join("hooked").exists(), "a hook of the checkout ran");
 }
+
+#[test]
+fn a_named_job_is_met_by_its_own_builds_and_no_others() {
+    for name in ["check", "check: [red]", "check: [a, b]", "check 2/3"] {
+        assert!(of_job(name, "check"), "{name}");
+    }
+    for name in [
+        "checks",
+        "check-docs",
+        "check docs",
+        "check 2/x",
+        "pre check",
+    ] {
+        assert!(!of_job(name, "check"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn only_exit_one_says_a_head_does_not_hold_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(dir.path()).args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+        ]);
+        let out = cmd.args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+    let a = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "b"]);
+    let b = git(&["rev-parse", "HEAD"]);
+    assert!(holds(dir.path(), &a, &b).await.unwrap());
+    assert!(!holds(dir.path(), &b, &a).await.unwrap());
+    let e = holds(dir.path(), &a, &"9".repeat(40)).await.unwrap_err();
+    assert!(e.to_string().contains("git merge-base in"), "{e}");
+}

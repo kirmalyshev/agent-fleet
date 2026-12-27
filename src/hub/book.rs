@@ -30,6 +30,8 @@ enum Stage {
 pub(super) enum Step {
     Read(Book),
     Failed(String),
+    /// What it was read from is gone: a commit failed (#2649).
+    Again,
 }
 
 /// The table: reading ends once, read or failed.
@@ -37,6 +39,7 @@ fn next(stage: &Stage, step: Step) -> Option<Stage> {
     match (stage, step) {
         (Stage::Reading, Step::Read(book)) => Some(Stage::Read(book)),
         (Stage::Reading, Step::Failed(why)) => Some(Stage::Failed(why)),
+        (_, Step::Again) => Some(Stage::Reading),
         _ => None,
     }
 }
@@ -47,6 +50,11 @@ impl ReadingBook {
         if let Some(next) = next(&self.0, step) {
             self.0 = next;
         }
+    }
+
+    /// Whether a reader of the log is at it.
+    pub(super) fn being_read(&self) -> bool {
+        matches!(self.0, Stage::Reading)
     }
 
     pub(super) fn get(&self) -> Option<&Book> {
@@ -134,14 +142,23 @@ impl Hub {
         mut book: Book,
         mut last: Option<String>,
     ) -> Result<()> {
+        // What waits for its commit is in no log yet, and was folded already: it is read
+        // after the log, unless the log gave it.
+        let mut waiting = self.store.waiting();
+        waiting.retain(|e| !matches!(self.store.seq_of(&e.0.id), Ok(Some(_))));
         loop {
             let events = self.store.after(last.as_deref(), PAGE)?;
             let Some(end) = events.last() else { break };
             last = Some(end.id.clone());
             for e in &events {
+                waiting.retain(|w| w.0.id != e.id);
                 state.apply(e);
                 book.apply(&state, e);
             }
+        }
+        for e in &waiting {
+            state.apply(&e.0);
+            book.apply(&state, &e.0);
         }
         self.book.step(Step::Read(book));
         // The board was built without it.
