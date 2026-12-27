@@ -361,6 +361,7 @@ mod tests {
         let rule = crate::heavy::Rule {
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         let me = crate::heavy::Waiter {
             pid: std::process::id(),
@@ -377,6 +378,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         };
         let mut register = || Ok(std::process::id());
         crate::heavy::take(&root, &rule, &me, &idle, &mut register, &chrono::Utc::now).unwrap();

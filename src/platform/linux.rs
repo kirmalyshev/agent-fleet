@@ -15,7 +15,7 @@ use super::procfs::{
     parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
     stat_zombie, unless_own,
 };
-use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+use super::{BootStart, Facts, Glance, Memory, Power, Proc, Services};
 
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
@@ -690,5 +690,75 @@ mod group_tests {
         ] {
             assert!(!of(&format!("{user}{other}")), "{other}");
         }
+    }
+}
+
+pub fn power() -> Option<Power> {
+    power_in(Path::new("/sys/class/power_supply"))
+}
+
+/// The machine's own battery under `dir`: a mouse's or a headset's says `scope` `Device`. On
+/// battery while one discharges; the lowest charge counts where there are two.
+fn power_in(dir: &Path) -> Option<Power> {
+    let read = |p: &Path, f: &str| {
+        std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string())
+    };
+    let batteries: Vec<(bool, u8)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
+        .filter(|p| !read(p, "scope").is_ok_and(|s| s == "Device"))
+        .filter_map(|p| {
+            let percent = read(&p, "capacity").ok()?.parse().ok()?;
+            Some((read(&p, "status").ok()? == "Discharging", percent))
+        })
+        .collect();
+    Some(Power {
+        on_battery: batteries.iter().any(|b| b.0),
+        percent: batteries.iter().map(|b| b.1).min()?,
+    })
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn the_machines_own_battery_is_read_and_no_peripherals() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            for (f, v) in files {
+                std::fs::write(p.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        supply("AC", &[("type", "Mains")]);
+        supply(
+            "mouse",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("capacity", "3"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert_eq!(power_in(dir.path()), None, "a desktop");
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "41"),
+                ("status", "Discharging"),
+            ],
+        );
+        let on = Power {
+            on_battery: true,
+            percent: 41,
+        };
+        assert_eq!(power_in(dir.path()), Some(on));
+        std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery);
     }
 }

@@ -57,6 +57,8 @@ pub struct Rule {
     pub max_load_per_core: f64,
     /// Bytes the machine must still have available for a job to be admitted.
     pub min_memory_free: u64,
+    /// On battery under this charge, in percent, no job is admitted at all (#2472).
+    pub min_battery: u8,
 }
 
 /// What one admission check measures of the machine: `measure` in production, a stub in tests.
@@ -76,6 +78,9 @@ pub struct Measure {
     pub swap_counts: bool,
     /// The platform's answer: `memory_pressed`.
     pub pressed: bool,
+    /// The charge in percent while the machine runs on its battery; `None` on AC, or where the
+    /// platform cannot say.
+    pub on_battery: Option<u8>,
 }
 
 impl Measure {
@@ -94,6 +99,11 @@ impl Measure {
             || (swap_full && little)
     }
 
+    /// The charge, when it holds every job.
+    fn battery_low(&self, rule: &Rule) -> Option<u8> {
+        self.on_battery.filter(|&c| c < rule.min_battery)
+    }
+
     fn gap(&self) -> i64 {
         let roomy =
             self.memory_total > 0 && self.memory_free.is_some_and(|f| f >= self.memory_total / 2);
@@ -106,6 +116,13 @@ impl Measure {
 
     /// Why a waiter that was not admitted waits, for its own stderr.
     fn why(&self, rule: &Rule) -> String {
+        if let Some(charge) = self.battery_low(rule) {
+            return format!(
+                "it waits for power: on battery at {charge}%, under {}%; no heavy job starts \
+                 until the machine is on AC or charged above it",
+                rule.min_battery
+            );
+        }
         if !self.under_floor(rule) {
             return "it waits its turn: another heavy job runs or an older waiter is ahead".into();
         }
@@ -133,6 +150,9 @@ impl Measure {
 /// Whether the machine has room for one more heavy thing, by the queue's own floor and load
 /// ceiling; `Err` says what is short. For work that is no queue job, as a return after a crash.
 pub(crate) fn room(rule: &Rule, m: &Measure) -> std::result::Result<(), String> {
+    if let Some(charge) = m.battery_low(rule) {
+        return Err(format!("power (on battery at {charge}%)"));
+    }
     if m.under_floor(rule) {
         return Err(match m.memory_free {
             Some(free) => format!(
@@ -170,6 +190,9 @@ pub fn measure() -> Measure {
         swap_total: m.swap_total,
         swap_counts: crate::platform::full_swap_is_a_shortage(),
         pressed: crate::platform::memory_pressed(),
+        on_battery: crate::platform::power()
+            .filter(|p| p.on_battery)
+            .map(|p| p.percent),
     }
 }
 
@@ -294,6 +317,11 @@ pub(crate) fn take(
         waiting = tickets(root);
     }
     let m = measure();
+    // No release by waiting here: a job that started could end with the battery.
+    if m.battery_low(rule).is_some() {
+        me.passed.set(None);
+        return Ok(None);
+    }
     let low = m.under_floor(rule);
     // Under the floor the oldest goes, gate or not: the release after 15 minutes is its own.
     let (head, ceiling) = if low {
@@ -738,6 +766,14 @@ struct Ticket {
     scope: Option<String>,
 }
 
+/// The command lines that wait for the machine, oldest first.
+pub(crate) fn waiting(root: &Path) -> Vec<String> {
+    tickets(root)
+        .into_iter()
+        .map(|t| t.scope.unwrap_or_else(|| "?".into()))
+        .collect()
+}
+
 /// The tickets as the queue reads them, oldest first: the file's `<unix>.<pid>` name gives
 /// the queue time (its mtime says when the name cannot).
 fn tickets(root: &Path) -> Vec<Ticket> {
@@ -1013,6 +1049,7 @@ mod tests {
         Rule {
             max_load_per_core: 2.0,
             min_memory_free: 0,
+            min_battery: 30,
         }
     }
 
@@ -1025,6 +1062,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1037,6 +1075,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1233,6 +1272,7 @@ mod tests {
         assert!(said(busy())[2].contains("held by load"));
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         assert!(said(low)[2].contains("held by memory"));
@@ -1269,6 +1309,7 @@ mod tests {
             enqueue(root, younger.pid(), "b", "/w", at(150)).unwrap();
             let low = Measure {
                 pressed: true,
+                on_battery: None,
                 ..calm()
             };
             // Its last look, long after it queued: the five minutes count from here.
@@ -1310,6 +1351,7 @@ mod tests {
         cut.stop();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         let pid = job.pid();
@@ -1331,6 +1373,7 @@ mod tests {
         enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(200)).unwrap();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         assert!(!pass(root, &gate, "agent-fleet merge x", &job, low, 300));
@@ -1466,6 +1509,7 @@ mod tests {
         let floor = Rule {
             max_load_per_core: 2.0,
             min_memory_free: 100,
+            min_battery: 30,
         };
         let short = || Measure {
             memory_free: Some(99),
@@ -1511,6 +1555,7 @@ mod tests {
         let floor = Rule {
             max_load_per_core: 2.0,
             min_memory_free: 10,
+            min_battery: 30,
         };
         let full = |free| Measure {
             memory_free: Some(free),
@@ -1544,6 +1589,7 @@ mod tests {
         // The system's own word counts whatever is free.
         let pressed = Measure {
             pressed: true,
+            on_battery: None,
             ..mac(80)
         };
         assert!(pressed.under_floor(&floor));
@@ -1659,6 +1705,7 @@ mod tests {
         let one_at_a_time = Rule {
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         assert_eq!(
             take(
@@ -1741,6 +1788,7 @@ mod tests {
         let rule = Rule {
             max_load_per_core: 2.0,
             min_memory_free: 1_000_000_000,
+            min_battery: 30,
         };
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
         let j1 = Sleeper::new();
@@ -1984,6 +2032,7 @@ mod tests {
         let rule = &Rule {
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         let (a, b) = (Sleeper::new(), Sleeper::new());
         let (pa, pb) = (a.pid(), b.pid());

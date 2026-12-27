@@ -9,7 +9,7 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
+    launchd_units, parse_pmset, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
     parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
@@ -445,4 +445,8 @@ mod tests {
         assert!(super::base_priority(std::process::id()).is_some());
         assert_eq!(super::base_priority(u32::MAX), None);
     }
+}
+
+pub fn power() -> Option<Power> {
+    output("pmset", &["-g", "batt"]).and_then(|s| parse_pmset(&s))
 }

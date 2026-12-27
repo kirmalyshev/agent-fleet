@@ -290,6 +290,7 @@ mod tests {
     const RULE: Rule = Rule {
         max_load_per_core: 2.0,
         min_memory_free: 8 * GB,
+        min_battery: 30,
     };
 
     fn machine(load_per_core: f64, free: u64, swap_used: u64) -> Measure {
@@ -301,6 +302,7 @@ mod tests {
             swap_total: 8 * GB,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -315,6 +317,7 @@ mod tests {
         // The system's own word of pressure.
         let pressed = Measure {
             pressed: true,
+            on_battery: None,
             ..machine(3.1, 42 * GB, 0)
         };
         assert_eq!(of(pressed), Some(Way::MemoryShort));

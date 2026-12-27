@@ -1667,6 +1667,7 @@ mod tests {
             swap_total: 0,
             swap_counts: false,
             pressed: false,
+            on_battery: None,
         }
     }
 

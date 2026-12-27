@@ -2134,12 +2134,14 @@ chmod +x "$root/bin/agent-fleet"
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         };
         let q = Queue {
             root: root.to_path_buf(),
             rule: heavy::Rule {
                 max_load_per_core: 1.0,
                 min_memory_free: 0,
+                min_battery: 30,
             },
             measure: Arc::new(measure),
             poll: POLL,

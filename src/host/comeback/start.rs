@@ -121,6 +121,7 @@ impl Host {
         set.unwrap_or(crate::heavy::Rule {
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
+            min_battery: 30,
         })
     }
 

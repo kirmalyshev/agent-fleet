@@ -202,6 +202,25 @@ pub fn parse_vm_stat(s: &str) -> Option<u64> {
     )
 }
 
+/// `pmset -g batt`: `Now drawing from 'Battery Power'`, then the internal battery's line with
+/// its charge. A machine without one has no such line.
+pub fn parse_pmset(s: &str) -> Option<super::Power> {
+    let on_battery = s.lines().next()?.contains("'Battery Power'");
+    let line = s.lines().find(|l| l.contains("InternalBattery"))?;
+    let percent = line
+        .split(';')
+        .next()?
+        .strip_suffix('%')?
+        .rsplit(char::is_whitespace)
+        .next()?
+        .parse()
+        .ok()?;
+    Some(super::Power {
+        on_battery,
+        percent,
+    })
+}
+
 /// Whether `kern.memorystatus_vm_pressure_level` says warn (2) or critical (4), not normal (1).
 /// A level that could not be read says nothing.
 pub fn pressure_is_high(level: Option<u64>) -> bool {

@@ -170,6 +170,16 @@ pub(crate) use os::full_swap_is_a_shortage;
 /// thing, or cannot be asked.
 pub(crate) use os::memory_pressed;
 
+/// The battery of a machine that has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Power {
+    pub on_battery: bool,
+    pub percent: u8,
+}
+
+/// `None`: no battery, or the system does not say. Both read as on AC.
+pub(crate) use os::power;
+
 /// One look at `pid`, for the price of a small file: `None` also where there is no such file.
 pub(crate) use os::glance;
 
@@ -587,6 +597,25 @@ pub(crate) mod running {
         // macOS cannot name a deleted file, so such a program is told nothing about there.
         let kept = (!cfg!(target_os = "macos")).then_some(at.as_path());
         assert_eq!(after.as_deref(), kept);
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn pmset_says_the_charge_and_the_source() {
+        let on = "Now drawing from 'Battery Power'\n \
+                  -InternalBattery-0 (id=1)\t19%; discharging; 0:40 remaining present: true\n";
+        let low = Power {
+            on_battery: true,
+            percent: 19,
+        };
+        assert_eq!(tools::parse_pmset(on), Some(low));
+        let ac = on.replace("'Battery Power'", "'AC Power'");
+        assert!(!tools::parse_pmset(&ac).unwrap().on_battery);
+        assert_eq!(tools::parse_pmset("Now drawing from 'AC Power'\n"), None);
     }
 }
 

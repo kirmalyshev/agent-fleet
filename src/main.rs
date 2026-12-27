@@ -13,6 +13,7 @@ mod asklog;
 mod assess;
 mod batch;
 mod behind;
+mod battery;
 mod bench;
 mod born;
 mod brief;
