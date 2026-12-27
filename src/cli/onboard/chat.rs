@@ -232,10 +232,10 @@ fn home(data: &Path) -> bool {
     )
 }
 
-const NONE_RUNS: &str = "the coordinator did not move into T3 Code, and none runs now";
+const NONE_NOW: &str = "the coordinator did not move into T3 Code, and the fleet has none now";
 
 fn none_runs(why: &str) -> String {
-    format!("  ! {NONE_RUNS}: {why}")
+    format!("  ! {NONE_NOW}: {why}")
 }
 
 /// A move that has not ended either way: the person may still be asked for their yes.
@@ -262,7 +262,7 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
         // The host gave it up where no coordinator may be left: the run fails.
         Err(e) if e.is::<NoCoordinator>() => {
             let why = e.downcast::<NoCoordinator>()?.0;
-            Err(Halt::told(NONE_RUNS, none_runs(&why)))
+            Err(Halt::told(NONE_NOW, none_runs(&why)))
         }
         Err(e) if home(data) => {
             println!("{}", super::named(&not_moved(&format!("{e:#}"))));
@@ -294,7 +294,7 @@ mod tests {
         let said = super::none_runs("look first with: claude agents");
         assert_eq!(
             said,
-            "  ! the coordinator did not move into T3 Code, and none runs now: \
+            "  ! the coordinator did not move into T3 Code, and the fleet has none now: \
              look first with: claude agents"
         );
         assert!(!said.contains("runs all the same"));
