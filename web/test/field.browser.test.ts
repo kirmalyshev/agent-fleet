@@ -13,6 +13,7 @@ const measuredFrom = (day: string) => {
 const late = fakeHub(path => ({'/board': BOARD, '/did/field': fieldOf(), '/disk': measuredFrom('2026-03-20')})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 // A hub from before the route.
 const older = fakeHub(path => ({'/board': BOARD, '/disk': diskOf()})[path]);
+const bare = fakeHub(path => ({'/board': BOARD, '/did/field': {...fieldOf(), changes: []}, '/disk': diskOf()})[path], {now: Date.parse(`${TODAY}T18:00:00Z`)});
 
 for (const width of [390, 1440]) {
   test(`Stats: every view and tile fits, at ${width} px`, () =>
@@ -85,3 +86,9 @@ test('Stats: a hub with no /did/field is older, one that fails is not', async ()
     await tab.getByText('The hub says: the log cannot be read. Asking again.').waitFor();
   }, /status of 500/);
 });
+
+test('Stats: with no squares nothing says to point at one', () =>
+  bare.open('#tab=stats&token=good', {}, async tab => {
+    await tab.getByText(/One square is one change\./).waitFor();
+    assert.equal(await tab.getByText(/Point at one|Tap one/).count(), 0);
+  }));

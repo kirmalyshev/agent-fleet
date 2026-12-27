@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
     Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, config_of, head_matches,
-    post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
+    last_state, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
 use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
@@ -340,9 +340,15 @@ pub(super) async fn run(
         });
     }
     if found.state != "OPEN" {
+        let merged = (found.state == "MERGED").then_some(Merged {
+            head: found.head,
+            commit: None,
+            already: true,
+        });
         return Err(NotOpen {
             pr: n,
             state: found.state.into(),
+            merged,
         }
         .into());
     }
@@ -427,10 +433,7 @@ pub(super) async fn run(
             sha8(&tip_now)
         );
     }
-    let fresh = match &a.hub_now {
-        Some(f) => f().await,
-        None => a.hub.cloned(),
-    };
+    let fresh = last_state(a).await?;
     brake(a, fresh.as_ref())?;
     let approved_sha = approved(a, fresh.as_ref(), &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;

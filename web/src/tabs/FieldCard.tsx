@@ -135,7 +135,7 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
         <Text weight="bold" wordBreak="break-word">{mark.title}</Text>
         <Text color="secondary">{`${dayName(mark.day, false)} · ${group}`}</Text>
         <HStack hAlign="between">
-          {mark.url ? <Link href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
+          {mark.url ? <Link hasUnderline style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}} href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
           <Button label="Close" variant="ghost" size="sm" onClick={close} />
         </HStack>
       </VStack>
@@ -253,7 +253,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
           </HStack>
           <Text color="secondary">
             {[about.one, view === 'tokens' ? 'Tokens are the pieces of text an AI reads and writes.' : '', by === 'team' ? 'A team is named after the agent that leads it.' : '',
-              narrow ? 'Tap one for its name.' : view === 'work' ? 'Point at one for its name, press it to open.' : view === 'questions' ? 'Point at one for its text.' : '',
+              !groups.length ? '' : narrow ? 'Tap one for its name.' : view === 'work' ? 'Point at one for its name, press it to open.' : view === 'questions' ? 'Point at one for its text.' : '',
               cut.length ? `Too many to draw them all: ${cut.join(', ')} left out, the oldest or shortest.` : ''].filter(Boolean).join(' ')}
           </Text>
           {view === 'tokens' && tokens.total.price && <Text type="supporting" color="secondary">A list price is not a bill: a subscription does not pay by token. “At least”: some of it has no price.</Text>}

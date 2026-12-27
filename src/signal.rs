@@ -96,11 +96,22 @@ fn doorbell_id(prompt: &str) -> String {
 /// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
 /// derives them. Outside herdr (`HERDR_ENV` unset) there is nobody to report — `None`.
 pub(crate) async fn who(host: &str) -> Option<(String, String)> {
-    who_with(host, |k| std::env::var(k).ok()).await
+    who_with(host, |k| std::env::var(k).ok(), None).await
 }
 
 /// `who`, with the environment `var` reads.
-async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+async fn who_with(
+    host: &str,
+    var: impl Fn(&str) -> Option<String>,
+    data: Option<&Path>,
+) -> Option<(String, String)> {
+    // A background session does not take its name from the pane (#2619). One moved from an
+    // agent's session is that agent; one that is nobody's signals nothing.
+    match crate::whose::whose(&var, data) {
+        crate::whose::Whose::Agent { id, kind } => return Some((id, kind.into())),
+        crate::whose::Whose::Nobody(_) => return None,
+        crate::whose::Whose::AsEver => {}
+    }
     if var("HERDR_ENV").as_deref() != Some("1") {
         // The coordinator in its chat has no pane (#2227).
         let chat = crate::seat::noted_chat()?;
@@ -137,7 +148,8 @@ async fn emit(
     transcript: &Path,
     spooled: &AtomicBool,
 ) {
-    let Some((agent, program)) = who(host).await else {
+    let env = |k: &str| std::env::var(k).ok();
+    let Some((agent, program)) = who_with(host, env, Some(&paths.dir)).await else {
         return;
     };
     let Some(token) = cli_token(paths, token_file) else {
@@ -250,8 +262,9 @@ pub async fn log(
     body: Known,
 ) {
     let _ = tokio::time::timeout(HOOK_BUDGET, async {
-        let (Some((agent, _)), Some(token)) = (who(host).await, cli_token(paths, token_file))
-        else {
+        let env = |k: &str| std::env::var(k).ok();
+        let who = who_with(host, env, Some(&paths.dir)).await;
+        let (Some((agent, _)), Some(token)) = (who, cli_token(paths, token_file)) else {
             return;
         };
         write(
@@ -297,7 +310,7 @@ pub async fn card_reminder(
     let token = cli_token(paths, token_file)?;
     let url = hub.map(str::to_string).unwrap_or_else(|| paths.hub_url());
     let state = tokio::time::timeout(HOOK_BUDGET, async {
-        let (agent, _) = who_with(host, var).await?;
+        let (agent, _) = who_with(host, var, Some(&paths.dir)).await?;
         let client = crate::client::Client::new(&url, token, paths.spool());
         Some((agent, client.state().await.ok()?))
     });
@@ -661,7 +674,7 @@ pub async fn unread_hook(
     if !failed && fresh(&stamp) {
         return None;
     }
-    let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var))
+    let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var, Some(&paths.dir)))
         .await
         .ok()??;
     if program != "claude" {
@@ -1430,7 +1443,7 @@ mod tests {
             "HERDR_SOCKET_PATH" => Some(sock.clone()),
             _ => None,
         };
-        let task = tokio::spawn(async move { who_with("h", env).await });
+        let task = tokio::spawn(async move { who_with("h", env, None).await });
         let asked = tokio::time::timeout(Duration::from_secs(2), herdr.accept()).await;
         assert!(
             asked.is_ok(),

@@ -142,3 +142,35 @@ fn a_hosts_token_reads_only_an_agent_of_that_host() {
     assert!(may_read(&host, None).is_err());
     assert!(may_read(&Scope::Shared(Arc::default()), None).is_ok());
 }
+
+#[tokio::test]
+async fn a_hosts_token_over_http_reads_one_agent_of_its_host_and_forgets_nothing() {
+    let mut h = hub();
+    say(&mut h, A, Speaker::Person, "mine");
+    say(&mut h, B, Speaker::Person, "theirs");
+    let mut tokens = crate::hub::Tokens::new("operator".into());
+    tokens.scoped.push(("of-h".into(), Scope::Host("h".into())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::hub::router_shared(Arc::new(std::sync::Mutex::new(h)), tokens);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let read = |agent: &str| {
+        let asked = http.get(format!("{base}/said{agent}")).bearer_auth("of-h");
+        async move {
+            let got = asked.send().await.unwrap();
+            (got.status().as_u16(), got.text().await.unwrap())
+        }
+    };
+    let (status, body) = read(&format!("?agent={A}")).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("mine") && !body.contains("theirs"), "{body}");
+    for other in [format!("?agent={B}"), String::new()] {
+        let (status, body) = read(&other).await;
+        assert_eq!(status, 403, "{other}");
+        assert!(!body.contains("mine") && !body.contains("theirs"), "{body}");
+    }
+    let forget = http.post(format!("{base}/said/forget")).bearer_auth("of-h");
+    let got = forget.json(&serde_json::json!({ "agent": A })).send();
+    assert_eq!(got.await.unwrap().status().as_u16(), 403);
+}

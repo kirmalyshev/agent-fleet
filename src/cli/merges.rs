@@ -461,6 +461,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         caller: &caller,
         project: &ctx.cli.project,
         machine: &machine_cfg,
+        ci: Default::default(),
         checkout: &co,
         hub_now: &hub_now,
         tick: std::time::Duration::from_secs(1),
@@ -649,14 +650,8 @@ async fn merge_one(
         Err(e) => {
             // A closed PR's merge lifecycle is over: spend its kept verdict and
             // implementer binding, as a merge does.
-            if e.downcast_ref::<merge::NotOpen>().is_some() {
-                let body = Known::MergeDone(event::MergeDone {
-                    repo: repo.clone(),
-                    pr,
-                    sha: sha.to_string(),
-                    commit: None,
-                    skip_review: None,
-                });
+            if let Some(gone) = e.downcast_ref::<merge::NotOpen>() {
+                let body = Known::MergeDone(gone.done(&repo, sha));
                 if let Err(e) = async {
                     ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
                         .await
