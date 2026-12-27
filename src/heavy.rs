@@ -9,8 +9,8 @@
 //! on `heavy.flock`. The oldest live waiter goes first, but for the merge gate (`next`). No job is admitted while the machine is
 //! under the memory floor (little memory available, or swap nearly full), except one: a waiter
 //! of 15 minutes goes while no heavy job runs. A job beyond the first also needs the 1-minute
-//! load per core under `[heavy] max_load_per_core` (the merge gate: `GATE_OVER_LOAD` more) and the last admission at least 60 s old
-//! (the load already shows that job), 20 s with half the memory available. A dead ticket — its pid gone, or its recorded start no longer matching — is
+//! load per core under `[heavy] max_load_per_core` (the merge gate: `GATE_OVER_LOAD` more) and the last admission 3 s old. A job
+//! admitted less than 60 s ago counts as 3 more load and 4 GB less memory meanwhile. A dead ticket — its pid gone, or its recorded start no longer matching — is
 //! pruned by whichever process next takes the lock.
 
 use std::path::{Path, PathBuf};
@@ -24,11 +24,18 @@ pub const HEAVY: &str = "heavy";
 pub const ENV: &str = "AGENT_FLEET_HEAVY";
 /// How often a waiter re-runs the admission rule.
 const POLL: std::time::Duration = std::time::Duration::from_secs(5);
-/// The gap an admission after the first needs from the previous one, so the load has had a
-/// minute to show that job.
+/// The wait between two things that are no queue jobs (`settle_secs`), so the load has had a
+/// minute to show the last.
 const ADMIT_EVERY_S: i64 = 60;
-/// The gap with at least half of the memory available: a job more is no risk there (#2224).
+/// The same with at least half of the memory available (#2224).
 const ADMIT_EVERY_ROOMY_S: i64 = 20;
+/// The least between two admissions of the queue: two never read the same instant (#2224).
+const QUEUE_GAP_S: i64 = 3;
+/// How long a job admitted has not shown in the machine's load and memory, and what it counts
+/// as meanwhile (#2224).
+const FRESH_S: i64 = 60;
+const FRESH_LOAD: f64 = 3.0;
+const FRESH_BYTES: u64 = 4 << 30;
 /// How long the oldest waiter, with room for it, leaves its turn to the one picked ahead of it.
 const PASSED_OVER_S: i64 = 60;
 /// How far over `max_load_per_core` the merge gate still starts, in load per core: it holds up
@@ -62,6 +69,8 @@ pub struct Rule {
 /// What one admission check measures of the machine: `measure` in production, a stub in tests.
 #[derive(Debug, Clone, Copy)]
 pub struct Measure {
+    /// Online cores; 0 where the machine cannot say (`load_per_core` then reads as full).
+    pub cores: u32,
     /// The 1-minute load average divided by online cores.
     pub load_per_core: f64,
     /// Bytes the machine still has available. `None` — the platform cannot say — never reads
@@ -101,6 +110,18 @@ impl Measure {
             ADMIT_EVERY_ROOMY_S
         } else {
             ADMIT_EVERY_S
+        }
+    }
+
+    /// The machine as it will read once `fresh` jobs just admitted have shown themselves.
+    fn with(&self, fresh: u32) -> Self {
+        Self {
+            load_per_core: self.load_per_core
+                + f64::from(fresh) * FRESH_LOAD / f64::from(self.cores.max(1)),
+            memory_free: self
+                .memory_free
+                .map(|f| f.saturating_sub(u64::from(fresh) * FRESH_BYTES)),
+            ..*self
         }
     }
 
@@ -160,6 +181,7 @@ pub(crate) fn settle_secs(m: &Measure) -> i64 {
 pub fn measure() -> Measure {
     let m = crate::stats::machine_usage();
     Measure {
+        cores: m.cores,
         load_per_core: match m.cores {
             0 => f64::MAX,
             c => m.load1 / c as f64,
@@ -324,11 +346,13 @@ pub(crate) fn take(
         } else {
             rule.max_load_per_core
         };
-        !low && m.load_per_core < ceiling
+        let then = m.with(fresh(&running(root), now.timestamp()));
+        !low && !then.under_floor(rule)
+            && then.load_per_core < ceiling
             && last_admission(root).is_none_or(|t| {
                 // A `last` in the future — the clock stepped back — reads as spaced, never
                 // as a wall the queue sits behind until real time catches up.
-                t > now.timestamp() || now.timestamp() - t >= m.gap()
+                t > now.timestamp() || now.timestamp() - t >= QUEUE_GAP_S
             })
     };
     if !admit {
@@ -392,6 +416,13 @@ pub(crate) fn take(
         let _ = std::fs::remove_file(turn);
     }
     Ok(Some(job))
+}
+
+/// How many of the running jobs were admitted too short ago to show in a measure.
+fn fresh(run: &[Job], now: i64) -> u32 {
+    // A mark from the future, the clock stepped back, counts as shown.
+    let young = |j: &&Job| (0..FRESH_S).contains(&(now - j.admitted));
+    run.iter().filter(young).count() as u32
 }
 
 /// The scope of a host's build of itself in the queue.
@@ -560,22 +591,30 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
     }
     let gap = last_admission(root)
         .filter(|t| *t <= now)
-        .map_or(0, |t| m.gap() - (now - t));
+        .map_or(0, |t| QUEUE_GAP_S - (now - t));
+    let fresh = fresh(&run, now);
+    let then = m.with(fresh);
+    let counted = match fresh {
+        0 => String::new(),
+        n => format!(", {n} just started counted in"),
+    };
     let (_, ceiling) = next(root, rule, m.load_per_core, &waiting, now);
     out.push(if waiting.is_empty() {
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
         format!("next is held by memory: {}", m.why(rule))
-    } else if !run.is_empty() && m.load_per_core >= ceiling {
+    } else if !run.is_empty() && then.load_per_core >= ceiling {
         let whose = if ceiling > rule.max_load_per_core {
             " (the merge gate's)"
         } else {
             ""
         };
         format!(
-            "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}",
-            m.load_per_core
+            "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}{counted}",
+            then.load_per_core
         )
+    } else if !run.is_empty() && then.under_floor(rule) {
+        format!("next is held by memory{counted}")
     } else if !run.is_empty() && gap > 0 {
         format!("next is held by the gap between starts: {gap} s left")
     } else {
@@ -1018,6 +1057,7 @@ mod tests {
 
     fn busy() -> Measure {
         Measure {
+            cores: 16,
             load_per_core: 99.0,
             memory_free: Some(u64::MAX),
             memory_total: 0,
@@ -1030,6 +1070,7 @@ mod tests {
 
     fn calm() -> Measure {
         Measure {
+            cores: 16,
             load_per_core: 0.1,
             memory_free: Some(u64::MAX),
             memory_total: 0,
@@ -1162,6 +1203,7 @@ mod tests {
     fn the_merge_gate_starts_over_the_ceiling_and_back_to_back_gates_starve_nobody() {
         const GATE: &str = "agent-fleet merge x";
         let load = |load_per_core| Measure {
+            cores: 16,
             load_per_core,
             ..calm()
         };
@@ -1226,10 +1268,9 @@ mod tests {
             lines[1],
             format!("waiting 1m10s pid {}: cargo clippy", b.pid())
         );
-        assert!(
-            lines[2].contains("gap between starts: 30 s left"),
-            "{lines:?}"
-        );
+        assert!(lines[2].starts_with("nothing holds"), "{lines:?}");
+        let soon = list(root, &rule(), &calm(), 201).unwrap();
+        assert!(soon[2].contains("gap between starts: 2 s left"), "{soon:?}");
         assert!(said(busy())[2].contains("held by load"));
         let low = Measure {
             pressed: true,
@@ -1338,33 +1379,71 @@ mod tests {
         assert!(pass(root, &old, "a", &job, low, 100 + RELEASE_AFTER_S));
     }
 
-    #[test]
-    fn with_half_the_memory_available_starts_are_twenty_seconds_apart() {
-        for (free, gap) in [(50, ADMIT_EVERY_ROOMY_S), (49, ADMIT_EVERY_S)] {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path();
-            let (a, b, ja, jb) = (
-                Sleeper::new(),
-                Sleeper::new(),
-                Sleeper::new(),
-                Sleeper::new(),
-            );
-            enqueue(root, a.pid(), "a", "/w", at(100)).unwrap();
-            enqueue(root, b.pid(), "b", "/w", at(100)).unwrap();
-            let m = Measure {
-                memory_free: Some(free),
-                memory_total: 100,
-                ..calm()
-            };
-            let (first, second) = if a.pid() < b.pid() {
-                ((&a, "a", &ja), (&b, "b", &jb))
-            } else {
-                ((&b, "b", &jb), (&a, "a", &ja))
-            };
-            assert!(pass(root, first.0, first.1, first.2, m, 1000));
-            assert!(!pass(root, second.0, second.1, second.2, m, 999 + gap));
-            assert!(pass(root, second.0, second.1, second.2, m, 1000 + gap));
+    /// Ten waiters on an idle machine whose figures do not move, one look each, 3 s apart, and
+    /// one more look once the first jobs have had a minute to show: how many got in of each.
+    fn burst(cores: u32, total_gib: u64, free_gib: u64) -> (usize, bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rule = Rule {
+            max_load_per_core: 1.5,
+            min_memory_free: crate::fleet_config::disk_floor_bytes(
+                crate::fleet_config::DEFAULT_MIN_MEMORY_FREE_GB,
+            ),
+        };
+        let m = Measure {
+            cores,
+            load_per_core: 0.0,
+            memory_total: total_gib << 30,
+            memory_free: Some(free_gib << 30),
+            ..calm()
+        };
+        let waiters: Vec<Sleeper> = (0..10).map(|_| Sleeper::new()).collect();
+        for (i, w) in waiters.iter().enumerate() {
+            enqueue(root, w.pid(), "a", "/w", at(950 + i as i64)).unwrap();
         }
+        let look = |w: &Sleeper, s: i64| {
+            let pid = w.pid();
+            let me = waiter(pid, "a", "/w");
+            take(root, &rule, &me, &move || m, &mut || Ok(pid), &|| at(s))
+                .unwrap()
+                .is_some()
+        };
+        let mut next = waiters.iter();
+        let mut in_at_once = 0;
+        let mut held = None;
+        for (i, w) in next.by_ref().enumerate() {
+            if !look(w, 1000 + 3 * i as i64) {
+                held = Some(w);
+                break;
+            }
+            in_at_once += 1;
+        }
+        let later = held.is_some_and(|w| look(w, 1100));
+        (in_at_once, later)
+    }
+
+    /// #2224: what a job just admitted has not shown yet is counted, in place of a fixed gap.
+    #[test]
+    fn a_burst_of_waiters_gets_in_as_far_as_the_jobs_just_started_leave_room() {
+        // 16 cores at 1.5: 24 of load, 3 for each fresh job. Memory is plenty.
+        assert_eq!(burst(16, 62, 55), (8, true));
+        // 8 cores, 16 GB: no more in a minute than the 20 s gap let in (4).
+        let (small, later) = burst(8, 16, 14);
+        assert!((2..=4).contains(&small) && later, "{small}");
+        // Memory: 4 GB for each fresh job.
+        assert_eq!(burst(64, 62, 11).0, 3);
+        // Under the floor: none.
+        assert_eq!(burst(16, 62, 1).0, 0);
+    }
+
+    #[test]
+    fn two_admissions_are_three_seconds_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (a, b) = (Sleeper::new(), Sleeper::new());
+        assert!(pass(root, &a, "a", &a, calm(), 1000));
+        assert!(!pass(root, &b, "b", &b, calm(), 999 + QUEUE_GAP_S));
+        assert!(pass(root, &b, "b", &b, calm(), 1000 + QUEUE_GAP_S));
     }
 
     #[test]
@@ -1682,56 +1761,6 @@ mod tests {
         j.stop();
         prune(root, Utc::now().timestamp());
         assert!(!dir(root).exists(), "no live job: the lock dir goes");
-    }
-
-    #[test]
-    fn the_next_admission_waits_sixty_seconds_so_the_load_shows_the_job() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let (w1, w2) = (Sleeper::new(), Sleeper::new());
-        let j1 = Sleeper::new();
-        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
-        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
-        // w1 goes first on the empty queue; the calm machine's load is far under the ceiling.
-        assert_eq!(
-            take(
-                root,
-                &rule(),
-                &waiter(w1.pid(), "a", "/w"),
-                &calm,
-                &mut || Ok(j1.pid()),
-                &|| at(1000)
-            )
-            .unwrap(),
-            Some(j1.pid())
-        );
-        // 10 s later w2 cannot go yet — the load has not had a minute to show j1.
-        let j2 = Sleeper::new();
-        assert_eq!(
-            take(
-                root,
-                &rule(),
-                &waiter(w2.pid(), "b", "/w"),
-                &calm,
-                &mut || Ok(j2.pid()),
-                &|| at(1010)
-            )
-            .unwrap(),
-            None
-        );
-        // At 60 s it may: the first job still runs, and the machine still has room.
-        assert_eq!(
-            take(
-                root,
-                &rule(),
-                &waiter(w2.pid(), "b", "/w"),
-                &calm,
-                &mut || Ok(j2.pid()),
-                &|| at(1060)
-            )
-            .unwrap(),
-            Some(j2.pid())
-        );
     }
 
     #[test]

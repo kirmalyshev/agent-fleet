@@ -2127,6 +2127,7 @@ chmod +x "$root/bin/agent-fleet"
         let load = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let read = load.clone();
         let measure = move || heavy::Measure {
+            cores: 16,
             load_per_core: f64::from(read.load(std::sync::atomic::Ordering::SeqCst)) / 100.0,
             memory_free: None,
             memory_total: 0,

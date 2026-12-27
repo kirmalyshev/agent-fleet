@@ -370,6 +370,7 @@ mod tests {
             passed: Default::default(),
         };
         let idle = || crate::heavy::Measure {
+            cores: 16,
             load_per_core: 0.0,
             memory_free: None,
             memory_total: 0,
