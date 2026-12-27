@@ -23,7 +23,7 @@ gh pr view "$N" --json mergeable,headRefOid
 `headRefOid` must equal `HEAD_SHA`. Stop on a conflict.
 
 2. Run `/review <pr>`. Fix every confirmed Critical and Important finding inside the PR's scope.
-Run the gates the diff earns: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`. Put the numbers in the PR body or a comment.
+Run `cargo fmt --check` and the tests of what you changed, by name; `cargo clippy --all-targets -- -D warnings` and `cargo test` run on GitHub, and must be green at the head. Put the numbers in the PR body or a comment.
 3. Push, then run `/review <pr>` again at the new head. Repeat until no Critical or Important
 finding remains.
 4. Make sure the PR's last comment ends in exactly `VERDICT: READY <full head sha>` for the current
