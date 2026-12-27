@@ -1135,6 +1135,28 @@ short (the same floor the queue admits by), or over 8 a core whatever the memory
 job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
 once per job. It stops nothing. macOS and Linux alike.
 
+## On battery
+
+With `[heavy]` set, no job of the heavy queue starts while the machine runs on its battery under
+30%. A job that waits says so, and starts once the machine is on AC or charged to 30%. Jobs that
+run are not stopped, and an agent coming back after a crash does not wait: what it then builds
+waits in the queue. A desktop, a machine on AC and one whose power cannot be read never wait; a
+mouse's or a phone's battery is not the machine's.
+
+The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
+after those once when AC is back. This happens without `[heavy]` too.
+
+Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
+line before a rollback: an older binary refuses the file):
+
+```toml
+[heavy]
+min_battery_percent = 30
+```
+
+It covers your own `run --heavy` jobs too, not only the agents'. A build or a simulator an agent
+starts outside the queue is not held.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so

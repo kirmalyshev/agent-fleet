@@ -68,6 +68,8 @@ pub struct Rule {
     pub max_load_per_core: f64,
     /// Bytes the machine must still have available for a job to be admitted.
     pub min_memory_free: u64,
+    /// On battery under this charge, in percent, no job is admitted at all (#2472).
+    pub min_battery: u8,
     /// `[heavy] update_last`: a host's self-update waits behind every job (`builds_last`).
     pub update_last: bool,
 }
@@ -114,6 +116,9 @@ pub struct Measure {
     pub swap_counts: bool,
     /// The platform's answer: `memory_pressed`.
     pub pressed: bool,
+    /// The charge in percent while the machine runs on its battery; `None` on AC, or where the
+    /// platform cannot say.
+    pub on_battery: Option<u8>,
 }
 
 impl Measure {
@@ -130,6 +135,11 @@ impl Measure {
         self.pressed
             || self.memory_free.is_some_and(|f| f < rule.min_memory_free)
             || (swap_full && little)
+    }
+
+    /// The charge, when it holds every job.
+    fn battery_low(&self, rule: &Rule) -> Option<u8> {
+        self.on_battery.filter(|&c| c < rule.min_battery)
     }
 
     fn gap(&self) -> i64 {
@@ -156,6 +166,14 @@ impl Measure {
 
     /// Why a waiter that was not admitted waits, for its own stderr.
     fn why(&self, rule: &Rule) -> String {
+        if let Some(charge) = self.battery_low(rule) {
+            return format!(
+                "it waits for power: on battery at {charge}%; it starts on AC, or at {}% and \
+                 above ([heavy] min_battery_percent = 0 in the machine's fleet.toml turns this \
+                 off)",
+                rule.min_battery
+            );
+        }
         if !self.under_floor(rule) {
             return "it waits its turn: another heavy job runs or an older waiter is ahead".into();
         }
@@ -206,6 +224,54 @@ pub(crate) fn settle_secs(m: &Measure) -> i64 {
     m.gap()
 }
 
+/// How long one answer about the battery serves every waiter of the machine.
+const POWER_EVERY_S: i64 = 30;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PowerSeen {
+    at: i64,
+    on_battery: Option<u8>,
+}
+
+/// The charge while the machine runs on its battery, kept in `file` for `POWER_EVERY_S`: each
+/// waiter is a process of its own, and on macOS asking starts another program. An answer that
+/// could not be had is kept too, and reads as on AC.
+fn on_battery(
+    file: &Path,
+    now: i64,
+    ask: impl Fn() -> Option<crate::platform::Power>,
+) -> Option<u8> {
+    let kept = std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PowerSeen>(&b).ok())
+        .filter(|s| (s.at..s.at + POWER_EVERY_S).contains(&now));
+    if let Some(seen) = kept {
+        return seen.on_battery;
+    }
+    let seen = PowerSeen {
+        at: now,
+        on_battery: ask().filter(|p| p.on_battery).map(|p| p.percent),
+    };
+    // Not kept: the next look asks again.
+    if let Ok(b) = serde_json::to_vec(&seen) {
+        let _ = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(file, b));
+    }
+    seen.on_battery
+}
+
+fn power_now() -> Option<u8> {
+    // A test's queue is never held by the battery of the machine it runs on.
+    if cfg!(test) {
+        return None;
+    }
+    let dirs = directories::BaseDirs::new()?;
+    let file = dirs.cache_dir().join("agent-fleet").join("power.json");
+    on_battery(&file, Utc::now().timestamp(), crate::platform::power)
+}
+
 /// The machine read for one admission check (`crate::stats::machine_usage`).
 pub fn measure() -> Measure {
     let m = crate::stats::machine_usage();
@@ -221,6 +287,7 @@ pub fn measure() -> Measure {
         swap_total: m.swap_total,
         swap_counts: crate::platform::full_swap_is_a_shortage(),
         pressed: crate::platform::memory_pressed(),
+        on_battery: power_now(),
     }
 }
 
@@ -282,6 +349,22 @@ pub(crate) struct Waiter<'a> {
     pub overdue: bool,
 }
 
+/// What a waiter has said of its wait: once, and once more when the battery comes to hold it.
+#[derive(Default)]
+struct Said {
+    any: bool,
+    battery: bool,
+}
+
+impl Said {
+    fn again(&mut self, battery: bool) -> bool {
+        let new = !self.any || (battery && !self.battery);
+        self.any = true;
+        self.battery |= battery;
+        new
+    }
+}
+
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
 /// job and name its pid — inside the same locked pass, so the grant and the seat cannot come
 /// apart. Returns the running pid `register` gave; `heavy/running/` and the `heavy` resource
@@ -303,17 +386,24 @@ pub fn admit(
         passed: Default::default(),
         overdue: false,
     };
-    let mut told = false;
+    let mut told = Said::default();
+    // What the last pass read: the line below says no more than that pass saw.
+    let seen = std::cell::Cell::new(None);
+    let read = || {
+        let m = measure();
+        seen.set(Some(m));
+        m
+    };
     loop {
-        if let Some(job) = take(root, rule, &me, measure, register, &Utc::now)? {
+        if let Some(job) = take(root, rule, &me, &read, register, &Utc::now)? {
             return Ok(job);
         }
-        if !std::mem::replace(&mut told, true) {
+        if told.again(seen.get().is_some_and(|m| m.battery_low(rule).is_some())) {
             eprintln!(
                 "agent-fleet: {scope} queues for machine room: {}. Run this in the background: a \
                  foreground command may be cut off while it waits (its place is kept {} minutes \
                  for the same command from the same tree)",
-                measure().why(rule),
+                seen.get().unwrap_or_else(measure).why(rule),
                 PLACE_KEPT_S / 60
             );
         }
@@ -346,6 +436,7 @@ pub(crate) fn take(
         let m = measure();
         let quiet = running(root).is_empty()
             && tickets(root).iter().all(Ticket::is_build)
+            && m.battery_low(rule).is_none()
             && !m.under_floor(rule)
             && rule.build_fits(&m);
         if !quiet {
@@ -360,6 +451,11 @@ pub(crate) fn take(
         waiting = tickets(root);
     }
     let m = measure();
+    // No release by waiting here: a job that started could end with the battery.
+    if m.battery_low(rule).is_some() {
+        me.passed.set(None);
+        return Ok(None);
+    }
     let low = m.under_floor(rule);
     let run = running(root);
     // The machine as it will read once the jobs just started show (#2224).
@@ -913,6 +1009,11 @@ struct Ticket {
     scope: Option<String>,
 }
 
+/// How many wait for the machine.
+pub(crate) fn waiting(root: &Path) -> usize {
+    tickets(root).len()
+}
+
 impl Ticket {
     fn is_build(&self) -> bool {
         self.scope.as_deref() == Some(BUILD_SCOPE)
@@ -1201,6 +1302,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 0,
+            min_battery: 30,
         }
     }
 
@@ -1214,6 +1316,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1227,6 +1330,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1271,12 +1375,14 @@ mod tests {
         update_last: false,
         max_load_per_core: 0.0,
         min_memory_free: 1,
+        min_battery: 30,
     };
 
     /// A machine where jobs overlap, so a build waits by age and may go beside one.
     const OVERLAPPING: Rule = Rule {
         max_load_per_core: 0.5,
         min_memory_free: 1,
+        min_battery: 30,
         update_last: false,
     };
 
@@ -1725,6 +1831,7 @@ mod tests {
         assert!(said(busy())[2].contains("held by load"));
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         assert!(said(low)[2].contains("held by memory"));
@@ -1761,6 +1868,7 @@ mod tests {
             enqueue(root, younger.pid(), "b", "/w", at(150)).unwrap();
             let low = Measure {
                 pressed: true,
+                on_battery: None,
                 ..calm()
             };
             // Its last look, long after it queued: the five minutes count from here.
@@ -1802,6 +1910,7 @@ mod tests {
         cut.stop();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         let pid = job.pid();
@@ -1823,6 +1932,7 @@ mod tests {
         enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(200)).unwrap();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         assert!(!pass(root, &gate, "agent-fleet merge x", &job, low, 300));
@@ -1836,6 +1946,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rule = Rule {
+            min_battery: 30,
             update_last: false,
             max_load_per_core: 1.5,
             min_memory_free: crate::fleet_config::disk_floor_bytes(
@@ -2000,6 +2111,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 100,
+            min_battery: 30,
         };
         let short = || Measure {
             memory_free: Some(99),
@@ -2046,6 +2158,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 10,
+            min_battery: 30,
         };
         let full = |free| Measure {
             memory_free: Some(free),
@@ -2079,6 +2192,7 @@ mod tests {
         // The system's own word counts whatever is free.
         let pressed = Measure {
             pressed: true,
+            on_battery: None,
             ..mac(80)
         };
         assert!(pressed.under_floor(&floor));
@@ -2195,6 +2309,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         assert_eq!(
             take(
@@ -2228,6 +2343,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 1_000_000_000,
+            min_battery: 30,
         };
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
         let j1 = Sleeper::new();
@@ -2472,6 +2588,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         let (a, b) = (Sleeper::new(), Sleeper::new());
         let (pa, pb) = (a.pid(), b.pid());
@@ -2624,5 +2741,75 @@ mod tests {
         let long = vec!["x".repeat(300)];
         assert_eq!(scope(&long).chars().count(), 200);
         assert_eq!(scope(&["a\nb".into()]), "a b");
+    }
+
+    /// #2472: on a low battery nothing starts, also not by waiting long or as a self-update's
+    /// build; on AC, unread, or charged enough, the queue is as it was.
+    #[test]
+    fn a_low_battery_holds_every_job_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = Sleeper::new();
+        let at_charge = |on_battery| Measure {
+            on_battery,
+            ..calm()
+        };
+        let low = at_charge(Some(29));
+        assert!(!looks(root, &job, "cargo test", false, low, 100));
+        assert!(!looks(
+            root,
+            &job,
+            "cargo test",
+            false,
+            low,
+            100 + RELEASE_AFTER_S
+        ));
+        assert!(low.why(&rule()).contains("min_battery_percent = 0"));
+        // Only the queue asks the battery: an agent's return after a crash does not.
+        assert!(room(&rule(), &at_charge(Some(5))).is_ok());
+        for fine in [None, Some(30), Some(80)] {
+            assert!(at_charge(fine).battery_low(&rule()).is_none(), "{fine:?}");
+        }
+        let off = Rule {
+            min_battery: 0,
+            ..rule()
+        };
+        assert!(at_charge(Some(1)).battery_low(&off).is_none());
+        let build = Sleeper::new();
+        let other = tempfile::tempdir().unwrap();
+        assert!(ONE_AT_A_TIME.builds_last());
+        assert!(!looks(other.path(), &build, BUILD_SCOPE, false, low, 100));
+        assert!(looks(other.path(), &build, BUILD_SCOPE, false, calm(), 200));
+    }
+
+    #[test]
+    fn the_battery_is_asked_once_for_all_in_half_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fleet/power.json");
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(crate::platform::Power {
+                on_battery: true,
+                percent: 12,
+            })
+        };
+        for now in [100, 110, 129] {
+            assert_eq!(on_battery(&file, now, ask), Some(12));
+        }
+        assert_eq!(asked.get(), 1);
+        assert_eq!(on_battery(&file, 130, ask), Some(12));
+        assert_eq!(asked.get(), 2);
+        // One that cannot be read is on AC, and is not asked again at once either.
+        assert_eq!(on_battery(&file, 200, || None), None);
+        assert_eq!(on_battery(&file, 201, ask), None);
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_waiter_speaks_again_only_when_the_battery_comes_to_hold_it() {
+        let mut said = Said::default();
+        let spoke = [false, false, true, true, false, true].map(|b| said.again(b));
+        assert_eq!(spoke, [true, false, true, false, false, false]);
     }
 }

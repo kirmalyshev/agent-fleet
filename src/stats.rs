@@ -425,6 +425,8 @@ pub fn machine_usage() -> MachineStats {
         memory_total: memory.total,
         swap_used: memory.swap_used,
         swap_total: memory.swap_total,
+        // A writer comes once every reader knows the field (the wire rule, #2472).
+        power: None,
     }
 }
 

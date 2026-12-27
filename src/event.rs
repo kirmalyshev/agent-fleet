@@ -1392,6 +1392,16 @@ pub struct MachineStats {
     pub swap_used: u64,
     #[serde(default)]
     pub swap_total: u64,
+    /// The battery of a host that has one (#2472). No writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerStats>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PowerStats {
+    pub on_battery: bool,
+    pub percent: u8,
 }
 
 /// One large directory in a host's cached disk-use breakdown.
