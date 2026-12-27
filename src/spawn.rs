@@ -2232,7 +2232,14 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
 pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
     let lead = spawned_lead(sp);
-    if let Some(level) = r.level {
+    // A role written since the spawn was asked stands: this may be a pass hours later (#2698).
+    let set_since = host.view().ok().is_some_and(|v| {
+        let role = v.state.roles.get(&r.agent);
+        role.is_some_and(|x| x.since > sp.since)
+    });
+    if let Some(level) = r.level
+        && !set_since
+    {
         host.publish(host.presence(Known::AgentRole(AgentRole {
             agent: r.agent.clone(),
             level: Some(level),
@@ -7718,6 +7725,7 @@ profile = "devin"
             ("seen working 20 s after", true),
             ("seen working 150 s after", false),
             ("told", false),
+            ("a role set on the successor", true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let got = json!({"result": {"agent":
@@ -7750,6 +7758,17 @@ profile = "devin"
                 write_replayed(&host, &e).await;
                 host.replica.lock().unwrap().append(&e).unwrap();
             }
+            if since == "a role set on the successor" {
+                let role = AgentRole {
+                    agent: r.agent.clone(),
+                    level: Some(Level::Implementer),
+                    lead: None,
+                    domain: Some("set-since".into()),
+                };
+                let role = Envelope::new(actor(), "p", Known::AgentRole(role)).into_event();
+                write_replayed(&host, &role).await;
+                host.replica.lock().unwrap().append(&role).unwrap();
+            }
             let mut state = host.client.state().await.unwrap();
             let ok = chrono::Utc::now() - chrono::Duration::minutes(3);
             let seen = |secs| Some(ok + chrono::Duration::seconds(secs));
@@ -7764,6 +7783,10 @@ profile = "devin"
             host.successions(&state, &mut HashMap::new()).await;
             let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
             assert_eq!(closes, usize::from(finished), "{since}: {:?}", stub.calls());
+            if since == "a role set on the successor" {
+                let now = host.client.state().await.unwrap();
+                assert_eq!(now.roles[&r.agent].domain.as_deref(), Some("set-since"));
+            }
         }
     }
 
