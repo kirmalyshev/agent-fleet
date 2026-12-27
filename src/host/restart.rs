@@ -67,6 +67,8 @@ pub(crate) struct Runs {
     typed: right::Permits,
     /// The bare ones herdr named no session for at the last look.
     unnamed: HashSet<String>,
+    /// The panes a start from a record is under way in ([`right::Outcome`]).
+    starting: HashSet<String>,
 }
 
 impl Runs {
@@ -83,6 +85,7 @@ impl Runs {
                 }),
         };
         Self {
+            starting: Default::default(),
             runs,
             live: Default::default(),
             right: right::load(dir),
@@ -151,9 +154,10 @@ impl Host {
     /// Whether `pane` is a restart's: nothing else types into it, and its shell is no news.
     pub(crate) fn restart_holds(&self, pane: &str) -> bool {
         let r = self.restarts.lock().unwrap();
-        r.runs
-            .values()
-            .any(|x| x.pane == pane && x.phase.holds_pane())
+        r.starting.contains(pane)
+            || r.runs
+                .values()
+                .any(|x| x.pane == pane && x.phase.holds_pane())
     }
 
     /// Moves a run by its table and writes it down.
@@ -660,10 +664,22 @@ impl Host {
         })
     }
 
-    /// The program is back in the pane, under the agent's name, in the same session, at its
-    /// prompt or working; and the fleet still has the agent up, so no role, lead, task or keep
+    /// [`Self::pane_proof`], and the fleet still has the agent up, so no role, lead, task or keep
     /// was touched.
     async fn restart_prove(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+        self.pane_proof(agent, pane, plan).await?;
+        if !self
+            .view()
+            .is_ok_and(|v| v.state.agents.contains_key(agent))
+        {
+            return Err(Stop::Fail("the fleet no longer has it up".into()));
+        }
+        Ok(())
+    }
+
+    /// The program is back in the pane, under the agent's name, in the same session, at its
+    /// prompt or working.
+    async fn pane_proof(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
         let deadline = tokio::time::Instant::now() + WAITS.proof;
         let name = short(agent);
         loop {
@@ -704,12 +720,6 @@ impl Host {
                 return Err(Stop::Fail(format!("it did not come back {missing}")));
             }
             tokio::time::sleep(WAITS.poll).await;
-        }
-        if !self
-            .view()
-            .is_ok_and(|v| v.state.agents.contains_key(agent))
-        {
-            return Err(Stop::Fail("the fleet no longer has it up".into()));
         }
         Ok(())
     }
@@ -840,6 +850,10 @@ mod tests {
         mute: bool,
         /// The pid the pane's program is listed under.
         pid: u32,
+        /// The pid of the pane's shell.
+        shell: u32,
+        /// A program is there once a line was typed into the shell.
+        appears: bool,
         gets: u32,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
@@ -1001,9 +1015,9 @@ mod tests {
                     let fg = if self.running || self.no_shell {
                         self.pid
                     } else {
-                        1
+                        self.shell
                     };
-                    json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
+                    json!({ "process_info": { "shell_pid": self.shell, "foreground_process_group_id": fg,
                         "foreground_processes": procs } })
                 }
                 "agent.prompt" if self.exit_refused => return Err("agent_blocked"),
@@ -1044,6 +1058,7 @@ mod tests {
                 "agent.rename" => json!({}),
                 "pane.send_input" => {
                     self.lines.push(p["text"].as_str().unwrap().to_string());
+                    self.running |= self.appears;
                     json!({})
                 }
                 "pane.send_keys" | "pane.wait_for_output" => json!({}),
@@ -1152,6 +1167,8 @@ mod tests {
                 .into(),
             mute: false,
             pid: 7,
+            shell: 1,
+            appears: false,
             gets: 0,
             stays: false,
             dialog: false,
@@ -1360,6 +1377,7 @@ mod tests {
             args: Some(vec!["--settings".into(), settings.to_string_lossy().into()]),
             model: Some("opus".into()),
             folder,
+            mux: "herdr".into(),
             source: crate::starts::Source::Profile {
                 profile: "p".into(),
                 repo: "o/r".into(),
@@ -1417,6 +1435,139 @@ mod tests {
         // Held all along: never reported as gone, so no task of it was released.
         let down = |k: &Known| matches!(k, Known::AgentDown(_));
         assert!(!f.events().iter().any(down));
+    }
+
+    /// A shell in `w:1` that stands in the folder of the record of `a`.
+    async fn ended(
+        change: impl FnOnce(&mut Fake),
+    ) -> (Fx, tempfile::TempDir, crate::starts::Record) {
+        let (f, repo) = bare(|f| {
+            f.running = false;
+            // This process stands for the shell: its real folder is what is asked.
+            f.shell = std::process::id();
+            change(f);
+        })
+        .await;
+        let read = crate::starts::read(&f.host.cfg.data_dir, AGENT);
+        let crate::starts::Read::Found(mut record) = read else {
+            panic!("{read:?}");
+        };
+        let here = std::env::current_dir().unwrap();
+        record.folder = here.to_string_lossy().into_owned();
+        (f, repo, *record)
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_record_types_the_session_into_the_shell_and_holds_its_pane() {
+        let (f, _repo, record) = ended(|_| {}).await;
+        let mut held = false;
+        let about = || {
+            held = f.host.restart_holds("w:1");
+            true
+        };
+        let got = f.host.start_recorded(&record, "w:1", about).await;
+        assert_eq!(got, right::Outcome::Up);
+        assert!(held && !f.host.restart_holds("w:1"));
+        let fake = f.fake.lock().unwrap();
+        assert_eq!(fake.starts.len(), 1);
+        assert_eq!(
+            &args_of(&fake.starts[0])[..3],
+            ["--resume", "s1", "--verbose"]
+        );
+        assert!(
+            fake.lines.iter().any(|l| l.contains("FOO=bar")),
+            "{:?}",
+            fake.lines
+        );
+        // No `/exit`: there was no program.
+        assert!(fake.prompts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_record_types_nothing_into_a_program_or_unasked() {
+        use right::Outcome::NotTyped;
+        let (f, _repo, record) = ended(|f| f.running = true).await;
+        let got = f.host.start_recorded(&record, "w:1", || true).await;
+        assert!(
+            matches!(&got, NotTyped(why) if why.contains("no shell alone")),
+            "{got:?}"
+        );
+        assert!(f.fake.lock().unwrap().lines.is_empty());
+
+        let (f, _repo, record) = ended(|_| {}).await;
+        let got = f.host.start_recorded(&record, "w:1", || false).await;
+        assert!(matches!(got, NotTyped(_)), "{got:?}");
+        let unproved = crate::starts::Record {
+            fleet_session: None,
+            ..record
+        };
+        let got = f.host.start_recorded(&unproved, "w:1", || true).await;
+        assert!(matches!(got, NotTyped(_)), "{got:?}");
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        assert!(!f.host.restart_holds("w:1"));
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_record_types_nothing_from_another_folder_or_beside_a_program() {
+        use right::Outcome::NotTyped;
+        let (f, repo, record) = ended(|_| {}).await;
+        for (folder, why) in [
+            (
+                repo.path().to_string_lossy().into_owned(),
+                "not in its folder",
+            ),
+            (
+                repo.path().join("gone").to_string_lossy().into_owned(),
+                "is gone",
+            ),
+        ] {
+            let elsewhere = crate::starts::Record {
+                folder,
+                ..record.clone()
+            };
+            let got = f.host.start_recorded(&elsewhere, "w:1", || true).await;
+            assert!(
+                matches!(&got, NotTyped(said) if said.contains(why)),
+                "{got:?}"
+            );
+        }
+        assert!(f.fake.lock().unwrap().lines.is_empty());
+
+        // The multiplexer or a person starts it while the shell is set up.
+        let (f, _repo, record) = ended(|f| f.appears = true).await;
+        let mut asked = false;
+        let about = || {
+            asked = true;
+            true
+        };
+        let got = f.host.start_recorded(&record, "w:1", about).await;
+        assert!(
+            matches!(&got, NotTyped(why) if why.contains("no shell alone")),
+            "{got:?}"
+        );
+        assert!(!asked && f.fake.lock().unwrap().starts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_dropped_half_way_lets_go_of_its_pane() {
+        let (f, _repo, record) = ended(|f| f.start_ms = 600_000).await;
+        let mut typed = false;
+        let about = || {
+            typed = true;
+            true
+        };
+        let start = f.host.start_recorded(&record, "w:1", about);
+        let got = tokio::time::timeout(Duration::from_secs(20), start).await;
+        assert!(got.is_err(), "{got:?}");
+        assert!(typed && !f.host.restart_holds("w:1"));
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_record_that_does_not_come_up_says_it_was_typed() {
+        let (f, _repo, record) = ended(|f| f.start_fails = true).await;
+        let got = f.host.start_recorded(&record, "w:1", || true).await;
+        assert!(matches!(got, right::Outcome::Failed(_)), "{got:?}");
+        assert!(!f.host.restart_holds("w:1"));
     }
 
     #[tokio::test]

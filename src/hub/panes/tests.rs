@@ -831,3 +831,62 @@ async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
     assert!(path.contains("up\\ loads"), "{path}");
     assert_eq!(calls[0].1["text"], format!("{path} "));
 }
+
+/// The ping rules, on a host whose socket stops answering without closing.
+#[tokio::test]
+async fn a_host_whose_line_dies_silently_ends_the_view_to_be_tried_again() {
+    let rig = rig_pinging(Duration::from_millis(500)).await;
+    std::fs::write(rig.dir.path().join("pane-tokens"), "panes:elsewhere abc\n").unwrap();
+    let dial = |path: String| {
+        let mut request = format!("ws://{}{path}", rig.addr)
+            .into_client_request()
+            .unwrap();
+        let bearer = "Bearer abc".parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        async { tokio_tungstenite::connect_async(request).await.unwrap().0 }
+    };
+    // Listed and not connected: tried again, not given up.
+    let mut early = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut early).await["type"], "machine");
+    assert_eq!(next(&mut early).await["type"], "answers");
+    let end = next(&mut early).await;
+    assert!(
+        end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not connected now"),
+        "{end}"
+    );
+    assert!(end["final"].is_null(), "{end}");
+
+    let mut control = dial("/host/panes".into()).await;
+    let (asked, mut open) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(Ok(said)) = control.next().await {
+            if let Ws::Text(text) = said {
+                let _ = asked
+                    .send(serde_json::from_str::<Value>(&text).unwrap())
+                    .await;
+            }
+        }
+    });
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut page).await["type"], "machine");
+    assert_eq!(next(&mut page).await["type"], "answers");
+    let view = open.recv().await.unwrap()["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Never read: it answers no ping.
+    let _silent = dial(format!("/host/pane?view={view}")).await;
+    let end = next(&mut page).await;
+    assert!(
+        end["reason"].as_str().unwrap().contains("was lost"),
+        "{end}"
+    );
+    assert!(end["final"].is_null(), "{end}");
+}

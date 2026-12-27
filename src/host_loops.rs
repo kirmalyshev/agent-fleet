@@ -30,10 +30,11 @@ async fn loops(
     tick: Vec<String>,
     instance: String,
 ) -> Result<()> {
+    tokio::spawn(crate::host::panes_loop(host.clone(), instance));
     tokio::select! {
-        r = tokio::spawn(crate::host::panes_loop(host.clone(), instance)) => bail!("the panes for the board stopped: {r:?}"),
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
+        r = tokio::spawn(crate::load_watch::watch_loop(host.clone())) => bail!("the load watch stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
         r = tokio::spawn(crate::tick::scheduled::loop_on(host.clone(), hub_db, tick)) => bail!("the coordinator tick stopped: {r:?}"),

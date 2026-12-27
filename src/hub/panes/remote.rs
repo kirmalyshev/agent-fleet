@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{CHECK, STALLED, Seat, replaced};
+use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
@@ -124,14 +125,17 @@ fn said_of(end: &End, host: &str) -> Option<String> {
 /// The commands that turn reading on for `host`, one for each machine.
 pub(super) fn commands(host: &str, instance: Option<&str>) -> [Value; 2] {
     let fleet = match instance {
-        Some(i) if i != "default" => format!(" --instance {i}"),
+        Some(i) if i != "default" => format!(" --instance {}", sh_quote(i)),
         _ => String::new(),
     };
     let file = "panes.token";
     [
         json!({
             "machine": "the hub's machine",
-            "command": format!("agent-fleet{fleet} mint-token panes:{host} --out {file}"),
+            "command": format!(
+                "agent-fleet{fleet} mint-token {} --out {file}",
+                sh_quote(&format!("panes:{host}"))
+            ),
         }),
         json!({
             "machine": host,
@@ -162,10 +166,18 @@ pub(super) async fn view(mut browser: WebSocket, hub: Shared, seat: Seat, ping: 
     {
         return;
     }
+    // A host that may offer and is not connected this moment comes back by itself: after a hub's
+    // restart or a cut line. One with no token never does.
+    let table = hub.lock().unwrap().pane_tokens.clone();
+    let may = table.is_some_and(|t| Tokens::names_pane_host(&t, &seat.host));
     let asked = {
         let mut held = hub.lock().unwrap();
         let remote = &mut held.remote;
         match remote.hosts.get(&seat.host) {
+            None if may => Err(gone(
+                &format!("host {} is not connected now", seat.host),
+                false,
+            )),
             None => Err(gone(&not_connected(&seat.host), true)),
             Some(_) if remote.views.get(&seat.host) >= Some(&MAX_VIEWS) => Err(gone(
                 &format!("{} already shows {MAX_VIEWS} views; close one", seat.host),
@@ -545,6 +557,16 @@ mod tests {
             "Live End(Said)",
         ];
         assert_eq!(moves, legal);
+    }
+
+    #[test]
+    fn a_hosts_name_is_quoted_in_what_a_person_pastes() {
+        let [mint, on] = commands("x;rm -rf ~", Some("a b"));
+        let mint = mint["command"].as_str().unwrap();
+        assert!(mint.contains("'panes:x;rm -rf ~'"), "{mint}");
+        assert!(mint.contains("--instance 'a b'"), "{mint}");
+        let on = on["command"].as_str().unwrap();
+        assert!(on.contains("--instance 'a b'"), "{on}");
     }
 
     #[test]

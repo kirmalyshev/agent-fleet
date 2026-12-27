@@ -1033,6 +1033,12 @@ lower = false
 It does not cover an agent that was already running, until it is spawned or restarted; a session
 the fleet did not start; T3 Code, whose panes have no shell; or a container an agent starts.
 
+A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
+also watches the machine: when for a minute the 1-minute load stays over 3 a core while memory is
+short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
+job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
+once per job. It stops nothing. macOS and Linux alike.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
@@ -1069,16 +1075,19 @@ all_agents_memory_percent = 85
 
 With the switch on for an agent, the file Claude Code sources before each command moves the
 command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
-agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
-command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
-does it when the service manager restarts, which ends the commands then running. A change takes
-effect at an agent's next command, about two seconds after the change; no agent is restarted. The
-exception is an agent that was up when this build of the host arrived: Claude Code read the old
-text at its first command and pastes it before every one since, so neither switching on nor off
-reaches it until it is started again or told `/clear`. `doctor` names an agent the switch covers
-whose group no command has been in. The merge
-gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
-`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A command
+past its tasks starts no new ones. The agent's program is not moved: it lives on, and so does it
+when the service manager restarts, which ends the commands then running. A change takes effect at
+an agent's next command, about two seconds after the change; no agent is restarted. The exception
+is an agent that was up when this build of the host arrived: Claude Code read the old text at its
+first command and pastes it before every one since, so neither switching on nor off reaches it
+until it is started again or told `/clear`. `doctor` names an agent the switch covers whose group
+no command has been in. The merge gate, named `gate`, gets the limits of one agent; a gate the
+kernel ended for memory answers `did not finish: memory limit`, which is not a failed gate, and the
+merge may be run again. A detached job (`run --detach`) ended for memory is told where a blocker
+waits on its pid: `pid N is gone: the group of the command that started it was ended for memory`,
+with the caps. The host knows it from the user journal; where that cannot be read, the word is only
+that the pid is gone.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
@@ -1567,13 +1576,16 @@ agent-fleet mint-token panes:<that host's name> --out panes.token
 agent-fleet panes on panes.token
 ```
 
-The running host picks it up by itself; `agent-fleet panes off` there ends open views within a
-second, and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
+The running host picks it up by itself. `agent-fleet panes off` there ends open views within a
+second (a view waiting on a stalled line notices when the line moves, or after 30 s, and nothing
+more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
 holds the hub's shared token or a paired phone then sees the screens of that machine's coordinator
 and leads, with whatever stands on them, secrets included. The token posts nothing and reads
 nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
 line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
-carries them: plain HTTP, so private only over a private link such as Tailscale.
+carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
+an `https` hub address with the public certificate authorities only, and these two sockets take no
+proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new

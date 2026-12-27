@@ -48,8 +48,26 @@ fn allowed(config_dir: &Path) -> Option<String> {
         .flatten()
 }
 
-/// Never ends. Without a config dir there is nothing that could turn it on.
+/// Run beside the host's own loops, never among them: this view is optional, and its end must
+/// not end spawns, doorbells or presence.
 pub(crate) async fn serve(host: Arc<Host>, instance: String) {
+    let data_dir = host.cfg.data_dir.clone();
+    contained(&data_dir, offer(host, instance)).await
+}
+
+/// Runs `it` apart, and says once if it stops.
+async fn contained(data_dir: &Path, it: impl Future<Output = ()> + Send + 'static) {
+    if let Err(e) = tokio::spawn(it).await {
+        note(
+            data_dir,
+            &format!("stopped until the host restarts: {e}"),
+            &mut String::new(),
+        );
+    }
+}
+
+/// Never ends. Without a config dir there is nothing that could turn it on.
+async fn offer(host: Arc<Host>, instance: String) {
     let Some(config_dir) = host.cfg.config_dir.clone() else {
         return std::future::pending().await;
     };
@@ -58,17 +76,29 @@ pub(crate) async fn serve(host: Arc<Host>, instance: String) {
         instance,
         config_dir,
     };
+    let data_dir = offer.host.cfg.data_dir.clone();
     let mut wait = Duration::from_secs(2);
     let mut said = String::new();
+    // One host of this config folder offers: two with one token would replace each other.
+    let mut only = None;
     loop {
         let Some(token) = allowed(&offer.config_dir) else {
-            note(&offer, "off", &mut String::new());
+            note(&data_dir, "off", &mut said);
             tokio::time::sleep(CHECK).await;
             continue;
         };
+        if only.is_none() {
+            only = crate::lock::try_lock(&offer.config_dir.join("panes.lock"))
+                .ok()
+                .flatten();
+            if only.is_none() {
+                tokio::time::sleep(CHECK).await;
+                continue;
+            }
+        }
         let (why, pause) = match connect(&offer, "/host/panes", &token).await {
             Ok(socket) => {
-                note(&offer, CONNECTED, &mut said);
+                note(&data_dir, CONNECTED, &mut said);
                 wait = Duration::from_secs(2);
                 hold(&offer, socket, &token).await;
                 ("the connection to the hub ended".to_string(), wait)
@@ -94,7 +124,7 @@ pub(crate) async fn serve(host: Arc<Host>, instance: String) {
         // A change of the setting or of the token ends the pause.
         let was = allowed(&offer.config_dir);
         if was.is_some() {
-            note(&offer, &why, &mut said);
+            note(&data_dir, &why, &mut said);
             let until = tokio::time::Instant::now() + pause;
             while tokio::time::Instant::now() < until && allowed(&offer.config_dir) == was {
                 tokio::time::sleep(CHECK).await;
@@ -104,9 +134,9 @@ pub(crate) async fn serve(host: Arc<Host>, instance: String) {
 }
 
 /// Writes how the link stands for `doctor`, and says a change once in the log.
-fn note(offer: &Offer, how: &str, said: &mut String) {
+fn note(data_dir: &Path, how: &str, said: &mut String) {
     if said != how {
-        let file = offer.host.cfg.data_dir.join(LINK);
+        let file = data_dir.join(LINK);
         if how != "off" || file.exists() {
             let _ = std::fs::write(&file, how);
         }
@@ -119,7 +149,11 @@ fn note(offer: &Offer, how: &str, said: &mut String) {
 
 async fn connect(offer: &Offer, path: &str, token: &str) -> Result<Socket, Error> {
     let hub = offer.host.client.hub_url().await;
-    let url = format!("{}{path}", hub.replacen("http", "ws", 1));
+    dial(&format!("{}{path}", hub.replacen("http", "ws", 1)), token).await
+}
+
+/// A socket of this host's. No proxy of the environment is used.
+async fn dial(url: &str, token: &str) -> Result<Socket, Error> {
     let mut request = url.into_client_request()?;
     let bearer = http::HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?;
@@ -274,22 +308,8 @@ async fn show(
         };
         loop {
             tokio::select! {
-                said = stream.next() => match said {
-                    Output::Frame(frame) => send(socket, frame).await?,
-                    Output::Gone(why) => return Some((why, true)),
-                },
-                said = socket.next() => {
-                    heard = tokio::time::Instant::now();
-                    match said {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Some(refused) = refusal(&text) {
-                                send(socket, refused).await?;
-                            }
-                        }
-                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
-                        Some(Ok(_)) => {}
-                    }
-                }
+                // First, so that after a send that waited it is asked before the next frame.
+                biased;
                 _ = check.tick() => {
                     if allowed(&offer.config_dir).as_deref() != Some(token) {
                         return Some(("its owner turned it off".into(), true));
@@ -317,6 +337,22 @@ async fn show(
                         Err(why) => return Some((why, true)),
                     }
                 }
+                said = stream.next() => match said {
+                    Output::Frame(frame) => send(socket, frame).await?,
+                    Output::Gone(why) => return Some((why, true)),
+                },
+                said = socket.next() => {
+                    heard = tokio::time::Instant::now();
+                    match said {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(refused) = refusal(&text) {
+                                send(socket, refused).await?;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                        Some(Ok(_)) => {}
+                    }
+                }
             }
         }
     }
@@ -325,6 +361,39 @@ async fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_panic_of_the_view_is_said_and_goes_no_further() {
+        let dir = tempfile::tempdir().unwrap();
+        contained(dir.path(), async { panic!("a fault of the view") }).await;
+        let said = std::fs::read_to_string(dir.path().join(LINK)).unwrap();
+        assert!(
+            said.starts_with("stopped until the host restarts"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_link_is_written_again_after_off_and_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut said = String::new();
+        for how in [CONNECTED, "off", CONNECTED] {
+            note(dir.path(), how, &mut said);
+            assert_eq!(std::fs::read_to_string(dir.path().join(LINK)).unwrap(), how);
+        }
+    }
+
+    /// By hand, for a hub behind `https`: `AGENT_FLEET_WSS_URL=wss://… cargo test
+    /// dials_over_tls -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs a TLS server to dial"]
+    async fn dials_over_tls() {
+        let url = std::env::var("AGENT_FLEET_WSS_URL").unwrap();
+        match dial(&url, "not-a-token").await {
+            Ok(_) => println!("dialled: a socket"),
+            Err(e) => println!("dialled: {e}"),
+        }
+    }
 
     #[test]
     fn every_input_is_refused_under_its_number() {

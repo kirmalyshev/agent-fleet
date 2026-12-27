@@ -540,10 +540,33 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         }
     };
     assert!(end["final"].is_null(), "{end}");
+    // Opened at once, before the host is back: tried again, not given up.
+    let mut early = view(&fleet).await;
+    message(&mut early, "answers").await;
+    let end = next(&mut early).await.unwrap();
+    assert_eq!(
+        (&end["type"], &end["final"]),
+        (&json!("gone"), &Value::Null),
+        "{end}"
+    );
     line.mend();
-    fleet.offered("the far host is back");
-    let mut again = view(&fleet).await;
-    message(&mut again, "terminal.frame").await;
+    // As the page does: it opens again, without waiting for the list.
+    let started = Instant::now();
+    let mut again = loop {
+        let mut v = view(&fleet).await;
+        message(&mut v, "answers").await;
+        let said = next(&mut v).await.unwrap();
+        if said["type"] == "terminal.frame" {
+            break v;
+        }
+        assert!(said["final"].is_null(), "{said}");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{}",
+            fleet.logs()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
 
     // The token is taken away: the open view ends and the host is refused.
     let lines = std::fs::read_to_string(&table).unwrap();
@@ -581,6 +604,35 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         "{:?}",
         asked.elapsed()
     );
+
+    // On again: the link is written again, so `doctor` does not say what was.
+    fleet.run("far", &["panes", "on", token_file.to_str().unwrap()]);
+    fleet.offered("turned on again");
+    let link = fleet.path("far/data/panes-link");
+    fleet.until("the link is noted", || {
+        std::fs::read_to_string(&link)
+            .ok()
+            .filter(|l| l == "connected")
+    });
+
+    // A second host of this machine: one of the two offers, and neither pushes the other off.
+    let offers = || {
+        fleet
+            .logs()
+            .matches("hub: host far offers its panes")
+            .count()
+    };
+    let before = offers();
+    let mut second = fleet.command("far");
+    second
+        .args(["host", "--session", "t", "--host-name", "far"])
+        .args(["--hub", &format!("http://{}", line.addr), "--token-file"])
+        .arg(fleet.path("hub/data/token"))
+        .stdout(Stdio::null())
+        .stderr(fleet.log("second"));
+    fleet.watch.keep(second.spawn().unwrap());
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(offers(), before, "{}", fleet.logs());
 
     // Nothing typed is anywhere on either side.
     for dir in ["hub/data", "far/data"] {
