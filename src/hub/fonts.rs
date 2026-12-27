@@ -11,11 +11,26 @@ use super::{FNV_START, fnv1a};
 
 /// Built from `web/` and committed with the page, which names each path (`web/vite.config.ts`).
 const FONTS: [(&str, &[u8]); 3] = [
-    ("figtree", include_bytes!("../board-font-figtree.woff2")),
-    ("mono", include_bytes!("../board-font-mono.woff2")),
+    (
+        "figtree",
+        include_bytes!(concat!(
+            env!("AGENT_FLEET_PAGE_DIR"),
+            "/board-font-figtree.woff2"
+        )),
+    ),
+    (
+        "mono",
+        include_bytes!(concat!(
+            env!("AGENT_FLEET_PAGE_DIR"),
+            "/board-font-mono.woff2"
+        )),
+    ),
     (
         "mono-cyrillic",
-        include_bytes!("../board-font-mono-cyrillic.woff2"),
+        include_bytes!(concat!(
+            env!("AGENT_FLEET_PAGE_DIR"),
+            "/board-font-mono-cyrillic.woff2"
+        )),
     ),
 ];
 

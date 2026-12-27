@@ -21,6 +21,7 @@ jobs:
     runs-on: macos-26-intel
     timeout-minutes: 50
     env:
+      AGENT_FLEET_PAGE: built
       TARGET: aarch64-apple-darwin
       # As the hosts build it.
       CARGO_INCREMENTAL: "0"
@@ -32,6 +33,10 @@ jobs:
     - name: Downloads, tried three times
       timeout-minutes: 10
       run: scripts/ci-downloads.sh "$TARGET"
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
     - name: Build
       timeout-minutes: 35
       run: |
@@ -42,3 +47,4 @@ jobs:
       run: |
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
         grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
+        scripts/check-page.sh out/bin/agent-fleet

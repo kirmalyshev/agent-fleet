@@ -524,3 +524,45 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
     }
     assert!(job(&build, "mac-test-again").contains("mac-test.outputs.started != 'true'"));
 }
+
+/// Every job that builds a program to hand out builds the board page first, refuses the copy of it
+/// kept in git, and asks the built program that it has not got that copy (#2006).
+#[test]
+fn every_job_that_ships_a_program_builds_the_board_page_first() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    let mut shipping = Vec::new();
+    for file in std::fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (_, jobs) = text.split_once("\njobs:\n").unwrap_or_default();
+        let names = jobs.lines().filter(|l| {
+            l.starts_with("  ")
+                && !l.starts_with("   ")
+                && !l.starts_with("  #")
+                && l.ends_with(':')
+        });
+        for name in names.map(|l| l.trim().trim_end_matches(':')) {
+            let body = job(&text, name);
+            let builds = ["cargo install --locked --path .", "cargo build --release"];
+            let Some(at) = builds.iter().filter_map(|b| body.find(b)).min() else {
+                continue;
+            };
+            let at_file = format!("{}: {name}", path.file_name().unwrap().to_string_lossy());
+            assert!(
+                body.contains("\n      AGENT_FLEET_PAGE: built\n"),
+                "{at_file}"
+            );
+            assert!(
+                ["scripts/build-page.sh", "bun run build"]
+                    .iter()
+                    .filter_map(|b| body.find(b))
+                    .any(|page| page < at),
+                "{at_file}"
+            );
+            let asked = body.find("scripts/check-page.sh ");
+            assert!(asked.is_some_and(|ask| ask > at), "{at_file}");
+            shipping.push(at_file);
+        }
+    }
+    assert!(shipping.len() >= 6, "{shipping:?}");
+}

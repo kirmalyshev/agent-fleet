@@ -391,7 +391,10 @@ installers goes there.
   changes, update the command table in
   [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
-  `src/board-app/` and needs no Bun or Node. After a change in `web/`, run `bun install && bun run build && bun run test`
+  `src/board-app/` and needs no Bun or Node. `bun run build` also copies the page to the ignored
+  `web/.page/`, which `cargo build` embeds instead while no web source is newer than it (#2006); the
+  jobs that hand out a program build it (`scripts/build-page.sh`), set `AGENT_FLEET_PAGE=built`, under
+  which the copy in git is an error, and ask the built program (`scripts/check-page.sh`). After a change in `web/`, run `bun install && bun run build && bun run test`
   there (Bun, the version `web/package.json` names, runs the tests too, and `ON_NODE` in `web/test/shards.ts` takes them back to Node; the browser tests want
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
