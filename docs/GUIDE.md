@@ -424,7 +424,9 @@ last moment does not land, and the merge says so. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;
-- the `[merge] gate` of the base branch's fleet.toml runs on that commit;
+- the `[merge] gate` of the base branch's fleet.toml runs on that commit. A repository's own file
+  that holds `[merge]` is a whole fleet.toml, not an addition to the machine's: it needs `brief`,
+  else `spawn` refuses it;
 - a submodule pin the merge moves needs `--allow-pin-rewind=<reason>`; `[merge] label_checks` refuse.
 
 `required_jobs` is your word: OneDev keeps the required jobs in its branch protection, which only an

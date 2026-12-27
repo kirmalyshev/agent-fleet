@@ -250,7 +250,8 @@ impl Fleet {
         std::fs::create_dir_all(t.join("app/.agent-fleet")).unwrap();
         std::fs::write(
             t.join("app/.agent-fleet/fleet.toml"),
-            "[merge]\ngate = \"gate.sh\"\n",
+            // Its own file is a whole one: `brief` too.
+            "brief = \"brief.md\"\n[merge]\ngate = \"gate.sh\"\n",
         )
         .unwrap();
         write_script(
@@ -650,9 +651,9 @@ fn repo_add_connects_a_gitlab_project_and_says_what_is_still_to_do() {
 
     std::fs::write(fleet.at().join("echo"), "").unwrap();
     let (ok, said) = add(&url);
-    // The server's words are shown, and the token in them is not.
+    // A reply that holds what was sent is not quoted at all.
     assert!(
-        !ok && said.contains("403") && said.contains("bad "),
+        !ok && said.contains("403") && said.contains("bytes not logged"),
         "{said}"
     );
     assert!(!said.contains("glpat-s3cret"), "{said}");
