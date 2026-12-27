@@ -168,8 +168,6 @@ fn lists(screen: &str) -> bool {
         .filter(|l| !l.is_empty())
         .take(4)
         .collect();
-    bottom
-        .iter()
-        .any(|l| *l == "❯ describe a task for a new session")
+    bottom.contains(&"❯ describe a task for a new session")
         && bottom.iter().any(|l| l.contains("? for shortcuts"))
 }

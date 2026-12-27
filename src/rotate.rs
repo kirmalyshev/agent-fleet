@@ -1317,6 +1317,10 @@ async fn swap(
     );
     let ended_in_leave = leave(sock, pane, held.as_ref(), w, late, steps).await;
     if let Err(e) = ended_in_leave.map(|more| left.extend(more)) {
+        // The old session is proved gone: this one goes to the standing leads as it is.
+        if e.is::<AtShell>() {
+            return Err(e);
+        }
         // Leave the pane usable: a dialog still up would hold every later prompt.
         let (tail, esc) = match screen(sock, pane).await {
             Ok(t) => {
@@ -1697,10 +1701,13 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
             tokio::time::sleep((w.retry / 20).max(Duration::from_millis(1))).await;
         }
     }
-    bail!(
-        "{pane} still shows the program's list of sessions; no new session started: close it there \
-         (ctrl+c twice), then rotate again"
-    )
+    // Only ever closed after the old session was ended, so nobody holds the role: the leads hear.
+    Err(AtShell(format!(
+        "the old session has ended, but {pane} still shows the program's list of sessions, and no \
+         new session started: close it there (ctrl+c twice), then start it with: agent-fleet \
+         coordinator claude --pane {pane}"
+    ))
+    .into())
 }
 
 async fn screen(sock: &Mux, pane: &str) -> Result<String> {
@@ -3619,7 +3626,9 @@ mod tests {
 
         let why = close_list(&sock, "w:1", &FAST).await.unwrap_err();
 
-        assert!(why.to_string().contains("still shows"), "{why}");
+        // The old one has ended by then: the standing leads hear of it, with the start command.
+        assert!(why.is::<AtShell>(), "{why}");
+        assert!(why.to_string().ends_with("claude --pane w:1"), "{why}");
         let calls = fake.calls.lock().unwrap().clone();
         let pressed = calls.iter().filter(|c| *c == "agent.send_keys").count();
         assert_eq!(pressed, 2, "{calls:?}");

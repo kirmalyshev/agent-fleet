@@ -71,14 +71,17 @@ pub(crate) struct Program {
     pub token_log: TokenLog,
 }
 
+type FolderOf = fn(&dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf>;
+type HeldBy = fn(&std::path::Path, u32) -> anyhow::Result<Option<(String, i64)>>;
+
 /// The records a program keeps of its sessions, for one whose session can outlive the pane it
 /// ran in (#2409).
 pub(crate) struct Detaching {
     /// The folder they are in, from the environment of one of its processes.
-    pub folder: fn(&dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf>,
+    pub folder: FolderOf,
     /// The session its process `pid` says it holds, and when it wrote that, in ms; `Ok(None)`: it
     /// wrote no such record.
-    pub held: fn(&std::path::Path, u32) -> anyhow::Result<Option<(String, i64)>>,
+    pub held: HeldBy,
     /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
     pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
     /// Whether the screen shows its list of sessions, not one of them.
