@@ -698,23 +698,30 @@ pub fn power() -> Option<Power> {
     power_in(Path::new("/sys/class/power_supply"))
 }
 
-/// The machine's own battery under `dir`: a mouse's or a headset's says `scope` `Device`. On
-/// battery while one discharges; the lowest charge counts where there are two.
+/// The machine's own battery under `dir`: a mouse's, a headset's or a phone's says `scope`
+/// `Device`. On battery while one discharges and no supply is online: a weak charger lets a
+/// plugged machine discharge. The lowest charge counts where there are two.
 fn power_in(dir: &Path) -> Option<Power> {
     let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
-    let batteries: Vec<(bool, u8)> = std::fs::read_dir(dir)
+    let own: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
         .filter(|p| !read(p, "scope").is_ok_and(|s| s == "Device"))
+        .collect();
+    let plugged = own.iter().any(|p| {
+        read(p, "type").is_ok_and(|t| t != "Battery") && read(p, "online").is_ok_and(|o| o == "1")
+    });
+    let batteries: Vec<(bool, u8)> = own
+        .iter()
+        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
         .filter_map(|p| {
-            let percent = read(&p, "capacity").ok()?.parse().ok()?;
-            Some((read(&p, "status").ok()? == "Discharging", percent))
+            let percent = read(p, "capacity").ok()?.parse().ok()?;
+            Some((read(p, "status").ok()? == "Discharging", percent))
         })
         .collect();
     Some(Power {
-        on_battery: batteries.iter().any(|b| b.0),
+        on_battery: !plugged && batteries.iter().any(|b| b.0),
         percent: batteries.iter().map(|b| b.1).min()?,
     })
 }
@@ -733,7 +740,7 @@ mod power_tests {
                 std::fs::write(p.join(f), format!("{v}\n")).unwrap();
             }
         };
-        supply("AC", &[("type", "Mains")]);
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
         supply(
             "mouse",
             &[
@@ -757,6 +764,9 @@ mod power_tests {
             percent: 41,
         };
         assert_eq!(power_in(dir.path()), Some(on));
+        std::fs::write(dir.path().join("AC/online"), "1\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery, "a weak charger");
+        std::fs::write(dir.path().join("AC/online"), "0\n").unwrap();
         std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
         assert!(!power_in(dir.path()).unwrap().on_battery);
     }

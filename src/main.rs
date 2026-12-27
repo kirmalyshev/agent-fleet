@@ -12,7 +12,6 @@ mod agent_id;
 mod asklog;
 mod assess;
 mod batch;
-mod battery;
 mod behind;
 mod bench;
 mod born;

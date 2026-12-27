@@ -1777,7 +1777,14 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
   load has had a minute to show that job), 20 s old with at least half of the memory available
-  (#2224). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  (#2224). On battery under `[heavy] min_battery_percent` (default 30; 0: off) no job starts, the merge
+  gate's, a self-update's build and a ticket 15 minutes old included (#2472); a running job is left
+  to end, and a waiter's line names the charge and the key. On AC at any charge, with no battery of
+  its own, or where the power cannot be read, nothing waits for it. On macOS `pmset -g batt` is
+  asked (5 s limit); on Linux `/sys/class/power_supply`, where a supply of `scope` `Device` is none
+  of the machine's and an online charger counts as AC. The answer serves every waiter of the
+  machine for 30 s (`agent-fleet/power.json` under the user's cache dir). A binary from before the
+  key refuses a fleet.toml that sets it. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds

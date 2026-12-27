@@ -9,8 +9,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_pmset, parse_ps,
-    parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
+    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -434,6 +434,11 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     )?)
 }
 
+pub fn power() -> Option<crate::platform::Power> {
+    let within = std::time::Duration::from_secs(5);
+    output_within("pmset", &["-g", "batt"], within).and_then(|s| parse_pmset(&s))
+}
+
 #[cfg(test)]
 mod tests {
     /// A level that cannot be read says nothing, so a name the system refused would go unseen.
@@ -465,8 +470,4 @@ mod tests {
         assert!(super::base_priority(std::process::id()).is_some());
         assert_eq!(super::base_priority(u32::MAX), None);
     }
-}
-
-pub fn power() -> Option<Power> {
-    output("pmset", &["-g", "batt"]).and_then(|s| parse_pmset(&s))
 }

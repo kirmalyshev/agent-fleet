@@ -2397,6 +2397,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+            },
             "swap_total": {
               "default": 0,
               "format": "uint64",
@@ -2783,6 +2794,25 @@
             "pane",
             "agent",
             "command"
+          ],
+          "type": "object"
+        },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
           ],
           "type": "object"
         },
@@ -10248,6 +10278,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+            },
             "swap_total": {
               "default": 0,
               "format": "uint64",
@@ -11571,6 +11612,25 @@
               "type": "object"
             }
           ]
+        },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
+          ],
+          "type": "object"
         },
         "PrChecks": {
           "enum": [

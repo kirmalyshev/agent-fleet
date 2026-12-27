@@ -130,8 +130,9 @@ impl Measure {
     fn why(&self, rule: &Rule) -> String {
         if let Some(charge) = self.battery_low(rule) {
             return format!(
-                "it waits for power: on battery at {charge}%, under {}%; no heavy job starts \
-                 until the machine is on AC or charged above it",
+                "it waits for power: on battery at {charge}%; it starts on AC, or at {}% and \
+                 above ([heavy] min_battery_percent = 0 in the machine's fleet.toml turns this \
+                 off)",
                 rule.min_battery
             );
         }
@@ -188,6 +189,54 @@ pub(crate) fn settle_secs(m: &Measure) -> i64 {
     m.gap()
 }
 
+/// How long one answer about the battery serves every waiter of the machine.
+const POWER_EVERY_S: i64 = 30;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PowerSeen {
+    at: i64,
+    on_battery: Option<u8>,
+}
+
+/// The charge while the machine runs on its battery, kept in `file` for `POWER_EVERY_S`: each
+/// waiter is a process of its own, and on macOS asking starts another program. An answer that
+/// could not be had is kept too, and reads as on AC.
+fn on_battery(
+    file: &Path,
+    now: i64,
+    ask: impl Fn() -> Option<crate::platform::Power>,
+) -> Option<u8> {
+    let kept = std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PowerSeen>(&b).ok())
+        .filter(|s| (s.at..s.at + POWER_EVERY_S).contains(&now));
+    if let Some(seen) = kept {
+        return seen.on_battery;
+    }
+    let seen = PowerSeen {
+        at: now,
+        on_battery: ask().filter(|p| p.on_battery).map(|p| p.percent),
+    };
+    // Not kept: the next look asks again.
+    if let Ok(b) = serde_json::to_vec(&seen) {
+        let _ = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(file, b));
+    }
+    seen.on_battery
+}
+
+fn power_now() -> Option<u8> {
+    // A test's queue is never held by the battery of the machine it runs on.
+    if cfg!(test) {
+        return None;
+    }
+    let dirs = directories::BaseDirs::new()?;
+    let file = dirs.cache_dir().join("agent-fleet").join("power.json");
+    on_battery(&file, Utc::now().timestamp(), crate::platform::power)
+}
+
 /// The machine read for one admission check (`crate::stats::machine_usage`).
 pub fn measure() -> Measure {
     let m = crate::stats::machine_usage();
@@ -202,9 +251,7 @@ pub fn measure() -> Measure {
         swap_total: m.swap_total,
         swap_counts: crate::platform::full_swap_is_a_shortage(),
         pressed: crate::platform::memory_pressed(),
-        on_battery: crate::platform::power()
-            .filter(|p| p.on_battery)
-            .map(|p| p.percent),
+        on_battery: power_now(),
     }
 }
 
@@ -327,9 +374,11 @@ pub(crate) fn take(
     reseat(root)?;
     // A build that goes last files no ticket: waiting, it stands in front of nobody.
     if me.scope == BUILD_SCOPE && rule.builds_last() {
+        let m = measure();
         let quiet = running(root).is_empty()
             && tickets(root).iter().all(Ticket::is_build)
-            && !measure().under_floor(rule);
+            && m.battery_low(rule).is_none()
+            && !m.under_floor(rule);
         if !quiet {
             return Ok(None);
         }
@@ -853,14 +902,6 @@ struct Ticket {
     scope: Option<String>,
 }
 
-/// The command lines that wait for the machine, oldest first.
-pub(crate) fn waiting(root: &Path) -> Vec<String> {
-    tickets(root)
-        .into_iter()
-        .map(|t| t.scope.unwrap_or_else(|| "?".into()))
-        .collect()
-}
-
 impl Ticket {
     fn is_build(&self) -> bool {
         self.scope.as_deref() == Some(BUILD_SCOPE)
@@ -1220,12 +1261,14 @@ mod tests {
         update_last: false,
         max_load_per_core: 0.0,
         min_memory_free: 1,
+        min_battery: 30,
     };
 
     /// A machine where jobs overlap, so a build waits by age and may go beside one.
     const OVERLAPPING: Rule = Rule {
         max_load_per_core: 0.5,
         min_memory_free: 1,
+        min_battery: 30,
         update_last: false,
     };
 
@@ -2505,5 +2548,67 @@ mod tests {
         let long = vec!["x".repeat(300)];
         assert_eq!(scope(&long).chars().count(), 200);
         assert_eq!(scope(&["a\nb".into()]), "a b");
+    }
+
+    /// #2472: on a low battery nothing starts, also not by waiting long or as a self-update's
+    /// build; on AC, unread, or charged enough, the queue is as it was.
+    #[test]
+    fn a_low_battery_holds_every_job_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = Sleeper::new();
+        let at_charge = |on_battery| Measure {
+            on_battery,
+            ..calm()
+        };
+        let low = at_charge(Some(29));
+        assert!(!looks(root, &job, "cargo test", false, low, 100));
+        assert!(!looks(
+            root,
+            &job,
+            "cargo test",
+            false,
+            low,
+            100 + RELEASE_AFTER_S
+        ));
+        assert!(low.why(&rule()).contains("min_battery_percent = 0"));
+        assert!(room(&rule(), &low).is_err());
+        for fine in [None, Some(30), Some(80)] {
+            assert!(room(&rule(), &at_charge(fine)).is_ok(), "{fine:?}");
+        }
+        let off = Rule {
+            min_battery: 0,
+            ..rule()
+        };
+        assert!(room(&off, &at_charge(Some(1))).is_ok());
+        let build = Sleeper::new();
+        let other = tempfile::tempdir().unwrap();
+        assert!(ONE_AT_A_TIME.builds_last());
+        assert!(!looks(other.path(), &build, BUILD_SCOPE, false, low, 100));
+        assert!(looks(other.path(), &build, BUILD_SCOPE, false, calm(), 200));
+    }
+
+    #[test]
+    fn the_battery_is_asked_once_for_all_in_half_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fleet/power.json");
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(crate::platform::Power {
+                on_battery: true,
+                percent: 12,
+            })
+        };
+        for now in [100, 110, 129] {
+            assert_eq!(on_battery(&file, now, ask), Some(12));
+        }
+        assert_eq!(asked.get(), 1);
+        assert_eq!(on_battery(&file, 130, ask), Some(12));
+        assert_eq!(asked.get(), 2);
+        // One that cannot be read is on AC, and is not asked again at once either.
+        assert_eq!(on_battery(&file, 200, || None), None);
+        assert_eq!(on_battery(&file, 201, ask), None);
+        assert_eq!(asked.get(), 2);
     }
 }

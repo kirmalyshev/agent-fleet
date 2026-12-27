@@ -652,16 +652,33 @@ mod power_tests {
 
     #[test]
     fn pmset_says_the_charge_and_the_source() {
-        let on = "Now drawing from 'Battery Power'\n \
-                  -InternalBattery-0 (id=1)\t19%; discharging; 0:40 remaining present: true\n";
-        let low = Power {
-            on_battery: true,
-            percent: 19,
+        let pmset = |source: &str, battery: &str| {
+            format!(
+                "Now drawing from '{source} Power'\n -InternalBattery-0 (id=4587619)\t{battery} \
+                 present: true\n"
+            )
         };
-        assert_eq!(tools::parse_pmset(on), Some(low));
-        let ac = on.replace("'Battery Power'", "'AC Power'");
-        assert!(!tools::parse_pmset(&ac).unwrap().on_battery);
-        assert_eq!(tools::parse_pmset("Now drawing from 'AC Power'\n"), None);
+        let read = |s: String| tools::parse_pmset(&s).map(|p| (p.on_battery, p.percent));
+        let discharging = pmset("Battery", "19%; discharging; 0:40 remaining");
+        assert_eq!(read(discharging), Some((true, 19)));
+        let unknown = pmset("Battery", "55%; discharging; (no estimate)");
+        assert_eq!(read(unknown), Some((true, 55)));
+        let charging = pmset("AC", "71%; charging; 1:02 remaining");
+        assert_eq!(read(charging), Some((false, 71)));
+        let charged = pmset("AC", "100%; charged; 0:00 remaining");
+        assert_eq!(read(charged), Some((false, 100)));
+        let held = pmset("AC", "80%; AC attached; not charging");
+        assert_eq!(read(held), Some((false, 80)));
+        assert_eq!(read("Now drawing from 'AC Power'\n".into()), None);
+        assert_eq!(read(String::new()), None);
+    }
+
+    #[test]
+    fn a_program_that_hangs_says_nothing() {
+        let within = std::time::Duration::from_millis(200);
+        assert_eq!(tools::output_within("sleep", &["30"], within), None);
+        let said = tools::output_within("echo", &["x"], within);
+        assert_eq!(said.as_deref(), Some("x\n"));
     }
 }
 
