@@ -376,6 +376,45 @@ esac
     }
 
     fn root(s: &mut crate::state::State) {
+        let id = "agent:h/s/root";
+        let up = serde_json::json!({"agent": id, "host": "host:h", "state": "idle"});
+        let role = serde_json::json!({"agent": id, "level": "root-coordinator"});
+        for body in [
+            crate::event::Known::AgentUp(serde_json::from_value(up).unwrap()),
+            crate::event::Known::AgentRole(serde_json::from_value(role).unwrap()),
+        ] {
+            let by = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: id.into(),
+            };
+            s.apply(&crate::event::Envelope::new(by, "p", body).into_event());
+        }
+    }
+
+    fn ci() -> super::super::Ci {
+        super::super::Ci {
+            nights: vec![super::super::night::Night {
+                workflow: "weekly".into(),
+                workflow_id: 7,
+                run: 5,
+                sha: "abcdef0123".into(),
+                green: None,
+                failed: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_notice_is_said_once_and_its_commit_asked_once() {
+        let active = workflow("active");
+        let (dir, gh) = gh(&[
+            ("workflow", &active),
+            ("folder", ""),
+            ("commits", "0123456789\n"),
+        ]);
+        let file = dir.path().join("cache.json");
+        let mut s = crate::state::State::default();
         root(&mut s);
         let heard = super::super::night::rings(&s, "o/r", "main", &ci().nights, &[]);
         let mut said = Vec::new();
