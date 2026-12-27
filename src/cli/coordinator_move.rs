@@ -23,6 +23,15 @@ const CLAIM_WAIT: Duration = Duration::from_secs(90);
 /// The longest `t3` may take to make or end a session.
 const T3_LIMIT: Duration = Duration::from_secs(30);
 
+/// Whether the chat's commands would reach another fleet: from the default instance, a command
+/// goes to the instance named after its session, where this computer has one. The default
+/// instance is in that list itself, and is not another.
+fn another_fleet_takes(instance: &str, session: &str, instances: &[(String, String)]) -> bool {
+    instance == client::DEFAULT_INSTANCE
+        && session != instance
+        && instances.iter().any(|(name, _)| name == session)
+}
+
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
     let data = ctx.paths.dir.clone();
@@ -71,11 +80,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         "no `t3` program: open the T3 Code app once on this computer, it puts `t3` in ~/.local/bin",
     )?;
     let server = seat::server()?;
-    if ctx.cli.instance == client::DEFAULT_INSTANCE
-        && client::Paths::instances()?
-            .iter()
-            .any(|(name, _)| *name == session)
-    {
+    if another_fleet_takes(&ctx.cli.instance, &session, &client::Paths::instances()?) {
         bail!(
             "another fleet on this computer is named {session}, as this fleet's session is: the \
              chat's commands would go to that one"
@@ -564,6 +569,18 @@ fn crash_return_under_way(data: &Path, root: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2227: the ordinary install, instance and session both `default`, moves.
+    #[test]
+    fn only_another_fleet_named_as_the_session_stops_a_move() {
+        let listed = |names: &[&str]| -> Vec<(String, String)> {
+            names.iter().map(|n| (n.to_string(), "d".into())).collect()
+        };
+        let all = listed(&["default", "work"]);
+        assert!(!another_fleet_takes("default", "default", &all));
+        assert!(another_fleet_takes("default", "work", &all));
+        assert!(!another_fleet_takes("work", "work", &all));
+    }
 
     #[test]
     fn a_claim_that_says_who_it_is_does_not_count() {
