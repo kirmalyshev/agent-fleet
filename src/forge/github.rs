@@ -123,6 +123,33 @@ pub async fn text(bin: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub(super) async fn runs_started_by(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    event: &str,
+    fields: &str,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>> {
+    let limit = limit.to_string();
+    let args = [
+        "run", "list", "-R", repo, "--limit", &limit, "--event", event, "--branch", branch,
+        "--json", fields,
+    ];
+    serde_json::from_str(&text(bin, &args).await?).context("gh run list: bad JSON")
+}
+
+pub(super) async fn compare_status(
+    bin: &str,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<String> {
+    let at = format!("repos/{repo}/compare/{base}...{head}");
+    let out = text(bin, &["api", &at, "--jq", ".status"]).await?;
+    Ok(out.trim().to_string())
+}
+
 /// `gh issue view`, as [`crate::forge::issue`] answers it.
 pub(super) async fn issue(bin: &str, repo: &str, n: u64) -> Result<super::Issue> {
     let n = n.to_string();

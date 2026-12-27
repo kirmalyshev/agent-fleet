@@ -96,6 +96,23 @@ pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>>
     github::open_heads(gh, repo, limit).await
 }
 
+/// The newest `limit` CI runs of `repo`'s `branch` that `event` started, each with `fields`.
+pub async fn runs_started_by(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    event: &str,
+    fields: &str,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>> {
+    github::runs_started_by(gh, repo, branch, event, fields, limit).await
+}
+
+/// How the commit `head` stands to `base`: `ahead`, `behind`, `identical` or `diverged`.
+pub async fn compare_status(gh: &str, repo: &str, base: &str, head: &str) -> Result<String> {
+    github::compare_status(gh, repo, base, head).await
+}
+
 /// The program a repository's forge is asked through, for a caller that hands it on:
 /// `AGENT_FLEET_GH`, else `gh`.
 pub fn program() -> String {
