@@ -3,7 +3,7 @@
 //! opens this route and nothing else, and over it there are only the two frames: the far hub
 //! sends words, never an event, and this hub writes its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,6 +111,8 @@ pub(super) struct Peers {
     dir: Option<PathBuf>,
     /// When each link last came up or went down.
     changed: BTreeMap<String, DateTime<Utc>>,
+    /// The names that stand in either file, as last read.
+    listed: BTreeSet<String>,
     /// The peers whose link another connection took, or ended soon after it was up, and when
     /// last: while so, its comings and goings are not said.
     unsteady: BTreeMap<String, Instant>,
@@ -248,14 +250,14 @@ impl Peers {
                 ),
             };
             self.say_once("both", what);
-            // A hub taken out of both files is no link of this one any more.
-            let had = self.changed.len();
-            self.changed.retain(|name, _| {
-                self.links.contains_key(name)
-                    || dialed.iter().any(|d| d.name == *name)
-                    || tokens.iter().any(|(n, _)| n == name)
-            });
-            if self.changed.len() != had {
+            // A hub taken out of both files is listed no more, unless a tell is with it.
+            let listed: BTreeSet<String> = dialed
+                .iter()
+                .map(|d| d.name.clone())
+                .chain(tokens.iter().map(|(n, _)| n.clone()))
+                .collect();
+            if listed != self.listed {
+                self.listed = listed;
                 self.turns += 1;
             }
         }
@@ -607,12 +609,15 @@ impl Hub {
     /// The hubs linked since this one started and those the tells across hubs are with, and
     /// whether each is connected now, as the board shows them. From the record `peer ls` reads.
     pub(super) fn peer_links(&self) -> Vec<PeerLink> {
-        let names: std::collections::BTreeSet<&str> = self
+        let listed = |name: &&String| {
+            self.peers.listed.contains(*name) || self.peers.links.contains_key(*name)
+        };
+        let names: BTreeSet<&str> = self
             .state
             .peer_tells
             .values()
             .map(|p| p.peer())
-            .chain(self.peers.changed.keys().map(String::as_str))
+            .chain(self.peers.changed.keys().filter(listed).map(String::as_str))
             .collect();
         names
             .into_iter()

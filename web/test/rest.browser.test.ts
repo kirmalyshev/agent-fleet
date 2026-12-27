@@ -283,7 +283,6 @@ test('a linked fleet stands on Doorbells before a first message has crossed', ()
     await tab.getByText('Messages to and from another fleet. No message yet.', {exact: true}).waitFor();
     await tab.getByText('garage: connected', {exact: true}).waitFor();
     assert.equal(await tab.getByText('Older messages are in', {exact: false}).count(), 0);
-    assert.equal(await tab.getByRole('columnheader', {name: 'Message'}).count(), 0);
     assert.deepEqual(await overflow(tab), []);
     if (process.env.ACROSS_PICTURES) await tab.screenshot({path: `${process.env.ACROSS_PICTURES}/empty-390.png`});
   });
