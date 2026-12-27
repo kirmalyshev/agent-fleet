@@ -148,10 +148,13 @@ jobs:
         tauri android init --ci
         platform/android.sh
         platform/gradle_fetch.sh
+        export FAIL_FETCHES=2
         tauri android build --target x86_64 --debug --apk --ci
         apk=$(find gen/android -name '*.apk' | head -1)
         echo "APK=$PWD/$apk" >>"$GITHUB_ENV"
         grep -rq onCreateInputConnection gen/android/app/src/main/java
+        echo '=== TEMP: a fetch that fails for good'
+        if FAIL_FETCHES=3 GRADLE_USER_HOME=$(mktemp -d) gen/android/gradlew help; then exit 1; else echo "TEMP: exit $?"; fi
     - name: What the package says of cleartext and backups
       timeout-minutes: 3
       run: mobile/app/platform/check_apk.sh "$APK"

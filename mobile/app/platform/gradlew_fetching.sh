@@ -3,10 +3,14 @@
 # three times, then the call that was asked for, once.
 set -uo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
+n=0
 for wait in 20 60 ''; do
-  if "$dir/gradlew.real" --project-dir "$dir" --init-script "$dir/fetch.gradle" \
+  n=$((n + 1))
+  # TEMP experiment
+  off=; if [ $n -le "${FAIL_FETCHES:-0}" ]; then off=--offline; fi
+  if "$dir/gradlew.real" $off --project-dir "$dir" --init-script "$dir/fetch.gradle" \
     --no-configuration-cache fleetFetch; then
-    exec "$dir/gradlew.real" "$@"
+    exec "$dir/gradlew.real" --offline "$@"
   fi
   [ -n "$wait" ] || break
   echo "gradlew: the downloads failed; again in $wait s" >&2
