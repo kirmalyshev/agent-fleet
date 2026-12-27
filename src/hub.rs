@@ -38,6 +38,7 @@ use crate::store::{Store, UnknownCursor};
 mod app;
 mod book;
 mod chats;
+mod commit;
 mod files;
 mod fonts;
 mod goals;
@@ -111,6 +112,10 @@ pub struct Hub {
     instance: Option<String>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
+    /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
+    committer: Option<Arc<commit::Committer>>,
+    /// How far it got, for the answers that wait.
+    progress: tokio::sync::watch::Sender<commit::Progress>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -380,6 +385,8 @@ impl Hub {
             events,
             board_start: ulid::Ulid::new().to_string(),
             board_cache: [None, None],
+            committer: None,
+            progress: Default::default(),
             waiters: wait::Waiters::default(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
@@ -549,6 +556,13 @@ impl Hub {
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
         vitals["events"] = json!(self.events);
+        let failed = self.progress.borrow().failed;
+        if failed > 0 {
+            vitals["commit_failures"] = json!(failed);
+        }
+        if let Some(since) = self.store.closed_since() {
+            vitals["cannot_write_since"] = json!(since);
+        }
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
@@ -953,9 +967,12 @@ impl Hub {
         if let Some(book) = self.book.get_mut() {
             book.apply(&self.state, &e);
         }
-        let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
-        let _ = self.tx.send((e.id.clone(), json));
-        self.waiters.changed();
+        // A write that waits for its commit is sent after it (`commit`).
+        if !self.store.is_deferred() {
+            let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
+            let _ = self.tx.send((e.id.clone(), json));
+            self.waiters.changed();
+        }
         Ok(Accepted {
             id: e.id,
             duplicate: false,
@@ -1859,7 +1876,7 @@ impl Hub {
                 )
                 .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
-                eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
+                self.complain(format_args!("the held answer to {ask} was not sent: {e:?}"));
                 all = false;
             }
         }
@@ -1915,7 +1932,7 @@ impl Hub {
             .collect();
         for e in due {
             if let Err(err) = self.append(e) {
-                eprintln!("agent-fleet hub: an answer was not handed on: {err:?}");
+                self.complain(format_args!("an answer was not handed on: {err:?}"));
             }
         }
     }
@@ -2535,6 +2552,7 @@ pub async fn serve(
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
+    commit::start(&shared, db, Box::new(|_| Ok(())))?;
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
@@ -2575,7 +2593,8 @@ pub async fn serve(
                         .release();
                     tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
                     // Between requests: one that writes twice (an answer) is not cut in half.
-                    let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    held.drain();
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
                     restart_in_place(&at)
                 },
@@ -2757,6 +2776,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .merge(phones::operator_routes())
         .route("/ui/code", post(link::make).layer(Extension(links.clone())))
+        .layer(middleware::from_fn_with_state(
+            hub.clone(),
+            commit::committed,
+        ))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -3960,7 +3983,12 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         let hub = hub.lock().unwrap();
         let rx = hub.tx.subscribe();
         match hub.store.after(q.after.as_deref(), usize::MAX >> 1) {
-            Ok(backlog) => (backlog, rx),
+            Ok(mut backlog) => {
+                // Committed and not yet sent: it comes live, and must not come twice.
+                let unsent = hub.store.waiting_ids();
+                backlog.retain(|e| !unsent.contains(&e.id));
+                (backlog, rx)
+            }
             Err(e) => return read_error(e),
         }
     };
