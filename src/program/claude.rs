@@ -13,6 +13,8 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod sessions;
+
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
     process: "claude",
@@ -59,6 +61,7 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    detaching: Some(sessions::DETACHING),
     commands: Commands {
         admin: &[],
         one_shot: OneShot::Option(&["-p", "--print"]),

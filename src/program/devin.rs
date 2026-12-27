@@ -68,6 +68,7 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,

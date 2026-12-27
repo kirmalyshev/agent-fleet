@@ -1,0 +1,169 @@
+//! What Claude Code writes of its sessions (#2409, measured on 2.1.358).
+//!
+//! `←` on an empty prompt, `/background` and "Move to background" hand the pane's session to a
+//! daemon as a new session under a new id, and `/exit` in one opened from the list goes back to
+//! the list. `sessions/<pid>.json` is one live process; `daemon/roster.json` is what the daemon
+//! runs, and `jobs/<id>/state.json` what it ran.
+
+use crate::program::{Detaching, Live, Records};
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub(super) const DETACHING: Detaching = Detaching {
+    folder,
+    held,
+    records,
+    lists,
+    folder_var: "CLAUDE_CONFIG_DIR",
+    stop: "stop",
+    remove: "rm",
+    shell_session: "CLAUDE_CODE_SESSION_ID",
+    shell_notes: "CLAUDE_CODE_CHILD_NOTES_DIR",
+};
+
+fn folder(var: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    match var(DETACHING.folder_var).filter(|d| !d.is_empty()) {
+        Some(set) => Some(PathBuf::from(set)),
+        None => Some(PathBuf::from(var("HOME")?).join(".claude")),
+    }
+}
+
+/// The JSON of `file`; `Ok(None)` when there is no such file.
+fn read(file: &Path) -> Result<Option<Value>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let value = serde_json::from_str(&text).with_context(|| format!("read {}", file.display()))?;
+    Ok(Some(value))
+}
+
+/// The entries of the folder `dir`; none when there is no such folder.
+fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::read_dir(dir) {
+        Ok(all) => Ok(all.filter_map(|e| Some(e.ok()?.path())).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("list {}", dir.display())),
+    }
+}
+
+fn held(folder: &Path, pid: u32) -> Result<Option<(String, i64)>> {
+    let file = folder.join(format!("sessions/{pid}.json"));
+    let Some(record) = read(&file)? else {
+        return Ok(None);
+    };
+    let (Some(session), Some(since_ms)) =
+        (record["sessionId"].as_str(), record["startedAt"].as_i64())
+    else {
+        bail!("{} lacks its session or start", file.display());
+    };
+    Ok(Some((session.to_string(), since_ms)))
+}
+
+fn records(folder: &Path) -> Result<Records> {
+    let mut out = Records::default();
+    let mut in_background = false;
+    for file in entries(&folder.join("sessions"))? {
+        if file.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        // One that ended between the listing and the read is gone.
+        let Some(s) = read(&file)? else { continue };
+        let (Some(session), Some(pid), Some(since_ms)) = (
+            s["sessionId"].as_str(),
+            s["pid"].as_u64(),
+            s["startedAt"].as_i64(),
+        ) else {
+            bail!("{} lacks its session, pid or start", file.display());
+        };
+        in_background |= s["kind"] == "bg";
+        out.live.push(Live {
+            session: session.to_string(),
+            pid: pid as u32,
+            since_ms,
+            job: s["jobId"].as_str().map(str::to_string),
+            at_rest: matches!(s["status"].as_str(), Some("idle" | "shell")),
+            own_worktree: true,
+        });
+    }
+    let roster = folder.join("daemon/roster.json");
+    match read(&roster)? {
+        None if in_background => bail!("{} is not there, and a session runs", roster.display()),
+        None => {}
+        Some(all) => {
+            let workers = all["workers"].as_object();
+            let workers =
+                workers.with_context(|| format!("{} lists no workers", roster.display()))?;
+            for (job, w) in workers {
+                let dispatch = &w["dispatch"];
+                let source = dispatch["source"].as_str();
+                let source =
+                    source.with_context(|| format!("{}: {job} has no source", roster.display()))?;
+                let from = dispatch["launch"]["sessionId"].as_str();
+                // A spare waits for work and has no session yet.
+                let Some(session) = w["sessionId"].as_str() else {
+                    if source == "spare" {
+                        continue;
+                    }
+                    bail!("{}: {job} names no session", roster.display());
+                };
+                // `slash` is the program moving a session; `shell` is a person's own `--bg`. A
+                // move names the old transcript; `/fork` names a copy of its own.
+                if source == "slash"
+                    && let Some(from) = from.and_then(|f| f.strip_suffix(".jsonl"))
+                    && let Some(from) = Path::new(from).file_name().and_then(|f| f.to_str())
+                    && from != "parent-transcript"
+                {
+                    out.moved.push((from.to_string(), session.to_string()));
+                }
+                match out.live.iter_mut().find(|l| l.session == session) {
+                    Some(live) => live.job = Some(job.clone()),
+                    None => out.live.push(Live {
+                        session: session.to_string(),
+                        pid: w["replPid"]
+                            .as_u64()
+                            .or(w["pid"].as_u64())
+                            .with_context(|| format!("{}: {job} has no pid", roster.display()))?
+                            as u32,
+                        since_ms: w["startedAt"].as_i64().unwrap_or(i64::MAX),
+                        job: Some(job.clone()),
+                        at_rest: false,
+                        own_worktree: true,
+                    }),
+                }
+            }
+        }
+    }
+    for job in entries(&folder.join("jobs"))? {
+        let Some(state) = read(&job.join("state.json"))? else {
+            continue;
+        };
+        let Some(session) = state["sessionId"].as_str() else {
+            continue;
+        };
+        if let Some(from) = state["movedFromSessionId"].as_str() {
+            out.moved.push((from.to_string(), session.to_string()));
+        }
+        for live in out.live.iter_mut().filter(|l| l.session == session) {
+            live.own_worktree = state["bgIsolation"] != "none";
+        }
+    }
+    Ok(out)
+}
+
+/// The list's own input line at the bottom, with its key hints under it.
+fn lists(screen: &str) -> bool {
+    let bottom: Vec<&str> = screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    bottom
+        .iter()
+        .any(|l| *l == "❯ describe a task for a new session")
+        && bottom.iter().any(|l| l.contains("? for shortcuts"))
+}
