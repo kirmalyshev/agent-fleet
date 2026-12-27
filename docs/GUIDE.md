@@ -148,6 +148,12 @@ diff -u "$dir/brief.md" "$new/brief.md"
 diff -u "$dir/coordinator.md" "$new/coordinator.md"
 ```
 
+A passage you leave out on purpose is named until you say so:
+`agent-fleet doctor --left-out coordinator.md --why "…"` (or `brief.md`) lists each passage your
+copy lacks now and records it in `shipped-left-out.json` beside the copy, with who, when and why.
+`doctor` and the tick then skip those; a passage the shipped text adds or words anew is named
+again. Only a person or the coordinator runs it; deleting the file undoes it.
+
 Copy the new lines into your files (a file you never edited can simply be replaced with the new
 one), then delete the `$new` directory.
 Agents started from then on get the new text; a running coordinator gets it when you restart or

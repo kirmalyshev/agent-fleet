@@ -1108,6 +1108,14 @@ pub(crate) enum Cmd {
         /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
         #[arg(long, conflicts_with_all = ["json", "apply"])]
         comeback: bool,
+        /// Say that the passages this machine's `brief.md` or `coordinator.md` lacks now are
+        /// left out on purpose: they are not named again, one the shipped text adds or words anew
+        /// is. Lists what it marks. A person, or the coordinator.
+        #[arg(long, value_name = "FILE", value_parser = ["brief.md", "coordinator.md"], requires = "why", conflicts_with_all = ["json", "apply", "comeback"])]
+        left_out: Option<String>,
+        /// Why they are left out, kept beside them with who said so and when.
+        #[arg(long, requires = "left_out")]
+        why: Option<String>,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
