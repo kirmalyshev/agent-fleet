@@ -3306,6 +3306,25 @@
           ],
           "type": "object"
         },
+        "RecordState": {
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "Not closed, or closed and then reopened.",
+              "type": "string"
+            },
+            {
+              "const": "completed",
+              "description": "An issue closed as completed, or a merged pull request.",
+              "type": "string"
+            },
+            {
+              "const": "not_planned",
+              "description": "Closed any other way.",
+              "type": "string"
+            }
+          ]
+        },
         "RedDismissed": {
           "additionalProperties": false,
           "description": "The coordinator, or the repository's lead, takes back the notice of a red workflow up to one\nfailed run. A newer failure is told again. It holds or frees no merge.",
@@ -4398,6 +4417,25 @@
             "goal",
             "version",
             "outcome"
+          ],
+          "type": "object"
+        },
+        "TaskRecord": {
+          "additionalProperties": false,
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "properties": {
+            "at": {
+              "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/RecordState"
+            }
+          },
+          "required": [
+            "state",
+            "at"
           ],
           "type": "object"
         },
@@ -6969,6 +7007,22 @@
             },
             "type": {
               "const": "task.goal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskRecord"
+            },
+            "type": {
+              "const": "task.record",
               "type": "string"
             }
           },
@@ -12406,6 +12460,25 @@
           ],
           "type": "object"
         },
+        "RecordState": {
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "Not closed, or closed and then reopened.",
+              "type": "string"
+            },
+            {
+              "const": "completed",
+              "description": "An issue closed as completed, or a merged pull request.",
+              "type": "string"
+            },
+            {
+              "const": "not_planned",
+              "description": "Closed any other way.",
+              "type": "string"
+            }
+          ]
+        },
         "RefusedKill": {
           "properties": {
             "by": {
@@ -14141,6 +14214,17 @@
             "project": {
               "type": "string"
             },
+            "record": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskRecord"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the forge last said of its record (#2573); none yet is `open`."
+            },
             "since": {
               "format": "date-time",
               "type": "string"
@@ -14334,6 +14418,25 @@
               "type": "object"
             }
           ]
+        },
+        "TaskRecord": {
+          "additionalProperties": false,
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "properties": {
+            "at": {
+              "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/RecordState"
+            }
+          },
+          "required": [
+            "state",
+            "at"
+          ],
+          "type": "object"
         },
         "TokenCount": {
           "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",

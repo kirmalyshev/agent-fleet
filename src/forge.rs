@@ -15,9 +15,11 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod github;
+pub mod gitlab;
 pub mod onedev;
 mod open;
 mod reads;
+mod server;
 mod writes;
 
 pub use github::orphans::{
@@ -66,7 +68,10 @@ pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
         Forge::None => Ok(Vec::new()),
         Forge::Elsewhere => match sources().onedev(repo)? {
             Some(server) => server.open_prs(mine).await,
-            None => Ok(Vec::new()),
+            None => match sources().gitlab(repo)? {
+                Some(server) => server.open_prs(mine).await,
+                None => Ok(Vec::new()),
+            },
         },
     }
 }
@@ -222,7 +227,7 @@ pub fn required_jobs(repo: &str) -> Result<Vec<String>> {
     let Some(dir) = sources().config_dir else {
         return Ok(Vec::new());
     };
-    let entries = crate::fleet_config::onedev_entries(&dir)?;
+    let entries = crate::fleet_config::forge_entries(&dir, "onedev")?;
     let entry = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo));
     Ok(entry
         .and_then(|(_, e)| e.required_jobs.clone())
@@ -452,19 +457,31 @@ pub fn no_connected_repo_on_github() -> bool {
     !sources().connected().is_empty() && !any_connected_on_github()
 }
 
-/// What `doctor` says of each repository of this machine whose `[forge]` entry names a OneDev
-/// server: `(broken, repository, what)`, `broken` when a person has something to put right. It
-/// reads, and writes nothing.
-pub async fn onedev_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
-    let entries = match crate::fleet_config::onedev_entries(config_dir) {
-        Ok(e) => e,
-        Err(e) => return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))],
+/// What `doctor` says of each repository of this machine whose `[forge]` entry names a server:
+/// `(broken, repository, what)`, `broken` when a person has something to put right. It reads,
+/// and writes nothing.
+pub async fn server_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
+    let entries = |kind| crate::fleet_config::forge_entries(config_dir, kind);
+    let (onedev, gitlab) = match (entries("onedev"), entries("gitlab")) {
+        (Ok(o), Ok(g)) => (o, g),
+        (Err(e), _) | (_, Err(e)) => {
+            return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))];
+        }
     };
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let looked = entries
+    let onedev = onedev
         .into_iter()
         .map(|(repo, entry)| onedev_looked(repo, entry, home.as_deref()));
-    futures_util::future::join_all(looked).await.concat()
+    let gitlab = gitlab
+        .into_iter()
+        .map(|(repo, entry)| gitlab_looked(repo, entry, home.as_deref()));
+    let (mut out, more) = futures_util::future::join(
+        futures_util::future::join_all(onedev),
+        futures_util::future::join_all(gitlab),
+    )
+    .await;
+    out.extend(more);
+    out.concat()
 }
 
 /// The lines of one repository, within [`onedev::LIMIT`] for all its calls together.
@@ -514,20 +531,83 @@ fn onedev_server(
     onedev::Server::new(url, token_file, home)
 }
 
+/// The warning for a token's file that others on this computer can read.
+fn open_to_others(file: &Path) -> Option<String> {
+    std::fs::metadata(file)
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0)
+        .then(|| {
+            format!(
+                "others on this computer can read {}: chmod 600 it",
+                file.display()
+            )
+        })
+}
+
+fn gitlab_server(
+    entry: &crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Result<gitlab::Server> {
+    let (Some(url), Some(token_file)) = (&entry.url, &entry.token_file) else {
+        bail!("its [forge] entry needs url (server and project) and token_file");
+    };
+    gitlab::Server::new(url, token_file, home)
+}
+
+/// The lines of one repository on GitLab.
+async fn gitlab_looked(
+    repo: String,
+    entry: crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Vec<(bool, String, String)> {
+    let checked = match gitlab_server(&entry, home) {
+        Ok(server) => {
+            let found = tokio::time::timeout(onedev::LIMIT, server.check()).await;
+            let found = found.unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "the server did not answer within {} s",
+                    onedev::LIMIT.as_secs()
+                ))
+            });
+            found.map(|f| (f, open_to_others(server.token_file())))
+        }
+        Err(e) => Err(e),
+    };
+    let (found, warning) = match checked {
+        Ok(c) => c,
+        Err(e) => return vec![(true, repo, format!("{e:#}"))],
+    };
+    let mut out: Vec<_> = warning
+        .map(|w| (true, repo.clone(), w))
+        .into_iter()
+        .collect();
+    let branch = found
+        .default_branch
+        .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
+    let cannot = match found.cannot.is_empty() {
+        true => String::new(),
+        false => format!(
+            ". The fleet will not merge this project as it is set: {}",
+            found.cannot.join(", ")
+        ),
+    };
+    out.push((
+        false,
+        repo,
+        format!(
+            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests. Agents do not open, review or merge them yet{cannot}",
+            found.user
+        ),
+    ));
+    out
+}
+
 async fn onedev_checked(
     entry: &crate::fleet_config::ForgeServer,
     home: Option<&Path>,
 ) -> Result<(String, Option<String>)> {
     let server = onedev_server(entry, home)?;
     let found = server.check().await?;
-    let open_to_others = std::fs::metadata(server.token_file())
-        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
-    let warning = open_to_others.then(|| {
-        format!(
-            "others on this computer can read {}: chmod 600 it",
-            server.token_file().display()
-        )
-    });
+    let warning = open_to_others(server.token_file());
     let branch = found
         .default_branch
         .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
@@ -559,12 +639,25 @@ impl Sources {
         let Some(dir) = self.config_dir.as_deref() else {
             return Ok(None);
         };
-        let entries = crate::fleet_config::onedev_entries(dir)?;
+        let entries = crate::fleet_config::forge_entries(dir, "onedev")?;
         let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
             return Ok(None);
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         onedev_server(entry, home.as_deref()).map(Some)
+    }
+
+    /// The server of `repo`'s entry of kind `gitlab`, when it has one.
+    fn gitlab(&self, repo: &str) -> Result<Option<gitlab::Server>> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(None);
+        };
+        let entries = crate::fleet_config::forge_entries(dir, "gitlab")?;
+        let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
+            return Ok(None);
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        gitlab_server(entry, home.as_deref()).map(Some)
     }
 
     fn connected(&self) -> BTreeMap<String, PathBuf> {

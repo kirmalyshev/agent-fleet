@@ -2475,6 +2475,7 @@ impl State {
                         t.title = title.clone();
                     }
                     if let Some(to) = d.to.as_deref().filter(|to| to != id) {
+                        self.forget_record_by_id(id);
                         self.rename(id, to);
                     }
                 }
@@ -2487,7 +2488,8 @@ impl State {
             | Known::DepRemoved(_)
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
-            | Known::Handoff(_) => self.fold_tasks(e, k),
+            | Known::Handoff(_)
+            | Known::TaskRecord(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)

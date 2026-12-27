@@ -69,6 +69,14 @@ fn role_wait() -> Duration {
     set.map_or(ROLE_WAIT, Duration::from_secs)
 }
 
+/// The wait of one that left the queue: [`role_wait`], or a test's own, so that a test can keep
+/// the first wait short and give the start all the time a slow machine needs.
+fn left_queue_wait() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or_else(role_wait, Duration::from_secs)
+}
+
 /// One `host.health` interval and a little: a host that runs has reported within it.
 fn report_gap() -> Duration {
     let every = crate::stats::health_every();
@@ -1705,7 +1713,7 @@ async fn coordinator(
             let wait = if person {
                 ROLE_WAIT_PERSON
             } else {
-                role_wait()
+                left_queue_wait()
             };
             say(note(format!(
                 "the coordinator left the queue: {}",
