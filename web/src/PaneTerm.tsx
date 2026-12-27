@@ -365,7 +365,6 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
         lose();
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
-        // The next hub says for itself.
         if (next.state === 'connecting') setScrolledBack(false);
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
