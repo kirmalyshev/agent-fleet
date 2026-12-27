@@ -340,19 +340,28 @@ impl Host {
             self.comeback_close(made).await;
             return false;
         };
-        let mut elsewhere = None;
+        // Why the line is not to be typed, when it is not.
+        let mut stop = None;
         let mut typed = false;
         let may_type = || {
             // Right before each line: the setup, and a try that came to nothing, take a while.
-            elsewhere = self.comeback_elsewhere(&record).or_else(second);
-            if elsewhere.is_some() {
+            stop = self.comeback_elsewhere(&record).or_else(second);
+            if stop.is_none() && !self.comeback_switch() {
+                stop = Some("the switch of the return is off".into());
+            }
+            if stop.is_some() {
                 return false;
             }
-            typed = typed
-                || self
-                    .comeback_entry(agent, attempt, None, |e| e.typed = true)
-                    .is_some();
-            typed
+            // Asked of the entry each time: minutes may lie between two tries.
+            let mut under_way = false;
+            let written = self
+                .comeback_entry(agent, attempt, None, |e| {
+                    under_way = e.state == Return::Starting;
+                    e.typed |= under_way;
+                })
+                .is_some();
+            typed |= written && under_way;
+            written && under_way
         };
         let start = self.start_recorded(&record, &pane, may_type);
         let limit = (STARTING_AT_MOST - TimeDelta::seconds(10)).to_std();
@@ -363,13 +372,13 @@ impl Host {
             Ok(Outcome::Later) => (Return::Wanted, None),
             Ok(Outcome::Failed(why)) => {
                 // Found between two tries: its line was typed, so it is not typed again.
-                let why = match elsewhere.take() {
-                    Some(hit) => format!("{hit}; its line is not typed again"),
+                let why = match stop.take() {
+                    Some(stop) => format!("{stop}; its line is not typed again"),
                     None => why,
                 };
                 (Return::GivenUp(why), None)
             }
-            Ok(Outcome::NotTyped(why)) => (Return::Held(elsewhere.unwrap_or(why)), again),
+            Ok(Outcome::NotTyped(why)) => (Return::Held(stop.unwrap_or(why)), again),
             Err(_) if typed => {
                 let why = format!("not up {} min after", STARTING_AT_MOST.num_minutes());
                 (Return::GivenUp(why), None)

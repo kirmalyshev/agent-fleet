@@ -865,6 +865,8 @@ mod tests {
         survived: Option<std::process::Child>,
         /// The same, started at the first `agent.start`.
         survivor_at_start: Option<String>,
+        /// Done at the first `agent.start`: what happens beside a try.
+        at_start: Option<Box<dyn FnOnce() + Send>>,
         /// The multiplexer has no pane "w:1" any more.
         pane_gone: bool,
         /// The workspaces closed.
@@ -1055,6 +1057,9 @@ mod tests {
                 }
                 "agent.start" => {
                     self.starts.push(p.clone());
+                    if let Some(beside) = self.at_start.take() {
+                        beside();
+                    }
                     if let Some(named) = self.survivor_at_start.take() {
                         let mut sh = std::process::Command::new("sh");
                         sh.args(["-c", "sleep 60; :", &named]);
@@ -1212,6 +1217,7 @@ mod tests {
             survivor: None,
             survived: None,
             survivor_at_start: None,
+            at_start: None,
             hub: None,
             pane_gone: false,
             closed: Vec::new(),
@@ -1933,6 +1939,38 @@ mod tests {
         // Nothing typed, so the one try of this crash is not used.
         assert!(e["typed"] != true);
         assert!(f.fake.lock().unwrap().starts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_entry_overtaken_between_two_tries_types_no_more() {
+        let (f, _repo, _) = listed(|f| f.start_fails = true, json!({})).await;
+        let file = f.host.cfg.data_dir.join("return.json");
+        let beside = move || {
+            let mut list: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            list["agents"][AGENT]["attempt"] = json!(9);
+            std::fs::write(&file, list.to_string()).unwrap();
+        };
+        f.fake.lock().unwrap().at_start = Some(Box::new(beside));
+        step(&f).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+        // The later attempt's entry is left as it was found.
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["attempt"], 9, "{e}");
+        assert_eq!(e["state"]["name"], "starting", "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_switch_turned_off_between_two_tries_types_no_more() {
+        let (f, _repo, _) = listed(|f| f.start_fails = true, json!({})).await;
+        let dir = f.host.cfg.config_dir.clone().unwrap();
+        let beside = move || std::fs::write(dir.join("fleet.toml"), "").unwrap();
+        f.fake.lock().unwrap().at_start = Some(Box::new(beside));
+        step(&f).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["state"]["name"], "given_up", "{e}");
+        let why = e["state"]["why"].as_str().unwrap();
+        assert!(why.starts_with("the switch of the return is off"), "{why}");
     }
 
     #[tokio::test]
