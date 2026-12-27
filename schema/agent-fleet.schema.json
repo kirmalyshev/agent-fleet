@@ -1293,6 +1293,10 @@
             }
           ]
         },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
+        },
         "FreedKinds": {
           "additionalProperties": false,
           "description": "Bytes freed of each kind; a kind left out freed none.",
@@ -2860,6 +2864,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [
@@ -3324,6 +3339,36 @@
               "type": "string"
             }
           ]
+        },
+        "RedDismissed": {
+          "additionalProperties": false,
+          "description": "The coordinator, or the repository's lead, takes back the notice of a red workflow up to one\nfailed run. A newer failure is told again. It holds or frees no merge.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "run": {
+              "description": "The failed run the notice named.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workflow": {
+              "description": "The workflow's name, as the runs list it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "workflow",
+            "run",
+            "reason"
+          ],
+          "type": "object"
         },
         "ResourceHold": {
           "additionalProperties": false,
@@ -7058,6 +7103,23 @@
           "type": "object"
         },
         {
+          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RedDismissed"
+            },
+            "type": {
+              "const": "red.dismissed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "data": {
               "$ref": "#/$defs/DecisionStruck"
@@ -8344,6 +8406,28 @@
           ],
           "type": "object"
         },
+        "Dismissed": {
+          "description": "A red notice dismissed by hand: up to this run, this workflow of this repository is quiet.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "run": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "run",
+            "by",
+            "reason"
+          ],
+          "type": "object"
+        },
         "EarlyQueueEvent": {
           "description": "A `re`-linked event held for a `spawn.queued` that has not folded yet; `actor` and `at`\nare its envelope's, so the writer check and the replay order match the log.",
           "properties": {
@@ -8545,6 +8629,10 @@
             }
           },
           "type": "object"
+        },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
         },
         "GateRun": {
           "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
@@ -11736,6 +11824,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [
@@ -15577,6 +15676,13 @@
           },
           "default": {},
           "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "dismissed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Dismissed"
+          },
+          "description": "The red notices dismissed by hand (`red.dismissed`), by [`ci::dismissed_key`].",
           "type": "object"
         },
         "early_queue_events": {

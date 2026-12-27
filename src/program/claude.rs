@@ -93,6 +93,7 @@ fn signed_in(said: &str) -> Option<bool> {
 
 pub(super) const LINES: Lines = Lines {
     context_full: |l| claude_context_pct(l).is_some_and(|p| p <= 10.0),
+    session_list,
     ..USUAL
 };
 
@@ -110,6 +111,24 @@ fn state(screen: &str) -> Option<AgentState> {
     } else {
         claude_ready(screen).then_some(AgentState::Idle)
     }
+}
+
+/// Claude Code's list of sessions (`←` in an empty box, `claude agents`): its three headings, each
+/// a line of its own. Its box takes "a task for a new session", so a line typed there starts
+/// another one (#2617). A conversation that quotes the headings has a prompt or a reply above
+/// them, which the list has not.
+fn session_list(screen: &str) -> bool {
+    let mut headings = ["  Needs input", "  Working", "  Completed"].into_iter();
+    let mut next = headings.next();
+    let first = next;
+    for line in screen.lines().map(str::trim_end) {
+        if Some(line) == next {
+            next = headings.next();
+        } else if next == first && (line.starts_with("● ") || line.starts_with("❯ ")) {
+            return false;
+        }
+    }
+    next.is_none()
 }
 
 /// Its box: a rule, the prompt glyph, a rule below.
@@ -338,5 +357,150 @@ mod tests {
         assert!(!claude_ready(
             "  Welcome! Please log in.\n ❯ 1. Claude account\n"
         ));
+    }
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+
+    // The screens of the real 2.1.358 in #2617; the row's name and words replaced.
+    const EMPTY: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   nothing running
+
+  Needs input
+  Sessions that have a question or need your decision land here
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+";
+    const ONE: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   1 awaiting input
+
+  Your session moved to the background · enter to open · esc to return · ctrl+c twice to exit and keep it running
+
+  Needs input
+  Sessions that have a question or need your decision land here
+❯ ✻ a name        some last words                                    0s
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to return · space to reply · ctrl+x to remove · ? for shortcuts
+";
+    const TYPED: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   1 awaiting input
+
+  Needs input
+  Sessions that have a question or need your decision land here
+❯ ✻ a name        some last words      0s
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ half a thought
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to create · ? for shortcuts
+";
+
+    #[test]
+    fn the_list_of_sessions_is_known_by_its_headings() {
+        for screen in [EMPTY, ONE, TYPED] {
+            assert!(session_list(screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_that_quotes_the_list_is_none() {
+        let boxed = "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n❯ \n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  ? for shortcuts\n";
+        for said in ["● The list shows:", "❯ what is on this screen?"] {
+            let quoted = format!("{said}\n{ONE}\n{boxed}");
+            assert!(!session_list(&quoted), "{quoted}");
+        }
+        for part in [
+            "  Needs input\n  Working\n",
+            "Working\nCompleted\n",
+            "❯ describe a task for a new session\n",
+        ] {
+            assert!(!session_list(&format!("{part}{boxed}")), "{part}");
+        }
     }
 }
