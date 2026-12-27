@@ -359,6 +359,8 @@ pub struct T3Code {
     pub(crate) instance: String,
     pub(crate) ledger: Ledger,
     http: reqwest::Client,
+    /// A token held in memory, used in place of the one in `Settings::token_file`.
+    held: Option<String>,
     /// The MCP session id, once initialized.
     sid: tokio::sync::Mutex<Option<String>>,
     feed: OnceLock<watch::Sender<Shot>>,
@@ -390,9 +392,47 @@ impl T3Code {
             instance: instance.to_string(),
             ledger,
             settings,
+            held: None,
             sid: tokio::sync::Mutex::new(None),
             feed: OnceLock::new(),
         })
+    }
+
+    /// The same server, asked with `token`, which stays in memory (#2227).
+    pub(crate) fn holding(mut self, token: String) -> Self {
+        self.held = Some(token);
+        self
+    }
+
+    /// Starts a chat in the project of `folder` in the mode that asks, with `message` as its
+    /// first: `t3 thread start` has no flag for the mode and gives full access.
+    pub(crate) async fn launch_asking(
+        &self,
+        folder: &Path,
+        title: &str,
+        model: &str,
+        message: &str,
+    ) -> Result<()> {
+        let projects = self.pages("t3_project_list", json!({}), "projects").await?;
+        let project = projects
+            .iter()
+            // T3 Code may name the folder by its real path.
+            .find(|p| {
+                let real = |f: &Path| std::fs::canonicalize(f).unwrap_or_else(|_| f.into());
+                p["workspaceRoot"]
+                    .as_str()
+                    .is_some_and(|root| real(Path::new(root)) == real(folder))
+            })
+            .and_then(|p| p["id"].as_str())
+            .with_context(|| format!("T3 Code has no project for {}", folder.display()))?;
+        let args = json!({
+            "projectId": project,
+            "title": title,
+            "runtimeMode": "approval-required",
+            "modelSelection": { "instanceId": "claudeAgent", "model": model },
+            "message": message,
+        });
+        self.tool("t3_thread_launch", args).await.map(drop)
     }
 
     pub fn describe(&self) -> String {
@@ -402,12 +442,15 @@ impl T3Code {
     /// One JSON-RPC post to `/mcp`; the answer's body and its `mcp-session-id`. A server that
     /// cannot be reached is `NotTaken`: nothing was sent.
     async fn post(&self, sid: Option<&str>, body: &Value) -> Result<(Value, Option<String>)> {
-        let token = std::fs::read_to_string(&self.settings.token_file).map_err(|e| {
-            NotTaken(format!(
-                "t3code: cannot read the token file {}: {e}",
-                self.settings.token_file.display()
-            ))
-        })?;
+        let token = match &self.held {
+            Some(token) => token.clone(),
+            None => std::fs::read_to_string(&self.settings.token_file).map_err(|e| {
+                NotTaken(format!(
+                    "t3code: cannot read the token file {}: {e}",
+                    self.settings.token_file.display()
+                ))
+            })?,
+        };
         let mut req = self
             .http
             .post(format!("{}/mcp", self.settings.url.trim_end_matches('/')))
@@ -789,6 +832,33 @@ impl T3Code {
         } else {
             Question::Unread
         }
+    }
+
+    /// Whether the server says `thread` is at work or waits for the person. False also when it
+    /// does not answer: nothing is known then.
+    pub(super) async fn at_work(&self, thread: &str) -> bool {
+        let all = json!({"allProjects": true, "includeSubagents": false});
+        let Ok(listed) = self.pages("t3_thread_list", all, "threads").await else {
+            return false;
+        };
+        let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
+            return false;
+        };
+        let busy = |t: &Value| {
+            let status = t["status"].as_str().unwrap_or_default();
+            let asks = t["waitingForInput"] == json!(true);
+            matches!(status_of(status, asks), "working" | "blocked")
+        };
+        if busy(listed) {
+            return true;
+        }
+        let Ok(read) = self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        else {
+            return false;
+        };
+        busy(&read["thread"]) || read["thread"]["pendingRequestCount"].as_u64() > Some(0)
     }
 
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
@@ -1639,6 +1709,69 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = t3(d.path(), &url).chats().await.unwrap_err();
         assert!(e.to_string().contains("does not grow"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn the_coordinators_chat_is_launched_in_the_mode_that_asks() {
+        let projects = json!({"nextCursor": null,
+            "projects": [{"id": "p", "workspaceRoot": "/chat"}]});
+        let (url, seen) = stub(vec![
+            ("t3_project_list", projects),
+            ("t3_thread_launch", json!({"threadId": "mcp:launch:aaa"})),
+        ])
+        .await;
+        let d = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            url,
+            // No file: the token is the one held.
+            token_file: d.path().join("none"),
+            project: String::new(),
+            data_dir: d.path().to_path_buf(),
+        };
+        let server = T3Code::new(settings, "").unwrap().holding("tok".into());
+        server
+            .launch_asking(Path::new("/chat"), "coordinator", "m", "first")
+            .await
+            .unwrap();
+        let (tool, args) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(tool, "t3_thread_launch");
+        assert_eq!(args["runtimeMode"], "approval-required");
+        assert_eq!(args["projectId"], "p");
+        assert_eq!(args["message"], "first");
+        let none = server
+            .launch_asking(Path::new("/other"), "c", "m", "x")
+            .await;
+        assert!(none.unwrap_err().to_string().contains("no project"));
+    }
+
+    #[tokio::test]
+    async fn the_chats_project_is_found_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let (real, link) = (d.path().join("real"), d.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // T3 Code names the real path, whichever one it was given.
+        let root = std::fs::canonicalize(&real).unwrap();
+        let projects = json!({"nextCursor": null,
+            "projects": [{"id": "p", "workspaceRoot": root}]});
+        let (url, seen) = stub(vec![
+            ("t3_project_list", projects),
+            ("t3_thread_launch", json!({"threadId": "mcp:launch:aaa"})),
+        ])
+        .await;
+        let settings = Settings {
+            url,
+            token_file: d.path().join("none"),
+            project: String::new(),
+            data_dir: d.path().to_path_buf(),
+        };
+        let server = T3Code::new(settings, "").unwrap().holding("tok".into());
+        server
+            .launch_asking(&link, "coordinator", "m", "first")
+            .await
+            .unwrap();
+        let (_, args) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(args["projectId"], "p");
     }
 
     fn t3(dir: &Path, url: &str) -> Arc<T3Code> {

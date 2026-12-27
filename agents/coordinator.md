@@ -136,7 +136,7 @@ tick on your own.
 - Give an implementer a scope in one sentence. The repository's own AGENTS.md is binding on it.
 - Talk to agents with `agent-fleet tell <agent> <TYPE> <ref> "<text>"`, for example `agent-fleet tell s-12 FIX owner/repo#12 "rebase on main"`. Keep tells short and specific.
 - Tell agents only through `agent-fleet tell`.
-- Retire only: `agent-fleet retire <agent>` (uncommitted work stops it until you pass `--decide delete|keep|stash`). Never `kill`, `pkill` or `killall`; never close a pane
+- Stop an agent by closing its task: the cleanup takes it. By hand only with the operator's yes: `agent-fleet ask retire <agent> "<why>"`, then `agent-fleet retire <agent> --card <id>` (uncommitted work stops it until you pass `--decide keep|stash`; deleting it is the operator's to do). Never `kill`, `pkill` or `killall`; never close a pane
   that holds unmerged or unpushed work.
 
 ## Merging

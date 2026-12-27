@@ -39,6 +39,8 @@ const EVENTS_SEARCHED: u32 = 20_000;
 
 /// `MAX_CHARS.name` of `web/src/goals.ts`.
 const MAX_PROJECT: usize = 100;
+/// `MAX_CHARS.words` of `web/src/goals.ts`.
+const MAX_WORDS: usize = 500;
 
 /// The project a press names.
 fn project_named(name: &str) -> Result<&str, Refused> {
@@ -155,9 +157,16 @@ enum Action {
     IsDecision {
         answer: String,
     },
-    /// Takes a note off the Inbox. No event: a note in the hub's store, for every screen.
-    Clear {
+    /// The person saw these notes: they are not new any more. No event: a note in the hub's
+    /// store, for every screen.
+    Seen {
+        notes: Vec<String>,
+    },
+    /// What is right in place of a struck note, in the person's words: a tell to those who go by
+    /// it, and nothing else.
+    Tell {
         note: String,
+        words: String,
     },
 }
 
@@ -200,7 +209,8 @@ impl Action {
             | Self::Strike { .. }
             | Self::Undo { .. }
             | Self::IsDecision { .. }
-            | Self::Clear { .. } => None,
+            | Self::Seen { .. }
+            | Self::Tell { .. } => None,
         }
     }
 }
@@ -271,6 +281,25 @@ fn said(what: &str, words: &str, wrote: bool, own: bool) -> String {
             format!("the operator {what} what {who} written down as theirs: \"{words}\"")
         }
     }
+}
+
+/// The answer of a press on a decision: whom the hub told, by name.
+fn told(now: DateTime<Utc>, to: Vec<String>) -> Value {
+    let mut answer = answer(now, to == [crate::event::COORDINATOR]);
+    answer["told"] = json!(to);
+    answer
+}
+
+/// The tell of the press `press` to `to`.
+fn fyi(to: String, press: &str, text: String) -> Known {
+    Known::MsgSent(MsgSent {
+        to,
+        kind: "FYI".into(),
+        reference: format!("{PRESS_REF}{press}"),
+        text,
+        closes: Vec::new(),
+        group: None,
+    })
 }
 
 /// `what`, with the person's own words where they gave some.
@@ -363,7 +392,10 @@ impl Hub {
             Action::Given { given, to } => return self.press_given(given, to, &p.press, now),
             Action::Strike { note } => return self.press_strike(note, &p.press, now),
             Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
-            Action::Clear { note } => return self.press_clear(note, now),
+            Action::Seen { notes } => return self.press_seen(notes, now),
+            Action::Tell { note, words } => {
+                return self.press_tell(note, words, &p.press, now);
+            }
             Action::IsDecision { answer } => {
                 return self.press_is_decision(answer, &p.press, now);
             }
@@ -598,7 +630,8 @@ impl Hub {
             | Action::Strike { .. }
             | Action::Undo { .. }
             | Action::IsDecision { .. }
-            | Action::Clear { .. } => {
+            | Action::Seen { .. }
+            | Action::Tell { .. } => {
                 unreachable!("answered above")
             }
         };
@@ -744,10 +777,12 @@ impl Hub {
             return Err(conflict(&refused));
         }
         let strike = Known::DecisionStruck(DecisionStruck {});
-        let coordinator = self.write_on(note, note, strike, "struck out", press, now)?;
-        // It does not come back to the Inbox with an Undo.
-        self.clear_note(note)?;
-        Ok(answer(now, coordinator))
+        let (to, strike) = self.write_on(note, note, strike, "struck out", press, now)?;
+        // It does not come back as new with an Undo.
+        self.clear_notes(&[note.to_string()])?;
+        let mut answer = told(now, to);
+        answer["strike"] = json!(strike);
+        Ok(answer)
     }
 
     fn press_undo(
@@ -769,7 +804,7 @@ impl Hub {
             return Err(conflict(&because("what it changed no longer holds", why)));
         }
         let restored = Known::DecisionRestored(DecisionRestored {});
-        let coordinator = self.write_on(
+        let (to, _) = self.write_on(
             &note,
             strike,
             restored,
@@ -777,16 +812,55 @@ impl Hub {
             press,
             now,
         )?;
-        Ok(answer(now, coordinator))
+        Ok(told(now, to))
     }
 
-    fn press_clear(&mut self, note: &str, now: DateTime<Utc>) -> Result<Value, Refused> {
-        let is_note = (self.book()?.entries.get(note)).is_some_and(|e| e.kind != Kind::Answer);
-        if !is_note {
-            return Err(Reject::BadRequest(format!("no note {note}")).into());
+    fn press_seen(&mut self, notes: &[String], now: DateTime<Utc>) -> Result<Value, Refused> {
+        for note in notes {
+            let is_note = (self.book()?.entries.get(note)).is_some_and(|e| e.kind != Kind::Answer);
+            if !is_note {
+                return Err(Reject::BadRequest(format!("no note {note}")).into());
+            }
         }
-        self.clear_note(note)?;
+        self.clear_notes(notes)?;
         Ok(json!({ "now": now }))
+    }
+
+    fn press_tell(
+        &mut self,
+        note: &str,
+        words: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let book = self.book()?;
+        let Some(e) = book.entries.get(note) else {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        };
+        if !matches!(e.standing, Standing::Struck { .. }) {
+            return Err(conflict(
+                "only a note you said is wrong takes what is right",
+            ));
+        }
+        let length = words.trim().chars().count();
+        if length == 0 || length > MAX_WORDS {
+            let why = format!("say it in 1 to {MAX_WORDS} characters");
+            return Err(Reject::BadRequest(why).into());
+        }
+        let wrong = e.words.clone();
+        let what = with(
+            "says what is right in place of what was written down as theirs",
+            Some(words),
+        );
+        let (project, to, _) = self.those_who_go_by(note, now)?;
+        let text = format!("the operator {what}\nNot: \"{wrong}\"");
+        let mut events = Vec::new();
+        for to in &to {
+            let tell = fyi(to.clone(), press, text.clone());
+            events.push(checked(event(&project, now, tell, None))?);
+        }
+        self.append_all(events)?;
+        Ok(told(now, to))
     }
 
     fn press_is_decision(
@@ -802,8 +876,8 @@ impl Hub {
         (book.marked(&self.state, &board_operator(), answer_id, true)).map_err(conflict)?;
         let mark = Known::AnswerMarked(AnswerMarked { decision: true });
         let what = "said it is a decision";
-        let coordinator = self.write_on(answer_id, answer_id, mark, what, press, now)?;
-        Ok(answer(now, coordinator))
+        let (to, _) = self.write_on(answer_id, answer_id, mark, what, press, now)?;
+        Ok(told(now, to))
     }
 
     /// Writes `body` on the decision `note`, and tells who asked or wrote it down and its goal's
@@ -816,8 +890,41 @@ impl Hub {
         what: &str,
         press: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, Refused> {
-        let book = self.book()?;
+    ) -> Result<(Vec<String>, String), Refused> {
+        let (project, to, _) = self.those_who_go_by(note, now)?;
+        let Some(e) = self.book()?.entries.get(note) else {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        };
+        let theirs = e.asker.as_deref().unwrap_or(&e.by).to_string();
+        let theirs = self.state.current(&theirs).to_string();
+        let (words, wrote) = (e.words.clone(), e.kind != Kind::Answer);
+        let written = checked(event(&project, now, body, Some(re)))?;
+        let id = written.id.clone();
+        let mut events = vec![written];
+        for to in &to {
+            let text = said(what, &words, wrote, *to == theirs);
+            events.push(checked(event(
+                &project,
+                now,
+                fyi(to.clone(), press, text),
+                None,
+            ))?);
+        }
+        self.append_all(events)?;
+        Ok((to, id))
+    }
+
+    /// Who hears of a press on the decision `note`: who wrote it down or asked for it, and its
+    /// goal's lead, else the coordinator (`true`); with the project it is of.
+    fn those_who_go_by(
+        &mut self,
+        note: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(String, Vec<String>, bool), Refused> {
+        self.book()?;
+        let Some(book) = self.book.get() else {
+            return Err(conflict("reading the log"));
+        };
         let Some(e) = book.entries.get(note) else {
             return Err(Reject::BadRequest(format!("no note {note}")).into());
         };
@@ -827,32 +934,18 @@ impl Hub {
             .and_then(|g| g.answers().lead());
         // An answer is its asker's to hear of, a note its writer's.
         let theirs = e.asker.as_deref().unwrap_or(&e.by);
-        let mut to: BTreeSet<&str> = [Some(theirs), lead]
+        let to: BTreeSet<&str> = [Some(theirs), lead]
             .into_iter()
             .flatten()
             .map(|a| self.state.current(a))
             .filter(|a| self.state.agent_gone(a, now).is_none())
             .collect();
         let coordinator = to.is_empty();
+        let mut to: Vec<String> = to.into_iter().map(str::to_string).collect();
         if coordinator {
-            to.insert(crate::event::COORDINATOR);
+            to.push(crate::event::COORDINATOR.into());
         }
-        let theirs = self.state.current(theirs);
-        let (words, wrote) = (e.words.clone(), e.kind != Kind::Answer);
-        let mut events = vec![checked(event(&project, now, body, Some(re)))?];
-        for to in to {
-            let tell = Known::MsgSent(MsgSent {
-                to: to.into(),
-                kind: "FYI".into(),
-                reference: format!("{PRESS_REF}{press}"),
-                text: said(what, &words, wrote, to == theirs),
-                closes: Vec::new(),
-                group: None,
-            });
-            events.push(checked(event(&project, now, tell, None))?);
-        }
-        self.append_all(events)?;
-        Ok(coordinator)
+        Ok((project, to, coordinator))
     }
 
     /// An unused `goal:<slug>` after the first words of `text`.

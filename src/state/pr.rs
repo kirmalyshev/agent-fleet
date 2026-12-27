@@ -5470,11 +5470,16 @@ mod tests {
         )
     }
 
+    std::thread_local! {
+        /// Whether `left_behind`'s release is followed by the give-back (#2576).
+        static GIVEN_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// `old` owned the task, told READY and went down at minute 10; the lead released the task.
     fn left_behind() -> Vec<Event> {
         let mut lead = role(LEAD, Level::DomainLead);
         lead.ts = min(0);
-        vec![
+        let mut log = vec![
             lead,
             up(0, LEAD),
             up(0, OLD),
@@ -5483,7 +5488,15 @@ mod tests {
             down(10, OLD),
             release(12, LEAD),
             up(13, NEW),
-        ]
+        ];
+        if GIVEN_BACK.get() {
+            let back = TaskStateChanged {
+                state: TaskState::Submitted,
+                reason: None,
+            };
+            log.insert(7, on(12, "host:h", Known::TaskState(back)));
+        }
+        log
     }
 
     fn folded(more: &[Event]) -> State {
@@ -5496,6 +5509,16 @@ mod tests {
     fn in_order(mut events: Vec<Event>) -> State {
         for (i, e) in events.iter_mut().enumerate() {
             e.id = format!("{i:026}");
+        }
+        // The give-back names the assignment it ends, the log's first.
+        let first = (events.iter())
+            .find(|e| matches!(e.body, Body::Known(Known::TaskAssigned(_))))
+            .map(|e| e.id.clone());
+        for e in &mut events {
+            if matches!(&e.body, Body::Known(Known::TaskState(d)) if d.state == TaskState::Submitted)
+            {
+                e.re = first.clone();
+            }
         }
         State::fold(&events)
     }
@@ -5720,6 +5743,51 @@ mod tests {
             "the named reviewer's READY is its word on it"
         );
         assert_eq!(s.ready_note("o/r", 7, NEW, min(33)), None);
+    }
+
+    /// The takeovers above again, with the released task given back to the queue (#2576). Not
+    /// the old state's: none from before `Task.before` holds a task given back.
+    #[test]
+    fn a_takeover_is_the_same_once_the_task_was_given_back() {
+        GIVEN_BACK.set(true);
+        assert_eq!(folded(&[]).tasks[T].state(), TaskState::Submitted);
+        a_ready_takes_a_gone_implementers_pr_over_once_its_task_was_given();
+        a_takeover_folds_the_same_in_every_order();
+        a_person_the_root_or_a_spawn_a_lead_asked_for_gives_the_task_too();
+        a_ready_without_the_whole_proof_moves_nothing_and_is_told_what_is_missing();
+        a_forgotten_down_counts_for_a_ready_of_today_only();
+        a_retired_implementer_is_gone_at_once();
+        a_task_taken_and_then_given_counts();
+        a_late_ready_of_the_old_implementer_moves_nothing();
+        who_only_passes_on_or_reviews_gets_no_note_and_takes_nothing();
+    }
+
+    /// Given back and taken again by the same agent, it is not taken over from itself; and one
+    /// that already delivered may take it again, as before the give-back (#2576).
+    #[test]
+    fn who_gave_a_task_back_may_take_it_again() {
+        let mut worker = role(NEW, Level::Implementer);
+        worker.ts = min(0);
+        let back = TaskStateChanged {
+            state: TaskState::Submitted,
+            reason: None,
+        };
+        let mut log = vec![
+            worker,
+            up(0, NEW),
+            assign(1, NEW, NEW),
+            told(5, NEW, SHA_A),
+            release(12, NEW),
+            on(12, NEW, Known::TaskState(back)),
+        ];
+        let s = in_order(log.clone());
+        assert_eq!(s.tasks[T].state(), TaskState::Submitted);
+        assert_eq!(s.refuses_assignment(NEW, T, NEW), None);
+        assert!(s.refuses_assignment(NEW, "task:r/2", NEW).is_some());
+        log.push(assign(13, NEW, NEW));
+        let s = in_order(log);
+        assert_eq!(s.tasks[T].owner(), Some(NEW));
+        assert_eq!(s.tasks[T].before, None);
     }
 
     /// A state written before `Task.before` loads, and what it folds next is right.
