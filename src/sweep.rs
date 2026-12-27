@@ -6,6 +6,7 @@
 //! runs it under pressure, at most once an interval, and reports what it did.
 
 use crate::cleared::Cleared;
+use crate::platform::{Apple, Held};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -3158,7 +3159,7 @@ pub fn build_caches() -> Vec<PathBuf> {
 }
 
 /// This machine's tool caches the floor pass may delete (#2473), where they are by default.
-pub fn tool_caches() -> Vec<PathBuf> {
+pub(crate) fn tool_caches() -> Vec<(PathBuf, Held)> {
     // A test's sweep never empties the real caches.
     if cfg!(test) {
         return Vec::new();
@@ -3169,20 +3170,38 @@ pub fn tool_caches() -> Vec<PathBuf> {
     crate::platform::FACTS
         .tool_caches
         .iter()
-        .map(|c| b.home_dir().join(c))
+        .map(|(c, held)| (b.home_dir().join(c), *held))
         .collect()
 }
 
 /// The floor pass's candidates among `caches`: each that is a real directory (a link to another
-/// disk is a person's arrangement), and what a removal of it that failed half way left.
-pub fn cache_candidates(caches: &[PathBuf]) -> Vec<Regenerable> {
+/// disk is a person's arrangement) and that nothing in `apple` holds (not told: all that
+/// could be held are), and what a removal of it that failed half way left.
+pub(crate) fn cache_candidates(
+    caches: &[(PathBuf, Held)],
+    apple: Option<Apple>,
+) -> Vec<Regenerable> {
     let aside = |p: &PathBuf| {
         let name = p.file_name()?.to_str()?;
         Some(p.with_file_name(format!(".{name}.agent-fleet-removing")))
     };
     caches
         .iter()
-        .flat_map(|p| [Some(p.clone()), aside(p)])
+        .filter(|(path, held)| {
+            let free = match held {
+                Held::OpenFile => true,
+                Held::Build => apple.is_some_and(|a| !a.building),
+                Held::BootedOrBuild => apple.is_some_and(|a| !a.booted && !a.building),
+            };
+            if !free && path.is_dir() {
+                eprintln!(
+                    "agent-fleet host: disk floor: {} left: a simulator or Xcode may use it",
+                    path.display()
+                );
+            }
+            free
+        })
+        .flat_map(|(p, _)| [Some(p.clone()), aside(p)])
         .flatten()
         .filter_map(|path| {
             let m = std::fs::symlink_metadata(&path).ok()?;
@@ -7163,8 +7182,9 @@ mod tests {
             npm.clone(),
             root.join("go-build"),
             root.join("no"),
-        ];
-        let mut cands = cache_candidates(&caches);
+        ]
+        .map(|p| (p, Held::OpenFile));
+        let mut cands = cache_candidates(&caches, None);
         assert_eq!(cands.len(), 3, "{cands:?}");
         cands.extend(floor_candidates(Some(&root.join("cache")), None, &[], &[]));
         cands.sort();
@@ -7184,6 +7204,43 @@ mod tests {
         assert!(!root.join("npm/._cacache.agent-fleet-removing").exists());
         assert!(moved.exists() && root.join("go-build").exists(), "{rep:?}");
         assert!(rep.kept.is_empty(), "{rep:?}");
+    }
+
+    /// #2473: a booted simulator or an Xcode build holds the caches they use, and so does an
+    /// answer that cannot be had.
+    #[test]
+    fn a_booted_simulator_or_a_build_holds_its_caches() {
+        let root = tmp("t2473h");
+        let caches = [
+            ("sim", Held::BootedOrBuild),
+            ("modules", Held::Build),
+            ("pip", Held::OpenFile),
+        ]
+        .map(|(n, held)| {
+            std::fs::create_dir_all(root.join(n)).unwrap();
+            (root.join(n), held)
+        });
+        let table = |args: &str| {
+            let name = args.split(['/', ' ']).next_back().unwrap_or_default();
+            let line = format!("7 1 7 10 0:01.00 Sat Nov 15 21:31:45 2025 S {args}");
+            let t = crate::platform::tools::parse_ps(&line);
+            assert!(!t.is_empty(), "{name}");
+            t
+        };
+        let taken = |t: &std::collections::HashMap<u32, crate::platform::Proc>| {
+            let mut n: Vec<String> = cache_candidates(&caches, crate::platform::apple_running(t))
+                .into_iter()
+                .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        let booted = table("/Run times/iOS 18.0.simruntime/sbin/launchd_sim /d/boot.plist");
+        assert_eq!(taken(&booted), ["modules", "pip"]);
+        let building = table("/Applications/Xcode.app/usr/bin/xcodebuild test");
+        assert_eq!(taken(&building), ["pip"]);
+        assert_eq!(taken(&Default::default()), ["pip"], "not told");
+        assert_eq!(taken(&table("/bin/zsh")), ["modules", "pip", "sim"]);
     }
 
     /// #614: a holder that started after its agent went away is a person's, not a leak.

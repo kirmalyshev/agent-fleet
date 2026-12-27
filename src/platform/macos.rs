@@ -12,7 +12,7 @@ use super::tools::{
     launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
     parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
-use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
 /// Not told here.
 pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
@@ -24,18 +24,24 @@ pub(super) const FACTS: Facts = Facts {
     opener: "open",
     caches: "Library/Caches",
     tool_caches: &[
-        "Library/Caches/CocoaPods",
-        "Library/Caches/Homebrew",
-        "Library/Caches/Yarn",
-        "Library/Caches/go-build",
-        "Library/Caches/node-gyp",
-        "Library/Caches/org.swift.swiftpm",
-        "Library/Caches/pip",
-        "Library/Caches/pnpm",
-        ".cache/pre-commit",
-        ".npm/_cacache",
-        "Library/Developer/CoreSimulator/Caches",
-        "Library/Developer/Xcode/DerivedData/ModuleCache.noindex",
+        ("Library/Caches/CocoaPods", Held::OpenFile),
+        ("Library/Caches/Homebrew", Held::OpenFile),
+        ("Library/Caches/Yarn", Held::OpenFile),
+        ("Library/Caches/go-build", Held::OpenFile),
+        ("Library/Caches/node-gyp", Held::OpenFile),
+        ("Library/Caches/org.swift.swiftpm", Held::OpenFile),
+        ("Library/Caches/pip", Held::OpenFile),
+        ("Library/Caches/pnpm", Held::OpenFile),
+        (".cache/pre-commit", Held::OpenFile),
+        (".npm/_cacache", Held::OpenFile),
+        (
+            "Library/Developer/CoreSimulator/Caches",
+            Held::BootedOrBuild,
+        ),
+        (
+            "Library/Developer/Xcode/DerivedData/ModuleCache.noindex",
+            Held::Build,
+        ),
     ],
     tmp: &["/tmp", "/private/tmp"],
     tmpdir_is_apps: true,
