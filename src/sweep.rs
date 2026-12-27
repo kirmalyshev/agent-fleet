@@ -2067,9 +2067,11 @@ const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
 /// What keeps a clone with an ignored file that is no build output.
 const IGNORED: &str = "has ignored files";
 
-/// `prover` asks a checkout's remote once: one for a pass's first look, a new one for the look
-/// right before a removal. It asks `judge_clone`, and where only ignored files stand in the way, the whole proof against a
+/// `judge_clone`, and where only ignored files stand in the way, the whole proof against a
 /// connected checkout (#2567): an ignored file equal to the checkout's is not unique.
+///
+/// `prover` asks a checkout's remote once: a pass hands one to its first look, and a new one to
+/// the look right before a removal.
 async fn judge_or_prove(
     dir: &Path,
     pad: Option<&Path>,

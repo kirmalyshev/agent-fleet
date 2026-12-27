@@ -1361,10 +1361,10 @@ mod tests {
         put(&at.join("f"), "x");
     }
 
-    #[tokio::test]
-    async fn a_thousand_test_repositories_go_and_the_one_clone_with_work_stays() {
+    /// The gits a pass over a scratch with `n` test repositories and one clone with work starts.
+    async fn gits_with(n: usize) -> usize {
         let f = Fixture::new();
-        for n in 0..1000 {
+        for n in 0..n {
             let inside = f.scratch.join(format!("t/{n}/origin"));
             rubbish(
                 &f.scratch.join(format!("t/{n}/co")),
@@ -1374,16 +1374,29 @@ mod tests {
         let work = f.clone_of("review");
         git(&work, &["commit", "-q", "--allow-empty", "-m", "mine"]);
         put(&f.scratch.join("notes"), "loose");
-        let started = Instant::now();
         let held = repos::set_aside(&f.scratch, &repos::temp_roots(&f.base))
             .unwrap()
             .unwrap();
         assert!(held.starts_with(f.base.join(repos::HELD).join("s")));
+        // Other tests run beside this one: only what was started under this one's root.
+        let root = f.base.parent().unwrap().to_path_buf();
+        let started = || {
+            let all = crate::git::STARTED.lock().unwrap();
+            all.iter().filter(|d| d.starts_with(&root)).count()
+        };
+        let before = started();
         let got = f.settle(&held, no_pr).await;
-        assert!(started.elapsed() < Duration::from_secs(20));
-        assert_eq!((got.kept.len(), got.rubbish), (1, 1000));
+        assert_eq!((got.kept.len(), got.rubbish), (1, n));
         assert!(held.join("review/.git").is_dir());
         assert!(!held.join("t").exists() && !held.join("notes").exists());
+        started() - before
+    }
+
+    #[tokio::test]
+    async fn the_gits_of_a_pass_do_not_grow_with_the_test_repositories() {
+        let few = gits_with(10).await;
+        assert!(few > 0);
+        assert_eq!(gits_with(100).await, few);
     }
 
     #[tokio::test]
