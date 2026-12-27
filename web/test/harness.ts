@@ -78,11 +78,28 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
 }
 
 /**
- * What runs over an edge: anything past the window's side, and text or a control cut off by the box
- * it is in. A box that scrolls, such as a table, keeps its own content.
+ * How many tables a box cuts off with `overflow-x: clip`, so nobody can scroll to the rest. Astryx's
+ * table box is one for a moment: it scrolls only once it has measured itself (#2526).
  */
-export const overflow = (page: Page) =>
-  page.evaluate(() => {
+const clippedTables = () =>
+  [...document.querySelectorAll('table')].filter(table => {
+    for (let box = table.parentElement; box; box = box.parentElement) {
+      const {overflowX} = getComputedStyle(box);
+      if (overflowX !== 'visible') return overflowX === 'clip' && box.clientWidth > 1 && box.scrollWidth > box.clientWidth + 1;
+    }
+    return false;
+  }).length;
+
+/**
+ * What runs over an edge: anything past the window's side, and text or a control cut off by the box
+ * it is in. A box that scrolls, such as a table, keeps its own content. A table's box is given a
+ * moment to start scrolling; one still clipped then is said in words of its own.
+ */
+export async function overflow(page: Page, settleMs = 2000) {
+  // Asked for again, not `waitForFunction`: its predicate needs `eval`, which the page's policy refuses.
+  let clipped = await page.evaluate(clippedTables);
+  for (const until = Date.now() + settleMs; clipped && Date.now() < until; clipped = await page.evaluate(clippedTables)) await page.waitForTimeout(50);
+  const past = await page.evaluate(() => {
     const out: string[] = [];
     for (const node of document.querySelectorAll('main *, [role=main] *, body *')) {
       const box = node.getBoundingClientRect();
@@ -108,6 +125,8 @@ export const overflow = (page: Page) =>
     }
     return [...new Set(out)];
   });
+  return clipped ? [`${clipped} table(s) cut off for good: the box clips it and cannot be scrolled`, ...past] : past;
+}
 
 /** Text shortened with an ellipsis, a table's header included: nothing is cut off. */
 export const shortened = () =>
