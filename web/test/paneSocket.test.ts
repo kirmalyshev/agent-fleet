@@ -10,7 +10,7 @@ type Fake = Wire & {at: number; said: Said[]; isClosed: boolean; hub: (message: 
 
 const frame = {type: 'terminal.frame', width: 80, height: 24, bytes: ''};
 
-function view(isHidden = () => false) {
+function view(isHidden = () => false, isFar = false) {
   const sockets: Fake[] = [];
   const unsent: Typed[] = [];
   const links: Link['state'][] = [];
@@ -32,6 +32,7 @@ function view(isHidden = () => false) {
       return made;
     },
     answerMs: T,
+    isFar,
     isHidden,
     onLink: link => links.push(link.state),
     onHeard: message => heard.push(message),
@@ -51,6 +52,33 @@ const pass = (ms: number) => mock.timers.tick(ms);
 afterEach(() => mock.timers.reset());
 
 const text = (text: string) => ({type: 'text', text}) as const;
+
+test('another computer’s pane types nothing before its first beat, and a key says the beat it was pressed at', () => {
+  const {socket, last, up, said, unsent} = view(undefined, true);
+  up();
+  assert.equal(socket.send(text('a')), false);
+  assert.equal(unsent.length, 1);
+  assert.deepEqual(said(), []);
+  last().hub({type: 'beat', at: 100});
+  socket.send(text('b'));
+  // The hub confirms nothing yet, and a later beat comes: what was sent keeps its own.
+  last().hub({type: 'beat', at: 200});
+  socket.send(text('c'));
+  assert.deepEqual(said().map(m => [m.text, (m as {beat?: number}).beat]), [['b', 100], ['c', 200]]);
+  // A new socket has none.
+  last().end();
+  pass(2000);
+  up();
+  assert.equal(socket.send(text('d')), false);
+  assert.deepEqual(said(), []);
+});
+
+test('this computer’s pane takes keys with no beat, and says none', () => {
+  const {socket, up, said} = view();
+  up();
+  assert.equal(socket.send(text('a')), true);
+  assert.equal('beat' in said()[0], false);
+});
 
 test('a retry waits twice as long each time, at most 30 s, and a live socket starts it over', () => {
   const {sockets, last, up} = view();

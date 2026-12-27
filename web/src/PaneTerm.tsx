@@ -384,6 +384,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     const socket = paneSocket({
       open: () => new WebSocket(paneUrl(location, agent), protocols(token)),
       answerMs: answerMs(location.hostname),
+      isFar: isRemote,
       isHidden: () => document.visibilityState === 'hidden',
       onLink: next => {
         setLink(next);

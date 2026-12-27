@@ -1160,6 +1160,7 @@ async function typesInto(page: Page, isTyping: (n: number) => boolean, isDrawn: 
     if (isTyping(n)) {
       pane.say({type: 'machine', host: 'attic', typing: true});
       pane.say({type: 'composes'});
+      pane.say({type: 'beat', at: n});
     }
     if (isDrawn(n)) socket.send(frame(80, 24));
   });
@@ -1185,6 +1186,7 @@ for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
       await page.locator('[data-pane] .xterm-screen').click();
       await page.keyboard.type('ls');
       await until(page, () => pane.said.map(one => (one as {text?: string}).text ?? '').join('') === 'ls', 'the letters');
+      assert.deepEqual(pane.said.filter(one => one.type === 'text').map(one => (one as {beat?: number}).beat), pane.said.filter(one => one.type === 'text').map(() => 1), 'each says the beat');
       await page.locator('[data-pane] textarea').evaluate(node => {
         const data = new DataTransfer();
         data.setData('text/plain', 'two words');
