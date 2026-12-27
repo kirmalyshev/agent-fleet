@@ -186,7 +186,7 @@ async fn build(
         Ok(_) => build_in(a, &path, script, built, say).await,
         Err(e) => Err(format!("git worktree add: {e}")),
     };
-    match (out, GateTree::Scratch(path).cleanup(&co).await) {
+    match (out, GateTree(path).cleanup(&co).await) {
         (out, Ok(())) => out,
         (Ok(_), Err(c)) => Err(format!("build worktree cleanup: {c}")),
         (Err(e), Err(c)) => Err(format!("{e}; build worktree cleanup: {c}")),

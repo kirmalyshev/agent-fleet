@@ -937,31 +937,18 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
     Ok(())
 }
 
-/// Where a gate runs: the connected checkout when it is on the base branch and at
-/// `origin/<base>`, else a scratch worktree detached at `origin/<base>`. The scratch tree is what
-/// makes the gate independent of what the connected checkout happens to hold.
-enum GateTree {
-    Checkout,
-    Scratch(PathBuf),
-}
+/// Where a gate and a rebuild run: a scratch worktree detached at the commit they judge, never
+/// the connected checkout, which an update or a person may move under them (#2374).
+struct GateTree(PathBuf);
 
 impl GateTree {
-    fn path<'a>(&'a self, checkout: &'a Path) -> &'a Path {
-        match self {
-            Self::Checkout => checkout,
-            Self::Scratch(path) => path,
-        }
-    }
-
     /// Remove the scratch tree and, when git cannot, its administrative entry too. The entry is
     /// unique to this run, so deleting it directly is safe; `worktree prune` would keep one fresh
     /// entry for months. Err names what is left, because a leftover base tree must never be silent.
     /// A directory left is noted in `GATE_LEFT`: without its entry no listing names it. The caller
     /// holds `GATE_LOCK`.
     async fn cleanup(self, checkout: &Path) -> Result<(), String> {
-        let Self::Scratch(path) = self else {
-            return Ok(());
-        };
+        let Self(path) = self;
         let name = path.display().to_string();
         if git(checkout, &["worktree", "remove", "--force", &name])
             .await
@@ -1087,7 +1074,7 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("merge-gate.base."));
         if scratch {
-            GateTree::Scratch(path.clone())
+            GateTree(path.clone())
                 .cleanup(checkout)
                 .await
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
@@ -1109,8 +1096,7 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The gate tree for `base`: the checkout when its own branch is `base` and it is at
-/// `origin/<base>` as just fetched; otherwise a fresh detached worktree of `origin/<base>`, clean
+/// The gate tree for `base`: a fresh detached worktree of `origin/<base>` as just fetched, clean
 /// by construction. A checkout on `base` that is ahead or aside, or has local changes of the
 /// gate, is refused. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
@@ -1147,11 +1133,6 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
                 checkout.display()
             );
         }
-        // Behind by any commit, the gate or a script it calls may be an old one (#2552).
-        let current = ["merge-base", "--is-ancestor", &remote, "HEAD"];
-        if git(checkout, &current).await.is_ok() {
-            return Ok((GateTree::Checkout, at));
-        }
     }
 
     let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
@@ -1168,14 +1149,14 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
     let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
         Ok(at) => at,
         Err(e) => {
-            let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
+            let cleanup = GateTree(path).cleanup(checkout).await;
             if let Err(c) = cleanup {
                 bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
             }
             bail!("the detached base worktree has no HEAD: {e}");
         }
     };
-    Ok((GateTree::Scratch(path), at))
+    Ok((GateTree(path), at))
 }
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
@@ -1498,7 +1479,7 @@ async fn run_gate(
             left.display()
         ));
     }
-    let gate_root = tree.path(&checkout).to_path_buf();
+    let gate_root = tree.0.clone();
     let script = gate_root.join(gate);
     if !script.is_file() {
         let missing = format!(
@@ -5097,8 +5078,7 @@ prefix = \"s-\"
     }
 
     #[tokio::test]
-    async fn the_base_branchs_gate_runs_in_the_checkout_and_a_red_gate_or_a_push_during_it_refuses()
-    {
+    async fn only_the_base_branchs_gate_judges_and_a_red_gate_or_a_push_during_it_refuses() {
         let git = |dir: &Path, args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -5429,7 +5409,7 @@ prefix = \"s-\"
         sh(&co, &["init", "-q", "-b", "main"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         let gate = format!(
-            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\nexec ./step.sh\n"
+            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\n[ ! -f {d}/update-moves ] || git -C {d}/checkout merge -q --ff-only origin/next\nexec ./step.sh\n"
         );
         let step =
             |name: &str| format!("#!/bin/sh\necho {name} > {d}/step\n[ ! -f {d}/gate-red ]\n");
@@ -5502,12 +5482,22 @@ prefix = \"s-\"
         assert!(format!("{:#}", r.unwrap_err()).contains("local changes"));
         sh(&co, &["checkout", "-q", "gate.sh"]);
 
-        // At the base tip: the checkout itself.
+        // At the base tip, a tree of its own too: an update that moves the checkout during the
+        // gate changes no script the gate still has to call (#2374).
         sh(&co, &["merge", "-q", "--ff-only", "origin/main"]);
+        crate::write_script(&co.join("step.sh"), &step("newer"));
+        sh(&co, &["commit", "-qam", "newer"]);
+        sh(&co, &["push", "-q", "origin", "HEAD:next"]);
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
+        f.put("update-moves", "");
         let (r, said) = merge().await;
         assert!(r.is_ok(), "{r:?}; said {said:?}");
-        assert_eq!(read("gate-pwd"), format!("{}\n", co.display()));
+        assert!(sh(&co, &["show", "HEAD:step.sh"]).contains("newer"));
+        assert_eq!(read("step"), "new\n");
+        assert!(read("gate-pwd").contains("merge-gate.base."));
         assert!(!left());
+        std::fs::remove_file(dir.join("update-moves")).unwrap();
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
 
         // Ahead, then aside: refused, and no gate runs.
         for back in ["HEAD", "HEAD~1"] {
