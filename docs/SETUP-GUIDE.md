@@ -117,9 +117,12 @@ that did not pass says why, and the fleet keeps running. After what it names is 
 `agent-fleet setup --test`. A fleet that passed is not tested again, unless they ask: `--test --again`
 spends on their plan again. The same when a test that stands still is named by setup: ask first.
 
-If the project is not on GitHub, say that the fleet then has no pull requests and no checks: the
-agents push branches, and the work is merged with git. If they agree, add `--no-forge`; `OWNER/NAME`
-is then a two-part name for the project, and `gh` is not needed.
+If the project is not on GitHub, ask where it is kept: a GitLab or OneDev server, or only a git
+repository. For a server add `--forge gitlab --url <the project's address>` (or `--forge onedev`).
+Only git has no pull requests and no checks: the agents push branches, and the work is merged with
+git; add `--forge none`. `OWNER/NAME` is then a two-part name for the project, and `gh` is not
+needed. setup ends by saying what the server still lacks, such as a token: show the person those
+lines. The token goes into their own terminal; never ask for it in the chat.
 
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.

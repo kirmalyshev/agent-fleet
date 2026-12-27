@@ -634,12 +634,38 @@ pub fn server_entry(
     Ok(None)
 }
 
+/// `src` with `required_jobs` in `slug`'s `[forge]` table, which has none.
+fn with_jobs(src: &str, slug: &str, jobs: &[String]) -> Result<String> {
+    let named = |line: &str| {
+        toml::from_str::<toml::Table>(line).is_ok_and(|t| {
+            t.get("forge")
+                .and_then(|f| f.as_table())
+                .is_some_and(|f| f.keys().any(|k| k.eq_ignore_ascii_case(slug)))
+        })
+    };
+    let by_hand = || format!("add required_jobs to {slug}'s entry under [forge] by hand");
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let header = lines
+        .iter()
+        .position(|l| is_header(l, None) && named(l.trim()))
+        .with_context(by_hand)?;
+    let jobs: Vec<String> = jobs
+        .iter()
+        .map(|j| toml::Value::String(j.clone()).to_string())
+        .collect();
+    lines.insert(header + 1, format!("required_jobs = [{}]", jobs.join(", ")));
+    let new = format!("{}\n", lines.join("\n").trim_end());
+    toml::from_str::<toml::Table>(&new).with_context(by_hand)?;
+    Ok(new)
+}
+
 /// Refuses when the entry `slug` has says something else than `server`.
 fn same_entry(cfg_dir: &Path, slug: &str, server: &OnServer) -> Result<()> {
     let same = server_entry(cfg_dir, slug)?.is_some_and(|e| {
         e.kind == server.kind
             && e.url.as_deref() == Some(server.url.as_str())
             && (server.required_jobs.is_empty()
+                || e.required_jobs.is_none()
                 || e.required_jobs.as_ref() == Some(&server.required_jobs))
     });
     if !same {
@@ -719,11 +745,13 @@ fn without_forge(src: &str, slug: &str) -> Result<String> {
     Ok(new)
 }
 
-/// Records `dir`'s checkout as `slug`'s. Refuses a directory outside a git checkout, and a
-/// checkout whose `origin` is not `slug`: the host would make that repository's worktrees and
-/// branches for `slug`'s issues. `no_forge` connects an `origin` of no known forge and writes
-/// `[forge."<slug>"]` saying so. Returns the checkout and whether the file changed.
-pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(PathBuf, bool)> {
+#[cfg(test)]
+pub(crate) fn add(
+    cfg_dir: &Path,
+    slug: &str,
+    dir: &Path,
+    no_forge: bool,
+) -> Result<(PathBuf, bool)> {
     add_on(cfg_dir, slug, dir, no_forge, None)
 }
 
@@ -735,8 +763,12 @@ pub struct OnServer {
     pub required_jobs: Vec<String>,
 }
 
-/// [`add`], with `server` written as `slug`'s `[forge]` entry. An entry that is there is never
-/// written over: the same one again is no change, another is refused.
+/// Records `dir`'s checkout as `slug`'s. Refuses a directory outside a git checkout, and a
+/// checkout whose `origin` is not `slug`: the host would make that repository's worktrees and
+/// branches for `slug`'s issues. `no_forge` connects an `origin` of no known forge and writes
+/// `[forge."<slug>"]` saying so. Returns the checkout and whether the file changed. `server` is
+/// written as `slug`'s `[forge]` entry. An entry that is there is never written over: the same one
+/// again is no change, but for `required_jobs` added to one that has none; another is refused.
 pub fn add_on(
     cfg_dir: &Path,
     slug: &str,
@@ -803,11 +835,16 @@ pub fn add_on(
     if mark {
         new = with_no_forge(&new, slug).with_context(|| format!("{}", p.display()))?;
     }
-    if let Some(server) = server
-        && said.is_none()
-    {
-        new =
-            with_server(cfg_dir, &new, slug, server).with_context(|| format!("{}", p.display()))?;
+    if let Some(server) = server {
+        if said.is_none() {
+            new = with_server(cfg_dir, &new, slug, server)
+                .with_context(|| format!("{}", p.display()))?;
+        } else if !server.required_jobs.is_empty()
+            && server_entry(cfg_dir, slug)?.is_some_and(|e| e.required_jobs.is_none())
+        {
+            new = with_jobs(&new, slug, &server.required_jobs)
+                .with_context(|| format!("{}", p.display()))?;
+        }
     }
     if new == src {
         return Ok((top, false));

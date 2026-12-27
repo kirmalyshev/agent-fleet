@@ -526,6 +526,49 @@ pub async fn entry_findings(
     }
 }
 
+/// Whether a server can be worked with as it stands.
+pub enum Reach {
+    Answers,
+    NoToken(PathBuf),
+    Refused(PathBuf),
+    Silent,
+    /// Anything else, in the server check's words.
+    Other(String),
+}
+
+/// Asks the server of `entry` to sign the token in, and nothing more than `doctor` asks.
+pub async fn reach(entry: &crate::fleet_config::ForgeServer) -> Reach {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home.as_deref();
+    if let Some(file) = missing_token(entry, home) {
+        return Reach::NoToken(file);
+    }
+    let checked = async {
+        match entry.kind == "gitlab" {
+            true => {
+                let server = gitlab_server(entry, home)?;
+                let file = server.token_file().to_path_buf();
+                Ok::<_, anyhow::Error>((file, server.check().await.map(drop)))
+            }
+            false => {
+                let server = onedev_server(entry, home)?;
+                let file = server.token_file().to_path_buf();
+                Ok((file, server.check().await.map(drop)))
+            }
+        }
+    };
+    match tokio::time::timeout(onedev::LIMIT, checked).await {
+        Err(_) => Reach::Silent,
+        Ok(Err(e)) => Reach::Other(format!("{e:#}")),
+        Ok(Ok((_, Ok(())))) => Reach::Answers,
+        Ok(Ok((file, Err(e)))) if e.downcast_ref::<server::TokenRefused>().is_some() => {
+            Reach::Refused(file)
+        }
+        Ok(Ok((_, Err(e)))) if e.chain().any(|c| c.is::<reqwest::Error>()) => Reach::Silent,
+        Ok(Ok((_, Err(e)))) => Reach::Other(format!("{e:#}")),
+    }
+}
+
 /// The token's file `entry` names, when it is not there.
 fn missing_token(entry: &crate::fleet_config::ForgeServer, home: Option<&Path>) -> Option<PathBuf> {
     let (url, token_file) = (entry.url.as_deref()?, entry.token_file.as_deref()?);
