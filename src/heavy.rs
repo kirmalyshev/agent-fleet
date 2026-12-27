@@ -834,13 +834,13 @@ pub(crate) fn harmless(scope: &str) -> String {
     out
 }
 
-/// The queue for the host's report (#2598): every running job and, when any waits, what holds the
-/// oldest. It only reads. `None` when a file of it cannot be read: a part would be a wrong count.
-/// `measure` is asked only when a job waits.
 /// How many running jobs a report names, as it goes into the log every minute; the count is
 /// `HostHealth.heavy_running`.
 const REPORTED_RUNNING: usize = 20;
 
+/// The queue for the host's report (#2598): the oldest running jobs and, when any waits, what
+/// holds the next one. It only reads. `None` when a file of it cannot be read: a part would be a
+/// wrong count. `measure` is asked only when a job waits.
 pub fn queue(
     root: &Path,
     rule: &Rule,
