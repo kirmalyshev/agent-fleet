@@ -331,11 +331,16 @@ async fn the_second_way_of_a_link_is_refused_where_it_is_made() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_cannot_be_read_ends_no_link() {
     let (a, b, _) = linked().await;
-    // A directory in its place: nobody can read it, root neither.
+    // A directory in its place: nobody can read it, root neither. One rename puts a link to
+    // one there, so that the hub at no moment sees no file, which would rightly end the link.
     for (side, file) in [(&a, peers::DIALED), (&b, peers::TOKENS)] {
         let path = side.dir.path().join(file);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
+        let folder = path.with_extension("folder");
+        let link = path.with_extension("link");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        std::fs::rename(&link, &path).unwrap();
+        assert!(std::fs::read_to_string(&path).is_err());
     }
     tokio::time::sleep(TICK * 3).await;
     for (from, agent, to) in [(&a, LEAD, "peer:b/boss"), (&b, BOSS, "peer:a/lead")] {
