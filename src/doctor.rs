@@ -3115,7 +3115,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         out.push(finding(
             "watch",
             format!("host:{}", w.host),
-            format!("{} {} ago: {}", w.name, ago(now, w.ts), w.line),
+            format!("{} ({}) {} ago: {}", w.name, w.repo, ago(now, w.ts), w.line),
         ));
     }
     // A pane agent no `spawn` made (started by hand): nothing retires or caps it. Listed once
@@ -7341,6 +7341,7 @@ mod tests {
                 "h:refresh".into(),
                 crate::state::Watch {
                     host: "h".into(),
+                    repo: "o/r".into(),
                     name: "refresh".into(),
                     ok,
                     line: "refused: dirty tree".into(),

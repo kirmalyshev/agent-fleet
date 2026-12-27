@@ -572,8 +572,9 @@ A connected repository can hand the fleet its own scripts by their place, with n
 
 Before these, the host fast-forwards a connected checkout that is only behind its default
 branch, so a script merged since runs. It does so only on the default branch, with nothing
-uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
-process working in it. Else it leaves the checkout and tells the repository's lead once a head.
+uncommitted or untracked, no stash but one whose words name another branch (git keeps one stash
+list for all worktrees of a repository), no commit ahead, no rebase, merge or bisect stopped, and
+no process working in it. Else it leaves the checkout and tells the repository's lead once a head.
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -679,6 +680,10 @@ keeps a finished tree for files it cannot read (`missing`). Two daily runs in a 
 on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
+
+A saved patch begins with a line naming the tree it came from (`git apply` skips it). A retire
+that finds the tree already gone names the patches with its line, written since the spawn, and a
+commits patch under the tree's or branch's name.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
