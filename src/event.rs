@@ -461,7 +461,7 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
-    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    /// One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.
     #[serde(rename = "red.dismissed")]
     RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
@@ -1158,7 +1158,7 @@ pub struct PrState {
     /// writers; no writer sets it yet (wire rule, step 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
-    /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
+    /// #2573: the PR's title, from the listing the writer reads.
     #[serde(deserialize_with = "some_title")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<ForgeTitle>,
@@ -1175,6 +1175,15 @@ const TITLE_MOST: usize = 200;
 pub struct ForgeTitle(String);
 
 impl ForgeTitle {
+    /// A forge's words as a title; none where cleaning leaves nothing.
+    pub fn said(words: &str) -> Option<Self> {
+        Some(Self::from(words.to_string())).filter(Self::has_words)
+    }
+
+    fn has_words(&self) -> bool {
+        !self.0.trim().is_empty()
+    }
+
     /// The words, for the page to draw as plain text. `tests/forge_title.rs` holds its callers.
     pub fn for_page(&self) -> &str {
         &self.0
@@ -1196,7 +1205,7 @@ impl From<String> for ForgeTitle {
 /// A title with nothing left after cleaning is none.
 fn some_title<'de, D: Deserializer<'de>>(said: D) -> Result<Option<ForgeTitle>, D::Error> {
     let title = Option::<ForgeTitle>::deserialize(said)?;
-    Ok(title.filter(|t| !t.0.trim().is_empty()))
+    Ok(title.filter(ForgeTitle::has_words))
 }
 
 impl std::fmt::Debug for ForgeTitle {

@@ -5086,6 +5086,14 @@ pub(crate) mod tests {
             domain: None,
         });
         tests::put(&host, actor(&root), role);
+        // An asker with a role: its question is the person's, and the coordinator is shown it.
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: "agent:h/s/dev".into(),
+            level: Some(crate::event::Level::ImplementationLead),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor("agent:h/s/dev"), role);
         let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
         let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
         tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
