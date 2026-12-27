@@ -13,6 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::Host;
 use crate::mux::herdr_call;
+use crate::sweep::Prober;
 use crate::sweep::handover::SOCKET;
 
 impl Host {
@@ -20,7 +21,11 @@ impl Host {
     /// feature, not the host.
     pub(crate) async fn handover_loop(self: Arc<Self>) {
         match listen(&self.cfg.data_dir.join(SOCKET)) {
-            Ok(listener) => self.serve_handovers(listener, crate::tmpdir::base()).await,
+            Ok(listener) => {
+                let scratch = crate::tmpdir::base();
+                self.serve_handovers(listener, scratch, crate::sweep::real_probe)
+                    .await
+            }
             Err(e) => {
                 eprintln!("agent-fleet host: no hand-overs: {e:#}");
                 std::future::pending().await
@@ -29,7 +34,12 @@ impl Host {
     }
 
     /// `scratch`: the folder every agent's scratch folder is under.
-    async fn serve_handovers(self: Arc<Self>, listener: UnixListener, scratch: Option<PathBuf>) {
+    async fn serve_handovers(
+        self: Arc<Self>,
+        listener: UnixListener,
+        scratch: Option<PathBuf>,
+        probe: Prober,
+    ) {
         loop {
             let Ok((conn, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -37,19 +47,24 @@ impl Host {
             };
             let (host, scratch) = (self.clone(), scratch.clone());
             tokio::spawn(async move {
-                if let Err(e) = host.hand_over(conn, scratch).await {
+                if let Err(e) = host.hand_over(conn, scratch, probe).await {
                     eprintln!("agent-fleet host: hand-over: {e:#}");
                 }
             });
         }
     }
 
-    async fn hand_over(&self, mut conn: UnixStream, scratch: Option<PathBuf>) -> Result<()> {
+    async fn hand_over(
+        &self,
+        mut conn: UnixStream,
+        scratch: Option<PathBuf>,
+        probe: Prober,
+    ) -> Result<()> {
         let mut folder = String::new();
         let mut limited = (&mut conn).take(8192);
         let read = limited.read_to_string(&mut folder);
         tokio::time::timeout(Duration::from_secs(10), read).await??;
-        let answer = match self.remove_for(&conn, scratch, &folder).await {
+        let answer = match self.remove_for(&conn, scratch, &folder, probe).await {
             Ok((agent, bytes)) => {
                 eprintln!("agent-fleet host: {agent} handed over {folder} ({bytes} bytes)");
                 format!("ok {bytes}")
@@ -65,6 +80,7 @@ impl Host {
         conn: &UnixStream,
         scratch: Option<PathBuf>,
         folder: &str,
+        probe: Prober,
     ) -> Result<(String, u64)> {
         let pid = conn.peer_cred()?.pid().and_then(|p| u32::try_from(p).ok());
         let pid = pid.ok_or_else(|| anyhow!("the system does not say which process asks"))?;
@@ -79,7 +95,6 @@ impl Host {
         // Walks and removes a tree that can be gigabytes: off the runtime's workers.
         let runtime = tokio::runtime::Handle::current();
         let bytes = tokio::task::spawn_blocking(move || {
-            let probe = crate::sweep::real_probe;
             runtime.block_on(crate::sweep::handover::hand_over(&mine, &folder, probe))
         })
         .await?
@@ -97,13 +112,14 @@ impl Host {
             .agents()
             .map(|(pane, life)| (pane.clone(), life.agent.clone()))
             .collect();
-        let mut found = Vec::new();
+        let (mut found, mut unread) = (Vec::new(), 0);
         for (pane, agent) in panes {
             if self.panes.read().running(&pane).is_none() || !self.cfg.mux.has_processes(&pane) {
                 continue;
             }
             let target = json!({ "pane_id": pane });
             let Ok(info) = herdr_call(&self.cfg.mux, "pane.process_info", target).await else {
+                unread += 1;
                 continue;
             };
             let shell = info["process_info"]["shell_pid"].as_u64();
@@ -116,6 +132,9 @@ impl Host {
         }
         match &found[..] {
             [one] => Ok(one.clone()),
+            [] if unread > 0 => bail!(
+                "not proved who asks: the processes of {unread} agent pane(s) could not be read"
+            ),
             [] => bail!("not proved who asks: this process runs in no agent's pane on this host"),
             _ => bail!("not proved who asks: this process is under more than one agent's pane"),
         }
@@ -168,7 +187,9 @@ mod tests {
         }
         let socket = t.path().join(SOCKET);
         let listener = listen(&socket).unwrap();
-        tokio::spawn(Arc::clone(&host).serve_handovers(listener, Some(scratch)));
+        // Holders only, as the sweep's own host tests probe (#1121).
+        let probe = crate::sweep::holders_only_probe;
+        tokio::spawn(Arc::clone(&host).serve_handovers(listener, Some(scratch), probe));
 
         // No refusal and no removal writes an event: nothing for a person to see.
         let logged = host.view().unwrap().events.len();
@@ -183,6 +204,11 @@ mod tests {
         let said = ask(&socket, &mine.join("t")).await;
         assert!(said.starts_with("no not proved who asks"), "{said}");
         assert!(mine.join("t").exists());
+
+        *fake.info_fails.lock().unwrap() = true;
+        let said = ask(&socket, &mine.join("t")).await;
+        assert!(said.contains("1 agent pane(s) could not be read"), "{said}");
+        *fake.info_fails.lock().unwrap() = false;
 
         shell(std::os::unix::process::parent_id());
         let said = ask(&socket, &theirs.join("t")).await;

@@ -27,7 +27,7 @@ pub(crate) async fn hand_over(scratch: &Path, folder: &Path, probe: Prober) -> R
     let proofs = async |at: &Path| {
         unswapped(&scratch, at, same)?;
         no_repository(at)?;
-        nothing_else_in(at, &folder, same.0)?;
+        nothing_else_in(at, same.0)?;
         build_output(at)?;
         let mut seen = probe(at).await?;
         let unread = super::unseen_after(&crate::scan::Procs::read(), &seen.unseen, born);
@@ -100,7 +100,7 @@ fn build_output(dir: &Path) -> Result<(), String> {
     };
     for (path, _) in entries(dir).map_err(|e| format!("cannot read it: {e}"))? {
         // An empty folder holds nothing to lose.
-        if !part(&path) && !entries(&path).is_ok_and(|e| e.is_empty()) {
+        if !part(&path) && !empty(&path) {
             return Err(format!(
                 "not proved to be build output: {} is not known by what is in it",
                 within(dir, &path)
@@ -145,16 +145,27 @@ fn finder(p: &Path) -> bool {
     holds(p, "\0\0\0\u{1}Bud1")
 }
 
+/// A profile's folder, of either shape cargo writes: with `.fingerprint`, or, since it keeps a
+/// lock for each of its two folders, with `build`.
+fn profile(p: &Path) -> bool {
+    let lock = |name| real_file(&p.join(name));
+    lock(".cargo-lock") && real_dir(&p.join(".fingerprint"))
+        || lock(".cargo-build-lock") && real_dir(&p.join("build"))
+}
+
+fn empty(dir: &Path) -> bool {
+    entries(dir).is_ok_and(|e| e.is_empty())
+}
+
 /// A top part of a cargo target: its two tag files, what it reported for later, a profile, the
 /// folder of one platform's profiles, or the built documentation.
 fn cargo_part(p: &Path) -> bool {
-    let profile = |p: &Path| real_file(&p.join(".cargo-lock")) && real_dir(&p.join(".fingerprint"));
     holds(p, super::CARGO_TAG)
         || holds(p, "\"rustc_fingerprint\"")
         || holds(p, "\"next_id\"")
         || profile(p)
         || all(p, |c, t| {
-            (t.is_dir() && profile(c)) || holds(c, super::CARGO_TAG)
+            (t.is_dir() && (profile(c) || empty(c))) || holds(c, super::CARGO_TAG)
         })
         || (real_file(&p.join("crates.js")) && real_dir(&p.join("static.files")))
         || finder(p)
@@ -233,10 +244,10 @@ fn no_repository(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Everything in `dir`, at any depth and in build folders too: no file of a secret's name,
-/// nothing of another filesystem (`dev`) mounted, no link that leads out. `home` is the name
-/// the folder had, which a whole path in a link of its own goes by.
-fn nothing_else_in(dir: &Path, home: &Path, dev: u64) -> Result<(), String> {
+/// Everything in `dir`, at any depth and in build folders too: no file of a secret's name and
+/// nothing of another filesystem (`dev`) mounted. No link is followed, here or by the removal:
+/// the link goes, what it names stays.
+fn nothing_else_in(dir: &Path, dev: u64) -> Result<(), String> {
     let mut left = vec![dir.to_path_buf()];
     while let Some(at) = left.pop() {
         let unread = |e: std::io::Error| format!("cannot read {}: {e}", within(dir, &at));
@@ -244,27 +255,13 @@ fn nothing_else_in(dir: &Path, home: &Path, dev: u64) -> Result<(), String> {
             let e = e.map_err(unread)?;
             let meta = e.metadata().map_err(unread)?;
             let path = e.path();
-            let name = e.file_name();
             if meta.is_dir() {
                 if meta.dev() != dev {
                     return Err(format!("another filesystem is at {}", within(dir, &path)));
                 }
                 left.push(path);
-            } else if super::proof::is_secret_name(&name.to_string_lossy()) {
+            } else if super::proof::is_secret_name(&e.file_name().to_string_lossy()) {
                 return Err(format!("a secret file is in it: {}", within(dir, &path)));
-            } else if meta.is_symlink() {
-                let to = std::fs::read_link(&path).map_err(unread)?;
-                // A whole path under `home` is followed where the folder is now.
-                let to = match to.strip_prefix(home) {
-                    Ok(rest) => dir.join(rest),
-                    Err(_) => at.join(to),
-                };
-                if !std::fs::canonicalize(to).is_ok_and(|t| t.starts_with(dir)) {
-                    return Err(format!(
-                        "a symlink in it leads out, or nowhere: {}",
-                        within(dir, &path)
-                    ));
-                }
             }
         }
     }
@@ -384,23 +381,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_link_that_leads_out_keeps_it_and_one_inside_does_not() {
+    async fn a_link_in_it_goes_and_what_it_names_stays_whole() {
         let t = tempfile::tempdir().unwrap();
         let at = t.path().join("t");
         cargo(&at);
-        let link = at.join("debug/link");
-        put(&t.path().join("outside"), "mine");
-        for to in ["../../outside", "nowhere"] {
-            std::os::unix::fs::symlink(to, &link).unwrap();
-            let why = stays(t.path(), &at, idle()).await;
-            assert!(why.contains("debug/link"), "{why}");
-            std::fs::remove_file(&link).unwrap();
+        put(&t.path().join("outside/file"), "mine");
+        put(&t.path().join("outside/.env"), "KEY=1");
+        for (to, link) in [
+            ("../../outside/file", "debug/file"),
+            ("../../outside", "debug/folder"),
+            ("nowhere", "debug/dangling"),
+        ] {
+            std::os::unix::fs::symlink(to, at.join(link)).unwrap();
         }
-        std::os::unix::fs::symlink("build", &link).unwrap();
-        let whole = std::fs::canonicalize(&at).unwrap().join("debug/build");
-        std::os::unix::fs::symlink(whole, at.join("debug/whole")).unwrap();
-        hand_over(t.path(), &at, idle()).await.unwrap();
-        assert!(t.path().join("outside").exists());
+        // Followed, any of these would keep the folder or be counted in its bytes.
+        put(&t.path().join("outside/.git/HEAD"), "x");
+        put(&t.path().join("outside/big"), &"x".repeat(1 << 22));
+        let bytes = hand_over(t.path(), &at, idle()).await.unwrap();
+        assert!(bytes < 1 << 22, "{bytes}");
+        assert!(!at.exists());
+        for (name, text) in [("outside/file", "mine"), ("outside/.env", "KEY=1")] {
+            assert_eq!(std::fs::read_to_string(t.path().join(name)).unwrap(), text);
+        }
     }
 
     #[test]
@@ -408,9 +410,9 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         cargo(t.path());
         let dev = std::fs::metadata(t.path()).unwrap().dev();
-        nothing_else_in(t.path(), t.path(), dev).unwrap();
+        nothing_else_in(t.path(), dev).unwrap();
         // No mount without root: another device number stands for one.
-        let why = nothing_else_in(t.path(), t.path(), dev + 1).unwrap_err();
+        let why = nothing_else_in(t.path(), dev + 1).unwrap_err();
         assert!(why.contains("another filesystem"), "{why}");
     }
 
@@ -511,6 +513,42 @@ mod tests {
         hand_over(t.path(), &at, super::super::holders_only_probe)
             .await
             .unwrap();
+    }
+
+    /// The shapes above are made by hand: this one is what the cargo of this build writes.
+    #[tokio::test]
+    async fn what_cargo_itself_builds_goes() {
+        let t = tempfile::tempdir().unwrap();
+        let krate = t.path().join("k");
+        put(
+            &krate.join("Cargo.toml"),
+            "[package]\nname = \"k\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        );
+        put(&krate.join("src/main.rs"), "fn main() {}\n");
+        let cargo = |args: &[&str]| {
+            let out = std::process::Command::new(env!("CARGO"))
+                .args(args)
+                .current_dir(&krate)
+                // The crate's own `target`, whatever this run builds into.
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let version = cargo(&["-vV"]);
+        let host = version
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .unwrap();
+        cargo(&["build", "--offline"]);
+        cargo(&["build", "--offline", "--target", host]);
+        let target = krate.join("target");
+        assert!(target.join("debug").is_dir() && target.join(host).is_dir());
+        hand_over(t.path(), &target, idle()).await.unwrap();
+        assert!(!target.exists() && krate.join("src/main.rs").exists());
     }
 
     /// What came in between the two proofs is judged too, and the folder is moved back whole.
