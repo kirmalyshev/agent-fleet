@@ -582,7 +582,15 @@ impl State {
     fn held_brake(&self, tell: &Mail) -> bool {
         dead_brake(tell)
             && matches!(tell.state(), MailState::DeadLettered { letter, .. }
-                if self.mail.get(letter).is_some_and(Mail::queued))
+                if self.mail.get(letter).is_some_and(|l| l.ended().is_none()))
+    }
+
+    /// Whether `id` is the letter a dead STOP or HOLD brakes through.
+    fn brake_letter(&self, id: &str) -> bool {
+        self.mail.values().any(|m| {
+            dead_brake(m)
+                && matches!(m.state(), MailState::DeadLettered { letter, .. } if letter == id)
+        })
     }
 
     /// The tells the digest `digest` stands for.
@@ -958,6 +966,9 @@ impl State {
             .mail
             .iter()
             .filter(|(id, m)| due(id, m))
+            // Nor a brake's letter: a digest left unread becomes a dead letter itself and
+            // takes what it holds with it, which would release the brake (#2714).
+            .filter(|(id, m)| m.msg.kind != DEADLETTER || !self.brake_letter(id))
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| {
                 self.recipient(&m.to) == Some(root)
@@ -3953,6 +3964,17 @@ mod tests {
         // Its old end is not what the next scan waits for, or every step would scan the mail.
         let later = now + chrono::Duration::days(3);
         assert!(s.mail_due.0.is_some_and(|(due, _)| due > later - READ_KEPT));
+        // It goes to the root on its own, never in a digest.
+        for id in ["b1", "b2"] {
+            let (id, m) = relay(id, "agent:h/s/worker", "BUG", "x", later);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        let soon = later + chrono::Duration::minutes(3);
+        let plan = s.tell_digest("h", soon, chrono::Duration::seconds(120));
+        assert_eq!(plan.held, BTreeSet::from(["b1".into(), "b2".into()]));
+        // An older host still digests it: in a digest is not read.
+        assert!(s.move_mail("letter", crate::tell::MailEvent::Digest { digest: "d" }));
+        assert!(s.unread_brake("owner/repo", 1, new).is_some(), "digested");
         let by = COORDINATOR;
         let read = crate::tell::MailEvent::Read { by, at: later };
         assert!(s.move_mail("letter", read));
