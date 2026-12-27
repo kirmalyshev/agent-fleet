@@ -29,7 +29,7 @@ async function inWeb() {
 }
 const page = script => driver.execute(script);
 const until = (script, what, timeout = 60000) => driver.waitUntil(() => page(script).catch(() => false), {timeout, interval: 500, timeoutMsg: what});
-const onScreen = id => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`);
+const onScreen = (id, timeout) => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`, timeout);
 const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
@@ -116,8 +116,12 @@ if (!isIos)
     assert.ok(types.includes(wanted), `the keyboard was told ${types.join(' ')}; ${focus}`);
   });
 await step('01-pairs-and-shows-the-board', async () => {
-  await onScreen('home');
+  // A simulator's first launch has taken 108 s to load the app's page.
+  const since = Date.now();
+  await onScreen('home', 180000);
+  const note = `first screen after ${Math.round((Date.now() - since) / 1000)} s`;
   await pair('a');
+  return note;
 });
 if (isIos)
   await step('01b-the-board-is-clear-of-the-status-bar', async () => {
