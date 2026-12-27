@@ -315,13 +315,9 @@ async fn migrate_tasks(
         }
         // Live work stays whatever the record says, and so does the task of an owner
         // that is merely away — a listing gap is not gone. A task ends only when its
-        // owner is gone for good: presence no longer remembers it, or a `retire.result`
-        // removed it and it is not up again — a kept retire outlives a same-id respawn.
+        // owner is gone for good (`State::gone_for_good`).
         let owner_gone = match t.owner_or_last_owner() {
-            Some(owner) => {
-                !state.agents.may_be_remembered(owner, chrono::Utc::now())
-                    || (!state.agents.contains_key(owner) && state.retire_removed(owner))
-            }
+            Some(owner) => state.gone_for_good(owner, chrono::Utc::now()),
             None => t.state() != TaskState::Submitted,
         };
         match chores::record_of(id, t.url.as_deref(), &connected) {

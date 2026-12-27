@@ -28,6 +28,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: if cfg!(target_arch = "x86_64") {
+        Some("agent-fleet-x86_64-unknown-linux-gnu")
+    } else {
+        None
+    },
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
     lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),

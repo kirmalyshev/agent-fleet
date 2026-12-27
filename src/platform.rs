@@ -135,6 +135,8 @@ pub(crate) struct Facts {
     /// Whether a host takes only a commit CI published a build of (#1751): CI publishes once
     /// every check is green, the macOS one too, so no Mac runs code no Mac has tested.
     pub published_only: bool,
+    /// The name of this machine's program on a release, when one is published for it (#2374).
+    pub download: Option<&'static str>,
     /// Where a shell writes how early the kernel is to take it when memory runs out, as that
     /// shell names the file; what it starts inherits the number. `None`: no such thing here.
     pub oom_score: Option<&'static str>,

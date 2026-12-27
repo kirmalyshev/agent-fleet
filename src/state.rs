@@ -466,6 +466,9 @@ pub struct Host {
     /// (#2227): a sentence for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away: Option<String>,
+    /// No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_check: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -521,6 +524,8 @@ pub struct KnownProgram {
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
 pub const MUX_SUBJECT: &str = "presence";
+/// The kind of a `HostStats.recent` entry saying no `gh` there can check a downloaded program.
+pub const NO_CHECK: &str = "download";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
 
@@ -543,6 +548,15 @@ pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordina
 fn away(d: &crate::event::HostHealth) -> Option<String> {
     let recent = &d.stats.as_ref()?.recent;
     let e = recent.iter().find(|e| e.kind == AWAY_KIND)?;
+    Some(e.text.clone())
+}
+
+/// `Host.no_check` of one report: its entry of that kind that has not recovered.
+fn no_check(d: &crate::event::HostHealth) -> Option<String> {
+    let recent = &d.stats.as_ref()?.recent;
+    let e = recent
+        .iter()
+        .find(|e| e.kind == NO_CHECK && e.recovered_at.is_none())?;
     Some(e.text.clone())
 }
 
@@ -2421,6 +2435,7 @@ impl State {
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
                 let mux_down = mux_down(d, &e.project);
                 let away = away(d);
+                let no_check = no_check(d);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2457,6 +2472,7 @@ impl State {
                         repos,
                         mux_down,
                         away,
+                        no_check,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
@@ -7587,6 +7603,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,

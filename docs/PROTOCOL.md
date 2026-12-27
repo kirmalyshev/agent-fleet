@@ -116,7 +116,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`), reason? (#2576: read, nothing writes it yet) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`), reason? (why, when the writer is not the one whose work it is, #2576) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
 | | `task.record` | state (`open` `completed` `not_planned`), at — what the forge says of the issue or pull request that is the task's record, which the task's own `task.state` does not say: an agent may close its task with the issue open (#2573). `at` is when the forge says it came to that state, else when the writer asked. The fold keeps one value on the task, none read as `open`; any state follows any by date: a later word stands, a repeat included, an older one changes nothing. A task whose link changes (a url given to it, or a new id where the id is its link) drops the value, and a task nobody wrote of is not made. No writer yet: readers first. | task | host |
 | | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Written by `spawn` (with `--kind`, when given) and by `assess --correct` (the kind alone) | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
@@ -352,8 +352,12 @@ finished task, and terminal after terminal are refused. A terminal state by the 
 lead chain or the root coordinator closes an orphaned task — and one by the host serving its
 repository, on the same two outcomes; any other progress on one is refused.
 `submitted` on an orphaned task, naming the assignment in `re`, from a host, the last owner's lead
-chain or the root coordinator, takes it back to `queued` (#2576). Nothing writes it yet: hubs and
-hosts read it first.
+chain or the root coordinator, takes it back to `queued` (#2576). Two write it, both only for a
+task that reads `working`, so that one waiting for input keeps saying so. A release by hand (`task
+rm --release`, the terminal screen's release) writes it right after its `task.unassigned`, reason
+`released`. And the host of the root coordinator writes it for a task whose last owner is gone for
+good (presence no longer remembers it, or a retire removed it and it is not up) with no spawn open
+under its name, reason `owner <id> retired`, `down since <T>` or `gone`.
 A terminal state closes a still queued task (there is no owner to protect).
 
 Each host asks GitHub once a minute about the records of the open tasks its repositories
@@ -809,6 +813,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | Method | Path | |
 |---|---|---|
 | `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/413/415/422/500` with `{"error"}` |
+| `POST` | `/events/batch` | `{"events": […]}`, many events in one request (#2676): `200 {"results": […]}`, one result for each line from the first, in order, each taken as a single post and checked against the ones before it, so a refused line stops nothing. A result has `status` and what `POST /events` would have answered, with the `id` that was sent on a refusal too (null for a line without one). Fewer results than lines: the hub stopped before a line that would answer `500`, after 100 lines, or once 3 s had passed (the first line is always taken); what has no result was not taken, so it is sent again. One wait for the commit for all of them; a commit that fails is `500` for the whole request, and sending it again is safe by id. A body over the limit of a single event (2 MB) is `413`, one with no `events` list `400`. A hub from before has no such route and answers `404` with no body |
 | `GET` | `/events?after=<id>&limit=<n>` | the log in arrival order after the given event, at most `limit` (default 1000); `410` if the cursor is not in the log |
 | `GET` | `/events?types=<a>,<b>` | the same, only the events of those types, through the index on the type (#1722). A hub from before answers every type, so the reader picks its own |
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
@@ -1751,8 +1756,8 @@ window over the agent's life; concurrent agents share it. A figure with no data 
   breakdown are in `host.health` itself; `agent-fleet ps` prints a HOSTS section with them and
   their pressure reasons, the board and TUI mark a host over a default limit red, and
   `agent-fleet doctor` reports a live host currently over one.
-- **Hub.** Uptime, memory, CPU, log size, followers, the time each recent `POST /events`
-  spent in the hub (lock wait included), and posts by outcome (accepted, duplicate, 400, 409…).
+- **Hub.** Uptime, memory, CPU, log size, followers, the time each recent posted event
+  (a line of a batch too) spent in the hub (lock wait included), and posts by outcome (accepted, duplicate, 400, 409…).
 
 `agent-fleet bench` runs a throwaway hub in-process and measures it with the same client the CLI
 uses: post latency alone and under contention, throughput, how far a follower lags a writer,
@@ -1867,7 +1872,7 @@ how many worktrees may hold any of a set of resources at once.
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
-| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
+| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles, and files that 10 or more worked worktrees change, aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `missing` | a connected checkout whose `.agent-fleet/rebuild.sh` at the default branch has a line `# needs-bun: <file>` (#1989), and neither this shell's `PATH` nor `$BUN_INSTALL` (else `~/.bun`) holds the Bun that `packageManager` in that file names: `agent-fleet merge` here cannot rebuild the built files. The script is read, never run. A host service that merges has a `PATH` of its own, which this does not see. Reported only |
 | `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
@@ -2580,6 +2585,10 @@ the host re-reads it each minute.
   all the same, and at most once in 24 h one kept line gives how many would go, the sum of
   their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
   record that cannot be read or written makes no line.
+- A due sweep removes, from the `objects/pack` of each connected repository, the plain files
+  named `tmp_pack_*`, `tmp_idx_*` or `tmp_rev_*` that were last written 24 hours ago or more and
+  that no process has open (#2650); a probe that cannot be read keeps the file, said in the
+  report. It runs no `git gc` and no `git prune`, which would also take unreachable commits.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -3107,15 +3116,17 @@ refuses, killing nothing, when any pid is:
   refusal says which of these failed.
   A host hides its environment on Linux, so its database proves it instead (#1589): one that
   hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
-  caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own
+  caller's when it holds the lock on a `replica.db` in the caller's own
   worktree or fleet scratch dir, or that of an agent it leads. The file is compared by device and
   inode, with no link on the way, one hard link, and outside every registered data dir and every
-  tree recorded for another agent inside that ground. The kernel hands `/proc/locks` out a page
-  at a time, so one read of it can miss a held lock (#1636): `kill` reads it five times, takes the
-  lock that proves the host only when two reads have it, and refuses on a line that any one of
-  them has. A lock on a registered instance's database,
-  such a database that cannot be examined, a lock table that does not read, and a lock without a
-  named holder refuse. So does a host whose data dir is directly in `/tmp`: nothing says whose it
+  tree recorded for another agent inside that ground. `kill` asks the kernel about that one file
+  (`fcntl` `F_GETLK`), which must name the host: no other lock can push that answer out of view
+  (#1636). A registered instance's database refuses when the same question names the host, and
+  also when any one of five reads of `/proc/locks` shows the host on it, since the question
+  names only one of several holders; the table is handed out a page at a time, so one read can
+  miss a held lock. A registered database that cannot be examined or asked about, a lock table
+  that does not read, and a lock without a named holder refuse.
+  So does a host whose data dir is directly in `/tmp`: nothing says whose it
   is. A real instance that somebody put into an agent's worktree or scratch dir without
   registering it is taken for a scratch one. The question here is whose the host is, so `/tmp`
   does not count and the caller's worktree does; whether a data dir is disposable is another
@@ -4453,7 +4464,23 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
-   `cargo clippy --all-targets -- -D warnings` and `cargo test` (which builds the binary too; `tests/two_hosts.rs` runs beside the other test binaries, #1790), printing the machine's load before the tests, how long each
+   `cargo clippy --all-targets -- -D warnings` and a short check (#2696): the unit tests of each
+   changed source file (`src/a/b.rs`: the names under `a::b::`), and of a source that includes a
+   changed file; each changed file of `tests/`; `ci_workflow` for `.github/`; and always the guards,
+   listed in the script (`guard_targets`, `guard_tests`). A file with no test of its own is said.
+   A change of `Cargo.*`, `build.rs`, `.cargo/`, `scripts/`, `programs/`, a shared folder of
+   `tests/`, a file that maps to nothing, or a source whose tests the names do not show, runs the
+   whole suite instead and says why; `AGENT_FLEET_GATE_FULL=1` in the merging host's environment
+   always does. A short check in which no test ran refuses. With one PR whose head holds the base
+   tip (so the merge result is the head's tree) and every required check of the base passed at
+   that head, nothing is built or tested, only `lint-agents.sh` (by the base's script, always) and
+   the replay run; a PR that touches `.github/`, `scripts/`, `.agent-fleet/`, `.cargo/`,
+   `build.rs` or a `Cargo` file is checked all the same, as GitHub ran its own version of those;
+   anything unclear is the check. **Not proved before a merge:** that the tests of unchanged modules still pass with the
+   change, and, where GitHub's run stands in, `two_hosts`, which GitHub does not run on a PR.
+   main's full run on GitHub finds that after the merge; while main is red nothing merges. In the
+   whole suite `cargo test` builds the binary too and `tests/two_hosts.rs` runs beside the other
+   test binaries (#1790). The gate prints the machine's load before the tests, how long each
    took and each test binary of 10 s or more, skipping the tests named in
    `scripts/merge-gate.known-failures` (the #740 host failures). A failing step refuses the merge and is named; a failed cargo step also prints the failed tests and the start
    of their messages, and the path of its whole output, `merge-gate.logs/<pr>.log` beside the checkout (#1760). The
@@ -4675,8 +4702,11 @@ dir).
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
 - **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
   (two built files that merge without a conflict may match no source, and the stack builds only
-  on a conflict), and, under `merge-gate.sh`, at most one changes the reducer's paths, so a replay
-  difference is one PR's. The others are said and wait.
+  on a conflict). The others are said and wait. Under `merge-gate.sh` any number change the
+  reducer's paths, and are named: the gate replays once over the stack, and a difference no body
+  names halves the stack until its owner is found, as any red does. One whose body has a
+  `replay: expected` line is the only such PR of its batch, since the gate joins those lines and
+  one could hide another PR's difference.
 - **One PR** is the plain merge, with no batch.
 - **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
   files rebuilt). A PR that conflicts is left out. The gate gets the tip and
@@ -4754,8 +4784,32 @@ when that path's `origin` is the repository the program names, else the built-in
 With no clone at the path, the host takes nothing: where a record names one, it says why, as below
 for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
 it asks and tells nothing, and answers a request `failed` with the reason.
-Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
-write it only once every host runs a release that knows the key.
+The host writes it before a downloaded program takes its place.
+
+**A downloaded program** (#2374). From a clone of the repository that publishes, two kinds of host
+take a program made on GitHub instead of building, and need no seat in the heavy queue for it:
+
+| Host | File | Attested by `gh attestation verify` as signed by |
+|---|---|---|
+| Linux x86_64 following `main` | on `linux-<commit>`, the newest among the last 5 commits that have one | `rust.yml` on `refs/heads/main` |
+| Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
+
+Both name the commit as signer and source and refuse a self-hosted runner, and the program's
+`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+before anything is fetched: the release's ref is a branch, so this is what makes its workflow
+`main`'s. A Mac following `main` builds.
+
+With no file the host builds; a host of `main` first waits for it 40 minutes from when there was a
+commit to take. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
+so. When the check cannot be made (GitHub or its trust root does not answer, `gh` cannot write its
+copy), nothing is installed or built, the next look tries again, and after an hour `doctor` says so
+in `gh`'s words. **A refusal by `gh`** (the signature, or what the certificate claims) removes the
+file, answers `failed` with "the downloaded program failed its check" and tells the root
+coordinator. The commit is listed in `agent-fleet.refused` beside the program: its file is not
+fetched again and it is not built; `agent-fleet self-update` builds it all the same. A download
+waits for the load limit as a build does.
+`[update] download = false` makes
+the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
 again each few seconds; `main`, the default, is what the paragraph above says), a host takes the

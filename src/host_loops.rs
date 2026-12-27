@@ -65,6 +65,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut leftovers_seen = crate::leftovers::Seen::default();
     let mut giveups_taken = crate::leftovers::Taken::new();
     let mut advice_seen = crate::lead_watch::Seen::default();
+    let mut orphans_seen = crate::host::orphans::Seen::default();
     let mut unblocked_told = HashSet::new();
     let mut profiles_told = HashSet::new();
     loop {
@@ -115,5 +116,6 @@ async fn requests_loop(host: Arc<Host>) {
         crate::queued::serve(&host, state, &mut queued_seen).await;
         crate::leftovers::serve(&host, state, &mut leftovers_seen).await;
         crate::lead_watch::serve(&host, state, &mut advice_seen).await;
+        crate::host::orphans::serve(&host, state, &mut orphans_seen).await;
     }
 }

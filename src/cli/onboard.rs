@@ -329,7 +329,7 @@ fn health(findings: &[doctor::Finding]) -> Vec<Line> {
     if findings.is_empty() {
         return vec![good("the health check finds nothing")];
     }
-    let all = ui::doctor(findings);
+    let all = ui::doctor(findings, &[]);
     // Its `== <group> (n)` titles say nothing here.
     let mut lines = all.lines().filter(|l| !l.starts_with("=="));
     let mut out: Vec<Line> = lines

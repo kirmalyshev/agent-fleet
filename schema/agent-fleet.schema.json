@@ -9606,6 +9606,13 @@
                 "null"
               ]
             },
+            "no_check": {
+              "description": "No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "programs": {
               "description": "The agent programs it knows, as the last `host.health` that listed them said; empty for a\nhost that does not say.",
               "items": {
