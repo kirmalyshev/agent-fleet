@@ -467,7 +467,8 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
-    let members = merge::stack::gather(&setup, &state, only, max, &say).await?;
+    let merge::stack::Gathered { members, next } =
+        merge::stack::gather(&setup, &state, only, max, &say).await?;
     let listed: Vec<String> = members
         .iter()
         .map(|m| format!("#{} {}", m.pr, m.sha))
@@ -479,7 +480,14 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     match members.as_slice() {
         [] => Ok(()),
         // One approved PR is the plain merge, at the same cost.
-        [one] => merge_one(ctx, repo, one.pr, &one.sha, None, None).await,
+        [one] => {
+            merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
+            // The one that merged is the one with built files: `next` is left out only for it.
+            if let Some((next, _)) = &next {
+                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
+            }
+            Ok(())
+        }
         _ => {
             let ran = merge::stack::run(&setup, &BatchHub(ctx), &members, &say).await?;
             println!(
@@ -488,6 +496,11 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             );
             for flake in &ran.flakes {
                 println!("flake: the stack of {flake:?} was red once and green on the same tree");
+            }
+            if let Some((next, first)) = &next
+                && ran.merged.contains(first)
+            {
+                merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
             }
             if !ran.broke.is_empty() {
                 std::process::exit(1);

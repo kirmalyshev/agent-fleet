@@ -4422,7 +4422,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
    two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
    and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt
-   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Up to
+   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Where
+   git merges clean, the built files of step 7 may also be exactly what the build gives from the
+   merged sources (#2006), and nothing else may differ. Up to
    50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
@@ -4603,7 +4605,15 @@ dir).
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
 - **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
   (two built files that merge without a conflict may match no source, and the stack builds only
-  on a conflict). The others are said and wait. Under `merge-gate.sh` any number change the
+  on a conflict). The others are said and wait. The one taken is a `Fixes-main` one, else one
+  whose head is already past its READY by merges of the base (the next one, below), else the
+  first in order; under `--only`, the first in order.
+- **The next one:** once the batch's PR with built files has merged, the runner takes the first
+  one left out for it, builds it on the new base, also where git merges them clean, pushes that
+  merge as step 7 does, says what it pushed in a comment on the PR, and ends. It waits for
+  nothing: the PR's checks run, the READY carries over the push (step 4), and a later batch takes
+  it. A push of its implementer's in between refuses the runner's (a plain push), and then needs
+  a new READY as any push does. Nothing that goes wrong here fails the batch: it is said. Under `merge-gate.sh` any number change the
   reducer's paths, and are named: the gate replays once over the stack, and a difference no body
   names halves the stack until its owner is found, as any red does. One whose body has a
   `replay: expected` line is the only such PR of its batch, since the gate joins those lines and
