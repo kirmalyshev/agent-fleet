@@ -1234,6 +1234,7 @@ async fn remove_idle(
 /// used under the retire locks; the pids nothing could be read of, or what keeps it. A
 /// repository's own script (`retire::caller_script`) removes it, else its `dev` slot is freed
 /// and git does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reap_idle(
     repo: &Path,
     path: &str,
@@ -2720,7 +2721,7 @@ mod tests {
         crate::retire::SCRIPT_LIMIT_HERE.set(Some(std::time::Duration::from_secs(3)));
         let got = reaped(&repo, &tree).await;
         crate::retire::SCRIPT_LIMIT_HERE.set(None);
-        assert!(matches!(got, Err(Idle::Keep(_))), "{got:?}");
+        assert!(matches!(got, Err(Idle::RanPast(_))), "{got:?}");
         assert!(Path::new(&tree).exists());
         let child: u32 = std::fs::read_to_string(pid)
             .unwrap()

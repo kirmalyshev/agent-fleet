@@ -1138,8 +1138,15 @@ pub fn caller_script(
     machine: Option<&Path>,
 ) -> std::result::Result<Option<String>, String> {
     use std::os::unix::fs::PermissionsExt;
-    let configured = checkout.join(".agent-fleet/fleet.toml").exists()
-        || machine.is_some_and(|m| m.join("fleet.toml").exists());
+    // Only a file that names a script, or cannot be read, is loaded: the machine's may list
+    // repositories and nothing else.
+    let may_name = |dir: &Path| match std::fs::read_to_string(dir.join("fleet.toml")) {
+        Ok(src) => src
+            .parse::<toml::Table>()
+            .map_or(true, |t| t.contains_key("retire")),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let configured = may_name(&checkout.join(".agent-fleet")) || machine.is_some_and(may_name);
     let cfg = configured
         .then(|| crate::fleet_config::load_in(checkout, machine))
         .transpose()
@@ -5370,7 +5377,7 @@ mod tests {
         );
         let wt = f.wt.to_str().unwrap();
         let wait = std::time::Duration::from_secs(5);
-        let why = hold(&f.co, wt, "origin/main", true, wait)
+        let why = hold(&f.co, wt, "origin/main", Some(CALLER_HOOK), wait)
             .await
             .err()
             .unwrap();
