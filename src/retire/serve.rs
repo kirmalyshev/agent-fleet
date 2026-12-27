@@ -686,7 +686,15 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     data_dir: &host.cfg.data_dir,
                     sock: Some(host.cfg.mux.clone()),
                 };
-                (run_here(&here).await, req.project.clone())
+                // Looked at before the close, which takes the agent's own temp dir.
+                let left = left_behind(host, state, sp).await;
+                let mut done = run_here(&here).await;
+                if done.ok
+                    && let Some(left) = left
+                {
+                    done.text.push_str(&left);
+                }
+                (done, req.project.clone())
             }
         };
         let mut send = Vec::new();
@@ -899,6 +907,36 @@ pub(crate) async fn retire_in(
         }
         None => Ok(()),
     }
+}
+
+/// #2567: what the retired agent leaves outside its tree, in the retire's own words.
+async fn left_behind(
+    host: &crate::host::Host,
+    state: &crate::state::State,
+    sp: &crate::state::Spawn,
+) -> Option<String> {
+    let checkouts = host.cfg.checkouts_now();
+    let configs = crate::transcripts::config_dirs_here(
+        checkouts
+            .as_ref()
+            .map(|c| c.values().cloned().collect())
+            .map_err(|e| format!("connected repos: {e:#}")),
+        host.cfg.config_dir.as_deref(),
+    )
+    .unwrap_or_default();
+    let checkouts: Vec<PathBuf> = checkouts.ok()?.into_values().collect();
+    let agent = &sp.request.agent;
+    let own = state.retire_target(agent, &host.cfg.host).map(|t| t.1);
+    crate::sweep::proof::left(
+        agent,
+        own.as_deref(),
+        &host.cfg.data_dir,
+        crate::tmpdir::dir(agent),
+        configs,
+        &checkouts,
+        crate::sweep::real_pr_head,
+    )
+    .await
 }
 
 #[cfg(test)]

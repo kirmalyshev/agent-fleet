@@ -22,6 +22,7 @@ mod copies;
 pub(crate) mod deletions;
 mod keep;
 pub(crate) mod leftover;
+pub(crate) mod proof;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;

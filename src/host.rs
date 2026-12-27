@@ -1821,6 +1821,11 @@ impl Host {
         if self.cfg.scratch.is_none() {
             self.reap_orphans(state, &procs, &proved, now).await;
             self.stop_scratch_left(view.clone(), &procs).await;
+            let host = self.clone();
+            tokio::spawn(async move {
+                host.settle_held(false, &mut crate::sweep::Report::default())
+                    .await;
+            });
         }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
@@ -2639,6 +2644,46 @@ impl Host {
         );
         if !them.is_empty() {
             tokio::spawn(stop_scratch(view, host, them));
+        }
+    }
+
+    /// #2567: proves and empties the scratch dirs moved aside, and tells each agent's lead once
+    /// what stays. With `again` the ones already said are asked once more.
+    async fn settle_held(&self, again: bool, rep: &mut crate::sweep::Report) {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let Some(base) = crate::tmpdir::base() else {
+            return;
+        };
+        if !base.join(crate::tmpdir::repos::HELD).is_dir() {
+            return;
+        }
+        // A pass already running sees what this one would.
+        let Ok(_one) = ONE.try_lock() else {
+            return;
+        };
+        let checkouts: Vec<PathBuf> = match self.cfg.checkouts_now() {
+            Ok(c) => c.into_values().collect(),
+            Err(e) => {
+                eprintln!("agent-fleet host: held scratch not looked at: {e:#}");
+                return;
+            }
+        };
+        let tell = crate::sweep::proof::sweep_held(
+            &base,
+            &self.cfg.host,
+            &checkouts,
+            again,
+            crate::sweep::real_probe,
+            crate::sweep::real_pr_head,
+            rep,
+        )
+        .await;
+        for (agent, words) in tell {
+            let repo = self.view().ok().and_then(|v| {
+                crate::state::find_spawn(&v.state, &agent).map(|sp| sp.request.repo.clone())
+            });
+            let repo = repo.unwrap_or_else(|| agent.clone());
+            self.tell_lead(&agent, &repo, None, &words).await;
         }
     }
 

@@ -1457,6 +1457,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
+                f.extend(doctor::held_findings(&ctx.host_name(), &base));
                 let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
                 doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
                 found.extend(sweep::leftover::summed(&ctx.paths.dir).map(doctor::leftover_finding));
