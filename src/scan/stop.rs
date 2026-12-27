@@ -607,8 +607,15 @@ mod tests {
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let seen = Procs::read();
+        // Until `nohup` has become the shell: a fixed wait is a race on a busy machine.
+        let mut seen = Procs::read();
+        for _ in 0..100 {
+            if seen.0.get(&pid).is_some_and(|p| p.name == "claude") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            seen = Procs::read();
+        }
         assert_eq!(seen.0[&pid].name, "claude");
         let started = seen.0[&pid].started;
         let them = [Leftover {

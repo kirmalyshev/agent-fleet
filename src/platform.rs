@@ -266,6 +266,9 @@ pub(crate) struct Listening {
 pub(crate) use os::listener;
 /// The unix sockets `pid` listens on, as the kernel says; `None` where it does not say.
 pub(crate) use os::listening;
+/// Which mount namespace `pid` is in; `None` where that cannot be told. Two with the same text
+/// see one file system.
+pub(crate) use os::mount_namespace;
 
 /// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
 /// read, and on macOS, which reports neither.

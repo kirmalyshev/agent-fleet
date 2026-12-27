@@ -3252,6 +3252,17 @@ record or live tree. Otherwise the whole server stays and the host's log names i
 hub drops a retire 24 h after its request: a server found later is named, not ended. Where the
 system does not tell which socket a process listens on (macOS), every such server stays.
 
+A server a test host started while standing at `/` stands there, not in a scratch. For one whose
+working directory is exactly `/`, and no other folder, the socket the kernel names says whose it
+is: its path lies in that agent's scratch. All of the above holds too, asked again before each
+signal, and three things more. The server's start time, as the kernel gives it, lies between the
+`agent.up` of the life the retire removed and the retire's request (no such life in the record,
+or no start time: named). It is in the host's own mount namespace, so the path means the same file
+system (another, or unreadable: named). And the agent's scratch folder is gone, with no held copy
+of it, `<base>/.held/<session>/<name>@<seconds>` or a note beside one: either standing, or
+anything but "not found" in looking, and the server is named, never ended. With the folder gone
+nothing shows that the path was not bound through a link in it that led out.
+
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
