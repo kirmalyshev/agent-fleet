@@ -151,6 +151,24 @@ impl State {
             .filter(move |r| r.request.agent == agent)
     }
 
+    /// The agents up whose newest rule-asked retire was refused, with why (#2437): the cleanup
+    /// could not take them. `ps` and `doctor` show it; nobody is rung.
+    pub(crate) fn rule_refused(&self) -> Vec<(&str, &crate::retire_state::Retire, &str)> {
+        self.agents
+            .iter()
+            .filter_map(|(id, _)| {
+                let last = self
+                    .retires_of(id)
+                    .filter(|r| r.request.rule.is_some())
+                    .max_by_key(|r| r.since)?;
+                match last.closed()? {
+                    (crate::event::RetireOutcome::Refused, why) => Some((id.as_str(), last, why)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Whether a retire of `agent` is still open.
     pub(crate) fn retire_open(&self, agent: &str) -> bool {
         self.retires_of(agent).any(|r| r.open())
