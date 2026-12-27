@@ -151,6 +151,36 @@ for (const [hash, width, names] of NAMES) {
   });
 }
 
+test('the heavy queue names each job, and a waiting agent shows its place (#2598)', () =>
+  open('#tab=resources&token=good', {viewport: {width: 1440, height: 1100}}, async tab => {
+    const idle = 'agent:studio/storefront/payments-reviewer';
+    const since = new Date(NOW - 180_000).toISOString();
+    const job = (pid: number, scope: string, agent?: string) => ({pid, since, agent, scope});
+    data.heavy = [{
+      host: 'studio', count: 3, oldest_only: false,
+      running: [job(1, 'cargo test', 'agent:studio/storefront/checkout-implementer-with-a-very-long-name'), job(2, 'bun run build', 'agent:mini/unplaced/export-helper'), job(3, 'cargo clippy')],
+      waiting: Array.from({length: 12}, (_, i) => job(10 + i, 'cargo test', i === 2 ? idle : undefined)),
+      next: 'The next one starts when the machine is less busy: load 2.41 a core now, under 2.00 needed.',
+    }];
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Big jobs'}).waitFor();
+    await tab.getByText('studio: 3 run, 12 wait for the machine').waitFor();
+    await tab.getByText('under 2.00 needed').waitFor();
+    await tab.getByText('and 7 more wait').waitFor();
+    assert.equal(await tab.getByText('waits, place 6 of 12').count(), 0);
+    await tab.getByText('no agent (process 10)').waitFor();
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    await tab.getByRole('link', {name: /^Agents\b/}).click();
+    await tab.getByText('waits for the machine, place 3 of 12').waitFor();
+    await tab.getByRole('link', {name: /^Tree\b/}).click();
+    await tab.getByRole('heading', {level: 1}).waitFor();
+    data.heavy = [];
+    await tab.getByRole('link', {name: /^Resources\b/}).click();
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Capacity rules'}).waitFor();
+    assert.equal(await tab.getByRole('heading', {name: 'Big jobs'}).count(), 0);
+  }));
+
 for (const width of [390, 1440]) {
   test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {

@@ -34,11 +34,11 @@ export function StateMark({state, label}: {state: Mark; label: string}) {
 }
 
 /** A table's state cell: the mark and the word. */
-export function AgentState({state}: {state: string}) {
+export function AgentState({state, word = state}: {state: string; word?: string}) {
   return (
     <HStack gap={1.5} vAlign="center">
       <StateMark state={markOf(state)} label={state} />
-      <Text type="supporting" color="secondary">{state}</Text>
+      <Text type="supporting" color="secondary">{word}</Text>
     </HStack>
   );
 }

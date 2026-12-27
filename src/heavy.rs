@@ -792,8 +792,47 @@ fn held(
     }
 }
 
-/// Chars of a command line in the host's report, which goes into the log each minute.
-const SAID_MAX: usize = 80;
+/// What of a command line may be shown and logged (#2598): the program and, for one known to have
+/// them, its subcommand. Nothing else, as an argument may carry a token or a home path.
+pub(crate) fn harmless(scope: &str) -> String {
+    const WITH_SUBCOMMAND: [&str; 11] = [
+        "agent-fleet",
+        "bun",
+        "cargo",
+        "docker",
+        "git",
+        "go",
+        "make",
+        "npm",
+        "pnpm",
+        "uv",
+        "yarn",
+    ];
+    let plain = |w: &&str| {
+        w.len() <= 20
+            && w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c == ':')
+    };
+    let mut words = scope.split_whitespace();
+    let first = words.next().unwrap_or("?");
+    // Behind an assignment or `env` a quoted value's words cannot be told from a program's.
+    if first.contains('=') || first.ends_with("env") {
+        return "env".into();
+    }
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let mut out = program.to_string();
+    if WITH_SUBCOMMAND.contains(&program)
+        && let Some(sub) = words.next().filter(plain)
+    {
+        out = format!("{out} {sub}");
+        let runs_scripts = matches!(program, "bun" | "npm" | "pnpm" | "yarn") && sub == "run";
+        if let Some(script) = words.next().filter(|w| runs_scripts && plain(w)) {
+            out = format!("{out} {script}");
+        }
+    }
+    out
+}
 
 /// The queue for the host's report (#2598): every running job and, when any waits, what holds the
 /// oldest. It only reads. `None` when a file of it cannot be read: a part would be a wrong count.
@@ -806,10 +845,6 @@ pub fn queue(
 ) -> Option<HeavyQueue> {
     readable(&dir(root).join("running"))?;
     let tickets_read = readable(&waiting_dir(root))?;
-    let said = |scope: String| match scope.char_indices().nth(SAID_MAX) {
-        None => scope,
-        Some(_) => scope.chars().take(SAID_MAX - 1).chain(['…']).collect(),
-    };
     let mut run = jobs(root);
     run.sort_by_key(|j| (j.admitted, j.pid));
     let running = run
@@ -818,7 +853,7 @@ pub fn queue(
             pid: j.pid,
             since: DateTime::from_timestamp(j.admitted, 0).unwrap_or_default(),
             cwd: j.cwd.clone(),
-            scope: j.scope.clone().map(said),
+            scope: j.scope.as_deref().map(harmless),
         })
         .collect::<Vec<_>>();
     // A dead waiter's ticket stays until the next prune.
@@ -1257,18 +1292,18 @@ mod tests {
         let marks = dir(root).join("running");
         std::fs::create_dir_all(&marks).unwrap();
         let jobs: Vec<Sleeper> = (0..7).map(|_| Sleeper::new()).collect();
-        let long = "x".repeat(SCOPE_MAX);
+        let long = "cargo test --token=s3cret /home/u/x";
         let cwd = "/home/u/.herdr/worktrees/agent-fleet/s-1234";
         for (n, job) in jobs.iter().enumerate() {
-            let m = mark(job.pid(), &long, cwd, at(50 - n as i64), "t");
+            let m = mark(job.pid(), long, cwd, at(50 - n as i64), "t");
             std::fs::write(marks.join(job.pid().to_string()), m).unwrap();
         }
         let q = queue(root, &rule(), unasked, 100).unwrap();
         assert_eq!(q.running.len(), 7);
         assert_eq!(q.running[0].pid, jobs[6].pid(), "oldest first");
-        let scope = q.running[0].scope.as_deref().unwrap();
-        assert_eq!(scope.chars().count(), SAID_MAX);
-        assert!(scope.ends_with('…'), "{scope}");
+        assert_eq!(q.running[0].scope.as_deref(), Some("cargo test"));
+        let said = serde_json::to_string(&q).unwrap();
+        assert!(!said.contains("s3cret"), "{said}");
         // What a report grows by with seven jobs: said in #2598's PR.
         let bytes = serde_json::to_string(&q).unwrap().len();
         assert!(bytes < 2000, "{bytes} bytes");
@@ -1281,11 +1316,28 @@ mod tests {
         };
         let q = queue(root, &floor, short_of_memory, 100).unwrap();
         let next = q.next.unwrap();
-        assert!(next.starts_with("next is held by memory"), "{next}");
+        assert!(next.contains("when more memory is free"), "{next}");
 
         // A mark that cannot be read: a directory in its place.
         std::fs::create_dir(marks.join("1")).unwrap();
         assert_eq!(queue(root, &rule(), unasked, 100), None);
+    }
+
+    #[test]
+    fn a_command_line_is_shown_without_its_arguments() {
+        for (line, shown) in [
+            ("cargo test --bin x -- token", "cargo test"),
+            ("bun run build --key s3cret", "bun run build"),
+            ("cargo run s3cret", "cargo run"),
+            ("/home/u/bin/deploy s3cret", "deploy"),
+            ("sh -c TOKEN=s3cret make", "sh"),
+            ("env A=one two cargo test", "env"),
+            ("TOKEN=s3cret cargo test", "env"),
+            ("git https://u:s3cret@host/r", "git"),
+            ("cargo s3cret", "cargo"),
+        ] {
+            assert_eq!(harmless(line), shown, "{line}");
+        }
     }
 
     #[test]
@@ -1799,7 +1851,7 @@ mod tests {
             std::fs::remove_file(dir(root).join("running").join(jobs[i].pid().to_string())).unwrap()
         };
         let said = |l: f64, s: i64| list(root, &rule(), &load(l), s).unwrap().pop().unwrap();
-        assert!(said(3.0, 1100).contains("ceiling 3.00 (the merge gate's)"));
+        assert!(said(3.0, 1100).contains("under 3.00 needed (the merge gate's higher limit)"));
         assert!(!pass(root, &w[1], GATE, &jobs[1], load(3.0), 1100));
         assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), 1100));
         assert!(pass(root, &w[1], GATE, &jobs[1], load(2.5), 1100));
@@ -1812,7 +1864,7 @@ mod tests {
         // Fifteen minutes in the queue: now the gates wait for it, and it for the load.
         let late = 1000 + RELEASE_AFTER_S;
         let held = said(2.5, late);
-        assert!(held.ends_with("ceiling 2.00"), "{held}");
+        assert!(held.ends_with("under 2.00 needed."), "{held}");
         assert!(!pass(root, &w[3], GATE, &jobs[3], load(2.5), late));
         assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), late));
         assert!(!pass(
@@ -1845,15 +1897,18 @@ mod tests {
             lines[1],
             format!("waiting 1m10s pid {}: cargo clippy", b.pid())
         );
-        assert!(lines[2].starts_with("nothing holds"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("The next one starts within"),
+            "{lines:?}"
+        );
         let soon = list(root, &rule(), &calm(), 201).unwrap();
-        assert!(soon[2].contains("gap between starts: 2 s left"), "{soon:?}");
-        assert!(said(busy())[2].contains("held by load"));
+        assert!(soon[2].contains("starts in 2 s:"), "{soon:?}");
+        assert!(said(busy())[2].contains("less busy"));
         let low = Measure {
             pressed: true,
             ..calm()
         };
-        assert!(said(low)[2].contains("held by memory"));
+        assert!(said(low)[2].contains("more memory is free"));
     }
 
     /// #2374: the host's next try may stand behind a merge gate for long.

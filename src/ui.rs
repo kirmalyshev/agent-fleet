@@ -1,12 +1,11 @@
 //! Text views. Each is a pure function of the state and the current time.
 
-use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
-use crate::broadcast::agent_at;
+use crate::broadcast::{QueueJob, heavy_place, queues};
 use crate::event::AgentState;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
@@ -73,88 +72,44 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
-/// The best place (1 first) a job of `agent`'s has in its machine's heavy queue, and how many
-/// wait there (#2598). A job is an agent's by the folder it was started in.
-pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
-    let queues = s.resources.values();
-    queues
-        .filter(|r| r.resource == crate::heavy::HEAVY)
-        .find_map(|r| {
-            let at = r.waiting.iter().position(|w| {
-                let cwd = w.cwd.as_deref();
-                cwd.and_then(|c| agent_at(s, &r.host, c))
-                    .is_some_and(|a| a == agent)
-            })?;
-            Some((at + 1, r.waiting.len()))
-        })
-}
-
 /// Each machine's heavy queue (#2598): how many run and wait, each by its agent, and what holds
 /// the next one. Empty when nothing runs or waits.
 pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    let hosts: BTreeSet<&str> = (s.hosts.keys().map(String::as_str))
-        .chain(s.resources.values().map(|r| r.host.as_str()))
-        .collect();
-    for host in hosts {
-        let said = s.hosts.get(host);
-        let queue =
-            (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
-        let jobs = said.and_then(|h| h.heavy.as_ref());
-        let oldest = queue.and_then(|r| r.holder.as_ref());
-        let waiting = queue.map_or(&[][..], |r| &r.waiting);
-        let running = match jobs {
-            Some(q) => q.running.len(),
-            // An older host counts them and names only the oldest.
-            None => said
-                .and_then(|h| h.heavy_running)
-                .map_or(usize::from(oldest.is_some()), |n| n as usize),
-        };
-        if running == 0 && waiting.is_empty() {
-            continue;
-        }
+    for q in queues(s) {
+        let of = q.waiting.len();
         let _ = writeln!(
             out,
-            "\nHEAVY {host}: {running} run, {} wait for the machine",
-            waiting.len()
+            "\nHEAVY {}: {} run, {of} wait for the machine",
+            q.host, q.count
         );
-        let mut line = |what: &str, since, pid: u32, cwd: Option<&str>, scope: Option<&str>| {
-            let who = cwd
-                .and_then(|c| agent_at(s, host, c))
-                .map_or_else(|| format!("pid {pid}"), |a| short(a).to_string());
+        let mut line = |what: &str, j: &QueueJob| {
+            let who = j.agent.map_or_else(
+                || format!("no agent (process {})", j.pid),
+                |a| short(a).to_string(),
+            );
             let _ = writeln!(
                 out,
-                "  {what:<14} {:>7}  {who:<20} {}",
-                ago(now, since),
-                scope.unwrap_or("?")
+                "  {what:<14} {:>7}  {who:<24} {}",
+                ago(now, j.since),
+                j.scope.as_deref().unwrap_or("?")
             );
         };
-        match jobs {
-            Some(q) => {
-                for j in &q.running {
-                    line("runs", j.since, j.pid, j.cwd.as_deref(), j.scope.as_deref());
-                }
-            }
-            None => {
-                if let Some(h) = oldest {
-                    line(
-                        "runs (oldest)",
-                        h.since,
-                        h.pid,
-                        h.cwd.as_deref(),
-                        h.scope.as_deref(),
-                    );
-                }
-            }
+        let runs = if q.oldest_only {
+            "runs (oldest)"
+        } else {
+            "runs"
+        };
+        for j in &q.running {
+            line(runs, j);
         }
-        for (i, w) in waiting.iter().enumerate() {
-            let place = format!("waits {}/{}", i + 1, waiting.len());
-            line(&place, w.since, w.pid, w.cwd.as_deref(), w.scope.as_deref());
+        for (i, w) in q.waiting.iter().enumerate() {
+            line(&format!("waits {}/{of}", i + 1), w);
         }
-        if jobs.is_none() && running > usize::from(oldest.is_some()) {
+        if q.oldest_only && q.count > q.running.len() {
             let _ = writeln!(out, "  this host names only the oldest running job");
         }
-        if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
+        if let Some(next) = q.next {
             let _ = writeln!(out, "  {next}");
         }
     }
@@ -2114,7 +2069,7 @@ mod tests {
         for (who, scope) in [
             (" b ", "cargo test"),
             (" a ", "bun test"),
-            ("pid 91", "cargo build"),
+            ("(process 91)", "cargo build"),
         ] {
             let found = |l: &str| l.contains("runs ") && l.contains(who) && l.contains(scope);
             assert!(out.lines().any(found), "{who}: {out}");

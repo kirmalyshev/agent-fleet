@@ -4409,7 +4409,7 @@ mod tests {
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
         // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
-        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let no_seat = format!("{} in 20 min: less busy", crate::update::NO_SEAT);
         let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
         s.updates.clear();
         s.updates.insert("new".into(), try_at(5));
@@ -4418,7 +4418,7 @@ mod tests {
         s.updates.insert("old".into(), try_at(65));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
-        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("less busy"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // Behind every job by design: said only after half a day without a quiet moment.
         let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
