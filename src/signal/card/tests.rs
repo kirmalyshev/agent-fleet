@@ -52,7 +52,12 @@ fn last_message(transcript: &str) -> String {
 
 fn refused(s: &State, transcript: &str) -> bool {
     let message = last_message(transcript);
-    asks_question(&message) && uncarded(s, ME, &message, &turn(transcript).unwrap())
+    let steps = steps(&message);
+    !steps.is_empty() && uncarded(s, ME, &message, &steps, &turn(transcript).unwrap())
+}
+
+fn carded_not(s: &State, message: &str, turn: &Turn) -> bool {
+    uncarded(s, ME, message, &steps(message), turn)
 }
 
 const MISSED: [&str; 4] = [
@@ -107,12 +112,12 @@ fn an_open_card_named_in_the_turn_or_the_message_passes() {
     let t = fixture!("missed-limit");
     let turn = turn(t).unwrap();
     let message = format!("{} ({id})", last_message(t));
-    assert!(!uncarded(&s, ME, &message, &turn));
+    assert!(!carded_not(&s, &message, &turn));
     let called = Turn {
         said: format!("agent-fleet ask ls | grep {id}"),
         ..turn
     };
-    assert!(!uncarded(&s, ME, &last_message(t), &called));
+    assert!(!carded_not(&s, &last_message(t), &called));
 }
 
 /// #1461: three of the first seven refusals named the worker's own card to the operator.
@@ -134,9 +139,9 @@ fn another_agents_card_passes_when_the_message_names_it_to_the_operator() {
     let t = fixture!("missed-limit");
     let naming = |id: &str| format!("{} ({id})", last_message(t));
     let turn = turn(t).unwrap();
-    assert!(!uncarded(&s, ME, &naming(&mine), &turn));
+    assert!(!carded_not(&s, &naming(&mine), &turn));
     assert!(
-        uncarded(&s, ME, &naming(&for_agent), &turn),
+        carded_not(&s, &naming(&for_agent), &turn),
         "the operator is not asked by it"
     );
     let looked_up = Turn {
@@ -144,7 +149,7 @@ fn another_agents_card_passes_when_the_message_names_it_to_the_operator() {
         ..turn
     };
     assert!(
-        uncarded(&s, ME, &last_message(t), &looked_up),
+        carded_not(&s, &last_message(t), &looked_up),
         "the operator does not see the id"
     );
     let withdrawn = serde_json::from_value(json!({ "reason": "moot" })).unwrap();
@@ -159,7 +164,7 @@ fn another_agents_card_passes_when_the_message_names_it_to_the_operator() {
     e.re = Some(mine.clone());
     s.apply(&e.into_event());
     assert!(
-        uncarded(&s, ME, &naming(&mine), &looked_up),
+        carded_not(&s, &naming(&mine), &looked_up),
         "a closed card asks nothing"
     );
 }
@@ -195,7 +200,7 @@ fn only_a_question_of_the_message_itself_counts() {
         "Ставим три? Да.",
         "- the limit: five?\n- no more",
     ] {
-        assert!(asks_question(yes), "{yes}");
+        assert!(!steps(yes).is_empty(), "{yes}");
     }
     for no in [
         "Done.",
@@ -206,7 +211,7 @@ fn only_a_question_of_the_message_itself_counts() {
         "Run `test -f x ?` now.",
         "[the page](https://example.com/a?b=1) is up: https://example.com/?c=2",
     ] {
-        assert!(!asks_question(no), "{no}");
+        assert!(steps(no).is_empty(), "{no}");
     }
 }
 
@@ -232,5 +237,102 @@ async fn the_hook_is_silent_on_a_retry_a_subagent_and_other_events() {
         })
         .await;
         assert_eq!(got, None, "{key}");
+    }
+}
+
+/// #2565: two turns that ended with a step for the operator and no `?`.
+const SIGN_IN: &str = "The file was not uploaded: the store's sign-in has run out. Please run the sign-in when you are at the Mac. Paste this here:\n\n`! tool auth login --oauth && zsh scripts/upload.sh`";
+
+const MORNING: &str = "**What waits for you when you wake up:**\n\n1. Sign-in to the billing service: `! tool auth login --oauth && zsh scripts/upload.sh`\n2. A card from another lead on the board, `CARD`";
+
+fn others_card(s: &mut State) -> String {
+    let ask = serde_json::from_value(json!({ "question": "which?" })).unwrap();
+    apply_as(
+        "agent:h/s/lead",
+        s,
+        "2026-12-23T09:00:00Z",
+        Known::AskRaised(ask),
+    )
+}
+
+fn turn_at_noon() -> Turn {
+    Turn {
+        start: "2026-12-23T12:00:00Z".parse().unwrap(),
+        said: String::new(),
+    }
+}
+
+#[test]
+fn a_command_to_type_and_a_list_of_what_waits_need_a_card_each() {
+    let mut s = state(Level::RootCoordinator);
+    let other = others_card(&mut s);
+    let turn = turn_at_noon();
+    let morning = MORNING.replace("CARD", &other);
+    assert_eq!(steps(SIGN_IN).len(), 1, "{:?}", steps(SIGN_IN));
+    assert_eq!(steps(&morning).len(), 2, "{:?}", steps(&morning));
+    assert!(carded_not(&s, SIGN_IN, &turn));
+    // The card of the second step does not cover the first.
+    assert!(carded_not(&s, &morning, &turn));
+    let mine = raise(&mut s, "2026-12-23T12:01:00Z");
+    assert!(!carded_not(&s, SIGN_IN, &turn));
+    assert!(!carded_not(&s, &morning, &turn));
+    // The same card named in the next turn, beside the step.
+    let later = Turn {
+        start: "2026-12-23T13:00:00Z".parse().unwrap(),
+        ..turn_at_noon()
+    };
+    assert!(carded_not(&s, SIGN_IN, &later));
+    assert!(!carded_not(&s, &format!("{SIGN_IN} (card {mine})"), &later));
+    assert!(!carded_not(
+        &s,
+        &morning.replace("Sign-in", &format!("Sign-in ({mine})")),
+        &later
+    ));
+}
+
+#[test]
+fn one_card_does_not_cover_two_steps() {
+    let mut s = state(Level::RootCoordinator);
+    let two = "Merge the first one?\n\nAnd sign in to the store.\n\n`! tool login`";
+    assert_eq!(steps(two).len(), 2, "{:?}", steps(two));
+    raise(&mut s, "2026-12-23T12:01:00Z");
+    assert!(carded_not(&s, two, &turn_at_noon()));
+    raise(&mut s, "2026-12-23T12:02:00Z");
+    assert!(!carded_not(&s, two, &turn_at_noon()));
+}
+
+#[test]
+fn steps_are_read_from_orders_commands_and_what_waits() {
+    for yes in [
+        "Run this when you can: `tool login`",
+        "Paste this here:\n\n```\n! tool auth login\n```",
+        "Type `! gh auth login` at the prompt.",
+        "You need to approve the request on your phone.",
+        "Sign in to the console, then tell me.",
+        "Открой страницу и нажми «Разрешить».",
+        "С тебя только вход в консоль.",
+        "What waits for you:\n- the sign-in\n- the key",
+        "Что ждёт тебя:\n\n1. вход в консоль",
+    ] {
+        assert!(!steps(yes).is_empty(), "{yes}");
+    }
+    for no in [
+        "Done. The PR is open and its checks pass.",
+        "I ran the tests and opened the PR.",
+        "Next I will run the Mac job, then paste the result on the PR.",
+        "Nothing waits for you.",
+        "Nothing here needs you.",
+        "What waits for you: nothing.",
+        "**What waits for you:**\n- nothing",
+        "От тебя ничего не нужно.",
+        "Ничего от тебя не нужно, я запустил проверку и открыл PR.",
+        "Run time: 40 s. Open: two PRs.",
+        "You can open the page at https://example.com/board.",
+        "The script prints `! <command>` in its help.",
+        "> Run the sign-in, please.",
+        "```\nrun the tests?\n! x != y\n```",
+        "I told the agent to run the sweep and report back.",
+    ] {
+        assert!(steps(no).is_empty(), "{no}: {:?}", steps(no));
     }
 }
