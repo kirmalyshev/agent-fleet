@@ -1548,6 +1548,10 @@ impl Host {
                         Ok(info) => {
                             let epoch = self.agent_up(&pane, &info["agent"]).await;
                             self.note_server(&pane, server).await;
+                            // At once: the loop's next look may be 15 s away.
+                            if self.coordinator_pane().as_ref() == Some(&pane) {
+                                self.note_coordinator();
+                            }
                             self.watch_pane(pane, epoch);
                         }
                         Err(err) => {

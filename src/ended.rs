@@ -134,6 +134,14 @@ fn var(env: &[u8], key: &str) -> Option<String> {
 /// Keeps what tells the session in `pane` apart. `Ok(None)`: no program there keeps records of
 /// its sessions, and the pane at its shell is the whole proof.
 pub(crate) async fn capture(sock: &Mux, pane: &str) -> Result<Option<Held>> {
+    match shell_of(sock, pane).await? {
+        Some(shell) => held_in(shell),
+        None => Ok(None),
+    }
+}
+
+/// The shell of `pane`, where its multiplexer tells processes.
+pub(crate) async fn shell_of(sock: &Mux, pane: &str) -> Result<Option<u32>> {
     if !sock.has_processes(pane) {
         return Ok(None);
     }
@@ -141,7 +149,12 @@ pub(crate) async fn capture(sock: &Mux, pane: &str) -> Result<Option<Held>> {
     let Some(shell) = got["process_info"]["shell_pid"].as_u64() else {
         bail!("herdr names no shell for {pane}");
     };
-    held_under(shell as u32, &platform::processes())
+    Ok(Some(shell as u32))
+}
+
+/// The session held under `shell`: it reads the process table, so it blocks.
+pub(crate) fn held_in(shell: u32) -> Result<Option<Held>> {
+    held_under(shell, &platform::processes())
 }
 
 /// The session of the process nearest under `shell` that wrote a record of one.
