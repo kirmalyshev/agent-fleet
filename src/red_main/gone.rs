@@ -5,9 +5,8 @@
 
 use super::{Cache, checks, recipients, short, told};
 use crate::event::MsgSent;
-use crate::forge::github::text;
-use anyhow::{Context, Result};
-use serde_json::Value;
+use crate::forge;
+use anyhow::Result;
 use std::collections::BTreeMap;
 
 /// What was found of the workflow of one notice.
@@ -74,17 +73,16 @@ pub(super) async fn look(bin: &str, repo: &str, branch: &str, ci: &mut super::Ci
 }
 
 fn not_found(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("(HTTP 404)")
+    e.downcast_ref::<forge::NotFound>().is_some()
 }
 
 /// What stops workflow `id` from turning green; `None`: nothing, it is there.
 async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Result<Option<What>> {
-    let at = format!("repos/{repo}/actions/workflows/{id}");
-    let v: Value = match text(bin, &["api", &at]).await {
-        Ok(out) => serde_json::from_str(&out).context("gh api: bad JSON")?,
+    let (state, path) = match forge::workflow(bin, repo, id).await {
+        Ok(found) => found,
         Err(e) if not_found(&e) => {
             // A token that lost its rights gets this too, for the repository as well.
-            text(bin, &["api", &format!("repos/{repo}"), "--jq", ".id"]).await?;
+            forge::answers_for(bin, repo).await?;
             return Ok(Some(What::Removed {
                 path: None,
                 sha: None,
@@ -92,8 +90,6 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
         }
         Err(e) => return Err(e),
     };
-    let state = v["state"].as_str().context("the workflow has no state")?;
-    let path = v["path"].as_str().unwrap_or_default();
     let file = path.strip_prefix(FOLDER).and_then(|p| p.strip_prefix('/'));
     let missing = match file {
         Some(file) => !in_folder(bin, repo, branch, file).await?,
@@ -101,13 +97,13 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
     };
     if state == "deleted" || missing {
         let sha = match file {
-            Some(_) => removed_in(bin, repo, branch, id, path, cache).await,
+            Some(_) => removed_in(bin, repo, branch, id, &path, cache).await,
             None => None,
         };
-        let path = (!path.is_empty()).then(|| path.to_string());
+        let path = Some(path).filter(|p| !p.is_empty());
         return Ok(Some(What::Removed { path, sha }));
     }
-    Ok(match state {
+    Ok(match state.as_str() {
         "disabled_manually" => Some(What::Disabled),
         "disabled_inactivity" => Some(What::Stopped { id }),
         _ => None,
@@ -116,14 +112,11 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
 
 /// Whether the branch head has `name` in [`FOLDER`].
 async fn in_folder(bin: &str, repo: &str, branch: &str, name: &str) -> Result<bool> {
-    let branch = crate::merge::enc(branch);
-    let at = format!("repos/{repo}/contents/{FOLDER}?ref={branch}");
-    match text(bin, &["api", &at, "--jq", ".[].name"]).await {
-        Ok(out) => Ok(out.lines().any(|l| l == name)),
+    match forge::names_in(bin, repo, branch, FOLDER).await {
+        Ok(names) => Ok(names.iter().any(|n| n == name)),
         // No folder at all, if the token can list the repository's files.
         Err(e) if not_found(&e) => {
-            let root = format!("repos/{repo}/contents?ref={branch}");
-            text(bin, &["api", &root, "--jq", ".[].name"]).await?;
+            forge::names_in(bin, repo, branch, "").await?;
             Ok(false)
         }
         Err(e) => Err(e),
@@ -143,14 +136,9 @@ async fn removed_in(
     let key = format!("removed {repo} {id}");
     let found = match cache.old.get(&key) {
         Some(v) => v.as_str()?.to_string(),
-        None => {
-            let (path, branch) = (crate::merge::enc(path), crate::merge::enc(branch));
-            let at = format!("repos/{repo}/commits?path={path}&sha={branch}&per_page=1");
-            let out = text(bin, &["api", &at, "--jq", ".[0].sha // empty"])
-                .await
-                .ok()?;
-            Some(out.trim().to_string()).filter(|s| !s.is_empty())?
-        }
+        None => forge::last_commit_of(bin, repo, branch, path)
+            .await
+            .ok()??,
     };
     cache.used.lock().unwrap().insert(key, found.clone().into());
     Some(found)

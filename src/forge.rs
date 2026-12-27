@@ -96,6 +96,31 @@ pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>>
     github::open_heads(gh, repo, limit).await
 }
 
+/// The state and the file of CI workflow `id`; [`NotFound`] when the forge knows none.
+pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)> {
+    github::workflow(gh, repo, id).await
+}
+
+/// Whether the forge answers for `repo` at all.
+pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
+    github::answers_for(gh, repo).await
+}
+
+/// The names in folder `dir` of `branch`, `""` the root; [`NotFound`] when there is none.
+pub async fn names_in(gh: &str, repo: &str, branch: &str, dir: &str) -> Result<Vec<String>> {
+    github::names_in(gh, repo, branch, dir).await
+}
+
+/// The newest commit of `branch` that touched `path`, if any did.
+pub async fn last_commit_of(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    github::last_commit_of(gh, repo, branch, path).await
+}
+
 /// The newest `limit` CI runs of `repo`'s `branch` that `event` started, each with `fields`.
 pub async fn runs_started_by(
     gh: &str,
