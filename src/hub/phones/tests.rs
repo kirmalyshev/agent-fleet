@@ -437,6 +437,11 @@ const PATHS: &[(&str, Option<&str>)] = &[
         Some("a host's own, opened by its pane token"),
     ),
     ("/host/pane", Some("a host's own, opened by its pane token")),
+    (
+        "/peer/link",
+        Some("another hub's own, opened by its peer token"),
+    ),
+    ("/peer/tell", Some("a command's tell to another hub")),
     ("/board/goals/decisions", None),
     ("/board/panes", None),
     ("/board/pane", None),
