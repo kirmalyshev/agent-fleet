@@ -851,16 +851,19 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     }
     bed.closed.store(true, Ordering::SeqCst);
     bed.fail.store(true, Ordering::SeqCst);
-    let mut h = bed.hub.lock().unwrap();
-    press(&mut h, "p1", now(), not_a_goal()).unwrap();
-    assert_eq!(h.goal_presses.taken.len(), 1);
-    // Something for the commit that fails: a held close writes nothing yet.
-    h.clear_note("x").unwrap();
-    drop(h);
+    {
+        let mut h = bed.hub.lock().unwrap();
+        press(&mut h, "p1", now(), not_a_goal()).unwrap();
+        assert_eq!(h.goal_presses.taken.len(), 1);
+        // Something for the commit that fails: a held close writes nothing yet.
+        h.clear_note("x").unwrap();
+    }
     bed.closed.store(false, Ordering::SeqCst);
     while bed.hub.lock().unwrap().progress.borrow().failed == 0 {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
+    bed.fail.store(false, Ordering::SeqCst);
+    crate::hub::commit::tests::until_open(&bed).await;
     let mut h = bed.hub.lock().unwrap();
     assert!(h.goal_presses.taken.is_empty());
     // A held close is no event: the person was answered, and it stays.

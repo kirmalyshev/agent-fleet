@@ -2,10 +2,15 @@
 //! put in the store's list; a thread of its own commits the list with its sync, outside the
 //! lock, and only then is it sent to the stream and answered. What arrives during a commit is
 //! the next one. A read of the state may run one commit ahead of the log.
+//!
+//! A commit that fails closes the list: every write is refused until one of the committer's
+//! own goes through.
 
+use std::fmt::Arguments;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::extract::{Request, State as AxState};
@@ -25,8 +30,41 @@ pub(super) struct Progress {
     pub(super) failed: u64,
 }
 
-/// What runs before each commit: nothing, or a test's hold or failure.
-pub(super) type Before = Box<dyn Fn() -> Result<()> + Send + Sync>;
+/// What runs before each commit: nothing, or a test's hold or failure. `true`: a commit of
+/// waiting writes; `false`: the committer's own try.
+pub(super) type Before = Box<dyn Fn(bool) -> Result<()> + Send + Sync>;
+
+/// `eprintln!` panics when stderr cannot be written, and that may be on the disk that is full.
+fn say(line: Arguments) {
+    let _ = writeln!(std::io::stderr(), "agent-fleet hub: {line}");
+}
+
+/// The wait before the first try, the longest one, and how long the list has to stay open for
+/// the next failure to count as a new one.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// How long a closed list waits between the committer's tries. A small write can go through
+/// where a batch does not: each failure soon after an opening doubles it, so that the state is
+/// not read again every second.
+#[derive(Default)]
+struct Pause {
+    last: Duration,
+    opened: Option<Instant>,
+}
+
+impl Pause {
+    fn closed(&mut self, now: Instant) -> Duration {
+        let soon = self.opened.is_some_and(|t| now.duration_since(t) < SETTLED);
+        self.last = if soon {
+            (self.last * 2).min(LONGEST_PAUSE)
+        } else {
+            FIRST_PAUSE
+        };
+        self.last
+    }
+}
 
 pub(super) struct Committer {
     waiting: Arc<Deferred>,
@@ -46,8 +84,15 @@ impl Committer {
         // Taken again under the writer's lock: `drain` may have committed the first one.
         let batch = self.waiting.batch(Duration::ZERO);
         let through = batch.last()?.0;
-        let went = (self.before)().and_then(|()| writer.commit(&batch));
+        let went = (self.before)(true).and_then(|()| writer.commit(&batch));
         Some((through, went))
+    }
+
+    /// A commit of the committer's own, of a value that changes: whether the log takes writes.
+    fn probe(&self) -> Result<()> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        (self.before)(false)?;
+        writer.set_meta("commit.probe", &chrono::Utc::now().to_rfc3339())
     }
 }
 
@@ -77,7 +122,7 @@ const READ_PAUSE: Duration = Duration::from_millis(2500);
 /// The hub cannot go on. A service manager starts it again (exit 75); in a bare pane a person
 /// does.
 fn end(why: &str) -> ! {
-    eprintln!("agent-fleet hub: {why}; ending");
+    say(format_args!("{why}; ending"));
     std::process::exit(75);
 }
 
@@ -94,7 +139,22 @@ impl Drop for EndsWithItsThread {
 
 fn run(committer: &Committer, hub: &Weak<Mutex<Hub>>, db: &Path) {
     let _ends = EndsWithItsThread;
+    let mut pause = Pause::default();
+    let mut wait = None;
     loop {
+        if committer.waiting.closed_since().is_some() {
+            std::thread::sleep(*wait.get_or_insert_with(|| pause.closed(Instant::now())));
+            if hub.upgrade().is_none() {
+                return;
+            }
+            if committer.probe().is_ok() {
+                committer.waiting.open();
+                pause.opened = Some(Instant::now());
+                wait = None;
+                say(format_args!("the log takes writes again"));
+            }
+            continue;
+        }
         let went = committer.write(Duration::from_millis(100));
         let Some(shared) = hub.upgrade() else { return };
         let Some((through, went)) = went else {
@@ -117,6 +177,14 @@ fn run(committer: &Committer, hub: &Weak<Mutex<Hub>>, db: &Path) {
 }
 
 impl Hub {
+    /// One line on stderr for a write of the hub's own that failed; none while the list is
+    /// closed, which was said once and would be met on every pass.
+    pub(super) fn complain(&self, line: Arguments) {
+        if self.store.closed_since().is_none() {
+            say(line);
+        }
+    }
+
     /// Sends what is committed up to `through` to the followers and wakes who waits for it.
     fn committed(&mut self, through: u64) {
         let Some(committer) = &self.committer else {
@@ -133,18 +201,20 @@ impl Hub {
 
     /// The commit rolled back: nothing of it, or of what queued behind it, is in the log, and
     /// nothing of it was sent. What was folded from it goes: the state is read from the log
-    /// anew, all under the lock, so that nobody is answered from half of it.
+    /// anew, all under the lock, so that nobody is answered from half of it. That read took
+    /// 0.16 s on a log of 1.16 million events; the list stays closed after it, so an outage
+    /// costs it once.
     /// Returns whether the decision book is to be read again: not while a reader is at it,
     /// which reads committed rows only and stays right.
     fn commit_failed(&mut self, why: &anyhow::Error) -> bool {
-        eprintln!(
-            "agent-fleet hub: COMMIT FAILED, the writes that waited are refused and the state \
-             is read from the log again: {why:#}"
-        );
         let Some(committer) = self.committer.clone() else {
             return false;
         };
-        committer.waiting.drop_all();
+        committer.waiting.close();
+        say(format_args!(
+            "COMMIT FAILED, the writes that waited are refused, no write is taken until one \
+             goes through, and the state is read from the log again: {why:#}"
+        ));
         let read = || {
             let state = crate::checkpoint::state_of(&self.store)?;
             Ok::<_, anyhow::Error>((state, self.store.len()?))
@@ -154,7 +224,7 @@ impl Hub {
             match read() {
                 Ok(read) => break read,
                 Err(e) if tries < READ_TRIES => {
-                    eprintln!("agent-fleet hub: the log cannot be read yet: {e:#}");
+                    say(format_args!("the log cannot be read yet: {e:#}"));
                     tries += 1;
                     std::thread::sleep(READ_PAUSE);
                 }
@@ -237,6 +307,8 @@ pub(super) mod tests {
         pub(in crate::hub) hub: Shared,
         pub(in crate::hub) closed: Arc<AtomicBool>,
         pub(in crate::hub) fail: Arc<AtomicBool>,
+        /// Commits of waiting writes fail, the committer's tries do not.
+        bad_batches: Arc<AtomicBool>,
         /// Commits begun, a held one too.
         commits: Arc<AtomicUsize>,
     }
@@ -247,16 +319,20 @@ pub(super) mod tests {
         let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
         let hub: Shared = Arc::new(Mutex::new(hub));
         let (closed, fail) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let bad_batches: Arc<AtomicBool> = Arc::default();
         let commits = Arc::new(AtomicUsize::new(0));
         let before: Before = {
             let (closed, fail, commits): (_, Arc<AtomicBool>, _) =
                 (closed.clone(), Arc::clone(&fail), commits.clone());
-            Box::new(move || {
+            let bad_batches = bad_batches.clone();
+            Box::new(move |batch| {
                 commits.fetch_add(1, Ordering::SeqCst);
                 while closed.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 anyhow::ensure!(!fail.load(Ordering::SeqCst), "disk full");
+                let bad = batch && bad_batches.load(Ordering::SeqCst);
+                anyhow::ensure!(!bad, "disk nearly full");
                 Ok(())
             })
         };
@@ -267,6 +343,7 @@ pub(super) mod tests {
             hub,
             closed,
             fail,
+            bad_batches,
             commits,
         }
     }
@@ -313,6 +390,12 @@ pub(super) mod tests {
         let id = id.as_str().unwrap();
         while !bed.hub.lock().unwrap().store.contains(id).unwrap() {
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    pub(in crate::hub) async fn until_open(bed: &Bed) {
+        while bed.hub.lock().unwrap().store.closed_since().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -426,9 +509,81 @@ pub(super) mod tests {
         assert!(bed.hub.lock().unwrap().state == before);
         assert_eq!(bed.hub.lock().unwrap().events, 1);
         bed.fail.store(false, Ordering::SeqCst);
+        until_open(&bed).await;
         // Sent again, it is taken as new.
         assert_eq!(post(&base, &lost).await.unwrap(), StatusCode::OK);
         assert_eq!(logged(&bed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_stays_full_closes_the_list_after_one_read_of_the_state() {
+        let bed = bed();
+        let base = served(&bed).await;
+        let kept = assign("agent:h/s/k", "task:p/k");
+        assert_eq!(post(&base, &kept).await.unwrap(), StatusCode::OK);
+        bed.fail.store(true, Ordering::SeqCst);
+        let events: Vec<_> = (0..3)
+            .map(|n| assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}")))
+            .collect();
+        let refused = StatusCode::INTERNAL_SERVER_ERROR;
+        assert_eq!(post(&base, &events[0]).await.unwrap(), refused);
+        // Writers go on over two tries of the committer's.
+        let tried = bed.commits.load(Ordering::SeqCst);
+        while bed.commits.load(Ordering::SeqCst) < tried + 2 {
+            for event in &events {
+                assert_eq!(post(&base, event).await.unwrap(), refused);
+            }
+            // What the log already has is a duplicate as ever.
+            assert_eq!(post(&base, &kept).await.unwrap(), StatusCode::OK);
+            assert_eq!(state(&base).await, StatusCode::OK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let mut hub = bed.hub.lock().unwrap();
+            hub.drain();
+            assert_eq!(hub.progress.borrow().failed, 1, "one read of the state");
+            assert!(hub.clear_note("x").is_err());
+            assert!(hub.stats_hub().unwrap()["cannot_write_since"].is_string());
+        }
+        bed.fail.store(false, Ordering::SeqCst);
+        until_open(&bed).await;
+        for event in &events {
+            assert_eq!(post(&base, event).await.unwrap(), StatusCode::OK);
+        }
+        assert_eq!(logged(&bed), 4);
+    }
+
+    /// The committer's try goes through and the batches do not: the tries get further apart.
+    #[tokio::test]
+    async fn a_list_that_closes_again_right_after_it_opened_waits_longer() {
+        let bed = bed();
+        let base = served(&bed).await;
+        bed.bad_batches.store(true, Ordering::SeqCst);
+        let began = Instant::now();
+        let mut n = 0;
+        while bed.hub.lock().unwrap().progress.borrow().failed < 3 {
+            n += 1;
+            let event = assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}"));
+            post(&base, &event).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 1 s before the first try and 2 s before the second; without the doubling 2 s in all.
+        assert!(began.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_pause_doubles_up_to_a_minute_and_starts_over_after_a_quiet_one() {
+        let mut pause = Pause::default();
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let wait = pause.closed(now);
+            waits.push(wait.as_secs());
+            now += wait;
+            pause.opened = Some(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(pause.closed(now + SETTLED), FIRST_PAUSE);
     }
 
     /// With a full disk every batch fails: one reader of the book, not one more for each.

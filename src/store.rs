@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::event::{Body, Event};
@@ -21,12 +22,32 @@ pub enum Held {
 /// A row leaves only after its commit, so a look in the list and then in the log finds it.
 #[derive(Default)]
 pub struct Deferred {
-    list: Mutex<(Vec<(u64, Held)>, u64)>,
+    list: Mutex<List>,
     more: Condvar,
 }
 
+#[derive(Default)]
+struct List {
+    rows: Vec<(u64, Held)>,
+    /// The ticket of the newest row ever pushed.
+    ticket: u64,
+    gate: Gate,
+}
+
+/// Whether the list takes writes. Closed from a failed commit until a write went through, so
+/// that a disk that stays full costs one read of the state and not one for each batch.
+/// [`Deferred::close`] and [`Deferred::open`] alone move it.
+#[derive(Default, Clone, Copy)]
+enum Gate {
+    #[default]
+    Open,
+    Closed {
+        since: DateTime<Utc>,
+    },
+}
+
 impl Deferred {
-    fn lock(&self) -> MutexGuard<'_, (Vec<(u64, Held)>, u64)> {
+    fn lock(&self) -> MutexGuard<'_, List> {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -36,16 +57,16 @@ impl Deferred {
     fn push(&self, items: impl IntoIterator<Item = Held>) {
         let mut list = self.lock();
         for item in items {
-            list.1 += 1;
-            let ticket = list.1;
-            list.0.push((ticket, item));
+            list.ticket += 1;
+            let ticket = list.ticket;
+            list.rows.push((ticket, item));
         }
         self.more.notify_one();
     }
 
     /// The ticket of the newest write ever held, 0 for none.
     pub fn last(&self) -> u64 {
-        self.lock().1
+        self.lock().ticket
     }
 
     /// What waits now, waiting at most `limit` for the first.
@@ -53,26 +74,52 @@ impl Deferred {
         let list = self.lock();
         let (list, _) = self
             .more
-            .wait_timeout_while(list, limit, |l| l.0.is_empty())
+            .wait_timeout_while(list, limit, |l| l.rows.is_empty())
             .unwrap_or_else(|e| e.into_inner());
-        list.0.clone()
+        list.rows.clone()
     }
 
     /// Takes out what has a ticket up to `through`: it is committed.
     pub fn take_through(&self, through: u64) -> Vec<Held> {
         let mut list = self.lock();
-        let n = list.0.partition_point(|(t, _)| *t <= through);
-        list.0.drain(..n).map(|(_, held)| held).collect()
+        let n = list.rows.partition_point(|(t, _)| *t <= through);
+        list.rows.drain(..n).map(|(_, held)| held).collect()
     }
 
-    /// Forgets all that waits: a commit failed, and what came after was checked against it.
-    pub fn drop_all(&self) {
-        self.lock().0.clear();
+    /// A commit failed: forgets all that waits, what came after was checked against it, and
+    /// takes no write until [`Deferred::open`].
+    pub fn close(&self) {
+        let mut list = self.lock();
+        list.rows.clear();
+        if matches!(list.gate, Gate::Open) {
+            list.gate = Gate::Closed { since: Utc::now() };
+        }
+    }
+
+    pub fn open(&self) {
+        self.lock().gate = Gate::Open;
+    }
+
+    pub fn closed_since(&self) -> Option<DateTime<Utc>> {
+        match self.lock().gate {
+            Gate::Open => None,
+            Gate::Closed { since } => Some(since),
+        }
+    }
+
+    fn refuse_closed(&self) -> Result<()> {
+        if let Some(since) = self.closed_since() {
+            anyhow::bail!(
+                "the hub cannot write its log since {}: send it again",
+                since.to_rfc3339_opts(SecondsFormat::Secs, true)
+            );
+        }
+        Ok(())
     }
 
     fn events<T>(&self, find: impl FnMut(&Arc<(Event, String)>) -> Option<T>) -> Option<T> {
         let list = self.lock();
-        let events = list.0.iter().filter_map(|(_, h)| match h {
+        let events = list.rows.iter().filter_map(|(_, h)| match h {
             Held::Event(e) => Some(e),
             Held::Meta(..) => None,
         });
@@ -251,6 +298,11 @@ impl Store {
         })
     }
 
+    /// Since when the writes are refused: [`Deferred::close`].
+    pub fn closed_since(&self) -> Option<DateTime<Utc>> {
+        self.deferred.as_ref()?.closed_since()
+    }
+
     /// Turns `append`, `bulk` and `set_meta` to wait in the list this returns; the looks
     /// (`contains`, `event`, `mentions_*`, `meta`) see what waits, the reads of the log do not.
     pub fn defer(&mut self) -> Arc<Deferred> {
@@ -307,6 +359,7 @@ impl Store {
         if self.contains(&e.id)? {
             return Ok(false);
         }
+        deferred.refuse_closed()?;
         let json = serde_json::to_string(e)?;
         deferred.push([Held::Event(Arc::new((e.clone(), json)))]);
         Ok(true)
@@ -322,7 +375,10 @@ impl Store {
                     unit.push(Held::Event(Arc::new((e.clone(), json))));
                 }
             }
-            deferred.push(unit);
+            if !unit.is_empty() {
+                deferred.refuse_closed()?;
+                deferred.push(unit);
+            }
             return Ok(());
         }
         // Dropped without a commit, it rolls back.
@@ -470,7 +526,8 @@ impl Store {
 
     /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
     /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
-    /// reads every row after `after`. Under the hub's lock only the rows appended since a
+    /// reads every row after `after`. All that waits for its commit is looked at, whatever
+    /// `after` is. Under the hub's lock only the rows appended since a
     /// search made outside it (`hub::Searched`).
     pub fn mentions_after(&self, value: &str, ty: Option<&str>, after: i64) -> Result<bool> {
         #[cfg(test)]
@@ -611,7 +668,7 @@ impl Store {
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         if let Some(deferred) = &self.deferred {
             let list = deferred.lock();
-            let waiting = list.0.iter().rev().find_map(|(_, h)| match h {
+            let waiting = list.rows.iter().rev().find_map(|(_, h)| match h {
                 Held::Meta(k, v) if k == key => Some(v.clone()),
                 _ => None,
             });
@@ -627,6 +684,7 @@ impl Store {
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         if let Some(deferred) = &self.deferred {
+            deferred.refuse_closed()?;
             deferred.push([Held::Meta(key.into(), value.into())]);
             return Ok(());
         }

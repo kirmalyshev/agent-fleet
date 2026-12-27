@@ -1052,12 +1052,12 @@ impl Hub {
                     // A failed write is tried again at the next poll. A refusal would be the
                     // same every time: dropped, so that it does not hold the goal for ever.
                     let again = matches!(e.why, Reject::Internal(_));
-                    eprintln!(
-                        "agent-fleet hub: \"Not a goal\" of {goal} (press {}) was not written{}: {:?}",
+                    self.complain(format_args!(
+                        "\"Not a goal\" of {goal} (press {}) was not written{}: {:?}",
                         held.press,
                         if again { "" } else { " and is dropped" },
                         e.why
-                    );
+                    ));
                     if again {
                         all = false;
                         continue;

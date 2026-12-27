@@ -560,6 +560,9 @@ impl Hub {
         if failed > 0 {
             vitals["commit_failures"] = json!(failed);
         }
+        if let Some(since) = self.store.closed_since() {
+            vitals["cannot_write_since"] = json!(since);
+        }
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
@@ -1873,7 +1876,7 @@ impl Hub {
                 )
                 .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
-                eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
+                self.complain(format_args!("the held answer to {ask} was not sent: {e:?}"));
                 all = false;
             }
         }
@@ -1929,7 +1932,7 @@ impl Hub {
             .collect();
         for e in due {
             if let Err(err) = self.append(e) {
-                eprintln!("agent-fleet hub: an answer was not handed on: {err:?}");
+                self.complain(format_args!("an answer was not handed on: {err:?}"));
             }
         }
     }
@@ -2549,7 +2552,7 @@ pub async fn serve(
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
-    commit::start(&shared, db, Box::new(|| Ok(())))?;
+    commit::start(&shared, db, Box::new(|_| Ok(())))?;
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
