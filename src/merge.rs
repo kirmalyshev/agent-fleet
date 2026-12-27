@@ -2160,12 +2160,9 @@ pub(crate) async fn run_detaching(
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    // GitHub may still answer for the base as it was before the batch's last merge.
-    let conflicts = match covered {
-        Some(c) => c.conflicts(a, &pr.base, &head).await?,
-        None => false,
-    };
-    let pushed = conflicts || mergeable == "CONFLICTING";
+    // A batch never rebuilds here: what it merges was checked against its base, GitHub may still
+    // answer for the base as it was before the batch's last merge, and `holds` refuses a conflict.
+    let pushed = covered.is_none() && mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.

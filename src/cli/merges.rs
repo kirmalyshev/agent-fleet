@@ -477,13 +477,17 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     if dry_run {
         return Ok(());
     }
+    if let Some((next, None)) = &next {
+        merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
+    }
     match members.as_slice() {
         [] => Ok(()),
         // One approved PR is the plain merge, at the same cost.
         [one] => {
             merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
-            // The one that merged is the one with built files: `next` is left out only for it.
-            if let Some((next, _)) = &next {
+            if let Some((next, Some(first))) = &next
+                && *first == one.pr
+            {
                 merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;
             }
             Ok(())
@@ -497,7 +501,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             for flake in &ran.flakes {
                 println!("flake: the stack of {flake:?} was red once and green on the same tree");
             }
-            if let Some((next, first)) = &next
+            if let Some((next, Some(first))) = &next
                 && ran.merged.contains(first)
             {
                 merge::stack::rebuild_next(&setup, &brake_state(ctx).await?, next, &say).await;

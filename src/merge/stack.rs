@@ -6,7 +6,7 @@
 //! Nothing merges that the check did not cover: the base must have the tree of the stack under
 //! the PR, and the merge about to be issued the tree of the stack with it (`Covered`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -97,16 +97,6 @@ pub(crate) struct Covered {
 }
 
 impl Covered {
-    /// Whether `head` conflicts with `base` as it is now.
-    pub(super) async fn conflicts(&self, a: &Ask<'_>, base: &str, head: &str) -> Result<bool> {
-        let co = (a.checkout)()?;
-        let tip = fetch(&co, base, &[a.pr]).await?;
-        let (_, conflicts) = rebuild::git_merge_tree(&co, head, &tip)
-            .await
-            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
-        Ok(!conflicts.is_empty())
-    }
-
     /// The base still has the tree the check built on, and merging `head` into it gives the tree
     /// the check ran.
     pub(super) async fn holds(&self, a: &Ask<'_>, base: &str, head: &str) -> Result<()> {
@@ -213,15 +203,19 @@ pub(crate) struct Candidate {
     /// Its head is not the one its READY named: merges of the base were taken into it, the
     /// runner's rebuild among them.
     updated: bool,
+    /// Why its required checks do not count yet.
+    waits: Option<String>,
+    /// The checks GitHub lists for its head.
+    listed: Vec<String>,
 }
 
 /// What a run would take, and what it prepares for the run after it.
 pub(crate) struct Gathered {
     /// The batch, in merge order.
     pub members: Vec<Candidate>,
-    /// The next PR that changes a built file: left out of this batch, and rebuilt on the base
-    /// once the batch's own has merged. With it, the number of that one.
-    pub next: Option<(Candidate, u64)>,
+    /// The PR with built files to rebuild on the base, left out of this batch: with a number,
+    /// once that PR of the batch has merged; without, now.
+    pub next: Option<(Candidate, Option<u64>)>,
 }
 
 /// What a PR does to the reducer, under a gate that replays the log for one.
@@ -309,15 +303,149 @@ pub(crate) async fn gather(
             c.held = !holds.is_empty();
         }
     }
-    let built = match ready.len() {
-        0 | 1 => Vec::new(),
-        _ => built_files(s, &base).await?,
-    };
-    Ok(order(ready, max, &built, say))
+    let built = built_files(s, &base).await?;
+    let stale = behind(s, &base, &built, &mut ready, say).await?;
+    let (ready, rebuild) = one_page(ready, &built, &stale, say);
+    let mut taken = order(ready, max, &built, say);
+    if let Some(c) = rebuild {
+        say(format!(
+            "#{} left out: {base} changed the built files after its head",
+            c.pr
+        ));
+        let mut members = taken.members.iter();
+        let first = members.find(|m| changes_built(m, &built)).map(|m| m.pr);
+        taken.next = Some((c, first));
+    }
+    if let Some((c, first)) = &taken.next {
+        let when = match first {
+            Some(_) => "once this batch's built files have merged",
+            None => "now",
+        };
+        say(format!("#{}: rebuilt on {} {when}", c.pr, c.base));
+    }
+    Ok(taken)
 }
 
-/// Rebuilds `next` on the base, now that the batch's PR with built files has merged, also where
-/// git merges it clean: its checks run while other batches go on, and it merges in a later one.
+fn changes_built(c: &Candidate, built: &[String]) -> bool {
+    c.files.iter().any(|f| built.contains(f))
+}
+
+/// Which PRs with built files are behind the base's last commit that changed one: merged, such a
+/// head may give built files that match no source (#2006). One that also conflicts elsewhere is
+/// taken out of `ready`, as no rebuild helps it. A head moved past its READY also waits for
+/// every required check GitHub has yet to list.
+async fn behind(
+    s: &Setup<'_>,
+    base: &str,
+    built: &[String],
+    ready: &mut Vec<Candidate>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<BTreeSet<u64>> {
+    let mut stale = BTreeSet::new();
+    let pages: Vec<u64> = ready
+        .iter()
+        .filter(|c| c.base == base && changes_built(c, built))
+        .map(|c| c.pr)
+        .collect();
+    if pages.is_empty() {
+        return Ok(stale);
+    }
+    let co = (s.checkout)()?;
+    let tip = fetch(&co, base, &pages).await?;
+    let paths: Vec<String> = built.iter().map(|p| format!(":(literal){p}")).collect();
+    let mut args = vec!["log", "-1", "--format=%H", tip.as_str(), "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let last = git(&co, &args)
+        .await
+        .map_err(|e| anyhow!("git log {base}: {e}"))?;
+    let required = crate::red_main::required_names(s.gh, s.repo, base)
+        .await
+        .with_context(|| format!("what {base} requires is unreadable"))?;
+    let mut stuck = BTreeSet::new();
+    for c in ready.iter_mut().filter(|c| pages.contains(&c.pr)) {
+        let holds = ["merge-base", "--is-ancestor", last.as_str(), c.sha.as_str()];
+        if last.is_empty() || git(&co, &holds).await.is_ok() {
+            let unlisted: Vec<&str> = required
+                .iter()
+                .filter(|n| !c.listed.contains(n))
+                .map(String::as_str)
+                .collect();
+            if c.updated && c.waits.is_none() && !unlisted.is_empty() {
+                c.waits = Some(format!("checks not listed yet: {}", unlisted.join(", ")));
+            }
+            continue;
+        }
+        let (_, conflicts) = rebuild::git_merge_tree(&co, &c.sha, &tip)
+            .await
+            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
+        if conflicts.iter().all(|f| built.contains(f)) {
+            stale.insert(c.pr);
+        } else {
+            let in_files = conflicts.join(", ");
+            say(format!(
+                "#{} left out: CONFLICTS with {base} in {in_files}",
+                c.pr
+            ));
+            stuck.insert(c.pr);
+        }
+    }
+    ready.retain(|c| !stuck.contains(&c.pr));
+    Ok(stale)
+}
+
+/// Leaves out the PRs whose checks do not count yet, and of those with built files each that must
+/// not be taken now. Also the one to rebuild, the first behind in order. While the checks of an
+/// updated one run, no other is taken or rebuilt, but a fix of main; one whose checks failed is
+/// no candidate, so it holds nothing back.
+fn one_page(
+    mut ready: Vec<Candidate>,
+    built: &[String],
+    stale: &BTreeSet<u64>,
+    say: &(dyn Fn(String) + Sync),
+) -> (Vec<Candidate>, Option<Candidate>) {
+    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
+    let flight = ready
+        .iter()
+        .find(|c| {
+            changes_built(c, built) && !stale.contains(&c.pr) && c.updated && c.waits.is_some()
+        })
+        .map(|c| c.pr);
+    let mut rebuild: Option<Candidate> = None;
+    ready.retain(|c| {
+        // A red main holds it: `order` says so, and it gets no push.
+        let page = changes_built(c, built) && (c.fixes_main || !c.held);
+        let why = if page && !c.fixes_main && flight.is_some_and(|f| f != c.pr) {
+            let f = flight.unwrap_or_default();
+            format!("#{f} is updated and its checks run: one PR with built files at a time")
+        } else if page && stale.contains(&c.pr) {
+            if rebuild.is_none() {
+                rebuild = Some(c.clone());
+                return false;
+            }
+            "behind the built files of its base: one rebuild at a time".to_string()
+        } else if let Some(why) = &c.waits {
+            why.clone()
+        } else {
+            return true;
+        };
+        say(format!("#{} left out: {why}", c.pr));
+        false
+    });
+    // A fix of main is rebuilt before another's built files go in and put it behind again.
+    if let Some(fix) = rebuild.as_ref().filter(|c| c.fixes_main) {
+        ready.retain(|c| {
+            let keep = c.fixes_main || !changes_built(c, built);
+            if !keep {
+                say(format!("#{} left out: #{} is rebuilt first", c.pr, fix.pr));
+            }
+            keep
+        });
+    }
+    (ready, rebuild)
+}
+
+/// Rebuilds `next` on its base, also where git merges it clean: its checks run while other
+/// batches go on, and it merges in a later one.
 /// Nothing waits here, and nothing fails: what goes wrong is said, and the PR stays as it was.
 pub(crate) async fn rebuild_next(
     s: &Setup<'_>,
@@ -338,7 +466,7 @@ pub(crate) async fn rebuild_next(
     };
     let text = format!(
         "agent-fleet merge: pushed {new}, `{}` merged into {} with the built files built from \
-         both, since a PR that changes them has just merged. The READY carries to it; it merges \
+         both, since `{0}` changed them after your head. The READY carries to it; it merges \
          in a later batch, once its checks pass. A push of yours on top needs a new READY.",
         next.base, next.sha
     );
@@ -358,11 +486,11 @@ async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
 }
 
 /// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
-/// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a batch of its own when it is
-/// first, else waits. The one that changes a built file goes last. At most one changes a built file: two built files that merge without a
-/// conflict may match no source, and the batch builds only on one. Any number change the
-/// reducer: the gate replays once over the stack, and a difference no body names halves the stack
-/// until its owner is found. One that names expected differences is the only one of them.
+/// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a
+/// batch of its own when it is first, else waits. At most one changes a built file: two built
+/// files that merge without a conflict may match no source. Any number change the reducer: the
+/// gate replays once over the stack, and a difference no body names halves the stack until its
+/// owner is found. One that names expected differences is the only one of them.
 fn order(
     mut ready: Vec<Candidate>,
     max: usize,
@@ -403,7 +531,6 @@ fn order(
         return none(vec![first]);
     }
     // The first taken PR that changes the reducer, and the first that changes a built file.
-    let changes_built = |c: &Candidate| c.files.iter().any(|f| built.contains(f));
     // The batch's one PR with built files: a fix of main, else one the runner or its author has
     // already brought onto the base, whose checks ran there. `--only`'s own order stands.
     let mut building = None;
@@ -411,14 +538,14 @@ fn order(
         let can = || {
             ready
                 .iter()
-                .filter(|c| !c.alone && c.base == first.base && changes_built(c))
+                .filter(|c| !c.alone && c.base == first.base && changes_built(c, built))
         };
         let chosen = can()
             .find(|c| c.fixes_main)
             .or_else(|| can().find(|c| c.updated));
         building = chosen.map(|c| c.pr);
     }
-    let mut next: Option<(Candidate, u64)> = None;
+    let mut next: Option<(Candidate, Option<u64>)> = None;
     let mut reducing: Option<(u64, Reducer)> = None;
     ready.retain(|c| {
         let file = c.files.iter().find(|f| built.contains(f));
@@ -427,7 +554,7 @@ fn order(
         } else if c.base != first.base {
             format!("its base is {}, not {}", c.base, first.base)
         } else if let (Some(f), Some(m)) = (file, building.filter(|m| *m != c.pr)) {
-            next = next.take().or_else(|| Some((c.clone(), m)));
+            next = next.take().or_else(|| Some((c.clone(), Some(m))));
             format!("changes the built file {f}, and so does #{m}: one such PR a batch")
         } else if let Some((m, first)) = reducing
             && c.reducer != Reducer::Untouched
@@ -452,27 +579,8 @@ fn order(
         say(format!("#{} left out: over --max {max}", c.pr));
     }
     ready.truncate(max);
-    // Rebuilt, it waits for the checks of its new head, and nothing should wait behind it. Under
-    // `--only` too.
-    let building = ready
-        .iter()
-        .position(|c| c.files.iter().any(|f| built.contains(f)));
-    if let Some(i) = building.filter(|i| i + 1 < ready.len()) {
-        let c = ready.remove(i);
-        say(format!(
-            "#{} goes last: its built files may need a rebuild, and then nothing waits for it",
-            c.pr
-        ));
-        ready.push(c);
-    }
     // Only behind a batch that takes one: `--max` may have cut it.
-    let next = next.filter(|(_, m)| ready.iter().any(|c| c.pr == *m));
-    if let Some((c, _)) = &next {
-        say(format!(
-            "#{}: rebuilt on {} once this batch's built files have merged",
-            c.pr, c.base
-        ));
-    }
+    let next = next.filter(|(_, m)| ready.iter().any(|c| Some(c.pr) == *m));
     let reducing: Vec<String> = ready
         .iter()
         .filter(|c| c.reducer != Reducer::Untouched)
@@ -527,9 +635,11 @@ async fn candidate(
         Err(e) if format!("{e:#}").contains("checks reported") => "[]".into(),
         Err(e) => return Err(e),
     };
-    match checks(&serde_json::from_str(&out).context("gh pr checks: bad JSON")?) {
+    let listed: serde_json::Value = serde_json::from_str(&out).context("gh pr checks: bad JSON")?;
+    let mut waits = None;
+    match checks(&listed) {
         Ok(None) => {}
-        Ok(Some(running)) => bail!("checks still run: {}", running.join(", ")),
+        Ok(Some(running)) => waits = Some(format!("checks still run: {}", running.join(", "))),
         // No required check at all: the gate is what proves it.
         Err(failed) if failed.is_empty() => {}
         Err(failed) => bail!("required check failed: {}", failed.join(", ")),
@@ -566,6 +676,13 @@ async fn candidate(
         files,
         reducer,
         updated,
+        waits,
+        listed: listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["name"].as_str().map(str::to_string))
+            .collect(),
     })
 }
 
@@ -758,9 +875,12 @@ impl<H: Hub> Runner<'_, H> {
         for &pr in prs {
             let sha = self.sha_of(pr)?;
             let a = self.s.ask(pr, &sha, &state);
-            // The head as it is now: a batch's own rebuild has not moved it yet.
-            let tree = rebuild::merge_tree(&a, &self.co, &self.base, &sha, &prev, self.say).await;
-            let tree = match tree {
+            // Git's answer alone: a PR with built files holds the base's own (`behind`).
+            let tree = rebuild::git_merge_tree(&self.co, &sha, &prev).await;
+            let tree = match tree.and_then(|(t, conflicts)| match conflicts.as_slice() {
+                [] => Ok(t),
+                _ => Err(conflicts.join(", ")),
+            }) {
                 Ok(t) => t,
                 Err(e) => {
                     let why = format!("CONFLICTS with {} and the PRs under it: {e}", self.base);
@@ -1242,13 +1362,20 @@ esac
             let say = |l| said.lock().unwrap().push(l);
             let state = self.hub.state().await.unwrap();
             let Gathered { members, next } = gather(&setup, &state, &[], 4, &say).await.unwrap();
-            let ran = run(&setup, &self.hub, &members, &say).await;
-            // As the command does, once the batch's PR with built files has merged.
-            if let (Ok(ran), Some((next, first))) = (&ran, next)
-                && ran.merged.contains(&first)
+            // As the command does.
+            if let Some((next, None)) = &next {
+                let state = self.hub.state().await.unwrap();
+                rebuild_next(&setup, &state, next, &say).await;
+            }
+            let ran = match members.is_empty() && next.is_some() {
+                true => Ok(Ran::default()),
+                false => run(&setup, &self.hub, &members, &say).await,
+            };
+            if let (Ok(ran), Some((next, Some(first)))) = (&ran, &next)
+                && ran.merged.contains(first)
             {
                 let state = self.hub.state().await.unwrap();
-                rebuild_next(&setup, &state, &next, &say).await;
+                rebuild_next(&setup, &state, next, &say).await;
             }
             (ran, said.into_inner().unwrap())
         }
@@ -1335,23 +1462,75 @@ esac
         }
     }
 
-    /// Two built files that merge clean may match no source (#1459), so a batch takes one PR
-    /// that changes them; its conflict with a base that moved is still built.
+    /// Main changed the built files after both heads: none is merged, or rebuilt and waited for
+    /// (#2006). The first is rebuilt and pushed, conflicting as it is, and a later run takes it.
     #[tokio::test]
-    async fn a_batch_takes_one_pr_that_changes_a_built_file_and_builds_it() {
+    async fn a_pr_behind_the_built_files_is_rebuilt_and_left_for_a_later_batch() {
         let f = Fleet::with(&[(1, "a"), (2, "b")], true);
         std::fs::write(f.work.join("src/c"), "c\n").unwrap();
         std::fs::write(f.work.join("built"), "c\nz\n").unwrap();
         sh(&f.work, &["add", "-A"]);
         sh(&f.work, &["commit", "-qm", "c"]);
         sh(&f.work, &["push", "-q", "origin", "main"]);
+        let origin = f.dir.path().join("origin.git");
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert!(ran.merged.is_empty(), "{said:?}");
+        assert_eq!(sh(&origin, &["show", "pr1:built"]), "a\nc\nz", "{said:?}");
+        assert_eq!(sh(&origin, &["show", "pr2:built"]), "b\nz");
+
         let (ran, said) = f.run().await;
         let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
         assert_eq!(ran.merged, vec![1], "{said:?}");
-        let why = "#2 left out: changes the built file built, and so does #1: one such PR a batch";
-        assert!(said.iter().any(|l| l == why), "{said:?}");
-        let origin = f.dir.path().join("origin.git");
-        assert_eq!(sh(&origin, &["show", "main:built"]), "a\nc\nz");
+        // #2 is rebuilt once #1's built files are in.
+        assert_eq!(sh(&origin, &["show", "pr2:built"]), "a\nb\nc\nz");
+    }
+
+    /// While an updated PR's checks run, no other with built files is taken or rebuilt, but a
+    /// fix of main.
+    #[test]
+    fn an_updated_pr_whose_checks_run_holds_the_others_with_built_files() {
+        let c = |pr: u64, file: &str, updated, waits: bool| Candidate {
+            pr,
+            sha: String::new(),
+            base: "main".into(),
+            ready: DateTime::UNIX_EPOCH + chrono::Duration::hours(pr as i64),
+            fixes_main: false,
+            held: false,
+            alone: false,
+            at: 0,
+            files: vec![file.into()],
+            reducer: Reducer::Untouched,
+            updated,
+            waits: waits.then(|| "checks still run: build".into()),
+            listed: Vec::new(),
+        };
+        let built = ["page".to_string()];
+        let stale = BTreeSet::from([3]);
+        let prs = |v: &[Candidate]| v.iter().map(|c| c.pr).collect::<Vec<_>>();
+        let quiet = |_| {};
+        let all = vec![
+            c(1, "page", false, false),
+            c(2, "page", true, true),
+            c(3, "page", false, false),
+            c(4, "x", false, false),
+        ];
+        let (ready, rebuild) = one_page(all.clone(), &built, &stale, &quiet);
+        assert_eq!(prs(&ready), [4]);
+        assert!(rebuild.is_none());
+
+        let mut fixed = all.clone();
+        fixed[2].fixes_main = true;
+        let (ready, rebuild) = one_page(fixed, &built, &stale, &quiet);
+        assert_eq!(prs(&ready), [4]);
+        assert_eq!(rebuild.map(|c| c.pr), Some(3));
+
+        // One whose checks run at the head its READY named holds nobody back.
+        let mut own = all;
+        own[1].updated = false;
+        let (ready, rebuild) = one_page(own, &built, &stale, &quiet);
+        assert_eq!(prs(&ready), [1, 4]);
+        assert_eq!(rebuild.map(|c| c.pr), Some(3));
     }
 
     /// A built file both PRs change the same way: git merges it clean, and it matches neither
@@ -1536,6 +1715,8 @@ esac
             files: Vec::new(),
             reducer: Reducer::Untouched,
             updated: false,
+            waits: None,
+            listed: Vec::new(),
         };
         let prs = |v: Gathered| v.members.iter().map(|c| c.pr).collect::<Vec<_>>();
         let quiet = |_| {};
@@ -1578,6 +1759,10 @@ esac
                 false => Reducer::Untouched,
             },
             updated: false,
+            waits: None,
+            listed: Vec::new(),
+            waits: None,
+            listed: Vec::new(),
         };
         let all = vec![
             c(1, 3, "web/x"),
@@ -1594,16 +1779,14 @@ esac
             members: taken,
             next,
         } = order(all, 4, &built, &say);
-        assert_eq!(next.map(|(c, m)| (c.pr, m)), Some((4, 2)));
+        assert_eq!(next.map(|(c, m)| (c.pr, m)), Some((4, Some(2))));
         // #3 and #5 both change the reducer: one batch takes both.
-        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 5, 2]);
+        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [2, 3, 1, 5]);
         assert_eq!(
             said.into_inner().unwrap(),
             [
                 "#4 left out: changes the built file page.html, and so does #2: one such PR a batch",
                 "#6 left out: over --max 4",
-                "#2 goes last: its built files may need a rebuild, and then nothing waits for it",
-                "#4: rebuilt on main once this batch's built files have merged",
                 "changes the reducer: #3, #5; a replay difference is one of theirs",
             ]
         );
