@@ -1,0 +1,18 @@
+# A change of one of these can change how the event log folds, so the merge gate replays the log
+# for it (#1052, #2714). One file, or a folder ending in `/`, to a line. Read by
+# scripts/merge-gate.sh and by src/merge/stack.rs; tests/replay_files.rs holds it to the fold.
+src/state.rs
+src/state/
+src/event.rs
+src/idle_state.rs
+src/agent_id.rs
+src/batch.rs
+src/handoff.rs
+src/handoff/
+src/pr_lifecycle.rs
+src/presence.rs
+src/proof.rs
+src/queued.rs
+src/retire_state.rs
+src/stall.rs
+src/tell.rs

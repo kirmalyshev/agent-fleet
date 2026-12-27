@@ -82,6 +82,11 @@ fn setup(t: &Path) -> (PathBuf, String) {
     .unwrap();
     std::fs::write(work.join("scripts/merge-gate.known-failures"), "").unwrap();
     std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/replay-files.txt"),
+        work.join("scripts/replay-files.txt"),
+    )
+    .unwrap();
+    std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gate-report.sh"),
         work.join("scripts/gate-report.sh"),
     )

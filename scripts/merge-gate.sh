@@ -509,8 +509,13 @@ else
 fi
 rm -f "$log"
 
-# The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
-reducer='^src/(state\.rs|state/|event\.rs|idle_state\.rs)'
+# The reducer replay (#1052). What it is run for: the list in the base tip and the one in the merge
+# result together, so a PR can add to the list its own gate reads and never take from it (#2714).
+reducer=$({ git show "$base_tip:scripts/replay-files.txt" 2>/dev/null || :
+    git show HEAD:scripts/replay-files.txt 2>/dev/null || :; } |
+    sed -e '/^#/d' -e '/^$/d' -e 's/\./\\./g' -e 's/[^/]$/&$/' | sort -u | paste -sd'|' -)
+# No list at all: every file.
+if [ -n "$reducer" ]; then reducer="^($reducer)"; else reducer=.; fi
 # The PRs whose own change touches them: in a stack, each must name the difference.
 touching() {
     if [ -z "$stack" ]; then
