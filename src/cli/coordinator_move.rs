@@ -96,7 +96,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
          access in the chat, where it runs any command without asking.\n\
          - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
          - Right after the start, open the chat `coordinator` and approve the commands that begin \
-         with `agent-fleet`: it is taking its place. Those that only look then run unasked.\n\
+         with `agent-fleet`: it is taking its place.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
          - The chat begins anew: it does not know the talk you had with the old coordinator. \
          Tasks, questions and messages stay.\n\
