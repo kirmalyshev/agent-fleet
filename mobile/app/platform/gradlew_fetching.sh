@@ -10,7 +10,12 @@ for wait in 20 60 ''; do
   off=; if [ $n -le "${FAIL_FETCHES:-0}" ]; then off=--offline; fi
   if "$dir/gradlew.real" $off --project-dir "$dir" --init-script "$dir/fetch.gradle" \
     --no-configuration-cache fleetFetch; then
-    exec "$dir/gradlew.real" --offline "$@"
+    got() { find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1" -type f | awk -F/ '{print $(NF-4)":"$(NF-3)":"$(NF-2)"  "$NF}' | sort; }
+    got >/tmp/before
+    "$dir/gradlew.real" "$@"; code=$?
+    echo "=== TEMP: fetched $(wc -l </tmp/before) files; the build downloaded these after it:"
+    comm -13 /tmp/before <(got)
+    exit $code
   fi
   [ -n "$wait" ] || break
   echo "gradlew: the downloads failed; again in $wait s" >&2
