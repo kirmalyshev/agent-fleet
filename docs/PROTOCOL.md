@@ -30,6 +30,12 @@ Three rules carry the design:
   single sequencer for the task-ownership writes (`task.assigned`, `task.unassigned` and
   `task.state`). It binds a specific
   address (default `127.0.0.1:7710`) and refuses `0.0.0.0` / `::`.
+  Writes that arrive while it commits go into the next commit together, outside its lock (#2649):
+  each is checked against those still waiting, but sent to the stream and answered only once it is
+  on the disk. `/state` and the board may show one a commit early. A commit that fails refuses
+  every write in it and behind it (500, send again), and the hub reads its state from the log anew.
+  It then takes no new write (500; an event already in the log is still a duplicate) until a commit
+  of its own goes through, tried after 1 s and, if that keeps flapping, up to 60 s apart.
 - **Host agent** (`agent-fleet host`): one per machine and herdr session. It publishes presence from
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
@@ -980,6 +986,12 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 (`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
+A host can be up here while its agents belong to another hub, so a tell may come from an agent
+this hub knows nothing of (#2634). `read`, `hook unread` and the ring then name the sender by its
+full id and `(of another hub)`. `tell` to that id is refused, naming the ref of its newest tell:
+the way back is a comment there. `tell <short name>` goes to the agent of this hub, and says so
+when an agent of another hub by that name told the caller.
+
 ```
 [fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
@@ -1211,7 +1223,7 @@ and neither is a change to wake on (#2097).
 
 Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
 `[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
-as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that `merge` does not merge there yet and a line starting with `/` is sent escaped, since GitLab runs such a line as a command. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that a line starting with `/` is sent escaped, since GitLab runs such a line as a command, and that its `merge` takes only a branch of the same project that holds its base, judges every job of every pipeline of the head (the builds OneDev runs on the preview run there on the head) and pushes only when GitLab itself says `mergeable`. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
@@ -2534,6 +2546,17 @@ the host re-reads it each minute.
   list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
   and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
+- Untagged images (#2473), `[sweep] docker_untagged = true` (the machine's fleet.toml;
+  default off), on a host whose daemon is local: a due sweep removes each image of `docker image ls --filter dangling=true` that no container (`ps -a`)
+  uses, that was made over 24 h ago and has been listed at every sweep for 24 h
+  (`docker-untagged.json` in the host's data dir; unreadable, unwritable or a clock that went
+  back: none goes), whose comment is `buildkit.dockerfile.v0` and that has no
+  tag and no digest, with `docker image rm --no-prune` and no `-f`. The other old ones are
+  kept lines with their size. Containers that cannot be read: none goes. Freed is the change of
+  `docker system df`'s image total. Without the key none goes, `docker-untagged.json` is kept
+  all the same, and at most once in 24 h one kept line gives how many would go, the sum of
+  their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
+  record that cannot be read or written makes no line.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -2939,6 +2962,12 @@ calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0),
 (30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.
+
+The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
+`free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
+owner (#2576). It is said once per free stretch of the lead; `lead_offers.json` in the host's
+data dir keeps what was said, and an entry goes once something has waited on the lead again or
+the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default

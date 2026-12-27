@@ -4659,6 +4659,9 @@ pub(crate) mod tests {
         (screen, echo): (&str, bool),
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let (host, fake, epoch) = fake_host(dir, status, program, (screen, echo)).await;
+        // The sender is an agent of this hub.
+        let lead = coordinator_role("agent:h/s/lead").into_event();
+        host.replica.lock().unwrap().append(&lead).unwrap();
         let mut msg = tell(kind).into_event();
         msg.ts -= chrono::Duration::hours(age_h);
         host.replica.lock().unwrap().append(&msg).unwrap();
