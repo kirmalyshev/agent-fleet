@@ -481,15 +481,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Release { notes, .. } = &cli.cmd {
+    if let Cmd::Release { commit, notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &forge::program()).await? {
+        match release::plan(&here, &forge::program(), commit.as_deref()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
                 }
                 println!("commit={}\nversion={}", r.commit, r.version);
             }
+            // Who named a commit asked for that one: not getting it is a failure.
+            Err(why) if commit.is_some() => anyhow::bail!("no release: {why}"),
             Err(why) => {
                 eprintln!("no release: {why}");
                 println!("commit=");

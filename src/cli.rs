@@ -288,6 +288,10 @@ pub(crate) enum Cmd {
         /// Print the plan. The only thing this command does yet.
         #[arg(long, required = true)]
         plan: bool,
+        /// Release this commit of `main` (40 hex characters): every check of it, the Mac's too,
+        /// must have passed, else the command fails and says what is missing.
+        #[arg(long)]
+        commit: Option<String>,
         /// Write the release notes to this file.
         #[arg(long)]
         notes: Option<std::path::PathBuf>,

@@ -2174,7 +2174,12 @@ cancelled, every rule's retire looks for it again before it runs, and a `retire`
 the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
-open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
+open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
+per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`
+does. For a reviewer in its author's tree whose pull request is merged or closed it also asks when
+every task of the reviewer has ended without a recorded review, and it asks again an hour after its
+own last ask while nothing above keeps the agent (#2437). A rule's refused retire rings nobody for
+it: `ps` lists it under `NOT CLEANED UP` with the reason while it rests since that refusal. A handoff of a
 worn-out implementer or of a lead past its context size waits for a running background job.
 A background job or a kept process may never end. Once every task of the agent has ended and it
 has idled 8 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
@@ -2553,6 +2558,16 @@ the host re-reads it each minute.
   pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
   each kept tree —
   with why — is a line in `sweep-last.json`; the INFO tell keeps only the one-line form below.
+- A record names a path, not the tree that stands there (#2795). A tree made after the last end
+  of every agent the records and the marker name for it, and after each one's last spawn answer
+  by ten minutes, is none of theirs: the sweep and `retire` leave it, the report saying `made
+  after its recorded owner had ended`. A tree whose own marker names one of them is theirs
+  however late it was made. For an agent the log has no end of, the path's
+  agentless-since is a bound too; with no bound at all this says nothing. A birth that cannot be
+  read keeps the tree. It is the birth of the tree's git admin dir, else the mtime of its
+  `commondir`, and no dead tree's clock starts before it. A retire of a gone agent then closes
+  its pane and succeeds, the tree untouched; `retire --worktree` by path refuses. Such a tree is
+  its maker's to remove.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
   connected repo whose directory or branch names exactly one non-lead agent of this host
