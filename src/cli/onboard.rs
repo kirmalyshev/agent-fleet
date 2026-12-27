@@ -628,9 +628,34 @@ async fn stray_server(instance: &str) -> Option<Line> {
     )))
 }
 
+/// A move into or out of services replaces the host, which would carry out a move into a chat.
+/// The way back to herdr does not ask: it is never blocked.
+pub(crate) fn services_at_rest(data_dir: &Path) -> Result<()> {
+    if !matches!(
+        run::stands(data_dir)?,
+        shift::At::Panes | shift::At::Services
+    ) {
+        anyhow::bail!(
+            "a move of the hub and the host into or out of services is not finished: run \
+             `agent-fleet setup` until it says it is, then this again"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2227: the way into the chat waits for a service move to be at rest.
+    #[test]
+    fn a_half_done_service_move_is_not_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        services_at_rest(dir.path()).unwrap();
+        let attempt = run::take_over(dir.path()).unwrap();
+        run::enter(dir.path(), attempt, shift::At::Written).unwrap();
+        assert!(services_at_rest(dir.path()).is_err());
+    }
 
     fn found(kind: &'static str, signed_in: Option<bool>) -> Found {
         Found { kind, signed_in }

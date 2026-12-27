@@ -54,6 +54,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     ) {
         bail!("the move needs the agents in herdr");
     }
+    crate::cli::onboard::services_at_rest(&data)?;
     match seat::read(&data) {
         Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => {}
         Read::Seat(s) => bail!("the coordinator is moved or on its way: {:?}", s.at),
