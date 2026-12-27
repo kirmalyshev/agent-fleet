@@ -1558,6 +1558,30 @@ pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
         .collect()
 }
 
+/// `session-records`: records of a program's sessions that cannot be read, so no handoff or
+/// rotation can prove an old session ended. `var` is this process's environment: an agent
+/// started with another config folder is not looked at.
+pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Finding> {
+    let detaching = crate::program::all()
+        .iter()
+        .filter_map(|p| p.detaching.as_ref());
+    detaching
+        .filter_map(|d| {
+            let folder = (d.folder)(var)?;
+            let why = (d.unreadable)(&folder);
+            let first = why.first()?;
+            Some(finding(
+                "session-records",
+                folder.display().to_string(),
+                format!(
+                    "{} of its session records cannot be read, first: {first}. Until they can, a handoff or rotation may not prove that the old session ended",
+                    why.len()
+                ),
+            ))
+        })
+        .collect()
+}
+
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -7262,6 +7286,29 @@ mod tests {
         // A local edit is the operator's own.
         put(&co, "a = 3\n");
         assert!(stale_fleet_toml_findings(&repos).is_empty());
+    }
+
+    #[test]
+    fn session_records_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap().to_string();
+        let found =
+            || session_record_findings(&|k| (k == "CLAUDE_CONFIG_DIR").then(|| folder.clone()));
+        assert!(found().is_empty(), "no records at all is not unreadable");
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.path().join("jobs/a")).unwrap();
+        std::fs::write(dir.path().join("sessions/1.json"), "{}").unwrap();
+        // Only the whole reader sees a record without its fields.
+        assert!(
+            found()[0].detail.starts_with("1 of its"),
+            "{:?}",
+            found()[0].detail
+        );
+        std::fs::write(dir.path().join("sessions/2.json"), "{").unwrap();
+        std::fs::write(dir.path().join("jobs/a/state.json"), "{").unwrap();
+        let two = found();
+        assert_eq!((two.len(), two[0].kind), (1, "session-records"));
+        assert!(two[0].detail.starts_with("2 of its"), "{}", two[0].detail);
     }
 
     #[test]
