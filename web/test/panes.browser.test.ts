@@ -991,3 +991,15 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
     }).finally(() => (panes = [seat]));
   });
 }
+
+test('a pane scrolled back in Herdr says so, until the hub says it is at its end (#2500)', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    const line = page.getByText('Scrolled back in Herdr. Typing goes to the end.');
+    assert.equal(await line.count(), 0);
+    pane.send(JSON.stringify({type: 'scrolled', back: true}));
+    await line.waitFor();
+    pane.send(JSON.stringify({type: 'scrolled', back: false}));
+    await line.waitFor({state: 'detached'});
+  }));

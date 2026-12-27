@@ -150,7 +150,9 @@ pub(crate) fn brief_head(state: &State, goal: &str, lead: bool) -> Result<String
         head += &format!(
             "Confirm the words you work to (`agent-fleet goal confirm {goal} {v}`) and write \
              `agent-fleet goal said {goal} \"...\"` when its state changes, not at each turn. When it is \
-             reached, ask with `agent-fleet goal close`; what waits on someone is `goal wait`.\n"
+             reached, ask with `agent-fleet goal close`; what waits on someone is `goal wait`.\n\
+             What the person says in a chat about it, write down in their words: `agent-fleet goal \
+             decide {goal} \"...\"`. A note is no approval.\n"
         );
     }
     Ok(head + "\n")

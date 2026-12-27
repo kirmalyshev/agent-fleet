@@ -1288,6 +1288,18 @@ impl Host {
                     &mut trep,
                 )
                 .await;
+                // Tool caches after all that, so what runs now is asked just before they go.
+                let apple = crate::platform::apple_running(&crate::platform::processes());
+                crate::sweep::relieve(
+                    crate::sweep::cache_candidates(&crate::sweep::tool_caches(), apple),
+                    crate::sweep::floor_line(),
+                    fs,
+                    probe,
+                    stop,
+                    retired_since,
+                    &mut trep,
+                )
+                .await;
             }
             rep.freed += pads.freed + trep.freed;
             rep.measured += pads.measured + trep.measured;

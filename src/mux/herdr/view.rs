@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -58,6 +60,9 @@ pub(crate) struct View {
     mux: Mux,
     session: String,
     pane: String,
+    /// Scrolled back in herdr when last asked, with each size. Its clones share it: one view's
+    /// check, another task's writes.
+    back: Arc<AtomicBool>,
 }
 
 /// One `observe`: the pipe whose closing ends it, and its lines.
@@ -87,6 +92,7 @@ impl View {
             mux: Mux::herdr(sock),
             session: session.into(),
             pane: pane.into(),
+            back: Arc::default(),
         }
     }
 
@@ -118,8 +124,39 @@ impl View {
             Some(pid) => tokio::task::spawn_blocking(move || tty(pid)).await.ok(),
             None => None,
         };
+        self.ask_scroll().await;
         read.flatten()
             .ok_or_else(|| "the pane's size cannot be read".into())
+    }
+
+    /// A pane scrolled back in herdr streams its old screen, and what is typed goes to a program
+    /// nobody sees (#2500). A herdr that does not say leaves it as it was.
+    async fn ask_scroll(&self) {
+        let got = herdr_call(&self.mux, "pane.get", json!({ "pane_id": self.pane })).await;
+        if let Some(n) = got
+            .ok()
+            .and_then(|v| v["pane"]["scroll"]["offset_from_bottom"].as_u64())
+        {
+            self.back.store(n > 0, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn scrolled_back(&self) -> bool {
+        self.back.load(Ordering::Relaxed)
+    }
+
+    /// Before anything is written: back to the newest lines. No call where the pane was last seen
+    /// there.
+    async fn bring_down(&self) -> Result<(), String> {
+        if !self.scrolled_back() {
+            return Ok(());
+        }
+        let params = json!({ "pane_id": self.pane, "offset_from_bottom": 0 });
+        herdr_call(&self.mux, "pane.scroll", params)
+            .await
+            .map_err(|_| "the pane is scrolled back in Herdr, which did not scroll it down")?;
+        self.back.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// `terminal session <verb>` on the pane, under `wrapper`.
@@ -156,7 +193,9 @@ impl View {
         self.session(DETACHED, "control", size).await.map(Fit::of)
     }
 
+    /// One write into the pane.
     async fn call(&self, method: &str, params: Value) -> Result<(), String> {
+        self.bring_down().await?;
         herdr_call(&self.mux, method, params)
             .await
             .map(|_| ())

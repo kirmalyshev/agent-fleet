@@ -1408,7 +1408,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
-                let onedev = forge::onedev_findings(&d).await;
+                let onedev = forge::server_findings(&d).await;
                 f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
                     if broken {
                         doctor::Finding {
@@ -1991,7 +1991,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
         Cmd::Read { .. } => return cli::tells::read(&ctx).await,
-        Cmd::Sent => return cli::tells::sent(&ctx).await,
+        Cmd::Sent { .. } => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
     }

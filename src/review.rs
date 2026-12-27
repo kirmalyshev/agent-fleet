@@ -1695,6 +1695,7 @@ async fn serve_with(
             t.project.clone(),
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Canceled,
+                reason: None,
             }),
         )
         .task(&task);
@@ -2568,6 +2569,7 @@ mod tests {
             "r",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Canceled,
+                reason: None,
             }),
         );
         e.task = Some(first.task.clone());
@@ -3388,6 +3390,7 @@ mod tests {
             "r",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         );
         done.task = Some("task:r/s-rv12-01234567".into());
@@ -3423,6 +3426,7 @@ mod tests {
             "r",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         )
         .task(&first_task)

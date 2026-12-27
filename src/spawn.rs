@@ -8687,6 +8687,7 @@ profile = "devin"
             "r",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task(task)

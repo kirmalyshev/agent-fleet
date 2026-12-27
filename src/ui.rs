@@ -61,6 +61,12 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
         };
         let _ = writeln!(out, "{id}  {:>7}  → {to}  {st}", ago(now, since));
     }
+    let me = s.current(me);
+    for (id, p) in s.across() {
+        if p.outgoing() && s.current(&p.from) == me {
+            out.push_str(&peer_line(id, p, now));
+        }
+    }
     if out.is_empty() {
         out.push_str("no tells sent in the last 24 h\n");
     }
@@ -151,6 +157,47 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
         if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
             let _ = writeln!(out, "  next: {next}");
         }
+    }
+    out
+}
+
+/// One tell across hubs (#2570), as `sent`, `read` and `ps` show it.
+pub fn peer_line(id: &str, p: &crate::state::PeerTell, now: DateTime<Utc>) -> String {
+    let reminded = if p.reminded { "  no answer" } else { "" };
+    format!(
+        "{id}  {:>7}  {} → {}  {} {}  {}{reminded}\n",
+        ago(now, p.since),
+        p.from,
+        p.to,
+        p.kind,
+        p.reference,
+        p.phase.word()
+    )
+}
+
+/// The `ps` and `board` section of the tells across hubs; nothing while there are none.
+fn across_section(out: &mut String, s: &State, now: DateTime<Utc>) {
+    if s.peer_tells.is_empty() {
+        return;
+    }
+    let open = s.across().iter().filter(|(_, p)| p.unanswered()).count();
+    let _ = writeln!(
+        out,
+        "\n== across hubs ({}, {open} unanswered)",
+        s.peer_tells.len()
+    );
+    out.push_str(&across(s, now));
+}
+
+/// Every tell across hubs, the unanswered first: what was asked of whom (#2570).
+pub fn across(s: &State, now: DateTime<Utc>) -> String {
+    let mut out: String = s
+        .across()
+        .iter()
+        .map(|(id, p)| peer_line(id, p, now))
+        .collect();
+    if out.is_empty() {
+        out.push_str("no tells across hubs\n");
     }
     out
 }
@@ -533,6 +580,7 @@ HOSTS
             );
         }
     }
+    across_section(&mut out, s, now);
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
             out,
@@ -991,6 +1039,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
             u.rings
         );
     }
+    across_section(&mut out, s, now);
     out.push('\n');
     out.push_str(&doctor(&crate::doctor::findings(s, now)));
     let _ = writeln!(out, "\n== hosts ({})", s.hosts.len());
@@ -1603,6 +1652,32 @@ mod tests {
         // #455: impl-2 is not up, so it is no report any more.
         assert!(out.contains("reports: impl-1 (impl)\n"), "{out}");
         assert!(role(&s, "agent:h/s/nobody", now).contains("no role declared"));
+    }
+
+    #[test]
+    fn a_tell_across_hubs_shows_its_state_in_sent_and_ps() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let p = crate::state::PeerTell {
+            from: "agent:h/s/lead".into(),
+            to: "peer:b/lead".into(),
+            kind: "ASK".into(),
+            reference: "o/r#1".into(),
+            text: "?".into(),
+            since: now,
+            phase: crate::state::PeerPhase::Read { at: now },
+            reminded: true,
+        };
+        s.peer_tells.insert("E".into(), p);
+        let line = "agent:h/s/lead → peer:b/lead  ASK o/r#1  read  no answer";
+        let mine = outbox(&s, "agent:h/s/lead", now);
+        assert!(mine.contains(line), "{mine}");
+        let other = outbox(&s, "agent:h/s/other", now);
+        assert!(!other.contains(line), "{other}");
+        for all in [ps(&s, now, &Default::default()), board(&s, now)] {
+            assert!(all.contains("== across hubs (1, 1 unanswered)"), "{all}");
+            assert!(all.contains(line), "{all}");
+        }
     }
 
     #[test]
