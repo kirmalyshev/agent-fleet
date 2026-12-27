@@ -344,8 +344,13 @@ impl Panes {
                     workspace,
                     shell,
                     program: None,
+                    typed: false,
                 }
             }
+        };
+        let made = MadePane {
+            typed: true,
+            ..made
         };
         let pane = made.pane.clone();
         self.made.put(MadePane {
@@ -412,6 +417,7 @@ impl Panes {
                 workspace: now.window.clone().unwrap_or_default(),
                 shell: now.shell,
                 program: Some(program),
+                typed: false,
             })
         })
         .await;
@@ -1523,30 +1529,45 @@ async fn coordinator(
                 // A coordinator that is just starting is waited for, whoever asked for it. One
                 // that waits in the queue for the spawn limits is not asked for again either.
                 let under_way = state(ctx).await.and_then(|s| starting(&s, &id, Utc::now()));
+                let (asked_at, mut sends) = (Utc::now(), false);
                 let spawned = match under_way {
                     Some(request) => answered(ctx, &request).await,
                     None if queued_coordinator(ctx, slug).await.is_some() => Ok(()),
-                    None => run_own_within(
-                        SPAWN_WAIT,
-                        ctx,
-                        checkout,
-                        socket,
-                        &[
-                            "spawn",
-                            slug,
-                            "--title",
-                            "coordinator",
-                            "--name",
-                            "coordinator",
-                            "--level",
-                            "root-coordinator",
-                            "--profile",
-                            &profile,
-                            "--as",
-                            &me,
-                        ],
-                    ),
+                    None => {
+                        sends = true;
+                        run_own_within(
+                            SPAWN_WAIT,
+                            ctx,
+                            checkout,
+                            socket,
+                            &[
+                                "spawn",
+                                slug,
+                                "--title",
+                                "coordinator",
+                                "--name",
+                                "coordinator",
+                                "--level",
+                                "root-coordinator",
+                                "--profile",
+                                &profile,
+                                "--as",
+                                &me,
+                            ],
+                        )
+                    }
                 };
+                // Which request was this command's own: `--remove` says so of its coordinator.
+                if sends && let Some(s) = state(ctx).await {
+                    let mine = s
+                        .spawns
+                        .iter()
+                        .find(|(_, s)| s.by == me && s.request.agent == id && s.since >= asked_at);
+                    if let Some((request, _)) = mine {
+                        panes.made.asked = Some(request.clone());
+                        panes.made.save(&ctx.paths.dir)?;
+                    }
+                }
                 let queued = queued_coordinator(ctx, slug).await;
                 if let Some(reason) = &queued {
                     say(note(format!(
@@ -2000,6 +2021,62 @@ fn take_skill_away(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The coordinator `--remove` is about to close, so that a person who was handed it, or started
+/// it, can tell which one goes. What no record says is said as unknown.
+fn which(
+    state: Option<&State>,
+    made: &Made,
+    pane: &MadePane,
+    id: &str,
+    place: &str,
+    label: Option<String>,
+    attach: &str,
+) -> String {
+    // The name is the agent's only when the hub has it in this very pane.
+    let known = state
+        .filter(|s| s.agents.get(id).and_then(|a| a.pane.as_deref()) == Some(pane.pane.as_str()));
+    let name = known.map_or("unknown", |_| id);
+    // Any program can name a window, and the hub holds an actor id to its prefix only: neither
+    // may draw over the question.
+    let shown = |s: &str| crate::ui::visible(s).replace('\n', "⟨U+000A⟩");
+    let sits = match label {
+        Some(label) => format!("{place} `{}`", shown(&label)),
+        None => format!("a {place} of unknown name"),
+    };
+    let since = pane.program.map_or_else(
+        || "unknown".to_string(),
+        |p| {
+            let at = p.started.format("%Y-%m-%d %H:%M UTC");
+            format!("{at}, {} ago", crate::ui::ago(Utc::now(), p.started))
+        },
+    );
+    let asked = match known.and_then(|s| start_of(s, id)) {
+        _ if pane.typed => "setup started it".to_string(),
+        Some((request, _)) if made.asked.as_ref() == Some(request) => "setup started it".into(),
+        // This fleet's own `/me` is `setup` and a person at this computer alike.
+        Some((_, spawn)) if id.strip_suffix("coordinator") == spawn.by.strip_suffix("me") => {
+            "started from this computer, by setup or by hand: which of the two is not recorded"
+                .into()
+        }
+        Some((_, spawn)) => format!("{} asked for it", shown(&spawn.by)),
+        None => "who asked for it: unknown".into(),
+    };
+    format!("The coordinator: {name}\n  in {sits} (`{attach}`)\n  running since {since}\n  {asked}")
+}
+
+/// What the multiplexer calls the window or workspace `pane` is in.
+async fn label_of(mux: &Mux, pane: &MadePane) -> Option<String> {
+    if matches!(mux, Mux::Tmux(_)) {
+        let pane = json!({ "pane_id": pane.pane });
+        let got = herdr_call(mux, "pane.window_name", pane).await.ok()?;
+        return got["window_name"].as_str().map(str::to_string);
+    }
+    let list = herdr_call(mux, "workspace.list", json!({})).await.ok()?;
+    let mut all = list["workspaces"].as_array()?.iter();
+    let found = all.find(|w| w["workspace_id"] == pane.workspace.as_str())?;
+    found["label"].as_str().map(str::to_string)
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
@@ -2068,11 +2145,21 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         None => herdr_command(&session),
     };
     refuse_with_agents(&ctx, ours.as_deref(), &attach).await?;
-    if ours.is_some() {
+    if let Some(pane) = made.pane(Role::Coordinator).filter(|_| ours.is_some()) {
+        let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
+        let (place, label) = match &mux {
+            Some(mux) => (to_open(mux, &session).1, label_of(mux, pane).await),
+            None => ("window", None),
+        };
+        let now = state(&ctx).await;
+        println!(
+            "{}",
+            which(now.as_ref(), &made, pane, &id, place, label, &attach)
+        );
         if !remote_board::person_reads() {
             println!(
-                "The coordinator that setup started still runs. Closing it takes a yes typed in \
-                 a terminal: nothing was taken away."
+                "The coordinator still runs. Closing it takes a yes typed in a terminal: nothing \
+                 was taken away."
             );
             std::process::exit(1);
         }
@@ -2219,6 +2306,61 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window's name and an asker's id come from other programs: neither may draw over the
+    /// question that follows.
+    #[test]
+    fn which_coordinator_shows_what_would_draw_on_the_terminal() {
+        use crate::event::{Actor, ActorKind, Envelope, Known};
+        let id = "agent:h/s/coordinator";
+        let by = "agent:h/s/x\u{1b}[2J";
+        let mut state = State::default();
+        for (kind, data) in [
+            (
+                "agent.up",
+                json!({"agent": id, "host": "h", "state": "idle", "pane": "%1"}),
+            ),
+            (
+                "spawn.requested",
+                json!({"name": "coordinator", "agent": id, "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "w"}),
+            ),
+        ] {
+            let body: Known = serde_json::from_value(json!({"type": kind, "data": data})).unwrap();
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: by.into(),
+            };
+            state.apply(&Envelope::new(actor, "p", body).into_event());
+        }
+        let pane = MadePane {
+            role: Role::Coordinator,
+            pane: "%1".into(),
+            workspace: "@1".into(),
+            shell: None,
+            program: None,
+            typed: false,
+        };
+        let label = Some("co\u{1b}[1A\nClose nothing".to_string());
+        let said = which(
+            Some(&state),
+            &Made::default(),
+            &pane,
+            id,
+            "window",
+            label,
+            "tmux",
+        );
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+        assert!(
+            said.contains("window `co⟨U+001B⟩[1A⟨U+000A⟩Close nothing`"),
+            "{said}"
+        );
+        assert!(
+            said.contains("agent:h/s/x⟨U+001B⟩[2J asked for it"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn gone_only_on_proof() {

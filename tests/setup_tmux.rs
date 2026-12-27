@@ -91,6 +91,73 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     });
 }
 
+/// #2151: with no terminal `--remove` says which coordinator it would close, and closes
+/// nothing: one that `setup` started, and one a person started by hand as `/me`.
+#[test]
+fn remove_says_which_coordinator_it_would_close() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let id = said
+        .split("the coordinator is up (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
+    let which = || {
+        let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+        assert!(!ok && said.contains("nothing"), "{said}");
+        said
+    };
+    let own = which();
+    for part in [
+        &format!("The coordinator: {id}"),
+        "in window `coordinator` (`tmux -L agent-fleet-default attach -t fleet`)",
+        "running since 2",
+        "setup started it",
+    ] {
+        assert!(own.contains(part), "no {part:?} in:\n{own}");
+    }
+
+    // One that a person started by hand as `/me`, which a later `setup` writes down.
+    let closed = home
+        .command("tmux")
+        .args(["kill-window", "-t", "fleet:coordinator"])
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{closed:?}");
+    soon("it is gone", || {
+        (!home.agent_fleet(&["ps"]).1.contains(&id)).then_some(())
+    });
+    let me = id.replace("/coordinator", "/me");
+    let (ok, said) = home.agent_fleet(&[
+        "spawn",
+        "o/r",
+        "--title",
+        "coordinator",
+        "--name",
+        "coordinator",
+        "--level",
+        "root-coordinator",
+        "--as",
+        &me,
+    ]);
+    assert!(ok, "{said}");
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let other = which();
+    assert!(
+        other.contains("by setup or by hand: which of the two is not recorded"),
+        "{other}"
+    );
+    assert!(
+        other.contains(" UTC, ") && other.contains(" ago\n"),
+        "{other}"
+    );
+    assert!(!other.contains("setup started it"), "{other}");
+}
+
 /// The host's last report is a moment old, of this very build, and its lock is free: it is
 /// gone, and `setup` starts one with no wait.
 #[test]
