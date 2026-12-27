@@ -152,9 +152,8 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `free-lead`, `old-tasks`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `ownerless`, `free-lead` and `old-tasks` are added by `main`; `bug` by `self_check`.
+    /// The kinds, and who handles each, are in `web/src/findings.ts`, held by the test
+    /// `every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -2395,8 +2394,32 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
 
+/// A hub restarts itself onto a replaced program; one that still differs from its machine's host
+/// after an hour did not, and serves nothing newer until a person restarts it (#2507).
+pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Finding> {
+    if now - h.since < Duration::hours(1) {
+        return None;
+    }
+    let which = if h.older {
+        "an older program"
+    } else {
+        "another program"
+    };
+    Some(finding(
+        "behind",
+        &h.host,
+        format!(
+            "the hub on {} runs {which}, {}; its host runs {}: restart the hub",
+            h.host,
+            short(Some(&h.commit)),
+            short(Some(&h.host_commit))
+        ),
+    ))
+}
+
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
+    out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;
