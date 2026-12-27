@@ -3,12 +3,66 @@
 
 use super::*;
 
-/// What `ask retire` writes as a card's cause, before the agent's id.
-pub(crate) const RETIRE_CARD: &str = "retire:";
 /// The option `ask retire` offers that lets the retire through.
 pub(crate) const YES: &str = "yes";
 
+/// The question `ask retire` writes about `agent`. It is the card's mark: an agent that writes
+/// the same with a plain `ask` has asked the person the very same thing.
+pub(crate) fn retire_question(agent: &str, standing_lead: bool) -> String {
+    let lead = if standing_lead {
+        ", a standing lead"
+    } else {
+        ""
+    };
+    format!("Retire {agent}{lead}?")
+}
+
+/// Whether `ask` is the card to retire `agent`; `lead`: it is a standing lead now, so only the
+/// card that says so will do.
+fn asks_to_retire(ask: &Ask, agent: &str, lead: bool) -> bool {
+    ask.options == [YES, "no"]
+        && (ask.question == retire_question(agent, true)
+            || !lead && ask.question == retire_question(agent, false))
+}
+
 impl State {
+    /// Whether `agent` is a standing lead: one a handoff replaced is not, the role moved on.
+    pub(crate) fn standing_lead(&self, agent: &str) -> bool {
+        use crate::event::Level::{DomainLead, RootCoordinator};
+        self.superseded(agent).is_none()
+            && matches!(
+                self.roles.get(agent).map(|r| r.level),
+                Some(DomainLead | RootCoordinator)
+            )
+    }
+
+    /// Whether `card` is a card to retire `agent`, in either form and any state.
+    pub(crate) fn is_retire_card(&self, card: &str, agent: &str) -> bool {
+        self.asks
+            .get(card)
+            .is_some_and(|a| asks_to_retire(a.ask(), agent, false))
+    }
+
+    /// The open card to retire `agent` that would still do, if there is one.
+    pub fn open_retire_card(&self, agent: &str) -> Option<&str> {
+        let lead = self.standing_lead(agent);
+        self.asks
+            .iter()
+            .find(|(id, a)| {
+                !matches!(a, AskState::Answered(_) | AskState::Withdrawn(_))
+                    && asks_to_retire(a.ask(), agent, lead)
+                    && !self.predates_this_life(id, agent)
+            })
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Ids are ULIDs: a card from before this life sorts before the `agent.up` that began it.
+    fn predates_this_life(&self, card: &str, agent: &str) -> bool {
+        self.agents
+            .get(agent)
+            .is_some_and(|a| card <= a.life.as_str())
+    }
+
     /// Whether `card` lets an agent retire `agent`: the card `ask retire` raised about it, since
     /// its present life began, answered `yes` by a press, and not used yet. `Err` says which.
     pub fn card_to_retire(&self, card: &str, agent: &str) -> Result<(), String> {
@@ -16,7 +70,7 @@ impl State {
             .asks
             .get(card)
             .ok_or(format!("there is no card {card}"))?;
-        if ask.ask().cause.as_deref() != Some(&format!("{RETIRE_CARD}{agent}")) {
+        if !asks_to_retire(ask.ask(), agent, self.standing_lead(agent)) {
             return Err(format!("card {card} is not about retiring {agent}"));
         }
         match ask {
@@ -28,8 +82,7 @@ impl State {
             AskState::Withdrawn(_) => return Err(format!("card {card} is withdrawn")),
             _ => return Err(format!("card {card} is not answered yet")),
         }
-        // Ids are ULIDs: a card from before this life sorts before the `agent.up` that began it.
-        if self.agents.get(agent).is_some_and(|a| *card <= *a.life) {
+        if self.predates_this_life(card, agent) {
             return Err(format!(
                 "card {card} is older than {agent}'s present life: ask again"
             ));
@@ -115,7 +168,7 @@ mod tests {
 
     fn card(id: &str, about: &str) -> Event {
         let body = serde_json::json!({
-            "question": "Retire?", "options": ["yes", "no"], "cause": format!("retire:{about}")
+            "question": retire_question(about, false), "options": ["yes", "no"]
         });
         let ask: AskRaised = serde_json::from_value(body).unwrap();
         ev(id, ActorKind::Agent, LEAD, Known::AskRaised(ask), None)
@@ -162,6 +215,29 @@ mod tests {
         // The agent came up anew after the card was raised.
         let newer = [card("02", AGENT), good[2].clone(), up("04")];
         assert!(why(&newer).contains("older than"));
+    }
+
+    #[test]
+    fn a_standing_lead_takes_the_card_that_says_so() {
+        let role = serde_json::json!({"agent": AGENT, "level": "domain-lead"});
+        let role = Known::AgentRole(serde_json::from_value(role).unwrap());
+        let plain = |id: &str, lead: bool| {
+            let body = serde_json::json!({
+                "question": retire_question(AGENT, lead), "options": ["yes", "no"]
+            });
+            let ask: AskRaised = serde_json::from_value(body).unwrap();
+            ev(id, ActorKind::Agent, LEAD, Known::AskRaised(ask), None)
+        };
+        let log = [
+            up("01"),
+            ev("011", ActorKind::Agent, LEAD, role, None),
+            plain("02", false),
+            answer("03", "02", "yes", false),
+            plain("04", true),
+        ];
+        let s = State::fold(&log);
+        assert!(s.card_to_retire("02", AGENT).is_err());
+        assert_eq!(s.open_retire_card(AGENT), Some("04"));
     }
 
     #[test]

@@ -968,17 +968,29 @@ where
         Some(AskCmd::Retire { agent, why }) => {
             let state = ctx.state().await?;
             let agent = crate::cli::ctx::resolve_in(&Ok(state.clone()), agent)?;
-            let lead = match crate::retire::standing_lead(&state, &agent) {
-                true => ", a standing lead",
-                false => "",
-            };
+            // An implementer's questions go to its lead, never to the operator.
+            let me = ctx.me().await?.id;
+            if let Some(lead) = state.addressee_of(&me) {
+                bail!("nothing was raised: tell your lead {lead}, who asks the person");
+            }
+            // The board shows no card of an agent with no role: nobody could answer it.
+            if !state.roles.contains_key(&me) {
+                bail!("nothing was raised: {me} has no declared role; tell your lead, who asks");
+            }
+            let yes = crate::state::YES;
+            if let Some(open) = state.open_retire_card(&agent) {
+                println!(
+                    "already asked: {open}; once it is answered {yes}: agent-fleet retire {agent} --card {open}"
+                );
+                return Ok(());
+            }
             let body = Known::AskRaised(AskRaised {
-                question: format!("Retire {agent}{lead}?"),
+                question: crate::state::retire_question(&agent, state.standing_lead(&agent)),
                 options: vec![crate::state::YES.into(), "no".into()],
                 context: Some(why.clone()),
                 rule: Some("closing an agent by hand".into()),
                 why: Some("no agent is retired by hand without your yes".into()),
-                cause: Some(format!("{}{agent}", crate::state::RETIRE_CARD)),
+                cause: None,
                 addressee: None,
                 passes: vec![],
                 note_options: vec![],

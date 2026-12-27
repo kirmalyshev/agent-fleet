@@ -4119,11 +4119,7 @@ pub fn request(
 /// handoff-replaced incarnation is not it — the role moved with the work (#699). The CLI's
 /// early answer and the host's `try_here` both ask this.
 pub fn standing_lead(state: &crate::state::State, agent: &str) -> bool {
-    state.superseded(agent).is_none()
-        && matches!(
-            state.roles.get(agent).map(|r| r.level),
-            Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
-        )
+    state.standing_lead(agent)
 }
 
 /// Why `retire <name>` must not ask `host` now: only its host agent can answer, and it has sent

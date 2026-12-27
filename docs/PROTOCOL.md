@@ -3306,10 +3306,12 @@ makes the answer `ok: false`. Two host agents on one machine serve a request onc
 lock, and an answered request is left alone). `agent-fleet retire` run on the agent's host waits up to
 30 s for the answers and prints each as `on <host>: …`.
 
-**An agent retires by hand only with the person's yes (#2674).** `retire <agent>` run by an agent
+**An agent retires by hand only with the person's yes (#2674).** An implementer, or an agent with no
+role, asks its lead, and a second `ask retire` while a card is open names that one. `retire <agent>` run by an agent
 is refused, on any host, itself included, unless `--card <id>` names a card that is good by the
-hub's state; with the hub away it is refused. A good card is one `ask retire <agent>` raised (its
-cause is `retire:<agent>`; the options are the fleet's, `yes` and `no`) since that agent's present
+hub's state; with the hub away it is refused. A good card asks the question `ask retire <agent>`
+writes, `Retire <agent>?` (`, a standing lead` before the `?` for one; a lead takes no other), with
+the options `yes` and `no`: the fleet writes both, and the question is the card's mark. It was raised since that agent's present
 life began, answered `yes` by a press, and named by no retire that is open or retired the agent: one
 that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). Even
 then `--decide delete` is refused, and a standing lead still needs `--replace-lead`. `retire

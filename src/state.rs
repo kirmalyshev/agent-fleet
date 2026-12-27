@@ -42,7 +42,7 @@ pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
-pub(crate) use retire_hand::{RETIRE_CARD, YES};
+pub(crate) use retire_hand::{YES, retire_question};
 
 mod asks;
 mod batches;
@@ -3110,10 +3110,7 @@ impl State {
                 let mut asked =
                     Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life);
                 // `re` also carries other things; a card only when it is a retire's (#2674).
-                asked.card = e.re.clone().filter(|re| {
-                    let cause = self.asks.get(re).and_then(|a| a.ask().cause.as_deref());
-                    cause.is_some_and(|c| c.starts_with(RETIRE_CARD))
-                });
+                asked.card = e.re.clone().filter(|re| self.is_retire_card(re, &d.agent));
                 self.retires.insert(e.id.clone(), asked);
             }
             Known::RetireResult(d) => {
