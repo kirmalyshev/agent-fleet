@@ -38,6 +38,7 @@ use crate::store::{Store, UnknownCursor};
 mod app;
 mod book;
 mod chats;
+mod commit;
 mod files;
 mod fonts;
 mod goals;
@@ -46,7 +47,7 @@ mod panes;
 mod phones;
 mod wait;
 
-/// How many recent `POST /events` timings the hub keeps for its percentiles.
+/// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
 
 pub struct Hub {
@@ -111,6 +112,10 @@ pub struct Hub {
     instance: Option<String>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
+    /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
+    committer: Option<Arc<commit::Committer>>,
+    /// How far it got, for the answers that wait.
+    progress: tokio::sync::watch::Sender<commit::Progress>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -380,6 +385,8 @@ impl Hub {
             events,
             board_start: ulid::Ulid::new().to_string(),
             board_cache: [None, None],
+            committer: None,
+            progress: Default::default(),
             waiters: wait::Waiters::default(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
@@ -549,6 +556,13 @@ impl Hub {
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
         vitals["events"] = json!(self.events);
+        let failed = self.progress.borrow().failed;
+        if failed > 0 {
+            vitals["commit_failures"] = json!(failed);
+        }
+        if let Some(since) = self.store.closed_since() {
+            vitals["cannot_write_since"] = json!(since);
+        }
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
@@ -953,9 +967,12 @@ impl Hub {
         if let Some(book) = self.book.get_mut() {
             book.apply(&self.state, &e);
         }
-        let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
-        let _ = self.tx.send((e.id.clone(), json));
-        self.waiters.changed();
+        // A write that waits for its commit is sent after it (`commit`).
+        if !self.store.is_deferred() {
+            let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
+            let _ = self.tx.send((e.id.clone(), json));
+            self.waiters.changed();
+        }
         Ok(Accepted {
             id: e.id,
             duplicate: false,
@@ -1859,7 +1876,7 @@ impl Hub {
                 )
                 .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
-                eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
+                self.complain(format_args!("the held answer to {ask} was not sent: {e:?}"));
                 all = false;
             }
         }
@@ -1915,7 +1932,7 @@ impl Hub {
             .collect();
         for e in due {
             if let Err(err) = self.append(e) {
-                eprintln!("agent-fleet hub: an answer was not handed on: {err:?}");
+                self.complain(format_args!("an answer was not handed on: {err:?}"));
             }
         }
     }
@@ -2535,6 +2552,7 @@ pub async fn serve(
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
+    commit::start(&shared, db, Box::new(|_| Ok(())))?;
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
@@ -2575,7 +2593,8 @@ pub async fn serve(
                         .release();
                     tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
                     // Between requests: one that writes twice (an answer) is not cut in half.
-                    let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    held.drain();
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
                     restart_in_place(&at)
                 },
@@ -2715,6 +2734,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     let links = Arc::new(link::Links::default());
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
+        .route("/events/batch", post(post_batch))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/decisions", get(get_decisions))
@@ -2757,6 +2777,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .merge(phones::operator_routes())
         .route("/ui/code", post(link::make).layer(Extension(links.clone())))
+        .layer(middleware::from_fn_with_state(
+            hub.clone(),
+            commit::committed,
+        ))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -3188,9 +3212,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = hub.goals_board(now) {
-        put(&mut body, b",\"goals\":", &goals)?;
-    }
+    put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
@@ -3554,24 +3576,79 @@ async fn post_event(
     let started = Instant::now();
     let gh = crate::forge::program();
     let result = take(&hub, &gh, raw, &scope).await;
-    let mut h = hub.lock().unwrap();
-    let outcome = match &result {
-        Ok(a) if a.duplicate => "duplicate",
-        Ok(_) => "accepted",
-        Err(Reject::BadRequest(_)) => "400",
-        Err(Reject::Forbidden(_)) => "403",
-        Err(Reject::Conflict(_)) => "409",
-        Err(Reject::Internal(_)) => "500",
+    let (status, outcome, body) = verdict(result);
+    hub.lock().unwrap().record(outcome, started);
+    (status, Json(body)).into_response()
+}
+
+/// What the hub says of one event it was sent: the status, its name in the counters, the body.
+fn verdict(result: Result<Accepted, Reject>) -> (StatusCode, &'static str, Value) {
+    let (status, outcome, why) = match result {
+        Ok(a) => {
+            let outcome = if a.duplicate { "duplicate" } else { "accepted" };
+            let body = json!({ "id": a.id, "duplicate": a.duplicate });
+            return (StatusCode::OK, outcome, body);
+        }
+        Err(Reject::BadRequest(m)) => (StatusCode::BAD_REQUEST, "400", m),
+        Err(Reject::Forbidden(m)) => (StatusCode::FORBIDDEN, "403", m),
+        Err(Reject::Conflict(m)) => (StatusCode::CONFLICT, "409", m),
+        Err(Reject::Internal(m)) => (StatusCode::INTERNAL_SERVER_ERROR, "500", m),
     };
-    h.record(outcome, started);
-    drop(h);
-    match result {
-        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate })).into_response(),
-        Err(Reject::BadRequest(m)) => error(StatusCode::BAD_REQUEST, &m),
-        Err(Reject::Forbidden(m)) => error(StatusCode::FORBIDDEN, &m),
-        Err(Reject::Conflict(m)) => error(StatusCode::CONFLICT, &m),
-        Err(Reject::Internal(m)) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+    (status, outcome, json!({ "error": why }))
+}
+
+/// The most lines of one `POST /events/batch` the hub takes.
+const BATCH_LINES: usize = 100;
+
+/// After this long a batch begins no further line: its sender waits `client::post_timeout`.
+const BATCH_BEGINS: Duration = Duration::from_secs(3);
+
+/// `POST /events/batch` (#2676): many events in one request, so that a replayed spool waits for
+/// one commit and not for one per line.
+async fn post_batch(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    EventJson(mut body): EventJson,
+) -> Response {
+    let Some(Value::Array(lines)) = body.get_mut("events").map(Value::take) else {
+        return error(StatusCode::BAD_REQUEST, "no `events` list");
+    };
+    let gh = crate::forge::program();
+    let results = take_batch(&hub, &gh, lines, &scope, BATCH_BEGINS).await;
+    Json(json!({ "results": results })).into_response()
+}
+
+/// Takes `lines` in order, each as `take` takes a single post, and answers them from the first:
+/// `status`, and what `POST /events` would have said, with the id that was sent on a refusal
+/// too. The answer is shorter than the request where the hub stopped: before a line that would
+/// answer 500, after `BATCH_LINES`, or once `begins` has passed. The first line is always begun.
+async fn take_batch(
+    hub: &Shared,
+    gh: &str,
+    lines: Vec<Value>,
+    scope: &Scope,
+    begins: Duration,
+) -> Vec<Value> {
+    let began = Instant::now();
+    let mut results = Vec::new();
+    for raw in lines.into_iter().take(BATCH_LINES) {
+        if !results.is_empty() && began.elapsed() >= begins {
+            break;
+        }
+        let started = Instant::now();
+        let id = raw["id"].clone();
+        let (status, outcome, mut body) = verdict(take(hub, gh, raw, scope).await);
+        hub.lock().unwrap().record(outcome, started);
+        if status.is_server_error() {
+            break;
+        }
+        body["status"] = status.as_u16().into();
+        if !status.is_success() {
+            body["id"] = id;
+        }
+        results.push(body);
     }
+    results
 }
 
 #[derive(Deserialize)]
@@ -3962,7 +4039,12 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         let hub = hub.lock().unwrap();
         let rx = hub.tx.subscribe();
         match hub.store.after(q.after.as_deref(), usize::MAX >> 1) {
-            Ok(backlog) => (backlog, rx),
+            Ok(mut backlog) => {
+                // Committed and not yet sent: it comes live, and must not come twice.
+                let unsent = hub.store.waiting_ids();
+                backlog.retain(|e| !unsent.contains(&e.id));
+                (backlog, rx)
+            }
             Err(e) => return read_error(e),
         }
     };
@@ -4598,6 +4680,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             })
         };
         assert!(post(&mut h, wait("#1")).is_err());
@@ -6713,6 +6796,16 @@ mod tests {
         }
     }
 
+    /// #2655: a page that gets no `goals` says the hub is older than goals.
+    #[tokio::test]
+    async fn the_board_of_a_fleet_with_no_goal_still_sends_goals() {
+        let (base, http) = board_server(hub()).await;
+        let board = http.get(format!("{base}/board")).bearer_auth("tok");
+        let body: Value = board.send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["goals"]["rows"], json!([]));
+        assert_eq!(body["goals"]["counts"]["goals"], 0);
+    }
+
     #[tokio::test]
     async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
         let mut h = hub();
@@ -7192,6 +7285,7 @@ console.log("ok");
                 repos: vec!["o/r".into()],
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
@@ -7199,6 +7293,7 @@ console.log("ok");
                 succeeds: true,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: Some(now),

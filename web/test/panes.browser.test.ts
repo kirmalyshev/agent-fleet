@@ -258,11 +258,12 @@ test('a phone opens Panes on the list, and a row opens that agent without the ba
   hub.open('#tab=panes&token=good', PHONE, async page => {
     await page.routeWebSocket(/\/board\/pane\?/, () => {});
     await page.getByRole('heading', {name: 'Panes'}).waitFor();
-    await page.getByRole('link', {name: /^Coordinator/}).click();
+    // The list's row, not the bar's Coordinator.
+    await page.locator('a[href="#panes/coordinator"]').click();
     await page.getByRole('button', {name: 'Back'}).waitFor();
-    assert.equal(await page.getByRole('link', {name: /^Agents/}).count(), 0);
+    assert.equal(await page.getByRole('link', {name: /^More/}).count(), 0);
     await page.getByRole('button', {name: 'Back'}).click();
-    await page.getByRole('link', {name: /^Agents/}).waitFor();
+    await page.getByRole('link', {name: /^More/}).waitFor();
   }));
 
 const termAsked = () => hub.asked.filter(path => path === '/board/app/test/term.js').length;

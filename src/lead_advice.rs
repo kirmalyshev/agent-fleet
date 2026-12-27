@@ -12,6 +12,9 @@ use crate::event::Level;
 use crate::fleet_config::LeadLimits;
 use crate::state::{CARD, State, Wait};
 
+mod offers;
+pub use offers::{OLD, Offer, Offers, offers};
+
 /// The window the waited hours are summed over.
 const WINDOW: Duration = Duration::hours(4);
 /// How often within `hold_min` the limits are read again.

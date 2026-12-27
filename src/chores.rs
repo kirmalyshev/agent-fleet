@@ -2182,6 +2182,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: None,
                 with_cleanup: None,
                 programs: None,

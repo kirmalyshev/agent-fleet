@@ -1211,6 +1211,9 @@ impl Host {
             if let Some(cache) = cache.as_deref() {
                 crate::sweep::sweep_chrome_scoped(cache, probe, &mut trep).await;
             }
+            // Old untagged images a build left, on every host with Docker (#2473).
+            let on = job.target_cfg.as_ref().is_ok_and(|c| c.docker_untagged);
+            crate::sweep::images::sweep(&self.cfg.data_dir, on, &mut trep).await;
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
                     // Asked: no free-space limit on the caches (#226); Docker keeps its own.
@@ -1246,13 +1249,18 @@ impl Host {
             // unpushed go whatever the free space.
             crate::sweep::sweep_scratch_clones(
                 &crate::transcripts::scratch_root(),
+                &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
                 probe,
                 crate::sweep::real_pr_head,
                 &mut trep,
             )
             .await;
+            // What a cut-off fetch left in a connected repository's pack folder (#2650).
+            let now = std::time::SystemTime::now();
+            crate::sweep::fetch_left::sweep(&job.repos, probe, now, &mut trep).await;
             if let Some(cli) = crate::devin::cli_dir() {
-                crate::devin::sweep_sessions(&cli, &mut trep).await;
+                let short = !job.floor_short.is_empty();
+                crate::devin::sweep_sessions(&cli, short, &mut trep).await;
                 crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
             }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
@@ -1260,12 +1268,18 @@ impl Host {
             let floor = !job.floor_short.is_empty();
             if floor {
                 let base = crate::tmpdir::base();
-                let cands = crate::sweep::floor_candidates(
-                    cache.as_deref(),
-                    base.as_deref(),
-                    &job.retired_tmp,
-                    &crate::sweep::build_caches(),
-                );
+                // It walks what is held and asks git there: off the runtime.
+                let (at, retired) = (cache.clone(), job.retired_tmp.clone());
+                let cands = tokio::task::spawn_blocking(move || {
+                    crate::sweep::floor_candidates(
+                        at.as_deref(),
+                        base.as_deref(),
+                        &retired,
+                        &crate::sweep::build_caches(),
+                    )
+                })
+                .await
+                .unwrap_or_default();
                 // A filesystem under twice the line is never short (`short_filesystems`): no
                 // sweep could lift it, so nothing on it goes.
                 let fs = |p: &Path| {

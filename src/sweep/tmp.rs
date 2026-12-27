@@ -138,6 +138,7 @@ pub async fn sweep_tmp(
         .collect();
     let mut clones = others.to_vec();
     clones.extend(walked.iter().flat_map(|w| w.2.clones.clone()));
+    let mut first = super::proof::Prover::new(others, pr_head);
     for (path, is_dir, found, walk_result) in walked {
         // A socket or another user's file inside: not the fleet's to judge, nor to report.
         if found.foreign {
@@ -145,7 +146,7 @@ pub async fn sweep_tmp(
         }
         let why = match walk_result {
             Err((_, why)) => Some(why),
-            Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
+            Ok(()) => judge(&path, is_dir, &found, &clones, &mut first, probe, pr_head).await,
         };
         let size = super::measured_sizes(&path).await;
         let bytes = size.disk;
@@ -153,7 +154,7 @@ pub async fn sweep_tmp(
             rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
-        match remove(&path, is_dir, uid, probe, pr_head).await {
+        match remove(&path, is_dir, uid, others, probe, pr_head).await {
             Ok(()) => {
                 if rep.took(&path, bytes) {
                     rep.measured += size.measured();
@@ -180,6 +181,7 @@ async fn judge(
     is_dir: bool,
     found: &Found,
     clones: &[PathBuf],
+    first: &mut super::proof::Prover,
     probe: Prober,
     pr_head: PrHead,
 ) -> Option<Keep> {
@@ -200,7 +202,10 @@ async fn judge(
     if is_dir && let Some(why) = lends(path, clones) {
         return Some(why);
     }
-    prove(path, found, pr_head).await.err().map(|(_, why)| why)
+    prove(path, found, first, pr_head)
+        .await
+        .err()
+        .map(|(_, why)| why)
 }
 
 /// Remove `path`, proven by `judge`. The PR lookups take time: it is walked and proven again.
@@ -208,6 +213,7 @@ async fn remove(
     path: &Path,
     is_dir: bool,
     uid: u32,
+    checkouts: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
 ) -> Result<(), Keep> {
@@ -232,7 +238,14 @@ async fn remove(
     if walk(path, &mut again).is_err()
         || again.foreign
         || !old(&again)
-        || prove(path, &again, pr_head).await.is_err()
+        || prove(
+            path,
+            &again,
+            &mut super::proof::Prover::new(checkouts, pr_head),
+            pr_head,
+        )
+        .await
+        .is_err()
     {
         return Err(Keep::plain("changed since the proof"));
     }

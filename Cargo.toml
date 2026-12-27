@@ -10,6 +10,8 @@ keywords = ["agents", "ai", "coding-agents", "herdr", "event-sourcing"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+# A token sent to git as a password (GitLab).
+base64 = "0.22"
 # The host dials the hub for its panes (#2500).
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 anyhow = "1"
@@ -37,6 +39,8 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "defau
 getrandom = "0.4"
 subtle = "2"
 blake2 = "0.11"
+# SHA-256 of a downloaded program (#2374); TLS compiles it already.
+ring = "0.17"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]

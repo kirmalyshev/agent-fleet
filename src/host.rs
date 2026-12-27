@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
 mod presence;
@@ -1318,6 +1319,7 @@ impl Host {
                 succeeds: Some(true),
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
                 programs: Some(programs()),
@@ -1481,6 +1483,8 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
+                // Written once every reader has it (#2598).
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -4638,6 +4642,9 @@ pub(crate) mod tests {
         (screen, echo): (&str, bool),
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let (host, fake, epoch) = fake_host(dir, status, program, (screen, echo)).await;
+        // The sender is an agent of this hub.
+        let lead = coordinator_role("agent:h/s/lead").into_event();
+        host.replica.lock().unwrap().append(&lead).unwrap();
         let mut msg = tell(kind).into_event();
         msg.ts -= chrono::Duration::hours(age_h);
         host.replica.lock().unwrap().append(&msg).unwrap();
@@ -6129,6 +6136,7 @@ pub(crate) mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     programs: None,

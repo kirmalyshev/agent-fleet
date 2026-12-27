@@ -34,6 +34,7 @@ mod dev;
 mod devin;
 mod did;
 mod doctor;
+mod ended;
 mod event;
 mod files;
 mod fleet_config;
@@ -1323,7 +1324,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     if *json {
                         println!("{}", serde_json::to_string_pretty(&missing)?);
                     } else if !missing.is_empty() {
-                        print!("{}", ui::doctor(&missing));
+                        print!("{}", ui::doctor(&missing, &[]));
                     }
                     return Err(e);
                 }
@@ -1438,6 +1439,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            f.extend(doctor::free_lead_findings(&lead_watch::offered(
+                &state,
+                crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
+            )));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1686,7 +1691,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}", ui::doctor(&f));
+                print!(
+                    "{}{}",
+                    ui::doctor(&f, &doctor::shared_files(&state)),
+                    ui::heavy(&state, now)
+                );
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,
