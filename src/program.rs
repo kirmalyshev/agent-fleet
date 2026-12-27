@@ -46,6 +46,9 @@ pub(crate) struct Program {
     /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
     /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
     pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// What a person typed in its session since a byte of the transcript (#2509), and where the
+    /// read ended; `None`: not known, and nothing typed in its pane is kept.
+    pub typed: Option<crate::typed::Since>,
     /// What Shift+Enter in its pane types (#2093): the bytes its input box takes for a new line;
     /// `None`: not known, and the terminal's own Enter goes to it.
     pub newline: Option<&'static str>,
@@ -84,6 +87,8 @@ pub(crate) struct Detaching {
     pub held: HeldBy,
     /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
     pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
+    /// Why each record that cannot be read cannot; empty when `records` reads them all.
+    pub unreadable: fn(&std::path::Path) -> Vec<String>,
     /// Whether it ever ran a session in the background: where not, no other record is read.
     pub has_background: fn(&std::path::Path) -> bool,
     /// Whether its record of the process `pid` says a background session.

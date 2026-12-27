@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use serde_json::{Value, json};
 
+use crate::short_cmd::ShortCmd;
 use crate::state::State;
 
 /// Wire protocol. Bumped on a breaking change to the envelope or a core type.
@@ -461,7 +463,7 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
-    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    /// One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.
     #[serde(rename = "red.dismissed")]
     RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
@@ -1158,7 +1160,7 @@ pub struct PrState {
     /// writers; no writer sets it yet (wire rule, step 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
-    /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
+    /// #2573: the PR's title, from the listing the writer reads.
     #[serde(deserialize_with = "some_title")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<ForgeTitle>,
@@ -1175,6 +1177,15 @@ const TITLE_MOST: usize = 200;
 pub struct ForgeTitle(String);
 
 impl ForgeTitle {
+    /// A forge's words as a title; none where cleaning leaves nothing.
+    pub fn said(words: &str) -> Option<Self> {
+        Some(Self::from(words.to_string())).filter(Self::has_words)
+    }
+
+    fn has_words(&self) -> bool {
+        !self.0.trim().is_empty()
+    }
+
     /// The words, for the page to draw as plain text. `tests/forge_title.rs` holds its callers.
     pub fn for_page(&self) -> &str {
         &self.0
@@ -1196,7 +1207,7 @@ impl From<String> for ForgeTitle {
 /// A title with nothing left after cleaning is none.
 fn some_title<'de, D: Deserializer<'de>>(said: D) -> Result<Option<ForgeTitle>, D::Error> {
     let title = Option::<ForgeTitle>::deserialize(said)?;
-    Ok(title.filter(|t| !t.0.trim().is_empty()))
+    Ok(title.filter(ForgeTitle::has_words))
 }
 
 impl std::fmt::Debug for ForgeTitle {
@@ -1428,8 +1439,8 @@ pub struct HostHealth {
     /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
-    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).
-    /// No host writes it yet: the hub and every host must read it first.
+    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598);
+    /// absent from an older host, one with no `[heavy]` section, or one that could not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy: Option<HeavyQueue>,
     /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
@@ -1539,9 +1550,10 @@ pub struct HeavyJob {
     pub since: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Its command line.
+    /// Its command line, cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub scope: Option<ShortCmd>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -1845,7 +1857,9 @@ pub struct PaneRefused {
     pub host: String,
     pub pane: String,
     pub agent: String,
-    pub command: String,
+    #[schemars(with = "String")]
+    // lint-allow(wire): the same field, a string on the wire as before; only its Rust type is new.
+    pub command: ShortCmd,
 }
 
 /// A host's latest read of one thing it watches (a log's last refusal line, a unit's state):
@@ -2261,7 +2275,8 @@ pub struct ProcessHung {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub command: Option<ShortCmd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
     /// CPU, the last output, the deepest descendant's command.
@@ -2395,7 +2410,8 @@ pub struct ProcessDetached {
     pub agent: String,
     /// The command line it started, for `ps` to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cmd: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub cmd: Option<ShortCmd>,
     /// The leader's start time; absent clears the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,

@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::event::{Body, Event, Known, MsgSent, ProcessHung};
 use crate::host::Host;
 use crate::scan::{Proc, Procs};
+use crate::short_cmd::ShortCmd;
 use crate::state::State;
 
 /// How often the host runs the watch tick.
@@ -74,7 +75,7 @@ impl Evidence {
         let deepest = self
             .deepest
             .as_deref()
-            .map(|d| format!("; deepest: {}", crate::cmdline::short_cmd(d)))
+            .map(|d| format!("; deepest: {}", ShortCmd::of(d).program()))
             .unwrap_or_default();
         format!(
             "{}% CPU, {out}, no working child for {ticks_min}m{deepest}",
@@ -1938,7 +1939,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             .0
             .get(&pid)
             .map_or((String::from("?"), String::new()), |p| {
-                let cmd = crate::cmdline::short_cmd(p.args.as_deref().unwrap_or(&p.name));
+                let cmd = ShortCmd::of(p.args.as_deref().unwrap_or(&p.name)).to_string();
                 let age = p
                     .started
                     .map(|t| format!(", up {}", crate::ui::ago(now, t)))
@@ -2180,7 +2181,7 @@ fn hung_notice(
             pid: top,
             pids: pids.to_vec(),
             agent,
-            command: Some(p.args.clone().unwrap_or_else(|| p.name.clone())),
+            command: Some(ShortCmd::of(p.args.as_deref().unwrap_or(&p.name))),
             started: p.started,
             evidence: Some(evidence),
             since: Some(first_seen),
@@ -5125,6 +5126,26 @@ mod tests {
         );
     }
 
+    /// #2663: neither the report nor its deepest command carries an argument into the log.
+    #[test]
+    fn a_hung_report_is_written_without_arguments() {
+        let procs = table(&[(30, 1, "curl", "curl -H token:s3cret https://h", 0, 60)]);
+        let evidence = Evidence {
+            cpu_pct: 0,
+            output_at: None,
+            deepest: Some("/usr/bin/psql postgres://u:s3cret@h/db".into()),
+        }
+        .text(6);
+        let up = ("curl".into(), String::new());
+        let s = State::default();
+        let n = hung_notice(&s, &procs, "h", 30, &[30], None, evidence, up, at(0));
+        let written = serde_json::to_string(&Known::ProcessHung(n.record.clone())).unwrap();
+        assert!(written.contains(r#""command":"curl""#), "{written}");
+        assert!(written.contains("deepest: psql"), "{written}");
+        assert!(!written.contains("s3cret"), "{written}");
+        assert!(!n.what.contains("s3cret"), "{}", n.what);
+    }
+
     /// #1380: only the owner, or whoever stands in for one that is gone, is offered the kill.
     #[test]
     fn a_hung_tell_offers_the_kill_to_the_owner_only() {
@@ -5778,7 +5799,7 @@ mod tests {
         };
         assert_eq!(
             e.text(4),
-            "0% CPU, output not a file, no working child for 4m; deepest: xcrun simctl bootstatus ABC -b"
+            "0% CPU, output not a file, no working child for 4m; deepest: xcrun"
         );
     }
 

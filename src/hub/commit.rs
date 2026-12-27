@@ -281,23 +281,39 @@ pub(super) async fn committed(AxState(hub): AxState<Shared>, req: Request, next:
     if req.method() == Method::GET {
         return next.run(req).await;
     }
-    let (mut progress, failed): (watch::Receiver<Progress>, u64) = {
+    let since = Since::now(&hub);
+    let response = next.run(req).await;
+    if since.committed(&hub).await {
+        response
+    } else {
+        error(StatusCode::INTERNAL_SERVER_ERROR, NOT_WRITTEN)
+    }
+}
+
+pub(super) const NOT_WRITTEN: &str = "the hub could not write its log: send it again";
+
+/// Taken before a write, to ask after it whether it is in the log.
+pub(super) struct Since {
+    progress: watch::Receiver<Progress>,
+    failed: u64,
+}
+
+impl Since {
+    pub(super) fn now(hub: &Shared) -> Self {
         let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
         let progress = hub.progress.subscribe();
         let failed = progress.borrow().failed;
-        (progress, failed)
-    };
-    let response = next.run(req).await;
-    let mark = {
-        let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
-        hub.committer.as_ref().map_or(0, |c| c.waiting.last())
-    };
-    match progress.wait_for(|p| p.done >= mark).await {
-        Ok(p) if p.failed == failed => response,
-        _ => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the hub could not write its log: send it again",
-        ),
+        Self { progress, failed }
+    }
+
+    /// Waits for the commit of every write held up to now. `false`: a commit failed meanwhile.
+    pub(super) async fn committed(mut self, hub: &Shared) -> bool {
+        let mark = {
+            let hub = hub.lock().unwrap_or_else(|e| e.into_inner());
+            hub.committer.as_ref().map_or(0, |c| c.waiting.last())
+        };
+        let done = self.progress.wait_for(|p| p.done >= mark).await;
+        done.is_ok_and(|p| p.failed == self.failed)
     }
 }
 

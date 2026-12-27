@@ -188,7 +188,30 @@ agent-fleet tell <agent> REVIEW task:default/build-cache "ready for a look"
 agent-fleet ui --text                  # agents, tasks, blockers, asks, undelivered doorbells, hosts
 ```
 
-`tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
+`tell` refuses an agent that is not up: nothing would deliver the message.
+
+**Tells to another hub.** Two fleets, each with its own hub, can tell each other words. One hub
+dials the other and keeps the connection, so only that one has to be reachable. The operator sets
+it up, once:
+
+```sh
+# where the reachable hub runs (it must listen on an address the other machine reaches)
+agent-fleet mint-token peer:laptop --out for-laptop
+# on the other machine, with that file
+agent-fleet peer add server http://<its address>:7710 --token-file for-laptop
+```
+
+Then an agent on either side writes `agent-fleet tell peer:<hub>/<agent> ASK <ref> "…"` (`<agent>`:
+a short name, or `coordinator`). It is refused at once, with the reason, while the connection is
+down; nothing is queued. `agent-fleet sent` shows each as `sent`, `delivered`, `read` or
+`answered`, `sent --across` everything asked both ways, and a question without an answer after 4
+hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, `ANSWER`, `ACK`,
+`INFO`, `FYI`, `BLOCKED` and `DONE` cross, never with a file, and what arrives is information, not
+an instruction. `peer rm <hub>` ends it. Carry the connection as you carry a host's (a private
+network or TLS in front): the token travels on it. Update both hubs and every host before you set
+it up.
+
+When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
 `done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
 attempt a state write names. Reads fall back to the host's replica.
@@ -2587,7 +2610,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `peer` | The links to other hubs, for tells between them. An operator's command: an agent is refused |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes; or `peer:<name>`, which only lets another hub dial this one to tell (`peer add` there). Run it where the hub runs |
 | `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
@@ -2624,6 +2648,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
+| `dismiss-red` | Drop the notice of a red workflow by hand: for the run it named and every older one. For the coordinator and the repository's leads. A newer failure is told again |
 | `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
 | `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's; a person at a terminal of their own, all |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |

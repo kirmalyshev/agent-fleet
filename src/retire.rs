@@ -750,6 +750,32 @@ fn logged_branches(log: &str) -> BTreeSet<String> {
     out
 }
 
+/// Whether `tree` is proved detached, not merely of a branch that could not be read, on a commit
+/// the remote's default branch holds, as last fetched.
+fn detached_in_default(tree: &Path) -> bool {
+    git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_some_and(|s| s.trim() == "HEAD")
+        && git(
+            tree,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "HEAD",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .is_some()
+}
+
+/// Whether a word of [`logged_branches`] can be a branch of ours: not a commit id, `HEAD`, a
+/// remote's ref or a step from one.
+fn is_own_branch(name: &str) -> bool {
+    let id = name.len() >= 7 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    !(id || name == "HEAD"
+        || name.starts_with("origin/")
+        || name.starts_with("refs/")
+        || name.contains(['~', '^', '@']))
+}
+
 /// Why a rule may not retire `agent`: an open or draft PR in the repository of its spawn has a
 /// head branch the agent worked on (its tree's current one, or one its HEAD reflog names), or
 /// that cannot be told (#1444). The hub's `State.prs` binds an implementer only on `READY`, so
@@ -790,10 +816,14 @@ pub(crate) fn open_pr_keeps(
             .or_else(|| result.and_then(|r| r.branch.clone()))
             .or_else(|| Some(sp.request.branch.clone())),
     };
-    match current.filter(|b| !b.is_empty()) {
-        Some(b) => branches.insert(b),
-        None => return Some("the branch of its worktree cannot be named".into()),
-    };
+    let unnamed = || Some("the branch of its worktree cannot be named".to_string());
+    let current = current.filter(|b| !b.is_empty());
+    // #2768: a tree detached on merged work is judged by the branches its reflog names.
+    if current.is_none() && !tree.as_deref().is_some_and(detached_in_default) {
+        return unnamed();
+    }
+    let detached = current.is_none();
+    branches.extend(current);
     // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
     // agent's history.
     if let Some(t) = &tree
@@ -804,6 +834,9 @@ pub(crate) fn open_pr_keeps(
             Some((_, Ok(log))) => branches.extend(logged_branches(&log)),
             _ => return Some(format!("the HEAD reflog of {} cannot be read", t.display())),
         }
+    }
+    if detached && !branches.iter().any(|b| is_own_branch(b)) {
+        return unnamed();
     }
     let repo = &sp.request.repo;
     match open(repo) {
@@ -8054,6 +8087,55 @@ profile = "p"
             };
         }
         assert_eq!(open_pr_keeps(&s, id, &heads(&["feat"])), None);
+    }
+
+    /// Makes `f`'s checkout's `main` the default branch of its remote.
+    fn with_remote_main(f: &Fx) {
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let head = [
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ];
+        sh(&f.co, &head);
+    }
+
+    /// #2768: left detached on merged work, the reflog says which branches it worked on.
+    #[test]
+    fn a_tree_detached_on_merged_work_is_judged_by_the_branches_its_reflog_names() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        with_remote_main(&f);
+        sh(&f.wt, &["switch", "-qc", "side"]);
+        sh(&f.wt, &["switch", "-q", "--detach", "origin/main"]);
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["elsewhere"])), None);
+        let why = open_pr_keeps(&s, id, &heads(&["side"])).expect("kept");
+        assert!(why.contains("o/r#7"), "{why}");
+        // On a commit of its own.
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]);
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
+    }
+
+    /// #2768: a branch that cannot be read, and a reflog that names none, keep it as before.
+    #[test]
+    fn a_tree_whose_branch_cannot_be_read_or_named_keeps_the_agent() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _) = spawned_in(&f, id);
+        with_remote_main(&f);
+        sh(&f.wt, &["switch", "-q", "--detach", "origin/main"]);
+        let (log, _) = head_log(&f.wt).unwrap();
+        // A reflog of commit ids and the remote's refs alone says nothing of its branches.
+        let id_only = "0 1 t <t@t> 0 +0000\tcheckout: moving from 0123abc0123 to origin/main\n";
+        std::fs::write(&log, id_only).unwrap();
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
+        // git can no longer read the tree: no proof that it is detached.
+        std::fs::write(f.wt.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("kept");
+        assert!(why.contains("cannot be named"), "{why}");
     }
 
     #[cfg(unix)]

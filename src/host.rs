@@ -48,6 +48,7 @@ mod starts;
 mod succession;
 pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
+mod typing;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -287,6 +288,10 @@ pub(crate) struct Host {
     pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
+    /// The panes whose agent is being briefed (`typing`).
+    briefed: Mutex<std::collections::BTreeSet<String>>,
+    /// The lock file of `typing` failed, and that was said.
+    typing_file_said: std::sync::atomic::AtomicBool,
     /// Fires after an `agent.state` is recorded.
     seen: Notify,
     started: Instant,
@@ -489,8 +494,18 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
             .cwd()
             .map(str::to_string)
             .or_else(|| scan::cwd_of(h.pid())),
-        scope: h.scope().map(str::to_string),
+        scope: h.scope().map(|s| said_scope(resource, s)),
         since: h.since(),
+    }
+}
+
+/// A seat's scope as the log gets it (#2663). The heavy queue's is a command line, cut to what may
+/// be shown; another lock's is its runner's own label, which `held`, an eta and the board read.
+fn said_scope(resource: &str, scope: &str) -> String {
+    if resource == crate::heavy::HEAVY {
+        crate::short_cmd::ShortCmd::of(scope).to_string()
+    } else {
+        scope.to_string()
     }
 }
 
@@ -689,11 +704,6 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
-    /// The lock every typing into a pane takes (`typing`), for code outside this module.
-    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.typing.lock().await
-    }
-
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
@@ -745,6 +755,8 @@ impl Host {
             proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
+            briefed: Default::default(),
+            typing_file_said: Default::default(),
             quiet: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
                 |_: &str| Ok(Vec::new())
@@ -1247,9 +1259,10 @@ impl Host {
     /// spawned it, else the root coordinator): the changes it found and the command that decides
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
-        let lead = self.view().ok().and_then(|v| {
-            crate::state::find_spawn(&v.state, agent).map(|sp| crate::state::lead_now(&v.state, sp))
-        });
+        let lead = self
+            .view()
+            .ok()
+            .and_then(|v| crate::state::lead_of_agent(&v.state, agent));
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
             None => repo.to_string(),
@@ -1505,8 +1518,7 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
-                // Written once every reader has it (#2598).
-                heavy: None,
+                heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -3652,6 +3664,19 @@ const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// minute, and a slow pass under load is tolerated; a hung loop still ends the host.
 const QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
 
+/// The machine's heavy queue, for the report (#2598); `None` without `[heavy]`, or when its
+/// files cannot be read.
+async fn heavy_queue(root: Option<PathBuf>) -> Option<crate::event::HeavyQueue> {
+    let root = root?;
+    let read = tokio::task::spawn_blocking(move || {
+        let config = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+        let rule = crate::fleet_config::heavy_config(&config).ok()??;
+        let now = Utc::now().timestamp();
+        crate::heavy::queue(&root, &rule, crate::heavy::measure, now)
+    });
+    read.await.ok()?
+}
+
 /// Pending while the host reports: `first` with no `host.health` since start, or `quiet` since
 /// the last one written (`at`), and it returns what the health loop waits on, so `run` exits
 /// non-zero and the supervisor restarts it. A host that hung silently after a self-update
@@ -4218,6 +4243,28 @@ pub(crate) mod tests {
             d.get("started").is_none() && d.get("since").is_none(),
             "a full release names no seat: {v}"
         );
+
+        // #2663: no argument of a heavy job's command line reaches the written event.
+        let secret = scan::Seat::Holding {
+            pid: 7,
+            started: Some(started),
+            cwd: Some("/w".into()),
+            scope: Some("cargo test --token=s3cret /home/u/x".into()),
+            since,
+        };
+        for c in [
+            scan::LockChange::Taken(&secret),
+            scan::LockChange::Waiting(&secret),
+        ] {
+            let said = |lock: &str| serde_json::to_value(lock_change_event("h", lock, &c)).unwrap();
+            assert_eq!(said("heavy")["data"]["scope"], "cargo test");
+            assert!(!said("heavy").to_string().contains("s3cret"));
+            // Another lock's scope is a label, kept whole.
+            assert_eq!(
+                said("sim")["data"]["scope"],
+                "cargo test --token=s3cret /home/u/x"
+            );
+        }
 
         let v = serde_json::to_value(unmanaged_wire(
             "h",
@@ -5074,6 +5121,14 @@ pub(crate) mod tests {
             domain: None,
         });
         tests::put(&host, actor(&root), role);
+        // An asker with a role: its question is the person's, and the coordinator is shown it.
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: "agent:h/s/dev".into(),
+            level: Some(crate::event::Level::ImplementationLead),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor("agent:h/s/dev"), role);
         let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
         let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
         tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);

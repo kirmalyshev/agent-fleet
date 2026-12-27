@@ -1603,6 +1603,16 @@ pub fn lead_now(state: &State, sp: &Spawn) -> String {
         .unwrap_or_else(|| lead_of(sp))
 }
 
+/// The lead of `agent` as long as anything says it: its spawn's (`lead_now`), else its role's,
+/// which is kept after the spawn record is dropped, a day past the spawn once the agent is down.
+pub fn lead_of_agent(state: &State, agent: &str) -> Option<String> {
+    if let Some(sp) = find_spawn(state, agent) {
+        return Some(lead_now(state, sp));
+    }
+    let role = state.roles.get(agent)?;
+    role.lead.clone().filter(|l| is_agent_id(l))
+}
+
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
 /// session.
 pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
@@ -1647,6 +1657,22 @@ mod tests {
             .into_event(),
         );
         s
+    }
+
+    /// #2567: a tell about an agent retired long after its spawn still reaches its lead.
+    #[test]
+    fn a_lead_is_known_by_the_role_where_no_spawn_record_is_left() {
+        let mut s = started_by_hand();
+        assert_eq!(lead_of_agent(&s, HAND), None);
+        let role = AgentRole {
+            agent: HAND.into(),
+            level: Some(Level::Implementer),
+            lead: Some(LEAD.into()),
+            domain: None,
+        };
+        s.apply(&from(LEAD, Known::AgentRole(role)).into_event());
+        assert!(find_spawn(&s, HAND).is_none());
+        assert_eq!(lead_of_agent(&s, HAND).as_deref(), Some(LEAD));
     }
 
     fn adoption(by: &str, edit: impl FnOnce(&mut AgentAdopted)) -> Event {

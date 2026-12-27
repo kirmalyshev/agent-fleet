@@ -2,6 +2,7 @@
 
 pub(crate) use crate::agent_id::agent_host;
 use crate::idle_state::{Episode, RingEvent, WakeEvent};
+use crate::short_cmd::ShortCmd;
 use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -158,6 +159,10 @@ pub struct State {
     /// `auto_retire` waits for a fresh report. Gone when its life ends.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` from the agent's own lead chain, or the coordinator where it has no
+    /// lead: what answers a question it put to its lead (#2714).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_told: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -1563,7 +1568,8 @@ impl State {
             }),
             quotas: self.quotas.clone(),
             tasks,
-            blockers: self.blockers.clone(),
+            // The page calls a task blocked by what it gets here (#2714).
+            blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
@@ -1650,6 +1656,7 @@ impl State {
         self.idle.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
+        self.lead_told.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2245,7 +2252,7 @@ impl State {
                     host: d.host.clone(),
                     pane: d.pane.clone(),
                     agent: d.agent.clone(),
-                    command: d.command.clone(),
+                    command: d.command.to_string(),
                     ts,
                 });
                 let over = self.refused_panes.len().saturating_sub(MAX_REFUSED);
@@ -2588,6 +2595,11 @@ impl State {
                     // A group letter is new work only from its lead.
                     && (d.group.is_none() || self.is_lead_of(&e.actor.id, &to))
                 {
+                    if self.is_lead_of(&e.actor.id, &to)
+                        || self.chain(&to).contains(&e.actor.id.as_str())
+                    {
+                        self.lead_told.insert(to.clone(), ts);
+                    }
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
@@ -3085,7 +3097,7 @@ impl State {
                                 host: d.host.clone(),
                                 pid: d.pid,
                                 agent: d.agent.clone(),
-                                cmd: d.cmd.clone(),
+                                cmd: d.cmd.as_ref().map(ShortCmd::to_string),
                                 started,
                                 since: ts,
                                 confirmed,

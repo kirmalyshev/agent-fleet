@@ -1948,7 +1948,7 @@
               "type": "integer"
             },
             "scope": {
-              "description": "Its command line.",
+              "description": "Its command line, cut.",
               "type": [
                 "string",
                 "null"
@@ -2113,7 +2113,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).\nNo host writes it yet: the hub and every host must read it first."
+              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598);\nabsent from an older host, one with no `[heavy]` section, or one that could not read it."
             },
             "heavy_running": {
               "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",
@@ -3057,7 +3057,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -7418,7 +7418,7 @@
           "type": "object"
         },
         {
-          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "description": "One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.",
           "properties": {
             "data": {
               "$ref": "#/$defs/RedDismissed"
@@ -9676,7 +9676,7 @@
               "type": "integer"
             },
             "scope": {
-              "description": "Its command line.",
+              "description": "Its command line, cut.",
               "type": [
                 "string",
                 "null"
@@ -12384,7 +12384,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -16546,6 +16546,14 @@
             "waits": []
           },
           "description": "What waits on each lead, and where its reports' trees change files (#2009)."
+        },
+        "lead_told": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` from the agent's own lead chain, or the coordinator where it has no\nlead: what answers a question it put to its lead (#2714).",
+          "type": "object"
         },
         "left_pane": {
           "additionalProperties": {

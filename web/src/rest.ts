@@ -61,8 +61,10 @@ export const dur = (ms: number | null | undefined) =>
   : ms < 60000 ? `${(ms / 1000).toFixed(1)} s`
   : `${Math.floor(ms / 60000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`;
 
-export function resourceRows({state, under = {}}: Rest, filter: string) {
+export function resourceRows({state, under = {}, heavy}: Rest, filter: string) {
   const resources = Object.entries(state.resources)
+    // The heavy queue has a part of its own.
+    .filter(([key]) => !heavy || !key.endsWith(':heavy'))
     .map(([key, r]) => ({key, holder: r.holder, waiting: r.waiting ?? []}))
     .filter(r => matches(filter, r.key, r.holder?.scope, r.holder?.cwd, ...r.waiting.map(w => w.scope), ...[r.holder, ...r.waiting].map(h => under[h?.scope ?? ''])));
   const limits = Object.entries(state.limits ?? {}).map(([key, limit]) => ({key, ...limit}));

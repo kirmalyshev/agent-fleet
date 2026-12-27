@@ -423,7 +423,7 @@ const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ",
 
 /// The text inside `prompt` when the whole of it is one paste as Claude Code writes a long typed
 /// line; `None` for a paste with anything around it.
-fn pasted(prompt: &str) -> Option<&str> {
+pub(crate) fn pasted(prompt: &str) -> Option<&str> {
     let rest = prompt.strip_prefix("<pasted_content id=\"")?;
     let (paste, body) = rest.split_once("\">\n")?;
     let end = format!("\n</pasted_content id=\"{paste}\">");

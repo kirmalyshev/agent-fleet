@@ -3020,7 +3020,7 @@ chmod +x "$root/bin/agent-fleet"
             seat_in(&io, q.clone(), t.path(), None).await.err().unwrap()
         );
         assert!(why.starts_with(NO_SEAT), "{why}");
-        assert!(why.contains("held by load"), "{why}");
+        assert!(why.contains("less busy"), "{why}");
         assert_eq!(seated(&q), ["cargo test"]);
         let left = |dir: &str| std::fs::read_dir(q.root.join(dir)).unwrap().count();
         assert_eq!((left("heavy.waiting"), left("heavy.left")), (0, 1));
@@ -3036,7 +3036,7 @@ chmod +x "$root/bin/agent-fleet"
             answered_ok(Some(&failed("cargo install: boom")), "t"),
             Some(false)
         );
-        let no_seat = failed(&format!("{NO_SEAT} in 20 min: held by load"));
+        let no_seat = failed(&format!("{NO_SEAT} in 20 min: less busy"));
         assert_eq!(answered_ok(Some(&no_seat), "t"), None);
         assert_eq!(answered_ok(None, "t"), None);
         let now = Utc::now();

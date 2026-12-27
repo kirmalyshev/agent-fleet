@@ -1,7 +1,7 @@
-import {shortId} from '../findings.ts';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading} from '@astryxdesign/core/Text';
-import {ago, indexes} from '../fleet.ts';
+import {ago, indexes, type HeavyQueue} from '../fleet.ts';
+import {matches, shortId} from '../findings.ts';
 import {Page} from '../Page.tsx';
 import {resourceRows, type Holder, type Rest} from '../rest.ts';
 import {named} from '../team.ts';
@@ -10,6 +10,9 @@ import type {TabProps} from './tab.ts';
 import {Dim, DimWords, Plain, Sheet, Words, type Column} from './Sheet.tsx';
 
 const clock = (ts?: string | null) => (ts ? new Date(ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '');
+
+/** How many waiting jobs a machine's list shows; an agent's own place also stands on Agents. */
+const SHOWN = 5;
 
 export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
   const fleet = board as Rest;
@@ -39,6 +42,20 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
       : <Dim>–</Dim>)},
     {key: 'findings', header: 'Findings', width: 120, cell: r => flags(r.key)},
   ];
+  // A filter looks through every waiter; a machine's own name keeps its whole queue. A place is
+  // the job's place in the queue, whatever the filter leaves out.
+  const jobsOf = (q: HeavyQueue) => [
+    ...q.running.map(j => ({...j, key: `${q.host} ${j.pid}`, what: q.oldest_only ? 'runs (oldest)' : 'runs'})),
+    ...q.waiting.map((j, i) => ({...j, key: `${q.host} ${j.pid}`, what: `waits, place ${i + 1} of ${q.waiting.length}`})).slice(0, filter ? undefined : SHOWN),
+  ].filter(j => matches(filter, q.host) || matches(filter, j.agent ?? '', j.scope ?? ''));
+  const moreOf = (q: HeavyQueue) => (filter ? 0 : q.waiting.length - SHOWN);
+  const jobs: Column<ReturnType<typeof jobsOf>[number]>[] = [
+    {key: 'who', header: 'Agent', width: 180, phoneWidth: 125, isFirstOnPhone: true, cell: j => <Words>{j.agent ? shortId(j.agent) : `no agent (process ${j.pid})`}</Words>},
+    {key: 'what', header: 'Job', width: 160, phoneWidth: 130, isFirstOnPhone: true, cell: j => <Words>{j.what}</Words>},
+    {key: 'for', header: 'For', width: 80, end: true, cell: j => <Plain>{ago(j.since)}</Plain>},
+    {key: 'scope', header: 'Command', width: 420, cell: j => <Dim>{j.scope ?? '?'}</Dim>},
+  ];
+  const queues = (fleet.heavy ?? []).filter(q => matches(filter, q.host, ...[...q.running, ...q.waiting].flatMap(j => [j.agent ?? '', j.scope ?? ''])));
   const rules: Column<(typeof limits)[number]>[] = [
     {key: 'rule', header: 'Rule', width: 160, cell: l => <Words>{l.key}</Words>},
     {key: 'max', header: 'At most', width: 80, phoneWidth: 90, end: true, cell: l => <Plain>{l.max}</Plain>},
@@ -64,6 +81,20 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
   return (
     <Page title={title} summary="Who holds each lock, who waits for it, and what is left of each quota." filter={filter} onFilter={onFilter}>
       <VStack gap={4}>
+        {queues.length > 0 && (
+          <VStack gap={2}>
+            <Heading level={2}>Big jobs</Heading>
+            {queues.map(q => (
+              <VStack key={q.host} gap={1}>
+                <Words>{`${q.host}: ${q.count} run, ${q.waiting.length} wait for the machine`}</Words>
+                <Sheet rows={jobsOf(q)} columns={jobs} filter={filter} />
+                {moreOf(q) > 0 && <Dim>{`and ${moreOf(q)} more wait`}</Dim>}
+                {q.count > q.running.length && <Dim>{q.oldest_only ? 'This host names only the oldest running job.' : `and ${q.count - q.running.length} more run`}</Dim>}
+                {q.next && <Dim>{q.next}</Dim>}
+              </VStack>
+            ))}
+          </VStack>
+        )}
         <Sheet rows={resources} columns={held} filter={filter} empty={['No resource is held', 'Hosts started with --lock report who holds each lock and who waits for it.']} />
         {limits.length > 0 && (
           <VStack gap={2}>
