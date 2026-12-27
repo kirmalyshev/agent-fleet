@@ -190,6 +190,8 @@ impl Fleet {
             ("AGENT_FLEET_TOKEN_FILE", path("token")),
             ("AGENT_FLEET_HUB", format!("http://{}", self.addr)),
             ("AGENT_FLEET_HOST", "h".into()),
+            // A preview that stays wrong is read 5 times: the pauses are what this shortens.
+            ("AGENT_FLEET_TEST_TICK_MS", "10".into()),
         ]
     }
 
@@ -530,4 +532,53 @@ fn a_merge_of_another_tree_is_not_pushed() {
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("is not the head's"), "{said}");
     assert!(!fleet.pushed(), "{said}");
+}
+
+/// The rewrites a person has for their own pushes, often to SSH, take nothing of the fleet's.
+#[test]
+fn a_rewrite_of_the_address_in_the_checkout_does_not_move_the_push() {
+    // GitLab's push address ends in `.git`.
+    for (kind, suffix, exact) in [
+        ("onedev", "", false),
+        ("onedev", "", true),
+        ("gitlab", ".git", false),
+        ("gitlab", ".git", true),
+    ] {
+        let fleet = Fleet::on(kind);
+        let mark = fleet.at().join("ssh-ran");
+        let ssh = fleet.at().join("ssh.sh");
+        std::fs::write(&ssh, format!("touch {}\nexit 1\n", mark.display())).unwrap();
+        let toml = std::fs::read_to_string(fleet.at().join("cfg/fleet.toml")).unwrap();
+        let url = toml.lines().find_map(|l| l.strip_prefix("url = ")).unwrap();
+        let url = url.trim_matches('"');
+        let prefix = match exact {
+            true => format!("{url}{suffix}"),
+            false => url.trim_end_matches("team/app").to_string(),
+        };
+        sh(
+            &fleet.at().join("app"),
+            &format!(
+                "git config 'url.git@one.invalid:.insteadOf' '{prefix}' && git config 'url.git@two.invalid:.pushInsteadOf' '{prefix}'"
+            ),
+        );
+        let out = fleet
+            .command()
+            .args([
+                "--as",
+                "agent:h/s/lead",
+                "merge",
+                "team/app#pr2",
+                &fleet.head,
+            ])
+            .env("GIT_SSH_COMMAND", format!("sh {}", ssh.display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!mark.exists(), "{said}");
+        match exact {
+            true => assert!(said.contains("git's settings rewrite"), "{said}"),
+            false => assert!(said.contains("the push was refused"), "{said}"),
+        }
+        assert_eq!(fleet.pushed(), !exact, "{said}");
+    }
 }

@@ -9,7 +9,7 @@
 # about 8 s after the unit tests (#1563). `ci-test.sh elsewhere` runs those, under the same checks,
 # and without an argument every other file of tests/ runs, so a new one runs here.
 set -eu
-elsewhere="dev_clean"
+elsewhere="dev_clean setup_tmux_again"
 tests=
 if [ "${1:-}" = elsewhere ]; then
     # Nothing to run beside them: they are the run in front, whose output shows as it comes.

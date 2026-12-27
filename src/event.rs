@@ -453,6 +453,9 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
+    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    #[serde(rename = "red.dismissed")]
+    RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
@@ -725,6 +728,20 @@ pub struct TaskLooked {
 #[serde(deny_unknown_fields)]
 pub struct AnswerMarked {
     pub decision: bool,
+}
+
+/// The coordinator, or the repository's lead, takes back the notice of a red workflow up to one
+/// failed run. A newer failure is told again. It holds or frees no merge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedDismissed {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The workflow's name, as the runs list it.
+    pub workflow: String,
+    /// The failed run the notice named.
+    pub run: u64,
+    pub reason: String,
 }
 
 /// What the person said in a chat, written down by an agent; no question had to be asked. It is
@@ -1066,6 +1083,51 @@ pub struct PrState {
     /// writers; no writer sets it yet (wire rule, step 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
+    /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
+    #[serde(deserialize_with = "some_title")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<ForgeTitle>,
+}
+
+/// The most characters of a [`ForgeTitle`].
+const TITLE_MOST: usize = 200;
+
+/// A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and
+/// cut where it is read, and it has no `Display`: the board's page is the one reader, so it can
+/// reach no ring, brief or prompt by being formatted into one.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "String")]
+pub struct ForgeTitle(String);
+
+impl ForgeTitle {
+    /// The words, for the page to draw as plain text. `tests/forge_title.rs` holds its callers.
+    pub fn for_page(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ForgeTitle {
+    fn from(said: String) -> Self {
+        let kept = said
+            .chars()
+            .filter_map(|c| match crate::state::is_hidden_char(c) {
+                false => Some(c),
+                true => c.is_whitespace().then_some(' '),
+            });
+        Self(kept.take(TITLE_MOST).collect())
+    }
+}
+
+/// A title with nothing left after cleaning is none.
+fn some_title<'de, D: Deserializer<'de>>(said: D) -> Result<Option<ForgeTitle>, D::Error> {
+    let title = Option::<ForgeTitle>::deserialize(said)?;
+    Ok(title.filter(|t| !t.0.trim().is_empty()))
+}
+
+impl std::fmt::Debug for ForgeTitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ForgeTitle(..)")
+    }
 }
 
 /// How long one head's checks took, in seconds: from the first check's start to the end of the
@@ -3253,6 +3315,7 @@ impl Known {
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
+            Self::RedDismissed(_) => "red.dismissed",
             Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
@@ -3451,7 +3514,7 @@ impl Known {
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
-            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionNoted(_) | Self::RedDismissed(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],

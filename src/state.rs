@@ -318,6 +318,9 @@ pub struct State {
     /// `restart.requested` and its answer, keyed by the request's event id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarts: BTreeMap<String, Restart>,
+    /// The red notices dismissed by hand (`red.dismissed`), by [`ci::dismissed_key`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dismissed: BTreeMap<String, ci::Dismissed>,
     /// `giveup.requested` and its answer, keyed by the request's event id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub giveups: BTreeMap<String, Giveup>,
@@ -2921,6 +2924,7 @@ impl State {
                 );
             }
             Known::SweepKept(_) => self.fold_sweeps(e, k),
+            Known::RedDismissed(_) => self.fold_ci(e, k),
             // The state keeps nothing of it: `freed::Tally` reads it off the log.
             Known::DiskFreed(_) => {}
             // Likewise: `assess::records` reads it off the log.
@@ -8415,6 +8419,7 @@ mod tests {
         let files = [
             include_str!("state/asks.rs"),
             include_str!("state/batches.rs"),
+            include_str!("state/ci.rs"),
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
             include_str!("state/giveups.rs"),

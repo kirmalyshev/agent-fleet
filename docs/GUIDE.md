@@ -638,6 +638,10 @@ caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode ru
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
 kept goes to the coordinator, unique work first.
 
+Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
+memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
+not as freed disk.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.
@@ -1442,9 +1446,11 @@ A run started by hand lifts the red too, once every failed job has passed in it 
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
+A red whose workflow file was removed by a commit after the failed one, with no workflow of that name left, holds
+nothing any more: the merge says by which commit.
 A scheduled run that fails there is told to the same agents and holds nothing.
 A notice whose workflow was removed or disabled by hand is taken back, once; one that GitHub disabled for inactivity
-is said, with the command that enables it. The hold on merges stays as above.
+is said, with the command that enables it. Neither moves the hold on merges.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1660,7 +1666,7 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
-**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+**A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
 
 ```sh
@@ -1684,8 +1690,27 @@ line in `pane-tokens` beside the hub's log. Screen bytes cross your network as t
 carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
 an `https` hub address with the public certificate authorities only, and these two sockets take no
 proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
-`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
-have a command of its own.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing has a
+command of its own.
+
+**Typing** is turned on apart, on the same machine, once reading is on:
+
+```sh
+agent-fleet panes typing on     # says who can then type, and asks for a yes
+agent-fleet panes typing off
+```
+
+What is typed there can run any command on that machine, as you. Whoever holds the hub's shared
+token or a paired phone can then type, every agent on the hub's machine among them, and so can
+whoever controls the hub's machine. Whoever holds that machine's pane token can pose as it and read
+what is typed. Over plain HTTP it crosses the network readable. Text, paste, the arrow keys and the
+composer's message can be typed; no file can be sent, and there is no history or *Fit to this
+screen*. `panes off` ends typing with reading.
+
+`panes on` and `panes typing on` are a person's: they refuse when an agent of the fleet runs them,
+and `typing on` wants a terminal and a `yes`. That stops a mistake and an agent that follows its
+rules. It does not stop one that clears its environment and leaves its process tree, or writes
+`panes.toml` itself: do not count it as a guard. Turning off is open to anyone.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new

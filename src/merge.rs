@@ -1724,6 +1724,8 @@ async fn main_gate(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    // What was said of a red that lets it past: asked twice in a run, said once.
+    told: &mut std::collections::BTreeSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
@@ -1742,7 +1744,9 @@ async fn main_gate(
     }
     let (holds, past) = crate::red_main::holding(a.gh, a.repo, base, head, &reds).await;
     for line in past {
-        say(format!("#{n}: {line}"));
+        if told.insert(line.clone()) {
+            say(format!("#{n}: {line}"));
+        }
     }
     let Some(red) = holds.first() else {
         return Ok(());
@@ -2150,10 +2154,11 @@ pub(crate) async fn run_detaching(
         None => false,
     };
     let pushed = conflicts || mergeable == "CONFLICTING";
+    let mut told = std::collections::BTreeSet::new();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, &head, say).await?;
+        main_gate(a, &pr.base, &head, &mut told, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2210,7 +2215,7 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, &head, say).await?;
+        main_gate(a, &pr.base, &head, &mut told, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;

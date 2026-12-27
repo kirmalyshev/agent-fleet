@@ -162,6 +162,7 @@ impl Server {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             },
             pr: OpenPr {
                 number,

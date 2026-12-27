@@ -4,8 +4,12 @@
 use super::*;
 use crate::mux::Question;
 use crate::state::Msg;
+use crate::stuck::InBox;
 
+mod held;
 mod seat;
+
+use held::Draft;
 
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
@@ -47,6 +51,10 @@ impl Host {
         let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
         let mut saved = Vec::new();
         let mut digest_cfg_warned = false;
+        // Recipients whose input box holds what a person may have typed.
+        let mut drafts: HashMap<String, Draft> = HashMap::new();
+        // When each card about a held box of this host was last looked at.
+        let mut cards: HashMap<String, Instant> = HashMap::new();
         // No mail survives from a previous run (`Mailed` is not persisted): a doorbell a previous run left would never be taken back, and
         // could reach the pane's next agent or one already read. Pending tells are posted anew.
         let root = self.paths().mail_root();
@@ -73,6 +81,7 @@ impl Host {
                 }
             };
             let now = chrono::Utc::now();
+            self.withdraw_box_cards(&view.state, &mut cards).await;
             // Recipients whose ring drew no `prompt` this pass: their further rings are not
             // waited on again, so one wedged pane holds the loop `PROMPT_WAIT` once per pass.
             let mut no_turn: HashSet<String> = HashSet::new();
@@ -483,7 +492,12 @@ impl Host {
                             continue;
                         };
                         let shown = crate::stuck::screen_of(&self, pane).await;
-                        if shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key) {
+                        let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
+                        // A row of the list of sessions may name the tell: no proof it was read.
+                        if shown.as_deref().is_some_and(|t| {
+                            has_id(t, id) && !crate::program::screen::session_list(kind, t)
+                        }) && self.still(&key)
+                        {
                             self.ack_seen(ring, id, key, cycle, &msg.to).await;
                         }
                         continue;
@@ -603,7 +617,15 @@ impl Host {
                         ring.apply(id, Move::Block);
                         ring.skip(id, to, "whether its chat has a question cannot be read");
                         let why = "its chat cannot be read for an open question";
-                        self.held_alert(ring, &view.state, to, msg, why).await;
+                        self.held_alert(
+                            &mut ring.held,
+                            &mut ring.alerted,
+                            &view.state,
+                            to,
+                            msg,
+                            why,
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -621,7 +643,8 @@ impl Host {
                     } else {
                         "screen unreadable"
                     };
-                    self.held_alert(ring, &view.state, to, msg, why).await;
+                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                        .await;
                     continue;
                 }
                 // The screen is clear: a later dialog is held from its own start.
@@ -683,6 +706,38 @@ impl Host {
                     ring.skip(id, to, "this host restarts for an update");
                     continue;
                 };
+                // Right before the typing, under its lock: a prompt is appended to what the box
+                // holds and submits both.
+                let typing = self.typing.lock().await;
+                let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
+                let why = match kind {
+                    Some(kind) => {
+                        match crate::stuck::in_box(&self.cfg.mux, &pane, kind).await {
+                            Ok(Some(InBox::SessionList)) => {
+                                Some("its pane shows the program's list of sessions")
+                            }
+                            Ok(Some(InBox::Text(t))) if !our_ring(&view.state, &t) => {
+                                Some("its input box holds unsent text")
+                            }
+                            Ok(_) => None,
+                            // The next try is a minute off: better than typing unseen.
+                            Err(_) => Some("its input box cannot be read"),
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(why) = why {
+                    drop(typing);
+                    let draft = Draft::seen(&mut drafts, to);
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, why);
+                    let why = format!("{why} since {}", draft.since.format("%H:%MZ"));
+                    let (held, alerted) = (&mut draft.held, &mut draft.alerted);
+                    self.held_alert(held, alerted, &view.state, to, msg, &why)
+                        .await;
+                    continue;
+                }
+                drafts.remove(to);
                 woke.insert(to.to_string());
                 ring.attempts += 1;
                 let attempt = ring.attempts;
@@ -706,14 +761,12 @@ impl Host {
                         continue;
                     }
                 }
-                let answer = {
-                    // A restart that sends `/exit` holds the lock over its mark.
-                    let _typing = self.typing.lock().await;
-                    match self.restart_holds(&pane) {
-                        true => Err(NotTaken("a restart holds the pane".into()).into()),
-                        false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
-                    }
+                // A restart that sends `/exit` holds the lock over its mark.
+                let answer = match self.restart_holds(&pane) {
+                    true => Err(NotTaken("a restart holds the pane".into()).into()),
+                    false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
                 };
+                drop(typing);
                 let Some(ring) = rings.get_mut(id) else {
                     continue;
                 };
@@ -1086,40 +1139,6 @@ impl Host {
         }
     }
 
-    /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
-    /// once.
-    async fn held_alert(&self, ring: &mut Ring, state: &State, to: &str, msg: &Msg, why: &str) {
-        let since = *ring.held.get_or_insert_with(Instant::now);
-        if ring.alerted || since.elapsed() < HELD_ALERT {
-            return;
-        }
-        // Never a lead outside the tree, as `stuck::tell`.
-        let Some(lead) = crate::doctor::escalate(state, to)
-            .filter(|l| state.in_tree(l))
-            .or_else(|| state.coordinator())
-        else {
-            return;
-        };
-        ring.alerted = true;
-        eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
-        self.publish(self.presence(Known::MsgSent(MsgSent {
-            to: lead.to_string(),
-            kind: "STALLED".into(),
-            reference: to.to_string(),
-            text: format!(
-                "{} held {}m: {why}; the {} {} from {} is not rung",
-                crate::host::short(to),
-                since.elapsed().as_secs() / 60,
-                msg.kind,
-                msg.reference,
-                crate::host::short(&msg.from)
-            ),
-            closes: Vec::new(),
-            group: None,
-        })))
-        .await;
-    }
-
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + saw_working_wait();
@@ -1134,6 +1153,11 @@ impl Host {
             }
         }
     }
+}
+
+/// Whether `text`, a box's with no white space, is a doorbell of this fleet and nothing else.
+fn our_ring(state: &State, text: &str) -> bool {
+    crate::tell::our_ring(text, |id| state.mail.contains_key(id))
 }
 
 /// One tell's ring on this host: the state, written by `apply` alone, and its counters.
@@ -2821,6 +2845,283 @@ mod tests {
         let a = alerts();
         assert_eq!(a.len(), 1, "{a:?}");
         assert!(a[0].contains("screen unreadable"), "{}", a[0]);
+    }
+
+    /// Claude Code's box holding `inside`, styled as herdr reads it.
+    fn box_holding(inside: &str) -> String {
+        let rule = format!("\x1b[38;2;136;136;136m{}\x1b[0m", "─".repeat(20));
+        format!("⏺ Done.\n{rule}\n❯\u{a0}{inside}\n{rule}\n  ? for shortcuts\n")
+    }
+
+    /// The coordinator, one tell to `a`, and `a` idle with `inside` in its box. `a` is the
+    /// coordinator's implementer, or with `root` the coordinator itself.
+    async fn told_with_a_box(
+        dir: &std::path::Path,
+        root: bool,
+        inside: impl Fn(&str) -> String,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", false)).await;
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        let mut tell = tell("OK").into_event();
+        // Older than the coordinator's digest window, so its digest goes at once.
+        tell.ts = chrono::Utc::now() - chrono::Duration::minutes(10);
+        *fake.screen.lock().unwrap() = box_holding(&inside(&tell.id));
+        let lead = if root {
+            "agent:h/s/a"
+        } else {
+            "agent:h/s/lead"
+        };
+        let mut events = vec![coordinator_role(lead).into_event()];
+        if !root {
+            let role = Known::AgentRole(AgentRole {
+                agent: "agent:h/s/a".into(),
+                level: Some(Level::Implementer),
+                lead: Some(lead.into()),
+                domain: None,
+            });
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: lead.into(),
+            };
+            events.push(Envelope::new(by, "p", role).into_event());
+        }
+        events.push(tell);
+        for e in events {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        (host, fake)
+    }
+
+    fn stalled(host: &Host) -> Vec<String> {
+        let all = host.replica.lock().unwrap().all().unwrap();
+        all.iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "STALLED" => Some(m.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #2566: a ring is never typed into a person's half-written text; the lead is told once,
+    /// without the words, and the ring goes when the text is gone.
+    #[tokio::test]
+    async fn typed_text_holds_the_ring_until_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_with_a_box(dir.path(), false, |_| "half a thought".into()).await;
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("holds unsent text since "), "{}", told[0]);
+        assert!(!told[0].contains("half"), "{}", told[0]);
+
+        *fake.screen.lock().unwrap() = box_holding("");
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    /// A suggestion (SGR 2), and a doorbell of ours whose Enter did not land, hold nothing.
+    #[tokio::test]
+    async fn a_suggestion_or_our_own_ring_in_the_box_holds_nothing() {
+        let suggestion = |_: &str| "\x1b[2mTry the tests\x1b[0m".to_string();
+        let ours = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id})");
+        let again =
+            |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}; run agent-fleet read)");
+        for inside in [&suggestion as &dyn Fn(&str) -> String, &ours, &again] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake) = told_with_a_box(dir.path(), false, inside).await;
+            assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        }
+    }
+
+    /// A person's words after our own unsent doorbell are still theirs.
+    #[tokio::test]
+    async fn words_typed_after_our_ring_hold_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}) wait");
+        let (_host, fake) = told_with_a_box(dir.path(), false, typed).await;
+        tokio::time::sleep(RETRY_AFTER * 2).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+    }
+
+    /// #2566: with nobody above it, the held box is put before the operator, never as a tell
+    /// into that box, and leaves the Inbox once the box is free.
+    #[tokio::test]
+    async fn a_held_coordinator_is_put_before_the_operator_until_its_box_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_with_a_box(dir.path(), true, |_| "half a thought".into()).await;
+        let inbox = || host.view().unwrap().state.inbox();
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(
+            until(|| !inbox().is_empty()).await,
+            "nothing for the operator"
+        );
+        let cards = inbox();
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0].ask;
+        assert!(
+            card.question.contains("holds unsent text since "),
+            "{}",
+            card.question
+        );
+        assert!(card.question.contains("Waiting: 1."), "{}", card.question);
+        assert!(!format!("{card:?}").contains("half"), "{card:?}");
+        assert!(stalled(&host).is_empty(), "told into the held box");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+
+        *fake.screen.lock().unwrap() = box_holding("");
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| inbox().is_empty()).await, "the card stays");
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    /// #2566: the card speaks of waiting tells: once they are read it leaves, whatever still
+    /// stands in the box.
+    #[tokio::test]
+    async fn the_card_of_a_held_box_leaves_when_no_tell_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake) = told_with_a_box(dir.path(), true, |_| "half a thought".into()).await;
+        let inbox = || host.view().unwrap().state.inbox();
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !inbox().is_empty()).await, "no card");
+        let told: Vec<String> = host.view().unwrap().state.mail.keys().cloned().collect();
+        for id in told {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            let read = Envelope::new(by, "p", Known::MsgRead(crate::event::MsgRead {})).re(&id);
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&read.into_event())
+                .unwrap();
+        }
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| inbox().is_empty()).await, "the card stays");
+    }
+
+    /// #2566: a host just started has listed no pane yet, which proves none gone.
+    #[tokio::test]
+    async fn a_card_stays_until_the_panes_have_been_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        // To an agent no pane runs, so that only the listing decides.
+        let mut tell = tell("OK");
+        if let Known::MsgSent(m) = &mut tell.body {
+            m.to = "agent:h/s/ghost".into();
+        }
+        let card = host.presence(Known::AskRaised(crate::event::AskRaised {
+            addressee: None,
+            passes: vec![],
+            note_options: vec![],
+            not_urgent: false,
+            rule: None,
+            why: None,
+            lead: None,
+            reference: None,
+            question: "held".into(),
+            options: Vec::new(),
+            recommendation: None,
+            context: None,
+            cause: Some(format!("box:agent:h/s/ghost@{}", host.cfg.host)),
+        }));
+        for e in [tell.into_event(), card.into_event()] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let inbox = || host.view().unwrap().state.inbox();
+        assert_eq!(inbox().len(), 1, "the card of the test");
+        tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..2 {
+            host.wake.notify_one();
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        }
+        assert_eq!(inbox().len(), 1, "taken away before any list of panes");
+        host.inventory().await.unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| inbox().is_empty()).await, "the card stays");
+    }
+
+    /// #2617: a line typed into the list of sessions starts another session.
+    #[tokio::test]
+    async fn a_tell_waits_while_the_pane_shows_the_list_of_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_with_a_box(dir.path(), false, |_| String::new()).await;
+        // The list is up before the loop first runs.
+        let rule = "─".repeat(20);
+        *fake.screen.lock().unwrap() = format!(
+            "  Needs input\n\n  Working\n\n  Completed\n\n{rule}\n❯ \x1b[2mdescribe a task\x1b[0m\n{rule}\n"
+        );
+        for _ in 0..4 {
+            host.wake.notify_one();
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        }
+        assert!(
+            fake.prompts.lock().unwrap().is_empty(),
+            "typed into the list"
+        );
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("list of sessions"), "{}", told[0]);
+
+        *fake.screen.lock().unwrap() = box_holding("");
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    /// The styled read right before the typing fails: nothing is typed unseen.
+    #[tokio::test]
+    async fn a_box_that_cannot_be_read_is_not_typed_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        *fake.unstyled.lock().unwrap() = true;
+        send_one(&host);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(RETRY_AFTER * 2).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed unseen");
+        *fake.unstyled.lock().unwrap() = false;
+        for _ in 0..3 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    fn send_one(host: &Host) {
+        for e in [coordinator_role("agent:h/s/lead"), tell("OK")] {
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
     }
 
     /// #1223: once the screen is clear the held time starts over, so a later dialog is not
