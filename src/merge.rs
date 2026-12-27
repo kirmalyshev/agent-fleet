@@ -1736,12 +1736,14 @@ async fn main_gate(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    // The jobs of ended runs, shared by the looks of a merge and by the merges of a batch.
+    cache: &crate::red_main::Cache,
     // What was said of a red that lets it past: asked twice in a run, said once.
     told: &mut std::collections::BTreeSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
-    let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
+    let ci = crate::red_main::read(a.gh, a.repo, base, cache)
         .await
         .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
     for note in &ci.unread {
@@ -2154,7 +2156,8 @@ pub(crate) async fn run_detaching(
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
-        if mergeable != "UNKNOWN" {
+        // A batch works conflicts out here, so GitHub's answer is not waited for.
+        if mergeable != "UNKNOWN" || covered.is_some() {
             break;
         }
         tokio::time::sleep(a.tick * 6).await;
@@ -2164,10 +2167,11 @@ pub(crate) async fn run_detaching(
     // answer for the base as it was before the batch's last merge, and `holds` refuses a conflict.
     let pushed = covered.is_none() && mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
+    let ci = covered.map(|c| c.ci.clone()).unwrap_or_default();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2224,7 +2228,7 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;

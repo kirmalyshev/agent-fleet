@@ -740,9 +740,16 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
-The Stats tab of the board starts with the card **What the fleet did**, with the same filter by
-time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
-hours with no reason in the log as one line.
+The Stats tab of the board draws the last 7 days (UTC), a square each, day by day, in one of four
+views: the changes that went in, the questions to you, the tokens (a square is 100,000) and the disk
+space cleared (a square is 1 GB, by project only). The first three split by team or by project; a
+team is named after the agent that leads it, and what the log does not say is "not recorded". A
+change is named by its title, else by the task its author held, else by its number. A question's
+text is there only while the Inbox lists it. Under the squares, three tiles open their examples: the
+changes sent back before the merge, each task's time to its first change, and the share of tokens
+from a cheaper model. The page stores none of the rows in the browser.
+
+<img width="828" alt="The board's Stats tab in the dark theme, with invented figures: 299 changes of the last 7 days as a square each, day by day, coloured by team, and under them three tiles about attention, time and tokens" src="images/stats.png">
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
@@ -783,13 +790,12 @@ machine back.
 
 The board shows the same counts, once there are any: on each task, its output and all input over
 the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
-days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
-days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
-counted, never 0.
+days; and on the Stats tab the view **Tokens**, over the last 7 days. `unknown` stands where nothing
+could be counted, never 0.
 
-Once anything has a price, the board shows it in the same three places, with a line that says the
-day of the list prices and that it is not a bill; the tokens not at list price are said on the card
-and in the task's details. A change of `[prices]` takes a restart of the hub.
+Once anything has a price, the board shows it in the same three places, with a line that says it is
+not a bill (under the tasks also the day of the list prices); the tokens not at list price are said in the task's
+details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed
 
@@ -809,31 +815,12 @@ remove_leftover_scratch`, off by default) stays at any age with a file named `ke
 in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
 its last write.
 
-The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
-for both. `agent-fleet stats --disk` prints
-the total, the days and the averages in a terminal.
+`agent-fleet stats --disk` prints the total, the days and the averages in a terminal, for the last 7
+days, the last 30 and all time, in UTC days (#1995). The Stats tab shows the last 7 days, by project.
 
-Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
-picked in the browser; the command prints the three side by side.
-
-Only measured sizes are on them (#2102): the disk blocks that came free. A Mac's sizes cannot be
+Only measured sizes are counted (#2102): the disk blocks that came free. A Mac's sizes cannot be
 measured honestly yet, since a clone shares blocks, and most cleanups from before the fleet
-measured this way were not measured exactly. One line says how many cleanups there were in all,
-how many of them have a measured size, how many were on a Mac and how many were not measured
-exactly. Only the first are counted.
-
-<img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="images/disk-card.png">
-
-The card splits the period three ways:
-
-- **Repository:** whose data it was.
-- **Kind of data:** worktree files, build output, packages, caches, temporary folders or
-  transcripts. A removed worktree with no record of its kinds is listed whole, as "Removed
-  worktrees".
-- **Machine:** the host that cleared it.
-
-Past seven names, the smallest are one row, "Other". The columns are UTC days, and past 60 days
-weeks from Monday. Pointing at, focusing or tapping a row or a day shows its details.
+measured this way were not measured exactly.
 
 A cleanup is one record in the fleet's log that freed something: the answer to a retire, or the
 notice of one disk sweep on one machine. "Per cleanup" is the exact space by its cleanups; "per day" is
@@ -897,6 +884,10 @@ merges on a busy day, typically more than an hour after the merge, so wait for t
 two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
 `doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A Linux host of `main` takes only a commit whose Linux checks passed. When none ahead has, it
+stays where it is; to build the head anyway, copy the running program aside first (this keeps no
+`.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
+
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
 ```toml
@@ -950,7 +941,9 @@ with the computer. A unit that stops after five faults in five minutes stays dow
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
 fleet's settings. On a fleet that `setup` started
 in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
-them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+them back; no agent is ended or started again (neither runs while the coordinator is on its way
+between a pane and a chat, and while such a service move is not finished `coordinator move --to
+t3code` is refused; `--to herdr` never is), and what they say is then in `journalctl --user -u
 <unit>`. Before you go back to an older version of the program, run `setup --no-service`: an older
 `setup` does not know this move, and its `--remove` leaves the services running. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
@@ -1150,6 +1143,28 @@ also watches the machine: when for a minute the 1-minute load stays over 3 a cor
 short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
 job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
 once per job. It stops nothing. macOS and Linux alike.
+
+## On battery
+
+With `[heavy]` set, no job of the heavy queue starts while the machine runs on its battery under
+30%. A job that waits says so, and starts once the machine is on AC or charged to 30%. Jobs that
+run are not stopped, and an agent coming back after a crash does not wait: what it then builds
+waits in the queue. A desktop, a machine on AC and one whose power cannot be read never wait; a
+mouse's or a phone's battery is not the machine's.
+
+The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
+after those once when AC is back. This happens without `[heavy]` too.
+
+Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
+line before a rollback: an older binary refuses the file):
+
+```toml
+[heavy]
+min_battery_percent = 30
+```
+
+It covers your own `run --heavy` jobs too, not only the agents'. A build or a simulator an agent
+starts outside the queue is not held.
 
 ## When memory runs out
 
@@ -1562,7 +1577,16 @@ If the old coordinator went to Claude Code's background (`←` on an empty promp
 rotate ends that session before it starts the new one. It starts none while that session is in a
 turn, while a shell it started is younger than 10 minutes or still writing, or while another
 background session writes under the coordinator's name, and says so at once:
-look with `claude agents`, end it or let it finish, and rotate again. `[coordinator] model` in the machine's
+look with `claude agents`, end it or let it finish, and rotate again.
+
+Where a rotation or a move ends with the old session not proved ended, the fleet notes it, and no
+coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by the
+comeback after a restart or by a spawn of the root. The refusal names what runs and the command
+that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
+a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
+`agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.
+
+`[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);
 three optional keys in `[coordinator]` give some back, for those two starts only, never a spawned
@@ -1603,6 +1627,34 @@ its exit hooks there. A try that answers `agent_pane_busy` ends the tries:
 rotate waits up to two minutes for herdr to see the agent there, and if it does not, the tell says
 to look at the pane and gives no start command.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.
+
+### The coordinator in a T3 Code chat
+
+You can talk with the coordinator as a chat in the T3 Code desktop app while the other agents stay
+in herdr. In a terminal, on the coordinator's computer, with the app open:
+
+```bash
+agent-fleet coordinator move --to t3code   # asks for a yes
+agent-fleet coordinator move --to herdr    # the way back
+```
+
+**The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
+and waits for your answer, also while you are away. Right after the move, approve the commands of
+`agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator
+claim …`): it is taking its place; unanswered for 30 minutes, the coordinator goes
+back to herdr.
+To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
+["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; such a rule covers commands written
+`agent-fleet`, not with a whole path; the fleet does not write it. Such a rule holds for every
+Claude of yours, not only this chat, and lets each start agents, which ask nothing), or pick Full
+access in the chat, where it runs any command without asking. For the one launch of the chat the
+fleet may act in your T3 Code; it ends that right after.
+
+Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
+chat, which still believes it is the coordinator. While the app is closed nobody hands
+out work, and nothing starts the app after the computer restarts. The move needs the hub and every
+host on the same build. **Before you go back to an older agent-fleet, move the coordinator back
+first:** an older version does not see the chat and may start a second coordinator.
 
 ## Watch and steer the fleet: `agent-fleet tui`
 
@@ -1689,6 +1741,11 @@ panes go one way; the other chord turns them. The focused pane has a border, tak
 shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pane that has it. Drag
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
+
+**One machine under two names** (#2500), renamed with only the hub or only the host restarted
+since, or a host given `--host-name`, is still the hub's own: a host that shares the hub's data
+folder says there who it is, and the hub takes that name as its own only while that process runs.
+Else, a host before this included, its panes are another machine's.
 
 **A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
@@ -2508,11 +2565,12 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
 | `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
+| `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it) |
+| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>` |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |

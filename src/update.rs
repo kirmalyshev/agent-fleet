@@ -315,10 +315,15 @@ impl Takes {
 /// How long such a host is behind with no published build to take before it says so: a build
 /// takes the macOS job, which waits its turn.
 const PUBLISH_WAIT: chrono::Duration = chrono::Duration::hours(2);
-/// How long a host of `main` waits for CI's program before it builds. CI publishes it once the
-/// Linux checks are green: 14 min after the push at half, 37.5 at nine in ten (27 green runs of
-/// one day; 6 to 8 min with GitHub's queue empty).
-const PROGRAM_WAIT: chrono::Duration = chrono::Duration::minutes(40);
+/// How long a host of `main` has nothing proved to take before `doctor` is told.
+const HELD_SAID: chrono::Duration = chrono::Duration::hours(1);
+/// How an error or `doctor`'s line begins when no commit ahead is proved (#2696): no failed try.
+pub(crate) const HELD: &str = "held: no commit after";
+/// What `doctor` says of a host of `main` whose `origin` marks no commit at all.
+const UNMARKED: &str =
+    "origin has no linux-<commit> tag, so this host builds the head of main, checked or not";
+/// What `doctor` says of a host that would download and cannot check.
+const NO_GH: &str = "no gh here can check a downloaded program, so this host builds: install a current gh on the service's PATH";
 /// How many published commits are asked for a program.
 const PROGRAMS_ASKED: usize = 5;
 /// How a failed check of a downloaded program begins its error. Not tried again for that commit.
@@ -664,6 +669,44 @@ async fn update_waiting(
     update_seated(clone, exe, running, wait, takes, no_queue, None).await
 }
 
+/// What CI has proved of `main` for a host that builds it: the tag `linux-<commit>` is set only
+/// once every Linux check is green, so a red, running or replaced run leaves none.
+enum Proof {
+    /// `origin` has no such tag at all (a fork, a mirror): nothing to go by.
+    Unmarked,
+    /// The newest marked commit ahead of the running one that changes the binary.
+    Newest(String),
+    /// None ahead is marked.
+    Nothing,
+}
+
+async fn proved(clone: &Path, running: Option<&str>) -> Result<Proof> {
+    let marked = tagged_commits(clone, "linux-").await?;
+    if marked.is_empty() {
+        return Ok(Proof::Unmarked);
+    }
+    let main = main_commits(clone).await?;
+    let newer = main.lines().take_while(|c| Some(*c) != running);
+    for commit in newer.filter(|c| marked.contains(*c)) {
+        // Never back: only what the running commit is behind.
+        if let Some(running) = running
+            && !(ancestor(clone, running, commit).await?
+                && binary_change(clone, running, commit).await)
+        {
+            continue;
+        }
+        return Ok(Proof::Newest(commit.to_string()));
+    }
+    Ok(Proof::Nothing)
+}
+
+fn held(running: Option<&str>) -> String {
+    format!(
+        "{HELD} {} has passed the Linux checks yet; to build it anyway, copy the running program aside (cargo install keeps no .prev), run `cargo install --locked --path .` in the clone and restart the service",
+        short(running)
+    )
+}
+
 /// Looks for what to take and builds it. With a `seat` the build waits for it: the clone's lock
 /// is let go meanwhile, and the look is made again, so what is built is the newest then.
 async fn update_seated(
@@ -761,7 +804,7 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes)
     fetch_main(clone).await?;
     let mut target = git_in(clone, &["rev-parse", "origin/main"], GIT).await?;
     // Whether the target is something else than "as far as `origin/main` goes".
-    let picks = match takes {
+    let mut picks = match takes {
         Takes::Head => false,
         // Commits that change nothing the binary is built from need no build, so no published one.
         Takes::Published => match running {
@@ -799,6 +842,22 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes)
                 },
             },
         };
+    }
+    if takes == Takes::Head {
+        match proved(clone, running).await? {
+            Proof::Unmarked => {}
+            Proof::Newest(commit) => (target, picks) = (commit, true),
+            // Stays, unless what is ahead leaves the binary as it is.
+            Proof::Nothing => {
+                let same = match running {
+                    Some(running) => !binary_change(clone, running, &target).await,
+                    None => false,
+                };
+                if !same {
+                    bail!("{}", held(running));
+                }
+            }
+        }
     }
     git_in(clone, &["merge", "--ff-only", &target], GIT).await?;
     let mut head = git_in(clone, &["rev-parse", "HEAD"], GIT).await?;
@@ -1086,8 +1145,9 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
 /// queue, or no answer about a program, reads as never answered: asked again, no failed try.
 fn answered_ok(r: Option<&HostUpdate>, target: &str) -> Option<bool> {
     let r = r.filter(|r| {
-        !r.error()
-            .is_some_and(|e| e.starts_with(NO_SEAT) || e.starts_with(NOT_FETCHED))
+        !r.error().is_some_and(|e| {
+            e.starts_with(NO_SEAT) || e.starts_with(NOT_FETCHED) || e.starts_with(HELD)
+        })
     })?;
     // A downloaded program may be of an older commit: the one asked for is still to take.
     if matches!(r, HostUpdate::Updated { commit: Some(commit) } if commit != target) {
@@ -1142,8 +1202,8 @@ trait Io {
     async fn gate_running(&self) -> Option<String>;
     /// The machine's heavy queue, when it has one.
     fn queue(&self) -> Option<Queue>;
-    /// Whether this machine can check a downloaded program; said for `doctor` when it cannot.
-    fn can_check(&self, _can: bool) {}
+    /// What stands in this host's update for `doctor` to say; `None` clears it.
+    fn says(&self, _line: Option<String>) {}
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
     fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.
@@ -1160,8 +1220,8 @@ trait Io {
 struct HostIo(Arc<Host>);
 
 impl Io for HostIo {
-    fn can_check(&self, can: bool) {
-        self.0.can_check(can);
+    fn says(&self, line: Option<String>) {
+        self.0.update_says(line);
     }
 
     fn due_for(&self, target: Option<&str>) {
@@ -1443,6 +1503,8 @@ struct Timer {
     due_since: Option<chrono::DateTime<Utc>>,
     /// The last look found an update held by a merge: look again as soon as it ends.
     waiting: bool,
+    /// Since when nothing ahead is proved.
+    held_since: Option<chrono::DateTime<Utc>>,
 }
 
 /// What a tick runs against.
@@ -2102,7 +2164,26 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
         Ok(Some(target)) => {
             t.behind_since.get_or_insert_with(Utc::now);
             t.waiting = false;
-            let target = if c.takes == Takes::Published {
+            let mut unmarked = false;
+            let target = if c.takes == Takes::Head {
+                match proved(c.clone, c.running).await {
+                    Ok(Proof::Unmarked) => {
+                        unmarked = true;
+                        target
+                    }
+                    Ok(Proof::Newest(commit)) => commit,
+                    // Nothing to take yet: nothing is asked, and merges have nothing to wait for.
+                    Ok(Proof::Nothing) => {
+                        t.due_since = None;
+                        let since = *t.held_since.get_or_insert_with(Utc::now);
+                        if Utc::now() - since >= HELD_SAID {
+                            io.says(Some(held(c.running)));
+                        }
+                        return io.order(OrderEvent::Clear).await;
+                    }
+                    Err(e) => return eprintln!("agent-fleet host: update check: {e:#}"),
+                }
+            } else if c.takes == Takes::Published {
                 match newest_published(c.clone, c.running).await {
                     Ok(Some(published)) => published,
                     // Nothing to take yet: nothing is asked, and merges have nothing to wait for.
@@ -2144,34 +2225,17 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             // `DUE_OVER_LOAD` the request goes out over the limit (#2374). A person's
             // `agent-fleet update` is not held back.
             let mut over = String::new();
-            if let Some(program) = &c.program {
-                let can = program.usable().await;
-                io.can_check(can);
-                if can {
-                    let refused = c.exe.as_ref().map(|e| refused(e)).unwrap_or_default();
-                    match find_program(program, c.clone, c.running, c.takes, &refused).await {
-                        // CI is still at it. A release has its file from the start.
-                        Ok(Found::None)
-                            if c.takes == Takes::Head && Utc::now() - due < PROGRAM_WAIT =>
-                        {
-                            io.order(OrderEvent::Clear).await;
-                            io.note(format!(
-                                "update: {} is {}; waiting for CI's program of it, at most {} min",
-                                c.takes.newest(),
-                                short(Some(&target)),
-                                PROGRAM_WAIT.num_minutes()
-                            ));
-                            return;
-                        }
-                        Ok(_) => {}
-                        // The next look tries again.
-                        Err(e) => {
-                            io.order(OrderEvent::Clear).await;
-                            return eprintln!("agent-fleet host: update check: {e:#}");
-                        }
-                    }
-                }
-            }
+            t.held_since = None;
+            let can = match &c.program {
+                Some(program) => program.usable().await,
+                None => true,
+            };
+            let line = if unmarked {
+                Some(UNMARKED)
+            } else {
+                (!can).then_some(NO_GH)
+            };
+            io.says(line.map(String::from));
             if let Some(why) = io.overloaded() {
                 if io.queue().is_none() || Utc::now() - due < DUE_OVER_LOAD {
                     // Nothing is asked for, so merges have nothing to wait for.
@@ -2198,6 +2262,9 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             }
         }
         Ok(None) => {
+            if t.held_since.take().is_some() {
+                io.says(None);
+            }
             t.behind_since = None;
             t.due_since = None;
             t.waiting = false;
@@ -2614,6 +2681,7 @@ chmod +x "$root/bin/agent-fleet"
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         };
         let q = Queue {
             root: root.to_path_buf(),
@@ -2621,6 +2689,7 @@ chmod +x "$root/bin/agent-fleet"
                 update_last: false,
                 max_load_per_core: 1.0,
                 min_memory_free: 0,
+                min_battery: 30,
             },
             measure: Arc::new(measure),
             poll: POLL,
@@ -4077,6 +4146,59 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             );
             assert!(!exe.with_file_name(CLONE_RECORD).exists(), "{case}: built");
         }
+    }
+
+    /// #2696: a red or unfinished head is not built. An older commit ahead that CI marked is.
+    #[tokio::test]
+    async fn a_host_of_main_builds_the_newest_proved_commit_not_the_head() {
+        let (_t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let proved = program_published(&origin);
+        commit_file(&origin, "src/main.rs", "fn main() { loop {} }\n", "red");
+        assert_eq!(
+            update(&clone, &exe, Some(&running)).await.unwrap(),
+            Outcome::Replaced(proved.clone())
+        );
+        // Nothing marked ahead of it: it stays, and says how a person goes on.
+        let before = std::fs::read(&exe).unwrap();
+        let err = update(&clone, &exe, Some(&proved)).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.starts_with(HELD), "{err}");
+        assert!(err.contains("copy the running program aside"), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
+        let failed = HostUpdate::Failed {
+            commit: None,
+            error: Some(err),
+        };
+        assert_eq!(answered_ok(Some(&failed), "t"), None);
+        // A commit of its own past the newest tag: never back.
+        let ahead = sh(&origin, &["rev-parse", "HEAD"]);
+        commit_file(
+            &origin,
+            "src/main.rs",
+            "fn main() { todo!() }\n",
+            "unproved",
+        );
+        let err = update(&clone, &exe, Some(&ahead)).await.unwrap_err();
+        assert!(format!("{err:#}").starts_with(HELD), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn the_timer_asks_for_the_proved_commit_and_for_nothing_when_none_is() {
+        let (_t, origin, clone, exe) = fixture();
+        let running = sh(&clone, &["rev-parse", "HEAD"]);
+        sh(&origin, &["tag", &format!("linux-{running}")]);
+        newer(&origin);
+        let exe = Ok(exe);
+        let (io, mut t) = (Fake::default(), Timer::default());
+        let c = ctx(&clone, &exe, Some(&running));
+        timer(&io, &c, &mut t).await;
+        assert!(io.asked_targets.borrow().is_empty());
+        let proved = program_published(&origin);
+        commit_file(&origin, "src/main.rs", "fn main() { loop {} }\n", "red");
+        timer(&io, &c, &mut t).await;
+        assert_eq!(*io.asked_targets.borrow(), vec![proved]);
     }
 
     #[test]

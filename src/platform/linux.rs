@@ -15,7 +15,7 @@ use super::procfs::{
     parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
     stat_zombie, unless_own,
 };
-use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+use super::{BootStart, Facts, Glance, Memory, Power, Proc, Services};
 
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
@@ -660,6 +660,34 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
 }
 
+/// The process of this user that listens on the TCP `port` of this machine.
+pub fn listener(port: u16) -> Option<u32> {
+    let tables = ["/proc/net/tcp", "/proc/net/tcp6"];
+    let sockets: std::collections::HashSet<String> = tables
+        .iter()
+        .filter_map(|t| std::fs::read_to_string(t).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .filter_map(|l| {
+                    // `sl local rem st tx:rx tr:tm retrnsmt uid timeout inode`; `0A` listens.
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    let at = f.get(1)?.rsplit_once(':')?.1;
+                    (u16::from_str_radix(at, 16) == Ok(port) && f.get(3) == Some(&"0A"))
+                        .then(|| format!("socket:[{}]", f.get(9).copied().unwrap_or_default()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
+        let pid: u32 = p.file_name().to_str()?.parse().ok()?;
+        let held = std::fs::read_dir(p.path().join("fd")).ok()?.flatten();
+        held.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|to| to.to_str().is_some_and(|to| sockets.contains(to)))
+            .then_some(pid)
+    })
+}
+
 #[cfg(test)]
 mod peer_tests {
     #[test]
@@ -696,5 +724,83 @@ mod group_tests {
         ] {
             assert!(!of(&format!("{user}{other}")), "{other}");
         }
+    }
+}
+
+pub fn power() -> Option<Power> {
+    power_in(Path::new("/sys/class/power_supply"))
+}
+
+/// The machine's own battery under `dir`: a mouse's, a headset's or a phone's says `scope`
+/// `Device`. On battery while one discharges and no supply is online: a weak charger lets a
+/// plugged machine discharge. The lowest charge counts where there are two.
+fn power_in(dir: &Path) -> Option<Power> {
+    let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
+    let own: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !read(p, "scope").is_ok_and(|s| s == "Device"))
+        .collect();
+    let plugged = own.iter().any(|p| {
+        read(p, "type").is_ok_and(|t| t != "Battery") && read(p, "online").is_ok_and(|o| o == "1")
+    });
+    let batteries: Vec<(bool, u8)> = own
+        .iter()
+        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
+        .filter_map(|p| {
+            let percent = read(p, "capacity").ok()?.parse().ok()?;
+            Some((read(p, "status").ok()? == "Discharging", percent))
+        })
+        .collect();
+    Some(Power {
+        on_battery: !plugged && batteries.iter().any(|b| b.0),
+        percent: batteries.iter().map(|b| b.1).min()?,
+    })
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn the_machines_own_battery_is_read_and_no_peripherals() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            for (f, v) in files {
+                std::fs::write(p.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        supply(
+            "mouse",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("capacity", "3"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert_eq!(power_in(dir.path()), None, "a desktop");
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "41"),
+                ("status", "Discharging"),
+            ],
+        );
+        let on = Power {
+            on_battery: true,
+            percent: 41,
+        };
+        assert_eq!(power_in(dir.path()), Some(on));
+        std::fs::write(dir.path().join("AC/online"), "1\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery, "a weak charger");
+        std::fs::write(dir.path().join("AC/online"), "0\n").unwrap();
+        std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery);
     }
 }

@@ -276,7 +276,7 @@ impl Host {
             Source::Coordinator => match may_start_coordinator(&self.cfg.data_dir) {
                 MayStart::Yes => start.coordinator = true,
                 MayStart::No => return Ok(None),
-                MayStart::Unreadable(why) => return Err(why),
+                MayStart::Unreadable(why) | MayStart::Unproved(why) => return Err(why),
             },
             Source::Profile { profile, repo } => {
                 let prof = self.profile_checked(&record.kind, profile, repo)?;
@@ -473,6 +473,16 @@ impl Host {
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.
     fn right_due(self: &Arc<Self>, agent: &str, pane: &str) -> Option<String> {
         let id = ulid::Ulid::new().to_string();
+        // A coordinator's move and its return after a crash each begin only while the other
+        // does not (#2227): one lock, held over the check and the first write.
+        let coordinator = agent.ends_with(&format!("/{}", crate::seat::COORDINATOR));
+        let _seat = coordinator
+            .then(|| crate::seat::lock(&self.cfg.data_dir))
+            .transpose()
+            .ok()?;
+        if coordinator && may_start_coordinator(&self.cfg.data_dir) != MayStart::Yes {
+            return None;
+        }
         let since = {
             let mut r = self.restarts.lock().unwrap();
             self.right_moved(&mut r, agent, &Step::Seen(Utc::now()));
@@ -641,10 +651,19 @@ impl Host {
             }
             tokio::time::sleep(WAITS.poll).await;
         }
-        if start.coordinator && may_start_coordinator(&self.cfg.data_dir) != MayStart::Yes {
-            return Err(Stop::Fail(
-                "the coordinator's seat moved: not started".into(),
-            ));
+        if start.coordinator {
+            // The old one has left its pane: the reason is what somebody acts on.
+            match may_start_coordinator(&self.cfg.data_dir) {
+                MayStart::Yes => {}
+                MayStart::No => {
+                    return Err(Stop::Fail(
+                        "the coordinator's seat moved: not started".into(),
+                    ));
+                }
+                MayStart::Unreadable(why) | MayStart::Unproved(why) => {
+                    return Err(Stop::Fail(why));
+                }
+            }
         }
         self.restart_move(id, Move::Start);
         self.right_shell(agent, pane, &start).await?;

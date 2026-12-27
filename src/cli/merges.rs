@@ -461,6 +461,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         caller: &caller,
         project: &ctx.cli.project,
         machine: &machine_cfg,
+        ci: Default::default(),
         checkout: &co,
         hub_now: &hub_now,
         tick: std::time::Duration::from_secs(1),
