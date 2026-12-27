@@ -93,8 +93,17 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    // No case reaches GitHub: this one records what it was asked and prints the list's comments.
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\necho \"$*\" >> \"$FAKE_CARGO_LOG.gh\"\n[ \"$2\" != view ] || { printf '%s\\n' \"${FAKE_SEEN-}\"; exit \"${FAKE_VIEW_EXIT:-0}\"; }\n")
+        .arg(bin.join("gh"))
         .status()
         .unwrap()
         .success();
@@ -195,11 +204,14 @@ fn two_hosts_runs_beside_the_other_tests_and_either_failing_refuses() {
     assert_eq!(
         ran,
         [
-            "test --bins --test a --test deep --",
-            "test --test two_hosts --"
+            "test --no-fail-fast --bins --test a --test deep --",
+            "test --no-fail-fast --test two_hosts --"
         ]
     );
-    for failing in ["test --test two_hosts", "test --bins"] {
+    for failing in [
+        "test --no-fail-fast --test two_hosts",
+        "test --no-fail-fast --bins",
+    ] {
         let env = [("FAKE_CARGO_FAIL", failing)];
         let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
         assert!(!ok && err.contains("cargo test failed"), "{failing}: {err}");
@@ -633,4 +645,295 @@ fn a_change_of_the_board_page_runs_webkit_before_it_passes() {
         assert!(ok && out.contains("passed 5 of 5"), "{big}: {out}{err}");
         assert_eq!(runs(), 5, "{big}");
     }
+}
+
+/// What `cargo test --no-fail-fast` prints for a red target, as recorded from cargo.
+fn red(target: &str, names: &[&str]) -> String {
+    let mut s = "     Running tests (target/debug/deps/x-1)\n\nrunning 9 tests\n\nfailures:\n\n"
+        .to_string();
+    for n in names {
+        s += &format!(
+            "---- {n} stdout ----\n\nthread '{n}' panicked at x.rs:1:1:\nboom of {n}\n\n\n"
+        );
+    }
+    s += "failures:\n";
+    for n in names {
+        s += &format!("    {n}\n");
+    }
+    s + &format!(
+        "\ntest result: FAILED. 1 passed; {} failed; 0 ignored; 0 measured; 0 filtered out\n\n\
+         error: test failed, to rerun pass `{target}`\nerror: 1 target failed:\n    `{target}`\n",
+        names.len()
+    )
+}
+
+fn green(passed: usize) -> String {
+    format!("running {passed} tests\n\ntest result: ok. {passed} passed; 0 failed; 0 ignored\n")
+}
+
+/// One gate run over a repository with a few test files, for a PR that changes `changes`.
+struct Red {
+    ok: bool,
+    out: String,
+    err: String,
+    cargo: String,
+    gh: String,
+    flaky: String,
+}
+
+fn red_gate(changes: &[&str], env: &[(&str, &str)], says: &[(&str, &str)]) -> Red {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    let write = |f: &str, body: &str| {
+        std::fs::create_dir_all(work.join(f).parent().unwrap()).unwrap();
+        std::fs::write(work.join(f), body).unwrap();
+    };
+    for f in [
+        "src/main.rs",
+        "src/state.rs",
+        "src/merge.rs",
+        "src/hub.rs",
+        "src/a/b.rs",
+        "src/a/b/tests.rs",
+        "tests/other.rs",
+        "tests/two_hosts.rs",
+        "tests/common/mod.rs",
+        "Cargo.toml",
+    ] {
+        write(f, "base");
+    }
+    git(&work, &["add", "src", "tests", "Cargo.toml"]);
+    git(&work, &["commit", "-q", "-m", "files"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "change"]);
+    for f in changes {
+        write(f, "changed");
+        git(&work, &["add", f]);
+    }
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "change"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "change:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let files: Vec<(String, String)> = says
+        .iter()
+        .map(|(var, body)| {
+            if *body == "hang" {
+                return (var.to_string(), body.to_string());
+            }
+            let f = t.path().join(var);
+            std::fs::write(&f, body).unwrap();
+            (var.to_string(), f.display().to_string())
+        })
+        .collect();
+    let mut all: Vec<(&str, &str)> = env.to_vec();
+    all.extend(files.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+    let (ok, out, err) = gate_output(t.path(), &work, &head, &tip, &all);
+    let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap_or_default();
+    Red {
+        ok,
+        out,
+        err,
+        cargo: read("cargo.log.args"),
+        gh: read("cargo.log.gh"),
+        flaky: read("merge-gate.logs/7.flaky.log"),
+    }
+}
+
+/// The second run needs `timeout`, which a Mac has not by itself: there a red test stays red.
+fn has_timeout() -> bool {
+    Command::new("sh")
+        .args(["-c", "command -v timeout >/dev/null"])
+        .status()
+        .unwrap()
+        .success()
+}
+
+const BIN: &str = "--bin agent-fleet";
+
+#[test]
+fn a_test_that_passes_on_its_second_run_is_named_last_and_listed_once() {
+    if !has_timeout() {
+        return;
+    }
+    let main = red(BIN, &["merge::tests::a", "hub::served_tests::b"]);
+    let beside = red("--test two_hosts", &["c"]);
+    // A change of the reducer: the replay's warning comes before the last lines.
+    let r = red_gate(
+        &["src/state.rs"],
+        &[],
+        &[
+            ("FAKE_MAIN", &main),
+            ("FAKE_AGAIN", &green(2)),
+            ("FAKE_BESIDE", &beside),
+        ],
+    );
+    // Two targets, one fake output of two passing tests: the one of a single test is short.
+    assert!(!r.ok, "{}", r.err);
+    let r = red_gate(
+        &["src/state.rs"],
+        &[],
+        &[("FAKE_MAIN", &main), ("FAKE_AGAIN", &green(2))],
+    );
+    assert!(r.ok, "{}{}", r.out, r.err);
+    assert!(
+        r.cargo.contains("test --bin agent-fleet -- --exact --test-threads=1 merge::tests::a hub::served_tests::b\n"),
+        "{}",
+        r.cargo
+    );
+    assert!(r.err.contains("REPLAY SKIPPED"), "{}", r.err);
+    let last = "merge gate: passed on a second run: --bin agent-fleet merge::tests::a\n\
+                merge gate: passed on a second run: --bin agent-fleet hub::served_tests::b\n";
+    assert!(r.err.ends_with(last), "{}", r.err);
+    assert_eq!(
+        r.gh.matches("issue comment 2536 --repo o/r").count(),
+        1,
+        "{}",
+        r.gh
+    );
+    assert!(
+        r.gh.contains("- `--bin agent-fleet merge::tests::a`: passed the second run, load "),
+        "{}",
+        r.gh
+    );
+    assert!(r.gh.contains(", #7\n"), "{}", r.gh);
+    assert!(r.flaky.contains("boom of merge::tests::a"), "{}", r.flaky);
+    assert!(r.flaky.contains("test result: ok. 2 passed"), "{}", r.flaky);
+    // The other test binary's alone.
+    let r = red_gate(
+        &[],
+        &[],
+        &[("FAKE_BESIDE", &beside), ("FAKE_AGAIN", &green(1))],
+    );
+    assert!(r.ok, "{}", r.err);
+    assert!(
+        r.cargo
+            .contains("test --test two_hosts -- --exact --test-threads=1 c\n"),
+        "{}",
+        r.cargo
+    );
+}
+
+#[test]
+fn a_test_that_fails_again_or_does_not_run_or_hangs_stays_red() {
+    if !has_timeout() {
+        return;
+    }
+    let main = red(BIN, &["merge::tests::a"]);
+    // The same test twice; `--exact` that matched nothing; a run over its time.
+    for (again, env) in [
+        (main.clone(), vec![]),
+        (green(0), vec![]),
+        (
+            "hang".to_string(),
+            vec![("AGENT_FLEET_GATE_RETRY_SECS", "1")],
+        ),
+    ] {
+        let r = red_gate(&[], &env, &[("FAKE_MAIN", &main), ("FAKE_AGAIN", &again)]);
+        assert!(
+            !r.ok && r.err.contains("cargo test failed"),
+            "{again}: {}",
+            r.err
+        );
+        assert!(r.err.contains("failed test: merge::tests::a"), "{}", r.err);
+        assert!(r.gh.contains("`: failed the second run"), "{}", r.gh);
+        assert!(
+            r.err
+                .contains("failed on a second run: --bin agent-fleet merge::tests::a"),
+            "{}",
+            r.err
+        );
+    }
+}
+
+#[test]
+fn no_second_run_over_three_tests_for_a_crash_or_for_what_the_prs_change() {
+    if !has_timeout() {
+        return;
+    }
+    let crash = "     Running tests/other.rs (x)\n\nrunning 1 test\n\
+                 error: test failed, to rerun pass `--test other`\n\nCaused by:\n  \
+                 process didn't exit successfully: `x` (signal: 6)\n\
+                 error: 1 target failed:\n    `--test other`\n";
+    let one = |name: &str| red(BIN, &[name]);
+    let cases: [(&[&str], String, &str); 10] = [
+        (
+            &[],
+            red(BIN, &["merge::a", "merge::b", "merge::c", "merge::d"]),
+            "more than 3",
+        ),
+        (&[], crash.to_string(), "does not name its failed tests"),
+        (
+            &["src/merge.rs"],
+            one("merge::tests::a"),
+            "is in src/merge.rs",
+        ),
+        (
+            &["src/hub.rs"],
+            one("hub::served_tests::b"),
+            "is in src/hub.rs",
+        ),
+        (&["src/a/b.rs"], one("a::b::tests::c"), "is in src/a/b.rs"),
+        (
+            &["src/a/b/tests.rs"],
+            one("a::b::tests::c"),
+            "is in src/a/b/tests.rs",
+        ),
+        (
+            &["tests/other.rs"],
+            red("--test other", &["c"]),
+            "is in tests/other.rs",
+        ),
+        (
+            &["tests/common/mod.rs"],
+            one("merge::tests::a"),
+            "what the tests share",
+        ),
+        (
+            &["Cargo.toml"],
+            one("merge::tests::a"),
+            "what the tests share",
+        ),
+        (&[], one("gone::tests::a"), "no file found"),
+    ];
+    for (changes, main, why) in cases {
+        let r = red_gate(
+            changes,
+            &[],
+            &[("FAKE_MAIN", &main), ("FAKE_AGAIN", &green(1))],
+        );
+        assert!(!r.ok && r.out.contains(why), "{why}: {}{}", r.out, r.err);
+        assert!(!r.cargo.contains("--exact"), "{why}: {}", r.cargo);
+        assert!(r.gh.is_empty(), "{why}: {}", r.gh);
+    }
+    let r = red_gate(
+        &[],
+        &[("FAKE_CARGO_FAIL", "clippy")],
+        &[("FAKE_AGAIN", &green(1))],
+    );
+    assert!(!r.ok && !r.cargo.contains("--exact"), "{}", r.cargo);
+}
+
+#[test]
+fn a_test_listed_before_is_said_and_an_unreadable_list_holds_nothing_up() {
+    if !has_timeout() {
+        return;
+    }
+    let main = red(BIN, &["merge::tests::a"]);
+    let says = [("FAKE_MAIN", main.as_str()), ("FAKE_AGAIN", &green(1))];
+    let seen = "- `--bin agent-fleet merge::tests::a`: passed the second run, load 1.0";
+    let r = red_gate(&[], &[("FAKE_SEEN", seen)], &says);
+    assert!(r.ok, "{}", r.err);
+    assert!(
+        r.err
+            .contains("listed twice in 7 days: merge::tests::a: open an issue with an owner"),
+        "{}",
+        r.err
+    );
+    let r = red_gate(&[], &[("FAKE_VIEW_EXIT", "1")], &says);
+    assert!(r.ok, "{}", r.err);
+    assert!(r.err.contains("could not read issue #2536"), "{}", r.err);
 }
