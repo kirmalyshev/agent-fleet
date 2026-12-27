@@ -487,7 +487,8 @@ very commit it releases: it starts a run there and waits for it, never taking a 
 On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
-with no runner is only said.
+with no runner is only said. A job no machine took is tried once on the other Mac (`macos-15`,
+`macos-26`), here and in the Homebrew proof; a failed test is not tried again.
 The `clippy` job holds every check that only reads the code: `cargo fmt --check`, clippy, clippy for
 the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not compile or lint,
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
