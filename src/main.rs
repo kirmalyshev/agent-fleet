@@ -34,6 +34,7 @@ mod dev;
 mod devin;
 mod did;
 mod doctor;
+mod ended;
 mod event;
 mod files;
 mod fleet_config;
