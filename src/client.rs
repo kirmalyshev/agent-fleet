@@ -1838,6 +1838,60 @@ mod tests {
         other.abort();
     }
 
+    /// #2494: a second root said while the hub was away arrives late and is refused. It is
+    /// dropped with the reason, and what was kept behind it goes on.
+    #[tokio::test]
+    async fn a_refused_late_root_does_not_block_the_writes_kept_behind_it() {
+        use crate::event::{AgentRole, AgentUp, Level};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let spool = dir.path().join("spool.jsonl");
+        let c = Client::new(&base, "tok".into(), spool.clone());
+        let as_agent = |id: &str, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            Envelope::new(actor, "p", body)
+        };
+        let root = |id: &str| {
+            let role = AgentRole {
+                agent: id.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            };
+            as_agent(id, Known::AgentRole(role))
+        };
+        let first = "agent:a/s/coordinator";
+        let up = AgentUp {
+            agent: first.into(),
+            host: "a".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: None,
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        c.write(&Envelope::new(host, "p", Known::AgentUp(up)))
+            .await
+            .unwrap();
+        c.write(&root(first)).await.unwrap();
+        for kept in [root("agent:b/s/coordinator"), block(1)] {
+            c.spool_append(&serde_json::to_value(&kept).unwrap())
+                .unwrap();
+        }
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.rejected, f.left), (1, 1, 0), "{f:?}");
+        let why = std::fs::read_to_string(spool.with_extension("verdicts.jsonl")).unwrap();
+        assert!(why.contains("another coordinator is up"), "{why}");
+        hub.abort();
+    }
+
     /// A stand-in hub that answers while `up`, and otherwise drops the connection. Counts what
     /// it was asked.
     async fn switched_hub(
