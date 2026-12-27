@@ -485,7 +485,18 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
 
 /// Nothing is lost with the tree (`sweep::deletions`).
 fn clean_and_pushed(tree: &Path) -> Result<(), String> {
-    crate::sweep::deletions::prove(tree, SystemTime::now()).map(drop)
+    let now = SystemTime::now();
+    crate::sweep::deletions::prove_landed(tree, now, &landed(tree)).map(drop)
+}
+
+/// The commits whose content is not lost with `tree` (#2441): the default branch of `origin`,
+/// and the merged PR heads where GitHub answers.
+fn landed(tree: &Path) -> Vec<String> {
+    let mut at: Vec<String> = crate::sweep::deletions::default_branch(tree)
+        .into_iter()
+        .collect();
+    at.extend(crate::retire::merged_pr_heads(tree).unwrap_or_default());
+    at
 }
 
 /// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
@@ -495,7 +506,7 @@ async fn still_removable(
     left: &[u32],
 ) -> Result<crate::sweep::deletions::Proof, String> {
     let path = Path::new(tree);
-    let proof = crate::sweep::deletions::prove(path, SystemTime::now())?;
+    let proof = crate::sweep::deletions::prove_landed(path, SystemTime::now(), &landed(path))?;
     if !proof.clean() {
         let probe = crate::sweep::real_probe(path).await?;
         if probe.holders.iter().any(|pid| !left.contains(pid)) {
@@ -640,8 +651,8 @@ fn ask_text(path: &str, host: &str, lead: bool) -> String {
         true => format!(
             "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
              Look inside: if nothing in it is needed, run `agent-fleet retire --worktree {path} \
-             --give-up` there, or with `--host {host}` from another machine. It takes no unsaved or unpushed work; the operator gets a card \
-             for what stays."
+             --give-up` there, or with `--host {host}` from another machine. It takes no unsaved or unpushed work (a change the default branch or a merged \
+             PR already holds is neither), and a refusal names the files; the operator gets a card for what stays."
         ),
     }
 }
@@ -825,14 +836,26 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     }
     for step in steps {
         let event = match step {
-            Step::Ask { to, path, lead } => host.presence(Known::MsgSent(MsgSent {
-                to,
-                kind: "OWNERLESS".into(),
-                text: ask_text(&path, name, lead),
-                reference: path,
-                closes: Vec::new(),
-                group: None,
-            })),
+            Step::Ask { to, path, lead } => {
+                let mut text = ask_text(&path, name, lead);
+                // The one told to give it up hears now what would refuse (#2441).
+                if lead {
+                    let tree = PathBuf::from(&path);
+                    let refuses =
+                        tokio::task::spawn_blocking(move || clean_and_pushed(&tree).err()).await;
+                    if let Ok(Some(why)) = refuses {
+                        text += &format!(" As it is now, that is refused: {why}.");
+                    }
+                }
+                host.presence(Known::MsgSent(MsgSent {
+                    to,
+                    kind: "OWNERLESS".into(),
+                    text,
+                    reference: path,
+                    closes: Vec::new(),
+                    group: None,
+                }))
+            }
             Step::Raise(paths) => {
                 seen.raising = Some(tokio::spawn(raise(host.clone(), paths)));
                 continue;
