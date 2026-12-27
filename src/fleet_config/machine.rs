@@ -200,6 +200,11 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the untagged images a build left, each on its own proof (#2473). Off unless set:
+    /// without it the sweep only says how many would go. An older binary refuses the key: set
+    /// it once every binary on the machine knows it.
+    #[serde(default)]
+    pub docker_untagged: bool,
     /// Remove the scratch folders of agents that are not up, which the host otherwise only
     /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
     /// refuses the key: set it once every binary on the machine knows it.
@@ -242,6 +247,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            docker_untagged: false,
             remove_leftover_scratch: false,
             every: default_every(),
         }
@@ -637,31 +643,35 @@ pub enum Follows {
     Releases,
 }
 
-#[derive(Default, Deserialize)]
+/// The machine's `[update]` table.
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-struct UpdateConfig {
-    follow: Follows,
+pub struct UpdateConfig {
+    pub follow: Follows,
+    /// `false`: no program made on GitHub is downloaded (#2374); the host builds. A release that
+    /// does not know the key takes nothing, so it is written only once every host runs one that
+    /// does.
+    pub download: Option<bool>,
 }
 
-/// The machine's `[update] follow`, `main` when there is no fleet.toml or no table. Only this
+/// The machine's `[update]`, `follow = "main"` when there is no fleet.toml or no table. Only this
 /// table is read: a mistake in another, or a key a newer version knows, must not keep a host from
 /// updating. An unknown value here, or a file that is no TOML, is an error: taking `main` for it
 /// would move a machine past every release, for good.
-pub fn update_follows(dir: &Path) -> Result<Follows> {
+pub fn update_config(dir: &Path) -> Result<UpdateConfig> {
     let p = file(dir);
     let src = match std::fs::read_to_string(&p) {
         Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Follows::Main),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
     };
     let mut table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
     let Some(update) = table.remove("update") else {
-        return Ok(Follows::Main);
+        return Ok(Default::default());
     };
-    let c: UpdateConfig = update
+    update
         .try_into()
-        .with_context(|| format!("{}: [update]", p.display()))?;
-    Ok(c.follow)
+        .with_context(|| format!("{}: [update]", p.display()))
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
@@ -797,6 +807,10 @@ pub struct HeavyConfig {
     /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// On battery under this charge, in percent, no job of the queue starts (#2472); 0: never
+    /// held. Default 30. A binary from before this key refuses the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_battery_percent: Option<u8>,
     /// A self-update waits behind every job and gives way when memory runs short, as on a
     /// machine with no load ceiling. A binary from before this key refuses the whole file.
     #[serde(default)]
@@ -808,6 +822,8 @@ pub struct HeavyConfig {
 /// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
 pub const DEFAULT_HEAVY_LOAD_PER_CORE: f64 = 0.0;
 
+pub const DEFAULT_MIN_BATTERY: u8 = 30;
+
 fn default_heavy_load_per_core() -> f64 {
     DEFAULT_HEAVY_LOAD_PER_CORE
 }
@@ -816,6 +832,9 @@ impl HeavyConfig {
     pub fn check(&self) -> Result<()> {
         if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
             bail!("heavy.max_load_per_core must be 0 or more");
+        }
+        if self.min_battery_percent.is_some_and(|p| p > 100) {
+            bail!("heavy.min_battery_percent must be 100 or less");
         }
         Ok(())
     }
@@ -832,6 +851,7 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             Ok(crate::heavy::Rule {
                 update_last: h.update_last,
                 max_load_per_core: h.max_load_per_core,
+                min_battery: h.min_battery_percent.unwrap_or(DEFAULT_MIN_BATTERY),
                 min_memory_free: crate::state::Limits::default().min_memory_free,
             })
         })
@@ -914,26 +934,96 @@ fn flags_not_noted(e: &anyhow::Error) {
     );
 }
 
+/// Who the host of this instance is, for a hub on the same data dir (#2500): a machine that
+/// changed its name, or a host given one, is still the hub's own. Keys are typed on the
+/// strength of it, so it is believed only while the very process that wrote it runs.
+const HERE: &str = "host-here.json";
+
+#[derive(Debug, PartialEq, serde::Serialize, Deserialize)]
+struct Here {
+    name: String,
+    pid: u32,
+    started: chrono::DateTime<chrono::Utc>,
+    /// When [`SERVED`] beside it was written. A host from before this file, rolled back to by
+    /// an exec, keeps pid and start and writes only that one.
+    noted: (i64, i64),
+}
+
+fn served_written(data_dir: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(data_dir.join(SERVED)).ok()?;
+    Some((m.mtime(), m.mtime_nsec()))
+}
+
+/// Only for the host that holds the lock, after [`note_flags`]. Written only when it changes:
+/// Linux reads a start off the boot time, which a stepped clock moves.
+pub(crate) fn note_here(data_dir: &Path, name: &str) -> Result<()> {
+    let pid = std::process::id();
+    let here = Here {
+        name: name.into(),
+        pid,
+        started: crate::platform::started_exact(pid).context("no start time of this process")?,
+        noted: served_written(data_dir).context("its repositories are not noted")?,
+    };
+    let bytes = serde_json::to_vec(&here)?;
+    if std::fs::read(data_dir.join(HERE)).ok().as_ref() != Some(&bytes) {
+        crate::files::write_private(data_dir, HERE, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The name of the host that provably runs on this computer on this data dir; `None` on any
+/// doubt.
+pub(crate) fn host_here(data_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let mut file = std::fs::File::open(data_dir.join(HERE)).ok()?;
+    // SAFETY: geteuid only reads.
+    if file.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let here: Here = serde_json::from_slice(&bytes).ok()?;
+    let is = served_written(data_dir) == Some(here.noted)
+        && host_runs(data_dir).ok()?
+        && crate::platform::started_exact(here.pid) == Some(here.started);
+    is.then_some(here.name)
+}
+
 /// [`note_flags`], and the lock kept for as long as the process runs. A host that could not take
 /// it asks again `every` so often: without it `setup` may take this host for gone and start a
-/// second.
+/// second. With the lock it says `name`, for [`host_here`].
 pub(crate) async fn hold_flags(
     data_dir: &Path,
     flags: &BTreeMap<String, PathBuf>,
+    name: &str,
     every: std::time::Duration,
 ) {
+    let say = |data_dir: &Path, name: &str| {
+        if let Err(e) = note_here(data_dir, name) {
+            eprintln!("agent-fleet host: its name not noted for the hub's panes: {e:#}");
+        }
+    };
     let first = note_flags(data_dir, flags).await;
     if let Err(e) = &first {
         flags_not_noted(e);
     }
-    let (data_dir, flags) = (data_dir.to_owned(), flags.clone());
+    if first.is_ok() {
+        say(data_dir, name);
+    }
+    let (data_dir, flags, name) = (data_dir.to_owned(), flags.clone(), name.to_owned());
     tokio::spawn(async move {
         let mut held = first.ok();
-        while held.is_none() {
+        loop {
             tokio::time::sleep(every).await;
-            held = note_flags(&data_dir, &flags).await.ok();
+            if held.is_none() {
+                held = note_flags(&data_dir, &flags).await.ok();
+            }
+            if held.is_some() {
+                say(&data_dir, &name);
+            }
         }
-        std::future::pending::<()>().await;
     });
 }
 
@@ -1076,7 +1166,7 @@ mod served_tests {
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
             drop(held);
         };
-        tokio::join!(hold_flags(dir.path(), &flags, soon), second);
+        tokio::join!(hold_flags(dir.path(), &flags, "box", soon), second);
         for _ in 0..500 {
             if host_runs(dir.path()).unwrap() {
                 return;
@@ -1084,6 +1174,36 @@ mod served_tests {
             tokio::time::sleep(soon).await;
         }
         panic!("the second host never took the lock");
+    }
+
+    /// Keys are typed on the strength of it: each doubt is another computer (#2500).
+    #[tokio::test]
+    async fn a_host_is_here_only_while_the_process_that_said_so_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (at, flags) = (dir.path(), BTreeMap::new());
+        let held = note_flags(at, &flags).await.unwrap();
+        assert_eq!(host_here(at), None);
+        note_here(at, "box").unwrap();
+        assert_eq!(host_here(at).as_deref(), Some("box"));
+
+        let said = std::fs::read(at.join(HERE)).unwrap();
+        for (key, other) in [
+            ("started", serde_json::json!("2020-01-01T00:00:00Z")),
+            ("pid", serde_json::json!(u32::MAX / 2)),
+        ] {
+            let mut v: serde_json::Value = serde_json::from_slice(&said).unwrap();
+            v[key] = other;
+            std::fs::write(at.join(HERE), v.to_string()).unwrap();
+            assert_eq!(host_here(at), None, "{key}");
+        }
+        std::fs::write(at.join(HERE), &said).unwrap();
+        // The lock free: the file alone says nothing.
+        drop(held);
+        assert_eq!(host_here(at), None);
+        // A host from before the file holds the lock, in this very process after an exec.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _old = note_flags(at, &flags).await.unwrap();
+        assert_eq!(host_here(at), None);
     }
 
     /// A host that execs itself lets the lock go and takes it again: that is no host gone.

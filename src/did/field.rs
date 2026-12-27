@@ -51,6 +51,9 @@ pub struct Change {
     pub pr: u64,
     /// When it went in.
     pub at: DateTime<Utc>,
+    /// The change's own title, as its forge gave it; absent where no `pr.state` said one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Its task's title, not the change's; absent unless the `READY` sender held exactly one
     /// task then, and that task has a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +227,7 @@ impl Tally {
                     repo: repo.clone(),
                     pr: *pr,
                     at,
+                    title: p.title.clone(),
                     task_title: p.task.as_deref().and_then(title),
                     team: p.worker.as_deref().and_then(|a| self.team(a)),
                     sent_back: p.sent_back,
@@ -232,6 +236,13 @@ impl Tally {
             .collect();
         changes.sort_by_key(|c| c.at);
 
+        // Not all of `state.asks`: one passed on to another card, or answered by an agent, is no
+        // longer the Inbox's.
+        let listed: BTreeMap<String, String> = state
+            .inbox()
+            .into_iter()
+            .map(|i| (i.id, i.ask.question))
+            .collect();
         let mut questions: Vec<Question> = self
             .cards
             .iter()
@@ -242,7 +253,7 @@ impl Tally {
                 by: short(&q.by).to_string(),
                 project: q.project.clone(),
                 team: self.team(&q.by),
-                text: state.asks.get(&q.id).map(|a| a.ask().question.clone()),
+                text: listed.get(&q.id).cloned(),
             })
             .collect();
         questions.sort_by_key(|q| q.at);
@@ -569,6 +580,55 @@ mod tests {
         assert_eq!(titles, [None, Some("two")]);
         assert_eq!(got.firsts.len(), 1);
         assert_eq!(got.firsts[0].title, "two");
+    }
+
+    /// The change's own title is what a `pr.state` said, cleaned; one without it, from a writer
+    /// that knows none, takes nothing back.
+    #[test]
+    fn a_change_has_the_title_its_forge_gave() {
+        let seen = |n, data: serde_json::Value| event(n, 4, "host:h", "pr.state", None, data);
+        let old = json!({"repo": "o/r", "pr": 1, "state": "merged"});
+        let got = field(&[
+            seen(
+                1,
+                json!({"repo": "o/r", "pr": 1, "state": "open", "title": "add\nsearch\u{202e}"}),
+            ),
+            seen(2, old),
+            seen(
+                3,
+                json!({"repo": "o/r", "pr": 2, "state": "merged", "title": " \u{202e}\n"}),
+            ),
+        ]);
+        assert_eq!(got.changes[0].title.as_deref(), Some("add search"));
+        assert_eq!(got.changes[1].title, None);
+    }
+
+    /// One asked again in place of another is one question, and a text is given only for what
+    /// the Inbox lists: the state also holds one of an agent with no declared role.
+    #[test]
+    fn a_question_is_one_square_with_the_inboxs_words() {
+        let ask = |n, text: &str| {
+            event(
+                n,
+                4,
+                WORKER,
+                "ask.raised",
+                None,
+                json!({"question": text, "options": []}),
+            )
+        };
+        let mut back = event(
+            3,
+            4,
+            WORKER,
+            "ask.withdrawn",
+            None,
+            json!({"reason": "replaced by a clearer one"}),
+        );
+        back.re = Some(format!("01J{:023}", 1));
+        let got = field(&[ask(1, "which?"), ask(2, "which of the two?"), back]);
+        let texts: Vec<_> = got.questions.iter().map(|q| q.text.as_deref()).collect();
+        assert_eq!(texts, [None]);
     }
 
     #[test]

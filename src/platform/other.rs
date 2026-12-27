@@ -26,6 +26,7 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: None,
     maxrss_unit: 1024,
     oom_score: None,
     lower_shell: None,
@@ -211,4 +212,12 @@ pub(crate) mod groups {
 
 pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::PermissionDenied.into())
+}
+
+pub fn listener(_: u16) -> Option<u32> {
+    None
+}
+
+pub fn power() -> Option<super::Power> {
+    None
 }

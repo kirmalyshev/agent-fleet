@@ -9,8 +9,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
-    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
+    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -49,6 +49,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: false,
     unpacked_debuginfo: true,
     published_only: true,
+    download: if cfg!(target_arch = "aarch64") {
+        Some("agent-fleet-aarch64-apple-darwin")
+    } else {
+        None
+    },
     maxrss_unit: 1,
     oom_score: None,
     lower_shell: Some(super::REPLACE_SHELL),
@@ -432,6 +437,25 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
         mode,
         AtFlags::SYMLINK_NOFOLLOW,
     )?)
+}
+
+/// The process of this user that listens on the TCP `port` of this machine, as `lsof` says.
+pub fn listener(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-t", "-sTCP:LISTEN", &format!("-iTCP:{port}")])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn power() -> Option<crate::platform::Power> {
+    let within = std::time::Duration::from_secs(5);
+    output_within("pmset", &["-g", "batt"], within).and_then(|s| parse_pmset(&s))
 }
 
 #[cfg(test)]

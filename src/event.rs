@@ -453,10 +453,15 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
+    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    #[serde(rename = "red.dismissed")]
+    RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
     DecisionRestored(DecisionRestored),
+    #[serde(rename = "said.kept")]
+    SaidKept(SaidKept),
 }
 
 // The limits of the texts of goal events, in characters. What they say stays in the state: a lead
@@ -727,6 +732,20 @@ pub struct AnswerMarked {
     pub decision: bool,
 }
 
+/// The coordinator, or the repository's lead, takes back the notice of a red workflow up to one
+/// failed run. A newer failure is told again. It holds or frees no merge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RedDismissed {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The workflow's name, as the runs list it.
+    pub workflow: String,
+    /// The failed run the notice named.
+    pub run: u64,
+    pub reason: String,
+}
+
 /// What the person said in a chat, written down by an agent; no question had to be asked. It is
 /// never an approval.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -758,6 +777,29 @@ pub struct DecisionStruck {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionRestored {}
+
+/// Who spoke the words of a `said.kept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaker {
+    /// What a person typed in the agent's pane.
+    Person,
+    /// The agent's answer to it.
+    Agent,
+}
+
+/// Words said in the pane of the agent that writes this (#2509), passwords and tokens masked
+/// before they leave the machine. The hub keeps `text` in a table of its own, so that it can be
+/// forgotten, and stores the event without it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaidKept {
+    pub speaker: Speaker,
+    /// The length of the masked text, in characters.
+    pub chars: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
 /// `gate.finished` of that run carry it as `re`.
@@ -1066,6 +1108,51 @@ pub struct PrState {
     /// writers; no writer sets it yet (wire rule, step 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
+    /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
+    #[serde(deserialize_with = "some_title")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<ForgeTitle>,
+}
+
+/// The most characters of a [`ForgeTitle`].
+const TITLE_MOST: usize = 200;
+
+/// A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and
+/// cut where it is read, and it has no `Display`: the board's page is the one reader, so it can
+/// reach no ring, brief or prompt by being formatted into one.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "String")]
+pub struct ForgeTitle(String);
+
+impl ForgeTitle {
+    /// The words, for the page to draw as plain text. `tests/forge_title.rs` holds its callers.
+    pub fn for_page(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ForgeTitle {
+    fn from(said: String) -> Self {
+        let kept = said
+            .chars()
+            .filter_map(|c| match crate::state::is_hidden_char(c) {
+                false => Some(c),
+                true => c.is_whitespace().then_some(' '),
+            });
+        Self(kept.take(TITLE_MOST).collect())
+    }
+}
+
+/// A title with nothing left after cleaning is none.
+fn some_title<'de, D: Deserializer<'de>>(said: D) -> Result<Option<ForgeTitle>, D::Error> {
+    let title = Option::<ForgeTitle>::deserialize(said)?;
+    Ok(title.filter(|t| !t.0.trim().is_empty()))
+}
+
+impl std::fmt::Debug for ForgeTitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ForgeTitle(..)")
+    }
 }
 
 /// How long one head's checks took, in seconds: from the first check's start to the end of the
@@ -1288,6 +1375,10 @@ pub struct HostHealth {
     /// one with no `[heavy]` section, or one that could not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_running: Option<u32>,
+    /// The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).
+    /// No host writes it yet: the hub and every host must read it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy: Option<HeavyQueue>,
     /// `true`: the host's binary was installed with Homebrew, which alone updates it (#1834).
     /// Absent from every other host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1326,6 +1417,16 @@ pub struct MachineStats {
     pub swap_used: u64,
     #[serde(default)]
     pub swap_total: u64,
+    /// The battery of a host that has one (#2472). No writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerStats>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PowerStats {
+    pub on_battery: bool,
+    pub percent: u8,
 }
 
 /// One large directory in a host's cached disk-use breakdown.
@@ -1355,6 +1456,29 @@ pub struct DiskReport {
     /// list it has (#1526). Empty with another `breakdown_at`: measured, and nothing found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakdown: Vec<DiskEntry>,
+}
+
+/// What runs in a machine's heavy queue, and what holds the next job (#2598).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyQueue {
+    pub running: Vec<HeavyJob>,
+    /// Why the oldest waiter does not start: the load, the memory or the gap between starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyJob {
+    pub pid: u32,
+    /// When it was admitted.
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Its command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// The host agent's own vitals. Counters run from the host's start, so a drop in `uptime_s`
@@ -1788,7 +1912,7 @@ pub struct TaskStateChanged {
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record
 /// (#2573). A `task.state` says what an agent or a host made of the task; this says how the record
-/// ended, which an agent's own close does not. No writer yet (wire rule, step 1).
+/// ended, which an agent's own close does not. The host's record pass writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
@@ -3253,6 +3377,8 @@ impl Known {
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
+            Self::RedDismissed(_) => "red.dismissed",
+            Self::SaidKept(_) => "said.kept",
             Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
@@ -3451,7 +3577,7 @@ impl Known {
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
-            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionNoted(_) | Self::RedDismissed(_) | Self::SaidKept(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],

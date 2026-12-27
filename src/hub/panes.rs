@@ -29,6 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{Fit, Output, View, sessions};
+use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -44,6 +45,8 @@ pub const PROTOCOL: &str = "agent-fleet.pane";
 const MAX_INPUT: usize = 1 << 20;
 /// How often an open pane is checked for a new size or a new occupant.
 const CHECK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+/// How often a view is told the hub's clock, for what is typed to come back with.
+const BEAT: Duration = Duration::from_secs(1);
 /// A browser that takes nothing for this long is gone.
 const STALLED: Duration = Duration::from_secs(30);
 /// The sizes `Fit to this screen` may ask for.
@@ -54,6 +57,8 @@ const ROWS: std::ops::RangeInclusive<u16> = 5..=200;
 #[derive(Clone)]
 pub struct Local {
     pub host: String,
+    /// The data dir, where a host of this computer says its name.
+    pub data: Option<PathBuf>,
     /// The herdr binary.
     pub herdr: String,
     /// The `orca` CLI.
@@ -71,6 +76,7 @@ impl Default for Local {
                 .nodename()
                 .to_string_lossy()
                 .into_owned(),
+            data: None,
             herdr: std::env::var("AGENT_FLEET_HERDR").unwrap_or_else(|_| "herdr".into()),
             orca: std::env::var("AGENT_FLEET_ORCA").unwrap_or_else(|_| ORCA_BIN.into()),
             size: tty_size,
@@ -133,6 +139,21 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
+/// Whether agents of `host` run on the hub's own computer: under the hub's name, or under the
+/// one a host running here gives (#2500).
+fn is_here(local: &Local, host: &str) -> bool {
+    host == local.host
+        || (local.data.as_deref())
+            .and_then(crate::fleet_config::host_here)
+            .is_some_and(|here| here == host)
+}
+
+/// Asked again of an open view, which must not outlive the host it was opened for.
+fn no_longer_here(hub: &Shared, seat: &Seat) -> Option<String> {
+    let local = hub.lock().unwrap_or_else(|e| e.into_inner()).local.clone();
+    (!is_here(&local, &seat.host)).then(|| elsewhere(&seat.host))
+}
+
 /// Where a seat's terminal is, or why the view has none. `fleet` is the instance whose tmux
 /// server this hub may talk to.
 async fn locate(
@@ -142,7 +163,7 @@ async fn locate(
     sessions: &Result<BTreeMap<String, PathBuf>, String>,
     orca: &OrcaPanes,
 ) -> Result<View, String> {
-    if seat.host != local.host {
+    if !is_here(local, &seat.host) {
         let why = elsewhere(&seat.host);
         return Err(format!("{why}: {}", peek(&seat.agent)));
     }
@@ -203,7 +224,7 @@ pub(super) async fn get_panes(
     let orca = OrcaPanes::new();
     for (s, offered) in seats.iter().zip(offered) {
         let mut v = json!(s);
-        if s.host == local.host {
+        if is_here(&local, &s.host) {
             let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
             v["reason"] = json!(found.err());
         } else {
@@ -320,7 +341,7 @@ async fn open(
         );
     };
     seat.peer = peer;
-    if seat.host != local.host {
+    if !is_here(&local, &seat.host) {
         return match ws {
             Ok(ws) => ws
                 .protocols([PROTOCOL])
@@ -344,90 +365,6 @@ async fn open(
     }
 }
 
-/// What the browser may send: never a pane id, never a command.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Input {
-    /// Bytes as typed.
-    Text {
-        text: String,
-    },
-    /// Bracketed when the program in the pane asked for bracketed paste.
-    Paste {
-        text: String,
-    },
-    /// An uploaded file (#1713), pasted as a terminal pastes a dropped one, with no Enter.
-    File {
-        file: String,
-    },
-    /// The composer's message (#1465): the text and the files as one bracketed paste, then
-    /// Enter, typed only once the paste was written. One message, so a refused paste is never
-    /// followed by an Enter.
-    Send {
-        text: String,
-        #[serde(default)]
-        files: Vec<String>,
-        /// The person chose to send text to a pane that waits at a prompt.
-        #[serde(default)]
-        anyway: bool,
-    },
-    /// Encoded for the pane's cursor-key mode.
-    Key {
-        key: Arrow,
-    },
-    /// The recent output; `lines` asks for less than all of it, for a phone's Read.
-    History {
-        #[serde(default)]
-        lines: Option<u32>,
-    },
-    /// Hold the pane at this size, which its own terminal shows too; only on a press.
-    Fit {
-        cols: u16,
-        rows: u16,
-    },
-    Release,
-    /// Answered at once with `probed`: the page asks whether this socket still reaches the hub.
-    Probe,
-}
-
-/// One message and the page's number for it: `typed` and `refused` name it back.
-#[derive(Deserialize)]
-struct Sent {
-    n: Option<u64>,
-    #[serde(flatten)]
-    input: Input,
-}
-
-impl Input {
-    fn is_plain(&self) -> bool {
-        matches!(self, Input::Text { text } if printable(text))
-    }
-}
-
-fn printable(text: &str) -> bool {
-    !text.chars().any(char::is_control)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Arrow {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-impl Arrow {
-    fn name(&self) -> &'static str {
-        match self {
-            Arrow::Up => "up",
-            Arrow::Down => "down",
-            Arrow::Left => "left",
-            Arrow::Right => "right",
-        }
-    }
-}
-
 /// Why `seat` is no longer the one in its pane, if so.
 fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
     match seat_of(hub, &seat.agent).2 {
@@ -442,7 +379,7 @@ fn replaced(hub: &Shared, seat: &Seat) -> Option<String> {
 /// Refused unless the fold still has this agent in this pane and the multiplexer still sees it
 /// running there: text must never reach a shell or a new occupant.
 async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), String> {
-    if let Some(why) = replaced(hub, seat) {
+    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
         return Err(why);
     }
     target
@@ -457,15 +394,6 @@ async fn still_there(hub: &Shared, seat: &Seat, target: &View) -> Result<(), Str
 
 fn gone(why: &str) -> String {
     json!({ "type": "gone", "reason": why }).to_string()
-}
-
-fn refused(why: &str) -> String {
-    json!({ "type": "refused", "reason": why }).to_string()
-}
-
-/// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
-fn confirmed(n: u64) -> Message {
-    Message::Text(json!({ "type": "typed", "n": n }).to_string().into())
 }
 
 /// Whether this socket holds the pane's size.
@@ -512,7 +440,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
-    let (typed, mut inputs) = mpsc::channel::<(Input, Option<u64>)>(1024);
+    let (typed, inputs) = mpsc::channel::<Sent>(1024);
     // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
     // waits: the page asks several at once and listens for the last one's number.
     let (probe, mut probes) = watch::channel(None);
@@ -528,114 +456,44 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
             }
         }
     };
+    // Apart from the pane's calls, so a slow one does not age what is typed (#2632).
+    let beats = {
+        let out = out.clone();
+        async move {
+            let mut tick = tokio::time::interval(BEAT);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if out.send(Message::Text(beat().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
     let reader = {
         let heard = heard.clone();
         async move {
             while let Some(Ok(message)) = stream.next().await {
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Message::Text(text) = message
-                    && let Ok(Sent { n, input }) = serde_json::from_str(&text)
+                    && let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text)
                 {
-                    if matches!(input, Input::Probe) {
-                        let _ = probe.send(n);
-                    } else if typed.send((input, n)).await.is_err() {
+                    if matches!(sent.input, Input::Probe) {
+                        let _ = probe.send(sent.n);
+                    } else if typed.send(sent).await.is_err() {
                         return;
                     }
                 }
             }
         }
     };
-    // One task types, one call at a time: the pane gets it in the order typed.
-    let input = {
-        let (hub, seat, target, out) = (hub.clone(), seat.clone(), target.clone(), out.clone());
-        async move {
-            let mut held = None;
-            // The last number written and not yet said. It waits for room, never the typing.
-            let mut unsaid = None;
-            loop {
-                let next = match held.take() {
-                    Some(input) => Some(input),
-                    None => loop {
-                        tokio::select! {
-                            room = out.reserve(), if unsaid.is_some() => {
-                                let Ok(room) = room else { return };
-                                if let Some(n) = unsaid.take() {
-                                    room.send(confirmed(n));
-                                }
-                            }
-                            input = inputs.recv() => break input,
-                        }
-                    },
-                };
-                let Some((mut input, mut n)) = next else {
-                    return;
-                };
-                // A call can take 100 ms while panes render: what was typed meanwhile
-                // goes as one write. Enter and every control key stay their own write, so a
-                // program cannot read a burst ending in one as a paste.
-                while input.is_plain() {
-                    let Ok(more) = inputs.try_recv() else { break };
-                    match (&mut input, more) {
-                        (Input::Text { text }, (Input::Text { text: more }, last))
-                            if printable(&more) =>
-                        {
-                            text.push_str(&more);
-                            n = last;
-                        }
-                        (_, other) => {
-                            held = Some(other);
-                            break;
-                        }
-                    }
-                }
-                let answer = match input {
-                    Input::Release => {
-                        let _ = sizes.send(Size::Release).await;
-                        None
-                    }
-                    Input::Fit { cols, rows } => match still_there(&hub, &seat, &target).await {
-                        Ok(()) => {
-                            let cols = cols.clamp(*COLS.start(), *COLS.end());
-                            let rows = rows.clamp(*ROWS.start(), *ROWS.end());
-                            let _ = sizes.send(Size::Fit(cols, rows)).await;
-                            None
-                        }
-                        Err(why) => Some(refused(&why)),
-                    },
-                    other => match take(&hub, &seat, &target, other).await {
-                        None => {
-                            unsaid = n.or(unsaid);
-                            if let Some(written) = unsaid
-                                && let Ok(room) = out.try_reserve()
-                            {
-                                room.send(confirmed(written));
-                                unsaid = None;
-                            }
-                            None
-                        }
-                        Some(answer) => Some(answer),
-                    },
-                };
-                if let Some(mut answer) = answer {
-                    // What was written before it is said first, so it does not cover this one.
-                    if let Some(written) = unsaid.take()
-                        && out.send(confirmed(written)).await.is_err()
-                    {
-                        return;
-                    }
-                    if let Some(n) = n
-                        && let Ok(Value::Object(mut said)) = serde_json::from_str(&answer)
-                    {
-                        said.insert("n".into(), n.into());
-                        answer = Value::Object(said).to_string();
-                    }
-                    if out.send(Message::Text(answer.into())).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
+    let typist = Own {
+        hub: hub.clone(),
+        seat: seat.clone(),
+        target: target.clone(),
+        sizes,
     };
+    let input = pane_input::type_in(typist, inputs, out.clone());
     tokio::select! {
         why = show(&hub, &local, &seat, &target, &out, &mut resize, &heard) => {
             if let Some(why) = why {
@@ -645,6 +503,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         () = reader => {}
         () = input => {}
         () = prober => {}
+        () = beats => {}
     }
     drop(out);
     let abort = writer.abort_handle();
@@ -661,39 +520,6 @@ fn uploaded(hub: &Shared, file: &str) -> Option<String> {
     crate::files::here(&dir, file).then(|| format!("{} ", crate::files::dropped(&dir.join(file))))
 }
 
-/// The pane waits at a prompt, where a paste and an Enter would pick what is highlighted.
-fn at_prompt() -> String {
-    json!({ "type": "refused", "reason": "the agent waits at a prompt", "blocked": true })
-        .to_string()
-}
-
-/// The composer's message as one paste: the words, then each file's path. A line ends as the
-/// Enter key does, and no other control is let in, so nothing can end the bracket early.
-fn message(hub: &Shared, text: &str, files: &[String]) -> Result<String, String> {
-    let text = text.replace("\r\n", "\n");
-    let text: String = text
-        .chars()
-        .filter_map(|c| match c {
-            '\n' => Some('\r'),
-            '\t' => Some(c),
-            c => (!c.is_control()).then_some(c),
-        })
-        .collect();
-    let mut out = text.trim().to_string();
-    if !files.is_empty() {
-        if !out.is_empty() {
-            out.push('\r');
-        }
-        for file in files {
-            out.push_str(&uploaded(hub, file).ok_or("the hub no longer has a file of it")?);
-        }
-    }
-    if out.is_empty() {
-        return Err("there is nothing to send".into());
-    }
-    Ok(out)
-}
-
 /// Whether the fold has the agent wait at a prompt.
 fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
     seat_of(hub, &seat.agent)
@@ -701,69 +527,64 @@ fn is_blocked(hub: &Shared, seat: &Seat) -> bool {
         .is_some_and(|s| s.state == AgentState::Blocked)
 }
 
-/// Pastes the message, then types Enter. Both are asked again between the two: an agent that left
-/// after the paste must not leave an Enter to a shell, and a prompt that came up must not take it.
-async fn compose(
-    hub: &Shared,
-    seat: &Seat,
-    target: &View,
-    text: &str,
-    files: &[String],
-    anyway: bool,
-) -> Result<(), String> {
-    still_there(hub, seat, target).await?;
-    target.paste(&message(hub, text, files)?).await?;
-    let entered = match still_there(hub, seat, target).await {
-        Ok(()) if !anyway && is_blocked(hub, seat) => Err("the agent waits at a prompt".into()),
-        Ok(()) => target.text("\r").await,
-        Err(why) => Err(why),
-    };
-    entered.map_err(|why| format!("it was pasted into the pane, but Enter was not typed: {why}"))
+/// What a view of one of this machine's own panes types with.
+struct Own {
+    hub: Shared,
+    seat: Seat,
+    target: View,
+    sizes: mpsc::Sender<Size>,
 }
 
-/// One message from the browser, typed into the pane; `Some` is what to answer.
-async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<String> {
-    let typed = match input {
-        Input::History { lines } => {
-            return Some(match target.history(lines).await {
+impl Gate for Own {
+    async fn may(&self) -> Result<(), String> {
+        still_there(&self.hub, &self.seat, &self.target).await
+    }
+
+    fn blocked(&self) -> bool {
+        is_blocked(&self.hub, &self.seat)
+    }
+
+    fn file(&self, file: &str) -> Option<String> {
+        uploaded(&self.hub, file)
+    }
+}
+
+impl Typist for Own {
+    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
+        match input {
+            Input::History { lines } => Took::Answer(match self.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
                 Err(why) => refused(&why),
-            });
-        }
-        Input::Send {
-            text,
-            files,
-            anyway,
-        } => {
-            // The page's state is seconds old: the hub asks its own, now.
-            if !anyway && is_blocked(hub, seat) {
-                return Some(at_prompt());
+            }),
+            // Sizes are the pane's processes' owner's, not typing.
+            Input::Release => {
+                let _ = self.sizes.send(Size::Release).await;
+                Took::Quiet
             }
-            let sent = compose(hub, seat, target, &text, &files, anyway).await;
-            return sent.err().map(|why| refused(&why));
-        }
-        // Sizes are the pane's processes' owner's, not typing.
-        Input::Fit { .. } | Input::Release | Input::Probe => return None,
-        typed => typed,
-    };
-    let sent = match still_there(hub, seat, target).await {
-        Ok(()) => match typed {
-            Input::Text { text } => target.text(&text).await,
-            Input::Paste { text } => target.paste(&text).await,
-            Input::File { file } => match uploaded(hub, &file) {
-                Some(path) => target.paste(&path).await,
-                None => Err("the hub no longer has that file".into()),
+            Input::Fit { cols, rows } => match self.may().await {
+                Ok(()) => {
+                    let cols = cols.clamp(*COLS.start(), *COLS.end());
+                    let rows = rows.clamp(*ROWS.start(), *ROWS.end());
+                    let _ = self.sizes.send(Size::Fit(cols, rows)).await;
+                    Took::Quiet
+                }
+                Err(why) => Took::Answer(refused(&why)),
             },
-            Input::Key { key } => target.key(key.name()).await,
-            Input::Send { .. }
-            | Input::History { .. }
-            | Input::Fit { .. }
-            | Input::Release
-            | Input::Probe => Ok(()),
-        },
-        Err(why) => Err(why),
-    };
-    sent.err().map(|why| refused(&why))
+            Input::Probe => Took::Quiet,
+            typed => {
+                let timely = Timely {
+                    gate: self,
+                    beat,
+                    // A tab opened by a build before the beats sends none, and must not go
+                    // dumb (#2632). It can be `false` once no such tab is left: a release
+                    // after the one that brought the beats.
+                    may_lack: true,
+                    clock: wall_ms,
+                };
+                pane_input::write(&timely, &self.target, typed).await
+            }
+        }
+    }
 }
 
 /// The next line of a held size; never, when none is.
@@ -805,9 +626,8 @@ async fn show(
     // What the page was last told of a pane scrolled back in its multiplexer.
     let mut said_back = false;
     let tell_back = async |said: &mut bool| {
-        let back = target.scrolled_back();
-        if back != std::mem::replace(said, back) {
-            send(json!({ "type": "scrolled", "back": back }).to_string()).await?;
+        if let Some(word) = target.back_word(said) {
+            send(word).await?;
         }
         Some(())
     };
@@ -846,7 +666,7 @@ async fn show(
                     }
                 },
                 _ = check.tick() => {
-                    if let Some(why) = replaced(hub, seat) {
+                    if let Some(why) = replaced(hub, seat).or_else(|| no_longer_here(hub, seat)) {
                         return Some(why);
                     }
                     match target.size(local.size).await {

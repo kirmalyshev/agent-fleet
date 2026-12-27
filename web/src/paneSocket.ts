@@ -30,6 +30,8 @@ export type Wire = Pick<WebSocket, 'close' | 'onmessage' | 'onclose'> & {send: (
 type Env = {
   open: () => Wire;
   answerMs: number;
+  /** The pane is on another computer: nothing is typed there before its first beat. */
+  isFar?: boolean;
   isHidden: () => boolean;
   onLink: (link: Link) => void;
   onHeard: (message: Heard) => void;
@@ -43,7 +45,7 @@ const isTyping = ({type}: Input) => type === 'text' || type === 'paste' || type 
 export type Outcome = {how: 'typed'} | {how: 'refused'; why: string; isBlocked: boolean} | {how: 'unconfirmed'};
 type Settle = (outcome: Outcome) => void;
 
-export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}: Env) {
+export function paneSocket({open, answerMs, isFar, isHidden, onLink, onHeard, onUnsent}: Env) {
   let link: Link = {state: 'connecting'};
   /** `null` between a socket that ended and the retry. */
   let socket: Wire | null = null;
@@ -51,6 +53,8 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   /** This socket's hub answers probes and confirms input. From one that does not, silence says nothing. */
   let answers = false;
   let hasAnswered = false;
+  /** This socket's newest beat. */
+  let beat: number | null = null;
   /** One with `settle` is told of its own end, and is not in `onUnsent`. */
   let pending: (Typed & {n: number; at: number; settle?: Settle})[] = [];
   /** Closed by the page with a message still on its way: the socket stays for its answer. */
@@ -69,12 +73,16 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     onLink((link = next));
   };
 
+  /** The hub said that waiting does not mend this end: no socket is asked for again. */
+  const isEnded = () => link.state === 'gone' && !!link.isFinal;
+
   /** The socket is nobody's from here: a late event of it changes nothing. */
   const drop = () => {
     clearTimeout(check);
     const old = socket;
     socket = null;
     answers = false;
+    beat = null;
     probe = null;
     old?.close();
     clearTimeout(closing);
@@ -103,6 +111,8 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
         return;
       }
       spoke = true;
+      // It answers no probe: beats arrive over a line that no longer takes what is sent.
+      if (message.type === 'beat') return void (beat = message.at);
       // The network carries: a probe on its way has its whole wait again.
       if (probe) probe.due = Date.now() + probe.wait;
       take(message);
@@ -113,7 +123,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       if (isOver) return drop();
       move(closed(link));
       drop();
-      later();
+      if (!isEnded()) later();
     };
     arm();
   };
@@ -125,8 +135,10 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   };
 
   const take = (message: Heard) => {
-    if (message.type === 'answers') answers = hasAnswered = true;
-    else if (message.type === 'probed') {
+    if (message.type === 'answers') {
+      answers = hasAnswered = true;
+      onHeard(message);
+    } else if (message.type === 'probed') {
       if (message.n !== probe?.n) return;
       probe = null;
       proved = Date.now();
@@ -145,11 +157,13 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       if (message.type === 'refused' && message.n !== undefined) {
         const upTo = message.n;
         const own = pending.find(p => p.n === upTo)?.settle;
-        pending = pending.filter(p => p.n > upTo);
+        // Not all up to it on another computer's pane: the hub itself refuses a later one as
+        // `stalled` while an earlier one is still under way. That one keeps its own end.
+        pending = pending.filter(p => (isFar ? p.n !== upTo : p.n > upTo));
         // The composer says it where the message is.
         if (own) return own({how: 'refused', why: message.why, isBlocked: !!message.blocked});
       }
-      if (message.type === 'gone') move({state: 'gone', why: message.why});
+      if (message.type === 'gone') move({state: 'gone', why: message.why, ...(message.isFinal && {isFinal: true})});
       onHeard(message);
     }
   };
@@ -186,24 +200,28 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   return {
     /** `false`: the pane is not live, and nothing is kept to send later. */
     send(input: Input, name?: string, settle?: Settle) {
-      if (link.state !== 'live') {
+      // The other computer refuses what says no beat: before the first one nothing is typed.
+      if (link.state !== 'live' || (isFar && beat === null && isTyping(input))) {
         // A file that was not pasted says so on its own tile, a composed message in its field.
         if (hasAnswered && isTyping(input) && input.type !== 'file' && !settle) onUnsent([{input}]);
         return false;
       }
+      // As it was at the press: what waits is not stamped again.
+      // The hub's own pane takes what is typed before its first beat; another computer's does not.
+      const said = beat !== null && isTyping(input) ? {...input, beat} : input;
       if (!answers || !isTyping(input)) {
-        socket!.send(JSON.stringify(input));
+        socket!.send(JSON.stringify(said));
         return true;
       }
       const n = ++count;
       pending.push({input, name, settle, n, at: Date.now()});
-      socket!.send(JSON.stringify({...input, n}));
+      socket!.send(JSON.stringify({...said, n}));
       arm();
       return true;
     },
     /** The page is seen again, or the network is back. */
     wake() {
-      if (isOver) return;
+      if (isOver || isEnded()) return;
       retries = 0;
       if (!socket) return connect();
       if (link.state === 'live' && answers) ask(answerMs);

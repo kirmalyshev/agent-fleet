@@ -487,6 +487,9 @@ impl Host {
         let Some(plain) = plain else {
             return refuse("its screen cannot be read");
         };
+        if crate::program::screen::session_list(Some(kind), &plain) {
+            return refuse("its pane shows the program's list of sessions");
+        }
         if crate::stuck::background_shell(&plain) {
             return refuse("a background shell of it still runs; a restart would stop it");
         }
@@ -1756,6 +1759,7 @@ mod tests {
 
     fn roomy() -> crate::heavy::Measure {
         crate::heavy::Measure {
+            cores: 16,
             load_per_core: 0.0,
             memory_free: Some(64 << 30),
             memory_total: 64 << 30,
@@ -1763,6 +1767,7 @@ mod tests {
             swap_total: 0,
             swap_counts: false,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1810,6 +1815,15 @@ mod tests {
         step(&f).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
         assert!(on_list(&f)["waiting"].is_null());
+
+        // A low battery holds no return (#2472): only the heavy queue waits for power.
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let low = || crate::heavy::Measure {
+            on_battery: Some(5),
+            ..roomy()
+        };
+        f.host.comeback_step(low, chrono::Utc::now()).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
     }
 
     #[tokio::test]

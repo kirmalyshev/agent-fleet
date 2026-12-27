@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod migrate;
 
@@ -21,7 +21,9 @@ use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
-use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session, skill};
+use super::{
+    ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service, session, skill,
+};
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -33,8 +35,9 @@ use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::program::start::claude_setup;
+use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
-use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -636,6 +639,80 @@ fn herdr_command(session: &str) -> String {
         .join(" ")
 }
 
+/// The command that closes `pane` alone: its window or workspace may hold the person's own.
+/// `ours`: the session `setup` works in. None for an agent of another session or multiplexer: a
+/// pane of the same name there is some other pane, maybe the person's own.
+fn close_command(
+    kind: MuxKind,
+    instance: &str,
+    ours: &str,
+    session: &str,
+    pane: &str,
+) -> Option<String> {
+    // What runs in a pane shows in its name, as `remote_pane::find` reads it.
+    let tmux = pane.starts_with('%');
+    let same = match kind {
+        MuxKind::Tmux => tmux,
+        MuxKind::Herdr => !tmux && !pane.starts_with("term_") && !pane.starts_with("t3"),
+        _ => false,
+    };
+    if !same || session != ours {
+        return None;
+    }
+    let pane = sh_quote(&visible_line(pane));
+    Some(match kind {
+        MuxKind::Tmux => {
+            let server = sh_quote(&format!("agent-fleet-{instance}"));
+            format!("tmux -L {server} kill-pane -t {pane}")
+        }
+        _ => format!("{} pane close {pane}", herdr_command(session)),
+    })
+}
+
+/// What a person reads when herdr will not close the `name`'s pane without the worktree
+/// workspaces it groups under `workspace`, those of the same repository: each with its own close.
+/// `list`: the answer to `workspace.list`.
+fn grouped_under(list: &Value, workspace: &str, herdr: &str, name: &str) -> Vec<String> {
+    let all = list["workspaces"].as_array().map(Vec::as_slice);
+    let all = all.unwrap_or_default();
+    let repository = |w: &Value| w["worktree"]["repo_key"].as_str().map(str::to_string);
+    let mine = all
+        .iter()
+        .find(|w| w["workspace_id"] == workspace)
+        .and_then(repository);
+    let mut closes = Vec::new();
+    for w in all {
+        let same = mine.is_some() && repository(w) == mine;
+        let Some(id) = w["workspace_id"].as_str() else {
+            continue;
+        };
+        if !same || id == workspace {
+            continue;
+        }
+        let label = visible_line(w["label"].as_str().unwrap_or_default());
+        let folder = visible_line(w["worktree"]["checkout_path"].as_str().unwrap_or_default());
+        closes.push(format!("  {label}: {folder}"));
+        let id = sh_quote(&visible_line(id));
+        closes.push(format!("    {herdr} workspace close {id}"));
+    }
+    if closes.is_empty() {
+        return vec![format!(
+            "herdr would close agents' worktree workspaces with the {name}'s pane, so it stays. \
+             Look in herdr (`{herdr}`) for workspaces of this project, close them there, then run \
+             this again."
+        )];
+    }
+    let mut lines = vec![format!(
+        "herdr would close these worktree workspaces with the {name}'s pane, so it stays:"
+    )];
+    lines.append(&mut closes);
+    lines.push(format!(
+        "A close ends what runs in that workspace; its folder and files stay. Look first \
+         (`{herdr}`), then run this again."
+    ));
+    lines
+}
+
 /// The command that opens the session `setup` works in, and what that program calls the place
 /// an agent runs in.
 fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
@@ -847,6 +924,12 @@ fn strongest_profile(fleet: &FleetConfig, program: &str, wanted: Option<&str>) -
         .filter(|(_, p)| p.kind == program)
         .min_by_key(|(_, p)| rank(p))
         .map(|(name, _)| name.clone())
+}
+
+/// The model of the strongest profile of `program`, when it names one.
+pub(crate) fn strongest_model(fleet: &FleetConfig, program: &str) -> Option<String> {
+    let profile = strongest_profile(fleet, program, None)?;
+    model_of(&fleet.profiles.get(&profile)?.args).map(String::from)
 }
 
 /// The model a profile's `args` name, in either spelling.
@@ -1463,6 +1546,99 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     }
 }
 
+/// After the way back the coordinator runs in a pane the host opened. Where `setup` had started
+/// the one the move ended, in the pane `from`, its record names this one, so that `--remove`
+/// still takes it away.
+pub(crate) async fn follow_moved(ctx: &Ctx, from: &str, kind: &str) -> Result<()> {
+    let made = Made::load(&ctx.paths.dir)?;
+    if !made.pane(Role::Coordinator).is_some_and(|p| p.pane == from) {
+        return Ok(());
+    }
+    let Some(socket) = herdr_socket(&made.session)? else {
+        return Ok(());
+    };
+    let mux = Mux::herdr(socket);
+    let name = Program::of(kind).context("an unknown program")?.process;
+    let found = until(PROGRAM_WAIT, async || {
+        let listed = herdr_call(&mux, "agent.list", serde_json::json!({}))
+            .await
+            .ok()?;
+        let pane = (listed["agents"].as_array()?.iter())
+            .find(|a| a["name"] == crate::seat::COORDINATOR)?["pane_id"]
+            .as_str()?
+            .to_string();
+        let now = read(&mux, &pane).await.ok()??;
+        let program = child_named(&now, name)?;
+        Some(MadePane {
+            role: Role::Coordinator,
+            pane,
+            workspace: now.window.clone().unwrap_or_default(),
+            shell: now.shell,
+            program: Some(program),
+            typed: false,
+        })
+    })
+    .await;
+    if let Some(found) = found {
+        // Read again: the wait was long enough for another command to write it.
+        let mut made = Made::load(&ctx.paths.dir)?;
+        if moved(&mut made, from, found) {
+            made.save(&ctx.paths.dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts `to` in place of the coordinator recorded in the pane `from`; no other record is touched.
+fn moved(made: &mut Made, from: &str, to: MadePane) -> bool {
+    let ours = made.pane(Role::Coordinator).is_some_and(|p| p.pane == from);
+    if ours {
+        made.put(to);
+    }
+    ours
+}
+
+/// Whether the coordinator sits in a chat, so that `setup` starts none; an error while it is
+/// on its way or nobody can tell.
+fn seat_holds_it(data: &Path) -> Result<bool> {
+    match crate::seat::read(data) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: SeatAt::Home, ..
+        }) => Ok(false),
+        Read::Seat(Seat {
+            at: SeatAt::Seated { .. },
+            ..
+        }) => Ok(true),
+        Read::Seat(_) => Err(Halt::failed(
+            "the coordinator is being moved: nothing was started",
+            "wait a minute, then run `agent-fleet setup` again",
+        )),
+        Read::Unreadable(why) => Err(Halt::failed(
+            format!("{why}: nothing was started"),
+            "a newer agent-fleet may have written it: see `agent-fleet doctor`",
+        )),
+    }
+}
+
+/// The host and the hub serve a coordinator in a chat: they stay until it is back.
+fn seat_lets_remove(data: &Path) -> Result<()> {
+    match crate::seat::read(data) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: SeatAt::Home, ..
+        }) => Ok(()),
+        Read::Seat(_) => bail!(
+            "{}: nothing was taken away. {}, then run this again",
+            crate::seat::MOVED,
+            crate::seat::WAY_BACK
+        ),
+        Read::Unreadable(why) => {
+            bail!("{why}: nothing was taken away; see `agent-fleet doctor`")
+        }
+    }
+}
+
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
     let seen = until(REPORT_WAIT, async || {
@@ -1481,6 +1657,37 @@ async fn served(ctx: &Ctx, slug: &str) {
     }
 }
 
+/// Says before anything is handed out that it will only wait, where this computer's disk has no
+/// room for an agent's tree. A notice: `setup` goes on.
+async fn say_if_too_full(ctx: &Ctx, dir: &Path, slug: &str) {
+    let Ok(repos) = fleet_config::registered(dir) else {
+        return;
+    };
+    let Some(Ok((fleet, _))) = repos
+        .get(slug)
+        .map(|checkout| fleet_config::load(checkout, &ctx.cli.instance))
+    else {
+        return;
+    };
+    let now = state(ctx).await;
+    if let Some(line) = now.and_then(|s| too_full_line(&fleet, &s, &ctx.host_name())) {
+        say(note(line));
+    }
+}
+
+fn too_full_line(fleet: &FleetConfig, state: &State, host: &str) -> Option<String> {
+    let (free, needed) = spawn::too_full(fleet, state, host)?;
+    Some(format!(
+        "This computer is too full for a first agent: {:.1} GB of disk are free, {:.1} GB are \
+         needed. What you ask for waits up to {} hours, and starts by itself if there is room \
+         by then.",
+        // Down and up: a disk a little short never reads as having what is needed.
+        (free / 100_000_000) as f64 / 10.0,
+        needed.div_ceil(100_000_000) as f64 / 10.0,
+        queued::MAX_WAIT.num_hours()
+    ))
+}
+
 async fn coordinator(
     ctx: &Ctx,
     dir: &Path,
@@ -1491,6 +1698,13 @@ async fn coordinator(
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
+    // The seat before the list: a seated chat that is not listed is still the coordinator.
+    if seat_holds_it(&ctx.paths.dir)? {
+        let open = crate::seat::app_open();
+        let line = crate::seat::in_chat(open);
+        say(if open { good(line) } else { fix(line) });
+        return Ok(());
+    }
     // The list may still hold the one from before a restart, of the computer or of its host
     // (#2498): the host takes it off once it can ask the multiplexer.
     if let Some(id) = up().await
@@ -1512,6 +1726,13 @@ async fn coordinator(
     if let Some(id) = up().await {
         say(good(format!("the coordinator is up ({id})")));
         return record_coordinator(ctx, panes, program, &id).await;
+    }
+    // Before a pane is made: the start in it would refuse (#2409).
+    if let Some(why) = crate::ended::unproved::refusal(&ctx.paths.dir) {
+        return Err(Halt::failed_alone(
+            why,
+            "end what is named above, then run `agent-fleet setup` again",
+        ));
     }
     let repos = fleet_config::registered(dir)?;
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
@@ -1960,6 +2181,7 @@ async fn steps(
     journal.reached(Step::HostUp)?;
     journal.doing = Step::Connected;
     served(ctx, &slug).await;
+    say_if_too_full(ctx, dir, &slug).await;
     journal.reached(Step::Connected)?;
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person).await?;
@@ -2044,9 +2266,83 @@ fn after_restart(at_boot: Option<bool>, kind: MuxKind) -> &'static str {
     }
 }
 
+/// Text another program wrote, as one line that draws nothing.
+fn visible_line(s: &str) -> String {
+    crate::ui::visible(s).replace('\n', "⟨U+000A⟩")
+}
+
+/// An agent that keeps `--remove` from taking anything away.
+struct InTheWay<'a> {
+    id: &'a str,
+    host: &'a str,
+    /// The session its id names.
+    session: &'a str,
+    /// Its pane, when it is on this computer.
+    pane: Option<&'a str>,
+    here: bool,
+}
+
+/// What a person does about `agents`. With a coordinator up they ask it: `agent-fleet retire`
+/// writes in an agent's name, and a person's shell has none. Without one, `close` gives the
+/// command that ends the agent in `pane`.
+fn how_to_end(
+    agents: &[InTheWay<'_>],
+    coordinator: bool,
+    attach: &str,
+    close: &dyn Fn(&str, &str) -> Option<String>,
+) -> Vec<String> {
+    let name = |a: &InTheWay<'_>| visible_line(agent_id::short(a.id));
+    if coordinator {
+        let mut lines = vec![format!(
+            "To end an agent, open the coordinator (`{attach}`) and type to it:"
+        )];
+        lines.extend(
+            agents
+                .iter()
+                .map(|a| format!("  End the agent {}, then tell me.", name(a))),
+        );
+        lines.push("Then run `agent-fleet setup --remove` again.".to_string());
+        return lines;
+    }
+    let mut lines = vec![
+        "No coordinator is up. Each command below ends that agent; its folder, with its work, \
+         stays. Then run `agent-fleet setup --remove` again."
+            .to_string(),
+    ];
+    // No comment behind a command: zsh, typed at, takes `#` for one more argument.
+    for a in agents {
+        match a.pane {
+            Some(pane) => match close(a.session, pane) {
+                Some(command) => {
+                    lines.push(format!("  {}:", name(a)));
+                    lines.push(format!("    {command}"));
+                }
+                None => lines.push(format!(
+                    "  {}: it runs in the session `{}`, not where setup works, end it there",
+                    name(a),
+                    visible_line(a.session)
+                )),
+            },
+            None if a.here => lines.push(format!("  {}: it has no pane to close", name(a))),
+            None => lines.push(format!(
+                "  {}: it runs on {}, end it there",
+                name(a),
+                visible_line(a.host)
+            )),
+        }
+    }
+    lines
+}
+
 /// Ends the process while the hub names agents. `ours`: the pane of the coordinator that `setup`
-/// started, which does not count. `attach`: the command that opens the multiplexer.
-async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Result<()> {
+/// started, which does not count. `attach`: the command that opens the multiplexer. `close`: the
+/// command that closes the place of one pane.
+async fn refuse_with_agents(
+    ctx: &Ctx,
+    ours: Option<&str>,
+    attach: &str,
+    close: &dyn Fn(&str, &str) -> Option<String>,
+) -> Result<()> {
     let known = state(ctx).await;
     if known.is_none() {
         println!(
@@ -2067,18 +2363,29 @@ async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Resu
         if !others.is_empty() {
             println!("The fleet runs agents, so nothing was taken away:");
             for id in &others {
-                println!("  {id}");
+                println!("  {}", visible_line(id));
             }
             // `retire` refuses the coordinator, so it is never named for it.
             let coordinator = s.coordinator().filter(|c| others.contains(c));
-            if others.len() > usize::from(coordinator.is_some()) {
-                let but = coordinator.map_or("them", |_| "the others");
-                println!(
-                    "{}",
-                    named(&format!(
-                        "Retire {but} (`agent-fleet retire <name>`) and run this again."
-                    ))
-                );
+            let agents: Vec<InTheWay<'_>> = others
+                .iter()
+                .filter(|id| s.coordinator() != Some(**id))
+                .filter_map(|id| {
+                    let agent = s.agents.get(id)?;
+                    let here = agent.host == host;
+                    Some(InTheWay {
+                        id,
+                        host: &agent.host,
+                        session: agent_id::agent_place(id).map_or("", |(_, session)| session),
+                        pane: agent.pane.as_deref().filter(|_| here),
+                        here,
+                    })
+                })
+                .collect();
+            if !agents.is_empty() {
+                for line in how_to_end(&agents, s.coordinator().is_some(), attach, close) {
+                    println!("{}", named(&line));
+                }
             }
             if coordinator.is_some() {
                 println!(
@@ -2142,7 +2449,7 @@ fn which(
     let name = known.map_or("unknown", |_| id);
     // Any program can name a window, and the hub holds an actor id to its prefix only: neither
     // may draw over the question.
-    let shown = |s: &str| crate::ui::visible(s).replace('\n', "⟨U+000A⟩");
+    let shown = visible_line;
     let sits = match label {
         Some(label) => format!("{place} `{}`", shown(&label)),
         None => format!("a {place} of unknown name"),
@@ -2183,6 +2490,7 @@ async fn label_of(mux: &Mux, pane: &MadePane) -> Option<String> {
 
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
+    seat_lets_remove(&ctx.paths.dir)?;
     let mut made = Made::load(&ctx.paths.dir)?;
     // Only a host that ran as this began may be noted as one that this run ended.
     let host = made.pane(Role::Host).and_then(|p| p.program);
@@ -2207,7 +2515,12 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 MuxKind::Tmux => format!("tmux -L agent-fleet-{} attach", ctx.cli.instance),
                 _ => "herdr".to_string(),
             };
-            refuse_with_agents(&ctx, None, &attach).await?;
+            let answers = Answers::default();
+            let ours = session_of(dir, &answers, &made, None, kind, &ctx.cli.instance);
+            let shut = |session: &str, pane: &str| {
+                close_command(kind, &ctx.cli.instance, &ours, session, pane)
+            };
+            refuse_with_agents(&ctx, None, &attach, &shut).await?;
             let _moving = removing(&ctx.paths.dir)?;
             remove_services(&ctx)?;
             run::forget_shift(&ctx.paths.dir)?;
@@ -2250,7 +2563,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         Some(mux) => to_open(mux, &session).0,
         None => herdr_command(&session),
     };
-    refuse_with_agents(&ctx, ours.as_deref(), &attach).await?;
+    let shut = |its: &str, pane: &str| close_command(kind, &ctx.cli.instance, &session, its, pane);
+    refuse_with_agents(&ctx, ours.as_deref(), &attach, &shut).await?;
     if let Some(pane) = made.pane(Role::Coordinator).filter(|_| ours.is_some()) {
         let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
         let (place, label) = match &mux {
@@ -2314,13 +2628,12 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         if !format!("{e:#}").contains("confirmation_required") {
                             return Err(e);
                         }
-                        let text = format!(
-                            "herdr would close agents' worktree workspaces with the {name}'s pane, \
-                             so it stays. Retire those agents (`agent-fleet retire <name>`) or \
-                             close their workspaces in herdr (`{}`), and run this again.",
-                            herdr_command(&session)
-                        );
-                        println!("{}", named(&text));
+                        let list = herdr_call(mux, "workspace.list", json!({})).await;
+                        let list = list.unwrap_or_default();
+                        let herdr = herdr_command(&session);
+                        for line in grouped_under(&list, &pane.workspace, &herdr, name) {
+                            println!("{line}");
+                        }
                         std::process::exit(1);
                     }
                     closed = true;
@@ -2415,6 +2728,97 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_said_and_one_with_room_is_not() {
+        let fleet = FleetConfig::parse(&crate::setup::fleet_toml(&["claude"])).unwrap();
+        let with = |free: u64| {
+            let mut s = State::default();
+            let host = serde_json::from_value(json!({"agents": 0, "disk_free": free,
+                "disk_total": 100_000_000_000u64, "ts": Utc::now()}));
+            s.hosts.insert("h".into(), host.unwrap());
+            too_full_line(&fleet, &s, "h")
+        };
+        let line = with(9_000_000_000).unwrap();
+        assert!(
+            line.contains("9.0 GB of disk are free, 10.0 GB are needed"),
+            "{line}"
+        );
+        assert!(line.contains("up to 2 hours"), "{line}");
+        let close = with(9_960_000_000).unwrap();
+        assert!(close.contains("9.9 GB of disk are free"), "{close}");
+        assert_eq!(with(10_000_000_000), None);
+    }
+
+    #[test]
+    fn a_refusal_prints_no_command_that_writes_in_an_agents_name() {
+        let agent = |pane| InTheWay {
+            id: "agent:h/s/s-one",
+            host: "h",
+            session: "work",
+            pane,
+            here: true,
+        };
+        let shut = |session: &str, pane: &str| {
+            close_command(MuxKind::Herdr, "default", "work", session, pane)
+        };
+        let asked = how_to_end(&[agent(Some("w4:p1"))], true, "herdr", &shut).join("\n");
+        assert!(
+            asked.contains("End the agent s-one, then tell me."),
+            "{asked}"
+        );
+        assert!(
+            !asked.contains("retire") && !asked.contains("close"),
+            "{asked}"
+        );
+        let alone = how_to_end(&[agent(Some("w4:p1"))], false, "herdr", &shut).join("\n");
+        assert!(
+            alone.contains("s-one:\n    herdr --session work pane close w4:p1"),
+            "{alone}"
+        );
+        assert!(!alone.contains('#'), "{alone}");
+        // The same pane name in another session is another pane.
+        let elsewhere = InTheWay {
+            session: "mine",
+            ..agent(Some("w4:p1"))
+        };
+        let both = [agent(Some("w4:p1")), elsewhere];
+        let said = how_to_end(&both, false, "herdr", &shut).join("\n");
+        assert_eq!(said.matches("pane close w4:p1").count(), 1, "{said}");
+        assert!(said.contains("it runs in the session `mine`"), "{said}");
+        // Nor is a tmux or a chat pane one of herdr's.
+        for pane in ["%3", "term_1", "t3seat"] {
+            assert_eq!(shut("work", pane), None, "{pane}");
+        }
+        let tmux = close_command(MuxKind::Tmux, "default", "s", "s", "%3").unwrap();
+        assert!(tmux.contains(" kill-pane -t "), "{tmux}");
+        assert!(alone.contains("ends that agent"), "{alone}");
+    }
+
+    #[test]
+    fn each_workspace_of_the_same_repository_gets_its_own_close() {
+        let tree = |id: &str, repo: &str| {
+            json!({"workspace_id": id, "label": id,
+                "worktree": {"repo_key": repo, "checkout_path": format!("/t/{id}")}})
+        };
+        let odd = json!({"workspace_id": "w4", "label": "x\u{1b}[2J",
+            "worktree": {"repo_key": "a", "checkout_path": "/t/w4\nforged"}});
+        let list = json!({"workspaces": [tree("w3", "a"), odd, tree("w5", "b"),
+            {"workspace_id": "w6", "label": "none"}]});
+        let lines = grouped_under(&list, "w3", "herdr", "coordinator");
+        assert_eq!(lines[2], "    herdr workspace close w4");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let all = lines.join("|");
+        assert!(
+            !all.contains('#') && !all.contains('\u{1b}') && !all.contains('\n'),
+            "{all}"
+        );
+        for none in [Value::Null, json!({"workspaces": [tree("w3", "a")]})] {
+            let lines = grouped_under(&none, "w3", "herdr", "coordinator");
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("Look in herdr (`herdr`)"), "{lines:?}");
+        }
+    }
 
     /// A window's name and an asker's id come from other programs: neither may draw over the
     /// question that follows.
@@ -2668,5 +3072,66 @@ mod tests {
         for unclear in [&b""[..], b"error: busy", b"{}", br#"{"running":true}"#] {
             assert!(socket_of(unclear).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    #[test]
+    fn the_record_follows_a_moved_coordinator_and_no_other() {
+        let pane = |pane: &str| MadePane {
+            role: Role::Coordinator,
+            pane: pane.into(),
+            workspace: String::new(),
+            shell: None,
+            program: None,
+            typed: false,
+        };
+        let at = |made: &Made| made.pane(Role::Coordinator).map(|p| p.pane.clone());
+        let mut made = Made::default();
+        assert!(!moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made), None, "setup had started none");
+        made.put(pane("w3"));
+        assert!(!moved(&mut made, "w4", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w3"), "a person's was moved");
+        assert!(moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w5"));
+    }
+
+    #[test]
+    fn setup_and_remove_ask_the_seat_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert!(!seat_holds_it(data).ok().unwrap());
+        assert!(seat_lets_remove(data).is_ok());
+        let place = crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "u".into(),
+            token_file: "t".into(),
+        };
+        let at = |at| {
+            let seat = Seat {
+                version: 1,
+                attempt: "one".into(),
+                at,
+            };
+            crate::seat::write(data, &seat).unwrap();
+        };
+        at(SeatAt::Agreed(place.clone()));
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
+        at(SeatAt::Seated {
+            place,
+            thread: "th".into(),
+        });
+        assert!(seat_holds_it(data).ok().unwrap());
+        let why = format!("{:#}", seat_lets_remove(data).unwrap_err());
+        assert!(why.contains("move --to herdr"), "{why}");
+        std::fs::write(crate::seat::path(data), "{").unwrap();
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
     }
 }

@@ -89,26 +89,7 @@ fn agent_state(v: &Value) -> AgentState {
 const SLOW: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 const RENAME_RETRY: Duration = Duration::from_secs(300);
 
-/// The herdr session an agent last ran: `agent_session.value`, and its program.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Session {
-    pub(crate) id: String,
-    pub(crate) kind: String,
-}
-
-const SESSIONS: &str = "sessions.json";
-
-/// What `save_sessions` wrote, for a reader that must change nothing: a file that cannot be
-/// read is said and stays where it is.
-pub(super) fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>, String> {
-    let file = dir.join(SESSIONS);
-    let said = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
-    match std::fs::read(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(said(&e)),
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| said(&e)),
-    }
-}
+pub(crate) use crate::transcripts::{SESSIONS, Session, read_sessions};
 
 /// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
 pub(super) fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
@@ -1197,6 +1178,7 @@ impl Host {
             self.adopt_taken(&pane).await;
             watch.push((pane, epoch));
         }
+        self.inventoried.store(true, Ordering::Release);
         let live: HashSet<String> = write.agents().into_iter().map(|(_, l)| l.agent).collect();
         let prefix = self.agent_id("");
         let at_shell = gone
@@ -1302,7 +1284,17 @@ impl Host {
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
         let server = self.cfg.mux.server().await.ok();
-        let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
+        let info = match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
+            // The seat's chat left the port: no event says so as a closed pane's does, and the
+            // coordinator may live on in another pane under the same id (#2227).
+            Err(e)
+                if pane == crate::mux::SEAT_PANE
+                    && crate::mux::mux_gone(&e, &["pane_not_found"]) =>
+            {
+                return Ok(());
+            }
+            got => got?,
+        };
         self.answered(&self.subject_of(pane), WATCH_LOST);
         // Only a blank is filled: a later server's agent in a reused pane id is the inventory's
         // or a detection's to record, with the pane's record.

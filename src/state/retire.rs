@@ -161,6 +161,14 @@ impl State {
         self.retires_of(agent).any(|r| r.removed())
     }
 
+    /// Whether `agent` is not coming back by itself: presence no longer remembers it, or a
+    /// retire removed it and it is not up again (a kept retire outlives a same-id respawn). A
+    /// listing gap or a host that is only offline is not gone.
+    pub(crate) fn gone_for_good(&self, agent: &str, now: DateTime<Utc>) -> bool {
+        !self.agents.may_be_remembered(agent, now)
+            || (!self.agents.contains_key(agent) && self.retire_removed(agent))
+    }
+
     /// Every retire this `host` was asked to run.
     pub(crate) fn retires_on<'a>(
         &'a self,

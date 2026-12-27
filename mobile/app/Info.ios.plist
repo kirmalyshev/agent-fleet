@@ -2,10 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- The phone app's shown name, on this line alone: `platform/name.sh` hands it to Android and
+       the checks. `productName` also names the app's file and its process, so it stays. -->
+  <key>CFBundleDisplayName</key>
+  <string>Agent Fleet</string>
   <key>NSCameraUsageDescription</key>
   <string>To scan the pairing code your computer shows.</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>To reach your agent-fleet hub.</string>
+  <string>To reach your hub.</string>
   <!-- Export compliance, as the owner answered it: standard algorithms, not offered in France.
        Ask again before distribution in France, any store release or a change of algorithms. -->
   <key>ITSAppUsesNonExemptEncryption</key>

@@ -1,0 +1,412 @@
+//! What a browser types into a pane (#1397, #2500), and the one way it is written: the hub's for
+//! its own panes, a host's for the panes its owner lets the hub type into. Which may be written
+//! at all is the caller's to say ([`Gate`]), and it is asked before each write.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::mux::view::View;
+
+/// What the browser may send: never a pane id, never a command.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Input {
+    /// Bytes as typed.
+    Text {
+        text: String,
+    },
+    /// Bracketed when the program in the pane asked for bracketed paste.
+    Paste {
+        text: String,
+    },
+    /// An uploaded file (#1713), pasted as a terminal pastes a dropped one, with no Enter.
+    File {
+        file: String,
+    },
+    /// The composer's message (#1465): the text and the files as one bracketed paste, then
+    /// Enter, typed only once the paste was written. One message, so a refused paste is never
+    /// followed by an Enter.
+    Send {
+        text: String,
+        #[serde(default)]
+        files: Vec<String>,
+        /// The person chose to send text to a pane that waits at a prompt.
+        #[serde(default)]
+        anyway: bool,
+    },
+    /// Encoded for the pane's cursor-key mode.
+    Key {
+        key: Arrow,
+    },
+    /// The recent output; `lines` asks for less than all of it, for a phone's Read.
+    History {
+        #[serde(default)]
+        lines: Option<u32>,
+    },
+    /// Hold the pane at this size, which its own terminal shows too; only on a press.
+    Fit {
+        cols: u16,
+        rows: u16,
+    },
+    Release,
+    /// Answered at once with `probed`: the page asks whether this socket still reaches the hub.
+    Probe,
+}
+
+/// One message and the page's number for it: `typed` and `refused` name it back.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Sent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) n: Option<u64>,
+    /// The newest beat the page had when this was typed: of the clock of the machine the pane is
+    /// on (#2500, #2632).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) beat: Option<u64>,
+    #[serde(flatten)]
+    pub(crate) input: Input,
+}
+
+impl Input {
+    fn is_plain(&self) -> bool {
+        matches!(self, Input::Text { text } if printable(text))
+    }
+}
+
+fn printable(text: &str) -> bool {
+    !text.chars().any(char::is_control)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Arrow {
+    fn name(&self) -> &'static str {
+        match self {
+            Arrow::Up => "up",
+            Arrow::Down => "down",
+            Arrow::Left => "left",
+            Arrow::Right => "right",
+        }
+    }
+}
+
+/// What stands between the browser and one pane.
+pub(crate) trait Gate: Sync {
+    /// Why nothing may be written into the pane now, if so. Asked right before each write.
+    fn may(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Whether the agent waits at a prompt, where a paste and an Enter would pick an answer.
+    fn blocked(&self) -> bool;
+    /// What is pasted for an uploaded file; `None` for one there is none of.
+    fn file(&self, file: &str) -> Option<String>;
+}
+
+/// What became of one input.
+pub(crate) enum Took {
+    /// Written: its number is confirmed.
+    Written,
+    /// Nothing was to be written and nothing is to be said.
+    Quiet,
+    /// This is said back, under the input's number.
+    Answer(String),
+}
+
+pub(crate) trait Typist: Sync {
+    fn take(&self, input: Input, beat: Option<u64>) -> impl Future<Output = Took> + Send;
+}
+
+/// How old a beat may be when its input is written.
+pub(crate) const LATE_MS: u64 = 5_000;
+
+/// What a view that types is told each second, and every input comes back with.
+pub(crate) fn beat() -> String {
+    json!({ "type": "beat", "at": wall_ms() }).to_string()
+}
+
+/// The wall clock, in ms: it goes on while a machine sleeps, a monotonic one does not.
+pub(crate) fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `gate`, and the input not older than [`LATE_MS`] by `clock` at the moment of each write: a
+/// line that stalled, or a machine that slept, hands over what was typed long ago.
+pub(crate) struct Timely<'a, G, C> {
+    pub(crate) gate: &'a G,
+    /// The beat the input came with, made by this same clock.
+    pub(crate) beat: Option<u64>,
+    /// Whether an input without one is written all the same.
+    pub(crate) may_lack: bool,
+    pub(crate) clock: C,
+}
+
+impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
+    async fn may(&self) -> Result<(), String> {
+        self.gate.may().await?;
+        // Last, right before the write. One from the future is not one of this clock's.
+        let in_time = match self.beat {
+            Some(beat) => ((self.clock)().checked_sub(beat)).is_some_and(|ms| ms <= LATE_MS),
+            None => self.may_lack,
+        };
+        if !in_time {
+            return Err("it came too late".into());
+        }
+        Ok(())
+    }
+
+    fn blocked(&self) -> bool {
+        self.gate.blocked()
+    }
+
+    fn file(&self, file: &str) -> Option<String> {
+        self.gate.file(file)
+    }
+}
+
+pub(crate) fn refused(why: &str) -> String {
+    json!({ "type": "refused", "reason": why }).to_string()
+}
+
+fn at_prompt() -> String {
+    json!({ "type": "refused", "reason": "the agent waits at a prompt", "blocked": true })
+        .to_string()
+}
+
+/// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
+fn confirmed(n: u64) -> String {
+    json!({ "type": "typed", "n": n }).to_string()
+}
+
+/// Writes what `input` types, once the gate lets it.
+pub(crate) async fn write(gate: &impl Gate, target: &View, input: Input) -> Took {
+    let written = match input {
+        Input::Send {
+            text,
+            files,
+            anyway,
+        } => {
+            // The page's state is seconds old: the gate asks its own, now.
+            if !anyway && gate.blocked() {
+                return Took::Answer(at_prompt());
+            }
+            compose(gate, target, &text, &files, anyway).await
+        }
+        typed => match gate.may().await {
+            Ok(()) => match typed {
+                Input::Text { text } => target.text(&text).await,
+                Input::Paste { text } => target.paste(&text).await,
+                Input::File { file } => match gate.file(&file) {
+                    Some(path) => target.paste(&path).await,
+                    None => Err("the hub no longer has that file".into()),
+                },
+                Input::Key { key } => target.key(key.name()).await,
+                Input::Send { .. }
+                | Input::History { .. }
+                | Input::Fit { .. }
+                | Input::Release
+                | Input::Probe => return Took::Quiet,
+            },
+            Err(why) => Err(why),
+        },
+    };
+    match written {
+        Ok(()) => Took::Written,
+        Err(why) => Took::Answer(refused(&why)),
+    }
+}
+
+/// The composer's message as one paste: the words, then each file's path. A line ends as the
+/// Enter key does, and no other control is let in, so nothing can end the bracket early.
+fn message(gate: &impl Gate, text: &str, files: &[String]) -> Result<String, String> {
+    let text = text.replace("\r\n", "\n");
+    let text: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\r'),
+            '\t' => Some(c),
+            c => (!c.is_control()).then_some(c),
+        })
+        .collect();
+    let mut out = text.trim().to_string();
+    if !files.is_empty() {
+        if !out.is_empty() {
+            out.push('\r');
+        }
+        for file in files {
+            out.push_str(
+                &gate
+                    .file(file)
+                    .ok_or("the hub no longer has a file of it")?,
+            );
+        }
+    }
+    if out.is_empty() {
+        return Err("there is nothing to send".into());
+    }
+    Ok(out)
+}
+
+/// Pastes the message, then types Enter. Both are asked again between the two: an agent that left
+/// after the paste must not leave an Enter to a shell, and a prompt that came up must not take it.
+async fn compose(
+    gate: &impl Gate,
+    target: &View,
+    text: &str,
+    files: &[String],
+    anyway: bool,
+) -> Result<(), String> {
+    gate.may().await?;
+    target.paste(&message(gate, text, files)?).await?;
+    let entered = match gate.may().await {
+        Ok(()) if !anyway && gate.blocked() => Err("the agent waits at a prompt".into()),
+        Ok(()) => target.text("\r").await,
+        Err(why) => Err(why),
+    };
+    entered.map_err(|why| format!("it was pasted into the pane, but Enter was not typed: {why}"))
+}
+
+/// Types what comes in, one call at a time, so the pane gets it in the order typed, and says on
+/// `out` what was written and what was not. Ends when either side of it is closed.
+pub(crate) async fn type_in<M: From<String> + Send>(
+    typist: impl Typist,
+    mut inputs: mpsc::Receiver<Sent>,
+    out: mpsc::Sender<M>,
+) {
+    let mut held = None;
+    // The last number written and not yet said. It waits for room, never the typing.
+    let mut unsaid = None;
+    loop {
+        let next = match held.take() {
+            Some(input) => Some(input),
+            None => loop {
+                tokio::select! {
+                    room = out.reserve(), if unsaid.is_some() => {
+                        let Ok(room) = room else { return };
+                        if let Some(n) = unsaid.take() {
+                            room.send(confirmed(n).into());
+                        }
+                    }
+                    input = inputs.recv() => break input,
+                }
+            },
+        };
+        let Some(Sent {
+            mut input,
+            mut n,
+            mut beat,
+        }) = next
+        else {
+            return;
+        };
+        // A call can take 100 ms while panes render: what was typed meanwhile goes as one
+        // write. Enter and every control key stay their own write, so a program cannot read a
+        // burst ending in one as a paste.
+        while input.is_plain() {
+            let Ok(more) = inputs.try_recv() else { break };
+            match (&mut input, &more.input) {
+                // Never one with a beat into one without: it would be judged by the other's.
+                (Input::Text { text }, Input::Text { text: added })
+                    if printable(added) && beat.is_some() == more.beat.is_some() =>
+                {
+                    text.push_str(added);
+                    n = more.n;
+                    // The oldest of them says how old the write is.
+                    beat = beat.zip(more.beat).map(|(a, b)| a.min(b));
+                }
+                _ => {
+                    held = Some(more);
+                    break;
+                }
+            }
+        }
+        let answer = match typist.take(input, beat).await {
+            Took::Quiet => None,
+            Took::Written => {
+                unsaid = n.or(unsaid);
+                if let Some(written) = unsaid
+                    && let Ok(room) = out.try_reserve()
+                {
+                    room.send(confirmed(written).into());
+                    unsaid = None;
+                }
+                None
+            }
+            Took::Answer(answer) => Some(answer),
+        };
+        if let Some(mut answer) = answer {
+            // What was written before it is said first, so it does not cover this one.
+            if let Some(written) = unsaid.take()
+                && out.send(confirmed(written).into()).await.is_err()
+            {
+                return;
+            }
+            if let Some(n) = n
+                && let Ok(Value::Object(mut said)) = serde_json::from_str(&answer)
+            {
+                said.insert("n".into(), n.into());
+                answer = Value::Object(said).to_string();
+            }
+            if out.send(answer.into()).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct Open;
+
+    impl Gate for Open {
+        async fn may(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn blocked(&self) -> bool {
+            false
+        }
+        fn file(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// The clock is the gate's to be given: a sleep is a test without waiting.
+    #[tokio::test]
+    async fn an_input_is_written_only_within_its_time_of_the_clock() {
+        let now = AtomicU64::new(10_000);
+        let may_lack = async |beat: Option<u64>, may_lack: bool| {
+            let timely = Timely {
+                gate: &Open,
+                beat,
+                may_lack,
+                clock: || now.load(Ordering::SeqCst),
+            };
+            timely.may().await
+        };
+        let may = async |beat| may_lack(beat, false).await;
+        assert_eq!(may(Some(10_000)).await, Ok(()));
+        assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(()));
+        for late in [None, Some(10_001), Some(10_000 - LATE_MS - 1)] {
+            assert_eq!(may(late).await, Err("it came too late".into()), "{late:?}");
+        }
+        // The hub's own panes take a page that says none, and still refuse a late one.
+        assert_eq!(may_lack(None, true).await, Ok(()));
+        assert!(may_lack(Some(10_001), true).await.is_err());
+        assert!(may_lack(Some(1), true).await.is_err());
+        // Asked again at each write: the Enter of a message whose paste was in time.
+        let beat = Some(10_000);
+        assert_eq!(may(beat).await, Ok(()));
+        now.store(3_600_000, Ordering::SeqCst);
+        assert!(may(beat).await.is_err());
+    }
+}

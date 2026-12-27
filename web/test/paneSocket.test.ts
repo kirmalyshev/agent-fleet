@@ -10,7 +10,7 @@ type Fake = Wire & {at: number; said: Said[]; isClosed: boolean; hub: (message: 
 
 const frame = {type: 'terminal.frame', width: 80, height: 24, bytes: ''};
 
-function view(isHidden = () => false) {
+function view(isHidden = () => false, isFar = false) {
   const sockets: Fake[] = [];
   const unsent: Typed[] = [];
   const links: Link['state'][] = [];
@@ -32,6 +32,7 @@ function view(isHidden = () => false) {
       return made;
     },
     answerMs: T,
+    isFar,
     isHidden,
     onLink: link => links.push(link.state),
     onHeard: message => heard.push(message),
@@ -51,6 +52,84 @@ const pass = (ms: number) => mock.timers.tick(ms);
 afterEach(() => mock.timers.reset());
 
 const text = (text: string) => ({type: 'text', text}) as const;
+
+test('the hub’s own pane types before its first beat, and what is sent later says the newest one', () => {
+  const {socket, last, up, said} = view();
+  up();
+  assert.equal(socket.send(text('a')), true);
+  last().hub({type: 'beat', at: 100});
+  socket.send(text('b'));
+  // What the page lets go later, a file’s path or a held Enter, is stamped as it goes.
+  last().hub({type: 'beat', at: 200});
+  socket.send({type: 'file', file: 'f'});
+  assert.deepEqual(said().map(m => (m as {beat?: number}).beat), [undefined, 100, 200]);
+});
+
+test('another computer’s pane types nothing before its first beat, and a key says the beat it was pressed at', () => {
+  const {socket, last, up, said, unsent} = view(undefined, true);
+  up();
+  assert.equal(socket.send(text('a')), false);
+  assert.equal(unsent.length, 1);
+  assert.deepEqual(said(), []);
+  last().hub({type: 'beat', at: 100});
+  socket.send(text('b'));
+  // The hub confirms nothing yet, and a later beat comes: what was sent keeps its own.
+  last().hub({type: 'beat', at: 200});
+  socket.send(text('c'));
+  assert.deepEqual(said().map(m => [m.text, (m as {beat?: number}).beat]), [['b', 100], ['c', 200]]);
+  // A new socket has none.
+  last().end();
+  pass(2000);
+  up();
+  assert.equal(socket.send(text('d')), false);
+  assert.deepEqual(said(), []);
+});
+
+/** A far pane with one input under way, and a later one the hub refused as stalled. */
+function stalled(first: 'message' | 'key') {
+  const v = view(undefined, true);
+  v.up();
+  v.last().hub({type: 'beat', at: 100});
+  const ends: unknown[] = [];
+  v.socket.send(text('a'), undefined, first === 'message' ? end => void ends.push(end) : undefined);
+  v.socket.send(text('b'));
+  const [early, late] = v.said().map(m => m.n!);
+  v.last().hub({type: 'refused', reason: 'stalled', n: late});
+  return {...v, ends, early};
+}
+
+test('a later input refused on another computer’s pane leaves the message before it its own end', () => {
+  const {ends, early, last} = stalled('message');
+  assert.deepEqual(ends, []);
+  last().hub({type: 'refused', reason: 'it came too late', n: early});
+  assert.deepEqual(ends, [{how: 'refused', why: 'it came too late', isBlocked: false}]);
+});
+
+test('a socket that ends leaves such a message unconfirmed, and such a key unsent', () => {
+  const message = stalled('message');
+  message.last().end();
+  assert.deepEqual(message.ends, [{how: 'unconfirmed'}]);
+  const key = stalled('key');
+  key.last().end();
+  assert.deepEqual(key.unsent.map(t => (t.input as {text: string}).text), ['a']);
+});
+
+test('what stays pending does not end a line that answers its probes', () => {
+  const {sockets, last, said} = stalled('key');
+  for (let i = 0; i < 40; i++) {
+    pass(T / 4);
+    const probe = said().findLast(m => m.type === 'probe');
+    if (probe) last().hub({type: 'probed', n: probe.n});
+  }
+  assert.equal(sockets.length, 1);
+});
+
+test('this computer’s pane takes keys with no beat, and says none', () => {
+  const {socket, up, said} = view();
+  up();
+  assert.equal(socket.send(text('a')), true);
+  assert.equal('beat' in said()[0], false);
+});
 
 test('a retry waits twice as long each time, at most 30 s, and a live socket starts it over', () => {
   const {sockets, last, up} = view();
@@ -289,3 +368,17 @@ test('a hub on this network has less time to answer than one behind a name', () 
 });
 
 test('a long text is cut', () => assert.equal(described([{input: text('x'.repeat(500))}]).length, 161));
+
+test('an end the hub says is final asks for no socket again, one it does not is asked for again', () => {
+  const {socket, sockets, last, up} = view();
+  up();
+  last().hub({type: 'gone', reason: 'the connection to host attic was lost'});
+  last().end();
+  pass(2000);
+  assert.equal(sockets.length, 2);
+  last().hub({type: 'gone', reason: 'turned off there', final: true});
+  last().end();
+  pass(10 * 30_000);
+  socket.wake();
+  assert.equal(sockets.length, 2);
+});

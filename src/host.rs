@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
 mod presence;
@@ -42,6 +43,7 @@ mod quota;
 mod ran;
 mod restart;
 mod retire;
+mod seat_move;
 mod starts;
 mod succession;
 mod tokens;
@@ -231,6 +233,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// The step of a coordinator's move that runs (#2227).
+    moving: seat_move::Moving,
     /// Blockers whose job's end is being asked about, so that none is resolved twice.
     asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
@@ -248,6 +252,8 @@ pub(crate) struct Host {
     /// Sequences herdr reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
+    /// Whether this host has listed its panes: before that, a pane it does not know may be there.
+    inventoried: std::sync::atomic::AtomicBool,
     /// The last `agent.list` a reader of the fleet's panes took, and when it was asked (#725).
     listed: Mutex<Option<(Instant, Value)>>,
     /// Agents that left their pane since the delivery loop's last pass.
@@ -685,6 +691,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            moving: Default::default(),
             asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
@@ -692,6 +699,7 @@ impl Host {
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
+            inventoried: Default::default(),
             listed: Mutex::default(),
             incarnations: Default::default(),
             fs: if cfg!(test) {
@@ -1315,6 +1323,7 @@ impl Host {
                 succeeds: Some(true),
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
                 programs: Some(programs()),
@@ -1478,6 +1487,8 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
+                // Written once every reader has it (#2598).
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -4300,6 +4311,8 @@ pub(crate) mod tests {
         pub(super) prompt_delay: Mutex<u64>,
         /// `agent.read` answers with an error.
         pub(super) unreadable: Mutex<bool>,
+        /// The same for a read that asks for the styles, alone.
+        pub(super) unstyled: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         pub(super) screen: Mutex<String>,
         pub(super) echo: Mutex<bool>,
@@ -4332,6 +4345,8 @@ pub(crate) mod tests {
         pub(super) left: Mutex<bool>,
         /// `agent.get` fails, as when herdr cannot read the pane.
         pub(super) blind: Mutex<bool>,
+        /// `agent.get` finds no agent: a shell that names none.
+        pub(super) no_agent: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
         /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
@@ -4391,6 +4406,18 @@ pub(crate) mod tests {
                             .await
                             .unwrap();
                         }
+                        "agent.get" if *fake.no_agent.lock().unwrap() => {
+                            wr.write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": "fleet", "error": {
+                                        "code": "agent_not_found", "message": "no agent" } })
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         "agent.get" if *fake.left.lock().unwrap() => {
                             wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
                                 .await
@@ -4414,7 +4441,10 @@ pub(crate) mod tests {
                             let text = fake.screen.lock().unwrap().clone();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let answer = if *fake.unreadable.lock().unwrap() {
+                            let styled = req["params"]["format"] == "ansi";
+                            let answer = if *fake.unreadable.lock().unwrap()
+                                || styled && *fake.unstyled.lock().unwrap()
+                            {
                                 format!(
                                     "{}\n",
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
@@ -4630,6 +4660,9 @@ pub(crate) mod tests {
         (screen, echo): (&str, bool),
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let (host, fake, epoch) = fake_host(dir, status, program, (screen, echo)).await;
+        // The sender is an agent of this hub.
+        let lead = coordinator_role("agent:h/s/lead").into_event();
+        host.replica.lock().unwrap().append(&lead).unwrap();
         let mut msg = tell(kind).into_event();
         msg.ts -= chrono::Duration::hours(age_h);
         host.replica.lock().unwrap().append(&msg).unwrap();
@@ -5052,7 +5085,25 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 0);
-        assert_eq!(kinds(), ["CARD", "STALLED"]);
+        // #2566: nobody stands above the coordinator, so the operator is asked, not told into
+        // the chat that is held, and the card stays while it is.
+        assert_eq!(kinds(), ["CARD"]);
+        let held = || {
+            let inbox = host.view().unwrap().state.inbox();
+            let ours = |c: &str| c.starts_with("box:");
+            inbox
+                .iter()
+                .filter(|c| c.ask.cause.as_deref().is_some_and(ours))
+                .count()
+        };
+        assert_eq!(held(), 1);
+        let view = host.view().unwrap();
+        let now = chrono::Utc::now() + chrono::Duration::hours(1);
+        let told = view.state.card_tell(now, "END").map(|m| m.text);
+        assert!(
+            !told.is_some_and(|t| t.contains("are held")),
+            "the coordinator is not told of its own held box"
+        );
 
         *status.lock().unwrap() = "completed";
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
@@ -5062,6 +5113,15 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 1, "{:?}", types(&host));
+        // The loop may still be waiting for the card's turn to start: its next pass takes it.
+        for _ in 0..100 {
+            if held() == 0 {
+                break;
+            }
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(held(), 0, "the chat takes tells again");
         let cards = kinds().iter().filter(|k| *k == "CARD").count();
         assert_eq!(cards, 1, "written once");
     }
@@ -6094,6 +6154,7 @@ pub(crate) mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     programs: None,

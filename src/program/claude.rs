@@ -13,6 +13,8 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod sessions;
+
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
     process: "claude",
@@ -59,6 +61,7 @@ pub(super) const CLAUDE: Program = Program {
         sessions: Sessions::Claude,
     },
     version_of: Some(version_of),
+    detaching: Some(sessions::DETACHING),
     commands: Commands {
         admin: &[],
         one_shot: OneShot::Option(&["-p", "--print"]),
@@ -93,6 +96,7 @@ fn signed_in(said: &str) -> Option<bool> {
 
 pub(super) const LINES: Lines = Lines {
     context_full: |l| claude_context_pct(l).is_some_and(|p| p <= 10.0),
+    session_list,
     ..USUAL
 };
 
@@ -112,8 +116,57 @@ fn state(screen: &str) -> Option<AgentState> {
     }
 }
 
+/// Claude Code's list of sessions (`←` in an empty box, `claude agents`). Its box takes "a task
+/// for a new session", so a line typed there starts another one (#2617). Known by its headings,
+/// or by what stands at the bottom: a long list in a short pane draws not all of them. A long list
+/// with text in its box is known by its footer alone.
+fn session_list(screen: &str) -> bool {
+    list_headings(screen) || list_box(screen)
+}
+
+/// Its three headings, each a line of its own. A conversation that quotes them has a prompt or a
+/// reply above them, which the list has not.
+fn list_headings(screen: &str) -> bool {
+    let mut headings = ["  Needs input", "  Working", "  Completed"].into_iter();
+    let mut next = headings.next();
+    let first = next;
+    for line in screen.lines().map(str::trim_end) {
+        if Some(line) == next {
+            next = headings.next();
+        } else if next == first && (line.starts_with("● ") || line.starts_with("❯ ")) {
+            return false;
+        }
+    }
+    next.is_none()
+}
+
+/// The last lines of the screen: the list's own input box, its rules around it, one footer below.
+/// What a conversation quotes stands higher up.
+fn list_box(screen: &str) -> bool {
+    let rule = |l: &str| l.starts_with(&"─".repeat(10)) && l.ends_with('─');
+    let mut up = screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let (Some(footer), Some(below)) = (up.next(), up.next()) else {
+        return false;
+    };
+    if !rule(below) {
+        return false;
+    }
+    // With text typed there the footer says what `enter` does.
+    footer.starts_with("enter to create")
+        || footer.ends_with("? for shortcuts")
+            && up
+                .next()
+                .and_then(|l| l.strip_prefix('❯'))
+                .is_some_and(|l| l.trim() == "describe a task for a new session")
+            && up.next().is_some_and(rule)
+}
+
 /// Its box: a rule, the prompt glyph, a rule below.
-fn typed(ansi: &str) -> Option<bool> {
+fn typed(ansi: &str) -> Option<String> {
     let rule = |l: &str| {
         let t = l.trim();
         t.starts_with(&"─".repeat(10)) && t.ends_with('─')
@@ -338,5 +391,192 @@ mod tests {
         assert!(!claude_ready(
             "  Welcome! Please log in.\n ❯ 1. Claude account\n"
         ));
+    }
+}
+
+#[cfg(test)]
+mod session_list_tests {
+    use super::*;
+
+    // The screens of the real 2.1.358 in #2617; the row's name and words replaced.
+    const EMPTY: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   nothing running
+
+  Needs input
+  Sessions that have a question or need your decision land here
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+";
+    const ONE: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   1 awaiting input
+
+  Your session moved to the background · enter to open · esc to return · ctrl+c twice to exit and keep it running
+
+  Needs input
+  Sessions that have a question or need your decision land here
+❯ ✻ a name        some last words                                    0s
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to return · space to reply · ctrl+x to remove · ? for shortcuts
+";
+    const TYPED: &str = r"
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  New sessions: Opus 5.6 · medium effort · ~/w
+ ▝▝   ▝▝   1 awaiting input
+
+  Needs input
+  Sessions that have a question or need your decision land here
+❯ ✻ a name        some last words      0s
+
+  Working
+  Sessions at work, even after you exit. New ones default to a git worktree
+
+  Completed
+  Finished sessions wait here for you to review
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  A different way to work with Claude: hand off a bigger task than you would chat through, and Claude organizes it in
+  the sections above so you know when it needs you.
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ half a thought
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to create · ? for shortcuts
+";
+
+    #[test]
+    fn the_list_of_sessions_is_known_by_its_headings() {
+        for screen in [EMPTY, ONE, TYPED] {
+            assert!(session_list(screen), "{screen}");
+        }
+    }
+
+    /// Real 2.1.358, 120x14 with 12 sessions: only one heading is drawn.
+    const SHORT: &str = r"
+12 working
+
+  Working
+❯ ✻ a name        ok, done.      14s
+  ✻ a name        ok, done.      18s
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to open · space to reply · ctrl+x to remove · ? for shortcuts
+";
+    /// The same, with words typed into the box.
+    const SHORT_TYPED: &str = r"
+12 working
+
+  Working
+  ✻ a name        ok, done.      26s
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ half a thought
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to create · esc twice to clear · ctrl+f to find
+";
+
+    #[test]
+    fn a_list_without_its_headings_is_known_by_its_box() {
+        let busy = SHORT.replace(
+            "enter to open · space to reply · ctrl+x to remove",
+            "session still running · ctrl+x to stop · enter to return",
+        );
+        for screen in [SHORT, SHORT_TYPED, &busy] {
+            assert!(!list_headings(screen), "{screen}");
+            assert!(session_list(screen), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_that_quotes_the_list_is_none() {
+        let boxed = "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n❯ \n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  ? for shortcuts\n";
+        for said in ["● The list shows:", "❯ what is on this screen?"] {
+            let quoted = format!("{said}\n{ONE}\n{boxed}");
+            assert!(!session_list(&quoted), "{quoted}");
+        }
+        for part in [
+            "  Needs input\n  Working\n",
+            "Working\nCompleted\n",
+            "❯ describe a task for a new session\n",
+        ] {
+            assert!(!session_list(&format!("{part}{boxed}")), "{part}");
+        }
+        // The box and the footer of a list, quoted above a conversation's own empty box.
+        for screen in [SHORT, SHORT_TYPED] {
+            assert!(!session_list(&format!("{screen}\n{boxed}")), "{screen}");
+        }
     }
 }

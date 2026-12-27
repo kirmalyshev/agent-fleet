@@ -47,6 +47,8 @@ pub const OTHERS: &str = "Others";
 
 #[derive(Debug, Default, Clone)]
 struct Pr {
+    /// The forge's title, the newest one a `pr.state` said.
+    title: Option<String>,
     /// The first `READY` an agent told for it.
     ready: Option<DateTime<Utc>>,
     merged: Option<DateTime<Utc>>,
@@ -182,6 +184,9 @@ impl Tally {
             Known::PrState(s) => {
                 self.waiting
                     .pr_state(&s.repo, s.pr, s.state, s.checks, e.ts);
+                if let Some(title) = &s.title {
+                    self.pr(&s.repo, s.pr).title = Some(title.for_page().to_string());
+                }
                 if s.state == PrPhase::Merged {
                     self.pr(&s.repo, s.pr).done(e.ts);
                 }
@@ -308,6 +313,8 @@ impl Tally {
             Known::AskWithdrawn(d) => {
                 let answered = crate::asklog::chat_answer(d).is_some();
                 if !answered && d.reason.to_lowercase().contains("replace") {
+                    // The one raised in its place is the question the person saw.
+                    self.cards.retain(|c| c.id != ask);
                     return;
                 }
                 answered

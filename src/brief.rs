@@ -32,7 +32,7 @@ pub fn server(repo: &str, server: &crate::forge::Remote) -> String {
             "`agent-fleet merge` merges one approved pull request at a time, never a batch."
         }
         crate::forge::Remote::GitLab(_) => {
-            "A merge request is what this brief calls a pull request. A person merges an approved one on the server: `agent-fleet merge` does not."
+            "A merge request is what this brief calls a pull request. `agent-fleet merge` merges one approved one at a time, never a batch, and only a branch that holds its base."
         }
     };
     format!(

@@ -347,6 +347,24 @@ impl Task {
         }
     }
 
+    /// When its owner released it or ended, if nobody owns it since.
+    pub(crate) fn released_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Orphaned { released_at, .. } => Some(*released_at),
+            _ => None,
+        }
+    }
+
+    /// Who held it last: also once it was given back (#2576), when no phase names an owner and
+    /// `before` alone does.
+    fn last_held(&self) -> Option<&str> {
+        let given_back = || match self.phase {
+            TaskPhase::Queued => self.before.as_ref().map(|b| b.agent.as_str()),
+            _ => None,
+        };
+        self.owner_or_last_owner().or_else(given_back)
+    }
+
     /// The owner while the task is open, or the owner it finished with. This is the view the
     /// fleet's finished-work logic reads; it is never a claim the hub protects.
     pub fn owner_or_finisher(&self) -> Option<&str> {
@@ -694,7 +712,7 @@ impl State {
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
-        let owns = self.tasks.get(task).and_then(|t| t.owner_or_last_owner()) == Some(agent);
+        let owns = self.tasks.get(task).and_then(|t| t.last_held()) == Some(agent);
         let lead = self.chain(agent).contains(&by)
             || self
                 .roles
@@ -1322,13 +1340,16 @@ impl State {
                     {
                         let given = self.gives_tasks(&e.actor, &d.agent);
                         let t = self.task_mut(id, &e.project, ts);
-                        let last = t.owner_or_last_owner().map(str::to_string);
+                        let last = t.last_held().map(str::to_string);
                         t.before = match (last, t.before.take()) {
                             // It took the task itself, and is now given it.
-                            (Some(last), was) if last == d.agent => was.map(|b| OwnedBefore {
-                                given: b.given || given,
-                                ..b
-                            }),
+                            // Not from itself: once given back, `was` names it.
+                            (Some(last), was) if last == d.agent => {
+                                was.filter(|b| b.agent != last).map(|b| OwnedBefore {
+                                    given: b.given || given,
+                                    ..b
+                                })
+                            }
                             (Some(agent), _) => Some(OwnedBefore { agent, given }),
                             (None, _) => None,
                         };
@@ -1359,6 +1380,15 @@ impl State {
                     {
                         let t = self.task_mut(id, &e.project, ts);
                         let before_state = t.state();
+                        // #2576: given back, it still says whom it is taken over from.
+                        if let (TaskPhase::Queued, TaskPhase::Orphaned { last_owner, .. }) =
+                            (&next, &t.phase)
+                        {
+                            t.before = Some(OwnedBefore {
+                                agent: last_owner.clone(),
+                                given: false,
+                            });
+                        }
                         if next != t.phase {
                             t.phase = next;
                             if t.state() != before_state {

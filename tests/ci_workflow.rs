@@ -162,9 +162,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     );
     let prune = job(&text, "prune-caches");
     assert!(prune.contains("    permissions:\n      actions: write\n    steps:\n"));
+    let linux = job(&text, "linux-program");
+    let writers = [publish, linux, prune];
     assert_eq!(
         text.matches(": write").count(),
-        [publish, prune]
+        writers
             .map(|j| j.matches(": write").count())
             .iter()
             .sum::<usize>(),
@@ -197,7 +199,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     assert!(!nightly.contains(": write"));
     assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
-        for writer in [publish, prune] {
+        for writer in writers {
             assert!(
                 !code(writer).contains(own),
                 "a job that can write must run no code of the crate: {own}"
@@ -206,7 +208,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish] {
+    for j in [binaries[0], binaries[1], publish, linux] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -217,6 +219,49 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             );
         }
     }
+}
+
+/// #2374: the program a server may download is attested after every Linux check, and its job holds
+/// no merge.
+#[test]
+fn the_linux_program_is_attested_after_every_linux_check_and_holds_no_merge() {
+    let text = workflow();
+    // What `publish` asks, but the Mac: the same list, so a new check is added to both.
+    let asked = |name: &str| -> Vec<String> {
+        let lines = job(&text, name).lines();
+        lines
+            .filter(|l| l.trim_start().starts_with("needs.") && !l.contains("build-macos"))
+            .map(|l| l.trim().trim_end_matches(" &&").to_string())
+            .collect()
+    };
+    let linux = job(&text, "linux-program");
+    assert_eq!(asked("linux-program"), asked("publish"));
+    assert!(linux.contains("tag=\"linux-$GITHUB_SHA\""));
+    assert!(
+        linux.contains("startswith(\"linux-\")"),
+        "cleans up its own"
+    );
+    for needs in text.lines().filter_map(|l| l.strip_prefix("    needs: [")) {
+        assert!(
+            !needs.contains("linux-program"),
+            "a job waits for it: {needs}"
+        );
+    }
+    // A failure of GitHub's leaves the job green.
+    let steps: Vec<&str> = linux.split("\n    - ").skip(1).collect();
+    for step in &steps {
+        let says = step.contains("run: echo \"::error::");
+        assert!(
+            says || step.contains("      continue-on-error: true\n"),
+            "{step}"
+        );
+    }
+    // Nothing goes up that was not attested.
+    let up = steps
+        .iter()
+        .find(|s| s.contains("gh release create"))
+        .expect("a step that publishes");
+    assert!(up.contains("if: steps.attest.outcome == 'success'"), "{up}");
 }
 
 #[test]
@@ -680,6 +725,9 @@ fn setup_runs_beside_the_host_install_on_the_test_cache() {
         setup.contains("      with:\n        of: test\n        config: .github/cargo-test.toml\n")
     );
     assert!(setup.contains("      run: scripts/ci-test.sh elsewhere\n"));
+    // Files with live tmux tests run here: tmux is installed, and missing it fails them.
+    assert!(setup.contains("    - name: Install tmux\n"));
+    assert!(setup.contains("        AGENT_FLEET_REQUIRE_TMUX: \"1\"\n"));
     assert!(!setup.contains("\n    needs:") && !setup.contains("\n    if:"));
     assert!(!job(&text, "host-install").contains("setup-e2e"));
 }

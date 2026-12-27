@@ -5,19 +5,8 @@ use serde_json::Value;
 
 use super::{Server, quoted};
 use crate::event::{PrPhase, PrState};
+use crate::forge::Landing;
 use crate::forge::{Ended, NotAPr, OpenPr, PrCommits};
-
-/// What a merge reads of a pull request.
-pub(crate) struct Landing {
-    /// `OPEN`, `MERGED` or `CLOSED`.
-    pub state: &'static str,
-    pub head: String,
-    /// The branch it goes into, and the server's number of that branch's project.
-    pub base: String,
-    pub project: u64,
-    /// The merge strategy chosen for it, in the server's words.
-    pub strategy: String,
-}
 
 impl Server {
     pub(crate) async fn landing(&self, number: u64) -> Result<Landing> {
@@ -34,7 +23,12 @@ impl Server {
         ) else {
             bail!("{}: no target of pull request #{number}", self.base);
         };
+        let source = pull["sourceProjectId"]
+            .as_u64()
+            .zip(pull["sourceBranch"].as_str().map(str::to_string));
         Ok(Landing {
+            source,
+            refused: None,
             state,
             head: self.head_of(&pull, number).await?,
             base: base.to_string(),
@@ -58,19 +52,9 @@ impl Server {
         format!("{}{}", self.base, self.project)
     }
 
-    /// The environment that gives git the token for this server and no other: never an argument.
-    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
-        Ok([
-            ("GIT_CONFIG_COUNT", "1".into()),
-            (
-                "GIT_CONFIG_KEY_0",
-                format!("http.{}.extraHeader", self.base),
-            ),
-            (
-                "GIT_CONFIG_VALUE_0",
-                format!("Authorization: Bearer {}", self.token()?),
-            ),
-        ])
+    /// The header that signs git in to this server: given to git's environment, never an argument.
+    pub(crate) fn git_header(&self) -> Result<String> {
+        Ok(format!("Authorization: Bearer {}", self.token()?))
     }
 
     /// The pull request the project numbers `number`, `None` when it has none. The list, not
@@ -178,6 +162,7 @@ impl Server {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             },
             pr: OpenPr {
                 number,

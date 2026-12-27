@@ -1,7 +1,7 @@
 import {waitsHere, type PeerLink, type PeerTell} from './across.ts';
 import type {OnBoard} from './tokens.ts';
 import type {Tab} from './address.ts';
-import type {GivenGoal, GoalsBoard} from './goals.ts';
+import {hasGoals, type GivenGoal, type GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
 import {kanbanCards, type Fleet} from './kanban.ts';
 
@@ -33,7 +33,7 @@ export type Board = {
   /** The other hubs `peer_tells` are with. */
   peers?: PeerLink[];
   inbox?: Item[];
-  /** The goals (#2130); a hub that knows none sends none, and there is no Goals tab. */
+  /** The goals (#2130), empty or not; a hub older than goals sends none. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
   given?: {coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
@@ -93,9 +93,10 @@ export function taskState({phase, state}: Task): string | undefined {
 export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board): Partial<Record<Tab, number>> {
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
-    ...(goals && {goals: goals.counts.goals}),
+    // No badge for none.
+    ...(goals?.counts.goals ? {goals: goals.counts.goals} : {}),
     // With goals the hub counts it: every question, and what else waits on them (`goals.ts`).
-    inbox: goals?.inbox ?? (inbox ?? []).filter(item => !item.answer).length,
+    inbox: (goals && hasGoals(goals) ? goals.inbox : undefined) ?? (inbox ?? []).filter(item => !item.answer).length,
     kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
     agents: Object.keys(s.agents).filter(id => !under[id]).length,

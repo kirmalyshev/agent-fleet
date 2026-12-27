@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection};
@@ -19,6 +19,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
+use super::commit::{NOT_WRITTEN, Since};
+use super::phones::invisible;
 use super::{Accepted, Hub, Reject, Scope, Shared, Tokens, canonical, error, reject, same};
 use crate::agent_id::{peer_of, short};
 use crate::event::{
@@ -36,6 +38,10 @@ const SILENT: Duration = Duration::from_secs(45);
 /// How long one frame waits for its reply.
 const REPLY: Duration = Duration::from_secs(10);
 const REDIAL: Duration = Duration::from_secs(5);
+/// The longest a failing dial waits before the next.
+const REDIAL_MOST: Duration = Duration::from_secs(60);
+/// The longest a refused receipt waits before it goes again.
+const REFUSED_AGAIN: Duration = Duration::from_secs(3600);
 /// Unread tells of one peer this hub holds before it takes no more.
 const MAX_WAITING: usize = 200;
 /// The project of the events this hub writes for a peer.
@@ -90,6 +96,44 @@ pub(super) struct Peers {
     /// The receipt each tell's far hub has taken. Not kept: after a restart they go again, and
     /// the far hub's table ignores a repeat.
     receipted: BTreeMap<String, Receipt>,
+    /// The receipts the far hub refused: which, how often, and not to go again before when.
+    refused: BTreeMap<String, (Receipt, u32, Instant)>,
+    /// What the last dial of each peer failed with and how long it then waited, until a link
+    /// to it is up.
+    failing: BTreeMap<String, (String, Duration)>,
+}
+
+impl Peers {
+    /// The far hub said no to a receipt. It may yet take it (it logs a tell only after this hub
+    /// took it), so it goes again, each time later. True the first time.
+    fn refuse(&mut self, id: &str, what: Receipt, now: Instant) -> bool {
+        let tries = match self.refused.get(id) {
+            Some((was, tries, _)) if *was == what => tries + 1,
+            _ => 0,
+        };
+        let wait = Duration::from_secs(1 << tries.min(20)).min(REFUSED_AGAIN);
+        self.refused
+            .insert(id.to_string(), (what, tries, now + wait));
+        tries == 0
+    }
+
+    /// Whether this receipt still waits out a refusal.
+    fn held_back(&self, id: &str, what: Receipt, now: Instant) -> bool {
+        self.refused
+            .get(id)
+            .is_some_and(|(was, _, until)| *was == what && now < *until)
+    }
+
+    /// A dial that failed: whether it says something the last one did not, and how long to wait
+    /// before the next.
+    fn dial_failed(&mut self, peer: &str, why: &str) -> (bool, Duration) {
+        let was = self.failing.get(peer);
+        let new = was.is_none_or(|(said, _)| said != why);
+        let wait = was.map_or(REDIAL, |(_, wait)| (*wait * 2).min(REDIAL_MOST));
+        self.failing
+            .insert(peer.to_string(), (why.to_string(), wait));
+        (new, wait)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -147,6 +191,7 @@ async fn carry<S, M, E>(
     };
     {
         let mut held = hub.lock().unwrap();
+        held.peers.failing.remove(&peer);
         held.peers.links.insert(peer.clone(), link.clone());
         held.peers.down.remove(&peer);
         held.peers.turns += 1;
@@ -189,10 +234,11 @@ impl Seat {
         let Ok(frame) = serde_json::from_str::<Frame>(said) else {
             return;
         };
+        let since = Since::now(&self.hub);
         let (req, done) = match frame {
             Frame::Reply { req, refused } => {
                 if let Some(waits) = self.link.pending.lock().unwrap().remove(&req) {
-                    let _ = waits.send(refused);
+                    let _ = waits.send(refused.as_deref().map(one_line));
                 }
                 return;
             }
@@ -204,13 +250,23 @@ impl Seat {
                 (req, hub.peer_heard(&self.peer, &id, what))
             }
         };
-        let reply = Frame::Reply {
-            req,
-            refused: done.err(),
-        };
-        if let Ok(reply) = serde_json::to_string(&reply) {
-            let _ = self.link.out.send(reply);
-        }
+        // The far hub logs on this reply, so it waits for the commit as a request's answer does
+        // (`commit::committed`), off the link's own loop.
+        let (hub, out) = (self.hub.clone(), self.link.out.clone());
+        tokio::spawn(async move {
+            let done = if since.committed(&hub).await {
+                done
+            } else {
+                Err(NOT_WRITTEN.into())
+            };
+            let reply = Frame::Reply {
+                req,
+                refused: done.err(),
+            };
+            if let Ok(reply) = serde_json::to_string(&reply) {
+                let _ = out.send(reply);
+            }
+        });
     }
 }
 
@@ -221,9 +277,21 @@ fn why(r: Reject) -> String {
     }
 }
 
+/// Words from another hub as they may be typed into a pane: one line, so that none of them
+/// reads as a fleet line of its own, and nothing a reader does not see or that reorders them.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match invisible(c) {
+            false => Some(c),
+            true => c.is_whitespace().then_some(' '),
+        })
+        .collect()
+}
+
 /// A short name as it crosses: one word, no path.
 fn is_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 100 && !name.contains(|c: char| c == '/' || c.is_whitespace())
+    let bad = |c: char| c == '/' || c.is_whitespace() || invisible(c);
+    !name.is_empty() && name.len() <= 100 && !name.contains(bad)
 }
 
 impl Hub {
@@ -259,13 +327,17 @@ impl Hub {
         if !is_name(&tell.from) || !is_name(&tell.to) {
             return Err("a name is one word".into());
         }
+        let text = one_line(&tell.text);
+        if text.trim().is_empty() {
+            return Err("the text is empty".into());
+        }
         if tell.text.len() > peers::MAX_TEXT
             || tell.reference.len() > 200
             || tell.reference.contains(['\n', '\r'])
         {
             return Err("the text or the ref is too long".into());
         }
-        if !crate::files::found(&tell.text).is_empty() {
+        if !crate::files::found(&text).is_empty() {
             return Err("a file does not cross hubs".into());
         }
         let prefix = format!("peer:{peer}/");
@@ -291,8 +363,8 @@ impl Hub {
         let body = Known::MsgSent(MsgSent {
             to,
             kind: TellKind::parse(&tell.kind).wire().into(),
-            reference: tell.reference,
-            text: tell.text,
+            reference: one_line(&tell.reference),
+            text,
             closes: Vec::new(),
             group: None,
         });
@@ -361,6 +433,8 @@ impl Hub {
     fn peer_owed(&mut self) -> Vec<(Link, String, Receipt)> {
         let tells = &self.state.peer_tells;
         self.peers.receipted.retain(|id, _| tells.contains_key(id));
+        self.peers.refused.retain(|id, _| tells.contains_key(id));
+        let now = Instant::now();
         tells
             .iter()
             .filter(|(_, p)| !p.outgoing())
@@ -372,8 +446,9 @@ impl Hub {
                     PeerPhase::Sent | PeerPhase::Answered { .. } => return None,
                 };
                 let link = self.peers.links.get(p.peer())?;
-                (self.peers.receipted.get(id) != Some(&what))
-                    .then(|| (link.clone(), id.clone(), what))
+                (self.peers.receipted.get(id) != Some(&what)
+                    && !self.peers.held_back(id, what, now))
+                .then(|| (link.clone(), id.clone(), what))
             })
             .collect()
     }
@@ -637,10 +712,16 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
             if !up.contains_key(&to.name) {
                 let (hub, entry) = (hub.clone(), to.clone());
                 let task = dials.spawn(async move {
+                    let mut wait = REDIAL;
                     if let Err(e) = dial(&hub, &entry).await {
-                        eprintln!("agent-fleet hub: cannot dial hub {}: {e:#}", entry.name);
+                        let why = format!("{e:#}");
+                        let (new, next) = hub.lock().unwrap().peers.dial_failed(&entry.name, &why);
+                        if new {
+                            eprintln!("agent-fleet hub: cannot dial hub {}: {why}", entry.name);
+                        }
+                        wait = next;
                     }
-                    tokio::time::sleep(REDIAL).await;
+                    tokio::time::sleep(wait).await;
                 });
                 up.insert(to.name.clone(), (to.clone(), task));
             }
@@ -659,9 +740,18 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
                     what,
                 })
                 .await;
-            // Refused or lost: it goes again.
-            if taken.is_ok() {
-                hub.lock().unwrap().peers.receipted.insert(id, what);
+            match taken {
+                Ok(()) => {
+                    hub.lock().unwrap().peers.receipted.insert(id, what);
+                }
+                Err(Failed::Refused(why)) => {
+                    let mut hub = hub.lock().unwrap();
+                    if hub.peers.refuse(&id, what, Instant::now()) {
+                        eprintln!("agent-fleet hub: a receipt for {id} was refused: {why:?}");
+                    }
+                }
+                // No reply: it goes again.
+                Err(Failed::Lost) => {}
             }
         }
         drop(hub);

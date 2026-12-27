@@ -176,6 +176,7 @@ esac
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
     hub.local = Local {
         host: "h".into(),
+        data: Some(dir.path().join("data")),
         herdr: herdr.display().to_string(),
         orca: dir.path().join("orca").display().to_string(),
         size: |cols| Some((u16::try_from(cols).ok()?, 24)),
@@ -271,8 +272,18 @@ async fn hello(socket: &mut Socket) {
     assert_eq!(next(socket).await, json!({"type": "newline", "text": "\n"}));
 }
 
-/// The next message; `Null` once the hub closed the socket.
+/// The next message but the hub's own beats, which come each second; `Null` once the hub
+/// closed the socket. A stand-in host's beat, whose clock reads next to nothing, is a message.
 async fn next(socket: &mut Socket) -> Value {
+    loop {
+        let v = raw(socket).await;
+        if v["type"] != "beat" || v["at"].as_u64().is_some_and(|at| at < 1_000_000) {
+            return v;
+        }
+    }
+}
+
+async fn raw(socket: &mut Socket) -> Value {
     loop {
         let wait = tokio::time::timeout(Duration::from_secs(20), socket.next());
         match wait.await.expect("the hub said nothing") {
@@ -959,6 +970,137 @@ async fn the_list_waits_for_a_named_host_before_it_says_it_is_gone() {
     assert_eq!(gone["price"], crate::remote_pane::WHO_READS, "{gone}");
 }
 
+/// #2500: input reaches a host only when the view's first word from it says it types.
+#[tokio::test]
+async fn words_reach_another_machine_only_when_its_host_says_it_types() {
+    let rig = rig().await;
+    up(&rig.hub, FAR, "elsewhere", "w1:p9");
+    let tokens = rig.dir.path().join("pane-tokens");
+    std::fs::write(&tokens, "panes:elsewhere abc\n").unwrap();
+    let dial = async |path: String| {
+        let url = format!("ws://{}{path}", rig.addr);
+        let mut request = url.into_client_request().unwrap();
+        let bearer = "Bearer abc".parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    };
+    let mut control = dial("/host/panes".into()).await;
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    // A page and the host's end of its view.
+    let view = async |control: &mut Socket| {
+        let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+        assert_eq!(next(&mut page).await["type"], "machine");
+        assert_eq!(next(&mut page).await["type"], "answers");
+        let id = next(control).await["view"].as_str().unwrap().to_string();
+        (page, dial(format!("/host/pane?view={id}")).await)
+    };
+    let text = json!({"type": "text", "text": "ls", "n": 1});
+
+    // A host that shows a frame first never types, whatever it says after.
+    let (mut page, mut host) = view(&mut control).await;
+    let frame = json!({"type": "terminal.frame", "bytes": ""});
+    say(&mut host, frame.clone()).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    say(&mut host, json!({"type": "typed", "n": 1})).await;
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+    assert_eq!(next(&mut page).await, frame);
+    // A scroll is said to a page that only reads.
+    let scrolled = json!({"type": "scrolled", "back": true});
+    say(&mut host, scrolled.clone()).await;
+    assert_eq!(next(&mut page).await, scrolled);
+    say(&mut page, text.clone()).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &json!(1)));
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+
+    // One that says it first: the page gets its controls and the host the words.
+    let (mut page, mut host) = view(&mut control).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    let machine = next(&mut page).await;
+    assert_eq!(
+        machine,
+        json!({"type": "machine", "host": "elsewhere", "typing": true})
+    );
+    assert_eq!(next(&mut page).await, json!({"type": "composes"}));
+    assert_eq!(next(&mut page).await["type"], "newline");
+    // Until its first beat the hub passes nothing on.
+    say(&mut page, text.clone()).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &json!(1)));
+    let beat = json!({"type": "beat", "at": 7});
+    say(&mut host, beat.clone()).await;
+    assert_eq!(next(&mut page).await, beat);
+    say(&mut page, json!({"type": "history"})).await;
+    let no = next(&mut page).await;
+    assert!(no["type"] == "refused" && no["n"].is_null(), "{no}");
+    say(&mut page, text.clone()).await;
+    // The first thing the host gets: what the hub refused never left it.
+    assert_eq!(next(&mut host).await, text);
+    say(&mut host, json!({"type": "typed", "n": 1})).await;
+    assert_eq!(next(&mut page).await, json!({"type": "typed", "n": 1}));
+
+    // Another view of the same host, as after a reconnect: what one view was told holds for no
+    // other. Every kind of input is refused under its number, before the host dials and after.
+    drop((page, host));
+    let inputs = [
+        json!({"type": "text", "text": "ls", "n": 1}),
+        json!({"type": "paste", "text": "ls", "n": 2}),
+        json!({"type": "key", "key": "up", "n": 3}),
+        json!({"type": "send", "text": "ls", "files": [], "n": 4}),
+    ];
+    let refused = async |page: &mut Socket| {
+        for input in &inputs {
+            say(page, input.clone()).await;
+            let no = next(page).await;
+            assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &input["n"]));
+            assert!(no["reason"].is_string(), "{no}");
+        }
+    };
+    let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut page).await["type"], "machine");
+    assert_eq!(next(&mut page).await["type"], "answers");
+    let id = next(&mut control).await["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    refused(&mut page).await;
+    let mut host = dial(format!("/host/pane?view={id}")).await;
+    refused(&mut page).await;
+    // The frame is the next the page gets, and nothing reached the host.
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if let Some(Ok(Ws::Text(t))) = host.next().await {
+                return t;
+            }
+        }
+    });
+    assert!(quiet.await.is_err(), "the host got input");
+
+    // Its token taken away: the view ends and nothing more is passed.
+    let (mut page, mut host) = view(&mut control).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    for _ in 0..3 {
+        next(&mut page).await;
+    }
+    say(&mut host, json!({"type": "beat", "at": 7})).await;
+    next(&mut page).await;
+    std::fs::write(&tokens, "").unwrap();
+    say(&mut page, text).await;
+    let end = next(&mut page).await;
+    assert_eq!(
+        (&end["type"], &end["final"]),
+        (&json!("gone"), &json!(true))
+    );
+    assert_eq!(next(&mut host).await, Value::Null);
+}
+
 /// The next message that is not a frame: a scroll is said whenever the check finds it.
 async fn said(socket: &mut Socket) -> Value {
     loop {
@@ -1043,4 +1185,148 @@ async fn a_pane_that_herdr_does_not_scroll_down_is_not_typed_into_unseen() {
         "{:?}",
         methods(&rig)
     );
+}
+
+/// A browser's way to the hub whose bytes can be held and let go later: a line that stalls, or
+/// a phone that sleeps.
+async fn stalling(
+    to: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let holds = held.clone();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(to).await.unwrap();
+            let (mut near_in, mut near_out) = near.into_split();
+            let (mut far_in, mut far_out) = far.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut far_in, &mut near_out).await });
+            let holds = holds.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while let Ok(n @ 1..) = near_in.read(&mut buf).await {
+                    while holds.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if far_out.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, held)
+}
+
+/// The hub's beat on a view of its own pane, past what else comes.
+async fn hubs_beat(socket: &mut Socket) -> u64 {
+    loop {
+        let v = raw(socket).await;
+        if v["type"] == "beat" {
+            return v["at"].as_u64().unwrap();
+        }
+    }
+}
+
+/// #2632: what a stalled browser leg hands over later is not typed.
+#[tokio::test]
+async fn a_key_held_on_the_way_is_not_typed_late() {
+    let mut rig = rig().await;
+    let (near, held) = stalling(rig.addr).await;
+    rig.addr = near;
+    let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    let holds = |on| held.store(on, std::sync::atomic::Ordering::SeqCst);
+    // A tab from before the beats sends none and is typed, stalled or not.
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "old-tab", "n": 1}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    let beat = hubs_beat(&mut socket).await;
+    holds(true);
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "late", "n": 2, "beat": beat}),
+    )
+    .await;
+    let send = json!({"type": "send", "text": "late message", "files": [], "n": 3, "beat": beat});
+    say(&mut socket, send).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    holds(false);
+    for n in [2, 3] {
+        let no = next(&mut socket).await;
+        assert_eq!(
+            (&no["type"], &no["n"], &no["reason"]),
+            (&json!("refused"), &json!(n), &json!("it came too late"))
+        );
+    }
+    // With the newest beat it is typed again.
+    let beat = loop {
+        let at = hubs_beat(&mut socket).await;
+        if crate::pane_input::wall_ms() - at < 2_000 {
+            break at;
+        }
+    };
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "again", "n": 4, "beat": beat}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 4}));
+    let typed: Vec<_> = rig
+        .calls()
+        .into_iter()
+        .map(|(_, v)| v["text"].clone())
+        .collect();
+    assert_eq!(typed, [json!("old-tab"), json!("again")]);
+}
+
+/// #2500: a host of this computer under another name. Its seats follow this machine's own
+/// rules, typing with no switch included, and no longer than that host runs.
+#[tokio::test]
+async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
+    let rig = rig().await;
+    let data = rig.dir.path().join("data");
+    let far = async || {
+        let panes = rig.hub.lock().unwrap().local.clone();
+        super::is_here(&panes, "elsewhere")
+    };
+    let flags = Default::default();
+    let soon = Duration::from_millis(20);
+    crate::fleet_config::hold_flags(&data, &flags, "another", soon).await;
+    assert!(!far().await, "another name than the one said stays far");
+
+    // Its own lock: the one above is held for as long as this process runs.
+    let data = rig.dir.path().join("data2");
+    rig.hub.lock().unwrap().local.data = Some(data.clone());
+    let lock = crate::fleet_config::note_flags(&data, &flags)
+        .await
+        .unwrap();
+    crate::fleet_config::note_here(&data, "elsewhere").unwrap();
+    let mut socket = rig.open(FAR, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    say(&mut socket, json!({"type": "text", "text": "hi", "n": 1})).await;
+    loop {
+        let said = next(&mut socket).await;
+        if said == json!({"type": "typed", "n": 1}) {
+            break;
+        }
+        assert_eq!(said["type"], "terminal.frame", "{said}");
+    }
+    assert!(!rig.calls().is_empty());
+
+    drop(lock);
+    loop {
+        let said = next(&mut socket).await;
+        if said["type"] == "gone" {
+            let why = said["reason"].as_str().unwrap();
+            assert!(why.contains("another computer"), "{why}");
+            break;
+        }
+    }
 }
