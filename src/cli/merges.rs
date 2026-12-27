@@ -243,7 +243,8 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
     if v == event::Verdict::Ready && crate::forge::onedev_of(&repo).is_some() {
         println!(
-            "approved. `agent-fleet merge` does not merge on OneDev: a person merges it at {}",
+            "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
+            crate::forge::pr_name(&repo, pr),
             crate::forge::pr_url(&repo, pr)
         );
     }
@@ -516,7 +517,7 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         };
         if let Some(server) = crate::forge::onedev_of(&repo) {
             bail!(
-                "agent-fleet merge does not merge on OneDev yet: a person merges each pull request of {repo} at {}",
+                "no batch on OneDev: merge {repo}'s pull requests one at a time, {}",
                 server.pulls_url()
             );
         }
@@ -525,13 +526,6 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
     let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
-    if crate::forge::onedev_of(&repo).is_some() {
-        bail!(
-            "agent-fleet merge does not merge on OneDev yet: a person merges {} at {}",
-            crate::forge::pr_name(&repo, pr),
-            crate::forge::pr_url(&repo, pr)
-        );
-    }
     let sha = sha.as_deref().context("the approved head sha")?;
     let skip_review = skip_review.as_deref();
     merge_one(
@@ -557,7 +551,15 @@ async fn merge_one(
     let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
-    let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
+    let cfg = match crate::forge::onedev_of(&repo) {
+        Some(server) => {
+            merge::onedev::required(&repo, pr)?;
+            let here = git_toplevel().ok().map(PathBuf::from);
+            let co = merge::checkout(&repo, machine.as_deref(), here)?;
+            merge::onedev::plan(&server, &repo, pr, &co, &machine_cfg).await?
+        }
+        None => merge::plan(&gh, &repo, pr, &machine_cfg).await?,
+    };
     let host = ctx.host_name();
     if let Some(there) = cfg.host.filter(|h| *h != host) {
         let body = Known::MergeRequested(event::MergeRequested {

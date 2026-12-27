@@ -3375,11 +3375,7 @@ fn a_ready_and_a_verdict_on_onedev_are_taken_only_at_the_head_of_now() {
 
     for target in ["team/app#pr2", "team/app#2"] {
         let (ok, said) = run("lead", &["merge", target, HEAD]);
-        assert!(
-            !ok && said.contains("does not merge on OneDev yet"),
-            "{said}"
-        );
-        assert!(said.contains("/team/app/~pulls/2"), "{said}");
+        assert!(!ok && said.contains("write `required_jobs = "), "{said}");
     }
     let (ok, said) = run("lead", &["merge", "team/app", "--batch"]);
     assert!(!ok && said.contains("/team/app/~pulls"), "{said}");

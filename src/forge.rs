@@ -175,6 +175,26 @@ pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
     sources().onedev(repo).ok().flatten()
 }
 
+/// The jobs the settings name for merges of `repo`; empty when they name none.
+pub fn required_jobs(repo: &str) -> Result<Vec<String>> {
+    let Some(dir) = sources().config_dir else {
+        return Ok(Vec::new());
+    };
+    let entries = crate::fleet_config::onedev_entries(&dir)?;
+    let entry = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo));
+    Ok(entry
+        .and_then(|(_, e)| e.required_jobs.clone())
+        .unwrap_or_default())
+}
+
+/// The machine's fleet.toml, as a refusal names it.
+pub fn settings_file() -> String {
+    match sources().config_dir {
+        Some(dir) => dir.join("fleet.toml").display().to_string(),
+        None => "the machine's fleet.toml".into(),
+    }
+}
+
 /// Refuses a repository whose pull requests the fleet cannot read: one on neither GitHub nor a
 /// OneDev server the settings name.
 pub fn require_pulls(repo: &str) -> Result<()> {
@@ -420,11 +440,19 @@ async fn onedev_looked(
         ))
     });
     let mut out = Vec::new();
+    // Said once per repository, here: the list is not compared with the server's.
+    let jobs = match entry.required_jobs.as_deref() {
+        Some(jobs) if !jobs.is_empty() => format!(
+            "A merge wants a green build of {} (required_jobs, a person's word: it is not compared with the server's) and of every other job of the commit",
+            jobs.join(", ")
+        ),
+        _ => "No required_jobs is named, so `agent-fleet merge` merges nothing there".into(),
+    };
     let (broken, what) = match checked {
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open and review them; `agent-fleet merge` does not merge there yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. OneDev has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }

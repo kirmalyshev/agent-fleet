@@ -2,7 +2,7 @@
 //! API: reads here, the writes in `writes`. The token is read from its file for each call and
 //! goes to that server and no other: no redirect is followed, and `http://` only to this machine.
 
-mod pulls;
+pub(crate) mod pulls;
 mod writes;
 #[cfg(test)]
 use writes::Opened;
@@ -278,7 +278,7 @@ impl Server {
 
     /// The builds of the commit `sha` as checks: the newest of each job and, where the job ran
     /// with several parameter sets, of each set.
-    async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
+    pub(crate) async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
         let query = format!("\"Commit\" is \"{}:{sha}\"", self.project);
         let count = PAGE.to_string();
         let page = [

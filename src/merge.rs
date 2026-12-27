@@ -27,6 +27,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+pub(crate) mod onedev;
 mod rebuild;
 mod serve;
 pub(crate) mod stack;
@@ -823,7 +824,7 @@ async fn carried(
     let co = (a.checkout)().map_err(|e| no(format!("no checkout to prove it: {e:#}")))?;
     let remote = format!("refs/remotes/origin/{base}");
     let refspec = format!("+refs/heads/{base}:{remote}");
-    let pull = format!("pull/{n}/head");
+    let pull = crate::forge::pr_ref(a.repo, n);
     let args = ["fetch", "-q", "origin", &refspec, &pull];
     crate::update::retry_fetch(|| git(&co, &args))
         .await
@@ -1947,20 +1948,27 @@ struct Admitted {
     proven: HashSet<String>,
 }
 
+/// An unread STOP or HOLD to the caller about this PR.
+fn brake(a: &Ask<'_>, state: Option<&crate::state::State>) -> Result<()> {
+    if let (Some(s), Some(me)) = (state, a.caller)
+        && let Some((id, m)) = s.unread_brake(a.repo, a.pr, me)
+    {
+        bail!(
+            "#{}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
+            a.pr,
+            m.kind,
+            m.from
+        );
+    }
+    Ok(())
+}
+
 /// Every rule of one PR that needs no gate: the head asked for, no brake, the verdict, the
 /// review due and the pins.
 async fn admit(a: &Ask<'_>, pr: &Pr, say: &(dyn Fn(String) + Sync)) -> Result<Admitted> {
     let n = a.pr;
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
-    if let (Some(s), Some(me)) = (a.hub, a.caller)
-        && let Some((id, m)) = s.unread_brake(a.repo, n, me)
-    {
-        bail!(
-            "#{n}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
-            m.kind,
-            m.from
-        );
-    }
+    brake(a, a.hub)?;
     let head = pr.head.clone();
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
@@ -2010,6 +2018,12 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
+    if let Some(server) = crate::forge::onedev_of(a.repo) {
+        if covered.is_some() {
+            bail!("#{n}: no batch on OneDev: merge one pull request at a time");
+        }
+        return onedev::run(a, &server, detach, say).await;
+    }
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
     if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {

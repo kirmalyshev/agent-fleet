@@ -32,7 +32,7 @@ pub fn onedev(repo: &str) -> String {
          - Comment on one: `agent-fleet pr comment {repo} <number> --body-file <file>`.\n\
          - Write a pull request as `{repo}#pr<number>`, in every tell and every `agent-fleet` command: `{repo}#<number>` is an issue there.\n\
          - No command reads an issue or a pull request's text: read the commits, and ask your lead for what is missing.\n\
-         - A person merges an approved pull request on the server: `agent-fleet merge` does not."
+         - `agent-fleet merge` merges one approved pull request at a time, never a batch."
     )
 }
 

@@ -7,7 +7,66 @@ use super::{Server, quoted};
 use crate::event::{PrPhase, PrState};
 use crate::forge::{Ended, NotAPr, OpenPr, PrCommits};
 
+/// What a merge reads of a pull request.
+pub(crate) struct Landing {
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: &'static str,
+    pub head: String,
+    /// The branch it goes into, and the server's number of that branch's project.
+    pub base: String,
+    pub project: u64,
+}
+
 impl Server {
+    pub(crate) async fn landing(&self, number: u64) -> Result<Landing> {
+        let pull = self.known(number).await?;
+        let state = match pull["status"].as_str() {
+            Some("OPEN") => "OPEN",
+            Some("MERGED") => "MERGED",
+            Some("DISCARDED") => "CLOSED",
+            other => bail!("{}: pull request #{number} is {other:?}", self.base),
+        };
+        let (Some(base), Some(project)) = (
+            pull["targetBranch"].as_str(),
+            pull["targetProjectId"].as_u64(),
+        ) else {
+            bail!("{}: no target of pull request #{number}", self.base);
+        };
+        Ok(Landing {
+            state,
+            head: self.head_of(&pull, number).await?,
+            base: base.to_string(),
+            project,
+        })
+    }
+
+    /// The commit `branch` of the project is at on the server.
+    pub(crate) async fn tip(&self, project: u64, branch: &str) -> Result<String> {
+        self.head(project, branch)
+            .await?
+            .with_context(|| format!("{} has no branch {branch}", self.base))
+    }
+
+    /// Where git pushes to.
+    pub(crate) fn git_url(&self) -> String {
+        format!("{}{}", self.base, self.project)
+    }
+
+    /// The environment that gives git the token for this server and no other: never an argument.
+    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
+        Ok([
+            ("GIT_CONFIG_COUNT", "1".into()),
+            (
+                "GIT_CONFIG_KEY_0",
+                format!("http.{}.extraHeader", self.base),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Bearer {}", self.token()?),
+            ),
+        ])
+    }
+
     /// The pull request the project numbers `number`, `None` when it has none. The list, not
     /// `pulls/<id>`: that id is the server's own, across its projects.
     async fn pull(&self, number: u64) -> Result<Option<Value>> {
