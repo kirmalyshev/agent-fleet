@@ -53,6 +53,18 @@ afterEach(() => mock.timers.reset());
 
 const text = (text: string) => ({type: 'text', text}) as const;
 
+test('the hub’s own pane types before its first beat, and what is sent later says the newest one', () => {
+  const {socket, last, up, said} = view();
+  up();
+  assert.equal(socket.send(text('a')), true);
+  last().hub({type: 'beat', at: 100});
+  socket.send(text('b'));
+  // What the page lets go later, a file’s path or a held Enter, is stamped as it goes.
+  last().hub({type: 'beat', at: 200});
+  socket.send({type: 'file', file: 'f'});
+  assert.deepEqual(said().map(m => (m as {beat?: number}).beat), [undefined, 100, 200]);
+});
+
 test('another computer’s pane types nothing before its first beat, and a key says the beat it was pressed at', () => {
   const {socket, last, up, said, unsent} = view(undefined, true);
   up();
