@@ -97,7 +97,7 @@ fn setup(t: &Path) -> (PathBuf, String) {
     // make the exec fail with "Text file busy" when another test thread forks meanwhile.
     let ok = Command::new("sh")
         .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
-        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in 'build -q -j 6') eval \"${FAKE_BASE-}\" ;; clippy*) eval \"${FAKE_CLIPPY-}\" ;; esac\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
+        .arg("#!/bin/sh\nls >> \"$FAKE_CARGO_LOG\"\necho \"$*\" >> \"$FAKE_CARGO_LOG.args\"\necho \"${AGENT_FLEET_MERGE_STACK-unset}\" >> \"$FAKE_CARGO_LOG.stack\"\ncase \"$*\" in 'build -q') case $PWD in *merge-gate.replay) eval \"${FAKE_BASE-}\" ;; esac ;; clippy*) eval \"${FAKE_CLIPPY-}\" ;; esac\ncase \"$*\" in *--list*) sed 's/$/: test/' \"$FAKE_LIST\"; exit 0 ;; 'test --no-fail-fast --bin agent-fleet -- --exact'*) [ \"${FAKE_CARGO_FAIL:-}\" != short ] || exit 101; echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; exit 0 ;; 'test --no-fail-fast --test '*) [ -n \"${FAKE_BESIDE-}\" ] || { echo \"test result: ok. ${FAKE_PASSED:-9} passed; 0 failed\"; [ \"$4\" = two_hosts ] || exit 0; } ;; esac\nsays=\ncase \"$*\" in *--exact*) says=${FAKE_AGAIN-} ;; 'test --no-fail-fast --test two_hosts'*) says=${FAKE_BESIDE-} ;; 'test --no-fail-fast --bins'*) says=${FAKE_MAIN-} ;; esac\nif [ -n \"$says\" ]; then [ \"$says\" != hang ] || sleep 30; cat \"$says\"; grep -q '^test result: FAILED\\|process didn' \"$says\" && exit 101; exit 0; fi\ncase \"$*\" in \"${FAKE_CARGO_FAIL:-none}\"*) exit 101 ;; esac\nmkdir -p target/debug\nprintf '#!/bin/sh\\necho \"%s\"\\nexit %s\\n' \"${FAKE_REPLAY_SAYS:-replay: no difference}\" \"${FAKE_REPLAY_EXIT:-0}\" > target/debug/agent-fleet\nchmod 755 target/debug/agent-fleet\n")
         .arg(&cargo)
         .status()
         .unwrap()
@@ -1246,20 +1246,42 @@ fn a_tree_github_already_passed_is_not_built_again() {
     }
 }
 
-/// The gate on a reducer change, so that the base tip's build runs beside the other steps; as
-/// `agent-fleet merge` starts it (`leads`: the leader of its process group) or not. Returns
-/// (exit code, stdout, stderr, the pid a stand-in wrote).
+/// The gate on a change of the reducer and of the board page, so that WebKit runs beside the
+/// builds and the fold beside the tests; as `agent-fleet merge` starts it (`leads`: the leader of
+/// its process group) or not. Returns (exit code, stdout, stderr, the pid a stand-in wrote).
 fn side_gate(leads: bool, env: &[(&str, &str)]) -> (Option<i32>, String, String, Option<String>) {
     use std::os::unix::process::CommandExt;
     let t = tempfile::tempdir().unwrap();
     let (work, _) = setup(t.path());
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    let package = r#"{"packageManager": "bun@0.0.0", "playwright": "1.2.3"}"#;
+    commit(&work, "web/package.json", package);
+    git(&work, &["push", "-q", "origin", "main"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
     git(&work, &["checkout", "-q", "-b", "red", "pr"]);
     std::fs::create_dir_all(work.join("src")).unwrap();
-    let head = commit(&work, "src/state.rs", "x");
+    commit(&work, "src/state.rs", "x");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    let head = commit(&work, "web/a.ts", "x");
     let to = "red:refs/pull/7/head";
     git(&work, &["push", "-q", "-f", "origin", to]);
     git(&work, &["checkout", "-q", "main"]);
-    let base = git(&work, &["rev-parse", "HEAD"]);
+    // A stand-in container runs until it is removed.
+    let docker = "[ \"$1\" != rm ] || kill \"$(cat \"$FAKE_CARGO_LOG.pid\")\"\n\
+                  [ \"$1\" != run ] || { echo $$ >\"$FAKE_CARGO_LOG.pid\"; exec sleep 60; }";
+    for (name, body) in [
+        ("bun", "[ \"$1\" != --version ] || echo 0.0.0"),
+        ("docker", docker),
+    ] {
+        let ok = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .arg(t.path().join("bin").join(name))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
     let mut cmd = Command::new("sh");
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy().into_owned();
@@ -1304,32 +1326,36 @@ fn runs_still(pid: &str) -> bool {
 }
 
 #[test]
-fn a_red_step_beside_the_others_refuses_and_leaves_nothing_running() {
-    // One red step.
-    let (code, out, err, _) = side_gate(false, &[("FAKE_BASE", "exit 101")]);
-    assert_eq!(code, Some(1), "{out}{err}");
-    assert!(err.contains("cannot build the base tip"), "{out}{err}");
-
-    // Two at once: clippy is red while the base build still runs. The first red is told, the
-    // other step is stopped, and the refusal keeps its exit code also where the gate signals its
-    // own group.
-    let hangs = "echo $$ >\"$FAKE_CARGO_LOG.pid\"; exec sleep 60";
-    let red = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
-    for leads in [false, true] {
-        let env = [("FAKE_BASE", hangs), ("FAKE_CLIPPY", red)];
-        let (code, out, err, pid) = side_gate(leads, &env);
-        assert_eq!(code, Some(1), "{leads}: {out}{err}");
-        assert!(err.contains("cargo clippy"), "{err}");
-        assert!(out.contains("stopped: the base step"), "{out}{err}");
-        assert!(!err.contains("cannot build the base tip"), "{err}");
-        assert!(!runs_still(&pid.unwrap()), "{leads}: the build still runs");
+fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
+    // Red in the chain of builds, clippy or the base tip's, while WebKit still runs. The first
+    // red is told, WebKit is stopped, and the refusal keeps its exit code also where the gate
+    // signals its own group.
+    let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
+    for (var, said) in [
+        ("FAKE_CLIPPY", "cargo clippy"),
+        ("FAKE_BASE", "cannot build the base tip"),
+    ] {
+        for leads in [false, true] {
+            let (code, out, err, pid) = side_gate(leads, &[(var, waits)]);
+            assert_eq!(code, Some(1), "{var} {leads}: {out}{err}");
+            assert!(err.contains(said), "{out}{err}");
+            assert!(out.contains("stopped: the webkit step"), "{out}{err}");
+            assert!(!err.contains("WebKit tests failed"), "{err}");
+            assert!(
+                !runs_still(&pid.unwrap()),
+                "{var} {leads}: WebKit still runs"
+            );
+        }
     }
 
-    // A step killed before it could say how it ended is a refusal, not a pass.
-    let (code, out, err, _) = side_gate(false, &[("FAKE_BASE", "kill -9 $PPID; exit 0")]);
+    // A step killed before it could say how it ended is a refusal, not a pass. Here the fold,
+    // while WebKit still runs beside it.
+    let env = [("FAKE_REPLAY_SAYS", "$(kill -9 $PPID)")];
+    let (code, out, err, pid) = side_gate(false, &env);
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(
-        err.contains("the base step ended with no result"),
+        err.contains("the fold step ended with no result"),
         "{out}{err}"
     );
+    assert!(!runs_still(&pid.unwrap()), "{out}{err}");
 }

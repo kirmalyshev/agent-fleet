@@ -66,8 +66,7 @@ build() {
     }
     step "cargo $what took $(($(now) - from))s"
 }
-# Steps beside the others (#2696): the board's WebKit tests, the base tip's build and the fold of
-# the replay. Each writes `$logs/$n.<step>.side.log`, and `<exit> <seconds>` to `.rc` when it ends.
+# Steps beside the others (#2696): the board's WebKit tests and the fold of the replay. Each writes `$logs/$n.<step>.side.log`, and `<exit> <seconds>` to `.rc` when it ends.
 sides=
 # side <step> <program> <args>...: the program is the step's own process, so a TERM reaches it.
 side() {
@@ -99,19 +98,6 @@ await_side() {
         fail "the $1 step ended with no result"
     }
     read -r rc took <"$logs/$n.$1.rc"
-}
-# The base tip's build ends the gate when it is red.
-judge_base() {
-    await_side base
-    [ "$rc" = 0 ] || {
-        tail -n 20 "$logs/$n.base.side.log" >&2
-        fail "cannot build the base tip for the replay"
-    }
-    step "replay: building the base tip took ${took}s"
-}
-# Between two steps: a base build that ended is judged now, not after the tests.
-look_at_sides() {
-    case " $sides " in *" base "*) [ ! -f "$logs/$n.base.rc" ] || judge_base ;; esac
 }
 # No step is left running when the gate ends, whatever ends it. The steps not judged yet are
 # said as stopped, never as failed: a batch blames by the words of a failure.
@@ -605,6 +591,8 @@ replay_wanted() {
     [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
         git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"
 }
+# Whether the base tip's program waits for its fold.
+based=
 # The base tip's tree, checked out for its build.
 prepare_old() {
     step "reducer touched: replaying the event log against the base tip"
@@ -617,10 +605,11 @@ prepare_old() {
     (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd) ||
         fail "cannot build the base tip for the replay"
 }
-# Once, after the compile of the tests: the base tip's build is waited for, and the fold starts
-# beside the tests, on a copy of the merge result's program that no later build touches.
+# Once, after the compile of the tests: the fold starts beside the tests, on a copy of the merge
+# result's program that no later build touches.
 start_fold() {
-    case " $sides " in *" base "*) judge_base ;; *) return 0 ;; esac
+    [ -n "$based" ] || return 0
+    based=
     cargo build -q || fail "cannot build the merge result for the replay"
     cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
     side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
@@ -654,15 +643,18 @@ else
         step "the board page changed: WebKit, $runs run(s), beside the cargo steps"
         side webkit sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit"
     fi
-    if replay_wanted; then
-        prepare_old
-        # Capped: it runs beside clippy and the compile of the tests.
-        side base sh -c 'cd "$1" && exec cargo build -q -j 6' sh "$old"
-    fi
     # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
     # compiles the tests.
     build clippy --all-targets -- -D warnings
-    look_at_sides
+    # In the chain of builds, not beside it: with WebKit beside, two builds at once took more
+    # memory than the machine often has free.
+    if replay_wanted; then
+        prepare_old
+        from=$(now)
+        (cd "$old" && cargo build -q) || fail "cannot build the base tip for the replay"
+        step "replay: building the base tip took $(($(now) - from))s"
+        based=1
+    fi
     if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
         step "whole suite: AGENT_FLEET_GATE_FULL is set"
         run_tests
@@ -675,7 +667,6 @@ else
             short_tests
         fi
     fi
-    look_at_sides
 fi
 # The fold and WebKit, where they ran beside the tests.
 folded=
