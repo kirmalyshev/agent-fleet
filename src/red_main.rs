@@ -917,12 +917,11 @@ async fn gone_past(
                 .map(|(file, text)| (*file, filters::read(text)))
                 .filter(|(_, w)| w.0 == Some(r.workflow.as_str()));
             // Two files of one name: which one failed is not known.
-            let (Some((_, (_, patterns))), None) = (named.next(), named.next()) else {
+            let (Some((file, (_, patterns))), None) = (named.next(), named.next()) else {
                 return held(r, &format!("not one workflow file on {base} has that name"));
             };
-            // A PR runs its own copy of a workflow it changes, not the base's.
-            if let Some(f) = files.iter().find(|f| f.starts_with(".github/")) {
-                return held(r, &format!("it changes {f}"));
+            if let Some(why) = reaches(repo, file, &texts, &files) {
+                return held(r, &why);
             }
             let Some(patterns) = patterns else {
                 let why = "its push and pull_request do not both have `paths` that can be read";
@@ -941,6 +940,44 @@ async fn gone_past(
             (true, line)
         })
         .collect())
+}
+
+/// Why `files` change what the workflow of `file` is made of, whatever its `paths` say: a PR runs
+/// its own copy of it, of what it calls and of its local actions (#2713).
+fn reaches(
+    repo: &str,
+    file: &str,
+    texts: &BTreeMap<&str, String>,
+    files: &[String],
+) -> Option<String> {
+    let mut todo = vec![file.to_string()];
+    let mut seen = BTreeSet::new();
+    let mut actions = false;
+    while let Some(name) = todo.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let path = format!(".github/workflows/{name}");
+        if files.contains(&path) {
+            return Some(format!("it changes {path}"));
+        }
+        let Some(text) = texts.get(name.as_str()) else {
+            return Some(format!("{path} is called and cannot be read"));
+        };
+        let Some(used) = filters::local_uses(text, repo) else {
+            return Some(format!("{path} has a `uses` that is not plain text"));
+        };
+        for what in used {
+            match what.strip_prefix(".github/workflows/") {
+                Some(called) => todo.push(called.to_string()),
+                None => actions = true,
+            }
+        }
+    }
+    let action = files.iter().find(|f| f.starts_with(".github/actions/"));
+    action
+        .filter(|_| actions)
+        .map(|f| format!("it changes {f}, and the workflow uses a local action"))
 }
 
 /// The root and `repo`'s up leads: who hears of a red branch.
@@ -1253,6 +1290,11 @@ mod tests {
             said[0].contains("goes past the red Phone app (run 3)"),
             "{said:?}"
         );
+        // #2574: a `.github` file the red workflow is not made of goes by its `paths`.
+        for file in [".github/workflows/rust.yml", ".github/actions/a/action.yml"] {
+            let (holds, said) = ask(&[(file, None)], "Phone app").await;
+            assert!(holds.is_empty(), "{said:?}");
+        }
         for (files, why) in [
             (
                 &[("src/hub/phones.rs", None)][..],
@@ -1264,8 +1306,8 @@ mod tests {
             ),
             (&[("docs/a.ts", Some("mobile/a.ts"))], "match mobile/a.ts"),
             (
-                &[(".github/workflows/rust.yml", None)],
-                "it changes .github/workflows/rust.yml",
+                &[(".github/workflows/mobile.yml", None)],
+                "it changes .github/workflows/mobile.yml",
             ),
             (&[], "not all of them are known"),
             (&[("x", None); 300], "not all of them are known"),
@@ -1280,6 +1322,44 @@ mod tests {
         let (holds, said) = holding("/nonexistent/gh", "o/r", "main", "abc", &reds()).await;
         assert_eq!(holds, reds());
         assert!(said[0].contains("so it holds"), "{said:?}");
+    }
+
+    #[test]
+    fn a_red_holds_what_changes_the_workflows_it_calls_and_its_local_actions() {
+        let texts = |a: &str, b: &str| {
+            BTreeMap::from([
+                ("a.yml", format!("jobs:\n  one:\n    {a}\n")),
+                ("b.yml", format!("jobs:\n  two:\n    steps:\n    - {b}\n")),
+            ])
+        };
+        let why = |t: &BTreeMap<&str, String>, file: &str| {
+            reaches("o/r", "a.yml", t, &[file.to_string()]).unwrap_or_default()
+        };
+        let call = "uses: ./.github/workflows/b.yml";
+        let action = ".github/actions/x/action.yml";
+        // Through a call, by the path or by the repository's own name.
+        for call in [call, "uses: O/R/.github/workflows/b.yml@main"] {
+            let t = texts(call, "uses: ./.github/actions/x");
+            assert!(why(&t, ".github/workflows/b.yml").starts_with("it changes"));
+            assert!(why(&t, action).ends_with("uses a local action"));
+            assert_eq!(why(&t, ".github/workflows/c.yml"), "");
+            assert_eq!(why(&t, "src/x.rs"), "");
+        }
+        let t = texts(call, "uses: actions/checkout@v4 # uses: ./x");
+        assert_eq!(why(&t, action), "");
+        for odd in [
+            "\"uses\": ./x",
+            "- {uses: ./x}",
+            "uses : ./x",
+            "uses: >",
+            "uses:",
+            "uses: *a",
+        ] {
+            let t = texts(call, odd);
+            assert!(why(&t, "src/x.rs").ends_with("not plain text"), "{odd}");
+        }
+        let t = texts("uses: ./.github/workflows/gone.yml", "run: x");
+        assert!(why(&t, "src/x.rs").ends_with("cannot be read"));
     }
 
     #[test]

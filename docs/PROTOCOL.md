@@ -4729,7 +4729,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    says by which commit it passes. For #2254: the workflow file of that name on the base has `paths` on both `push` and
    `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
    no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
-   and more listed, a change under `.github/`. The merge says each red it goes past, and for each that holds, why. A refusal names a newer
+   and more listed. Whatever the filters say, the PR is held when it changes the red workflow's file, a local
+   workflow that one calls (and those they call), or anything under `.github/actions/` when one of these uses a local
+   action, and when a `uses` in them is not plain text (#2713). Other `.github/` files go by the filters like any
+   file. The merge says each red it goes past, and for each that holds, why. A refusal names a newer
    unfinished run that may clear the red. A
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository, the host's
