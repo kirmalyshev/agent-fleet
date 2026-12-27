@@ -74,6 +74,8 @@ A goal is what should be true in the end, in the person's words, not a task list
 - New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- Work that belongs to no goal: `--no-goal` (`spawn`, `task add`). One hung wrongly comes off with
+  `task off-goal <task>`.
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the

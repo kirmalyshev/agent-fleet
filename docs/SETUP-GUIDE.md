@@ -70,9 +70,9 @@ You need the repository, written `OWNER/NAME`, and the folder on this computer t
 it. Find them yourself where you can. No copy yet: ask which folder to put it in, then
 `gh repo clone OWNER/NAME <folder>`.
 
-On Linux, and only for a new fleet, read
+On Linux, read
 [To have it start with the computer](#to-have-it-start-with-the-computer) before you go on: that
-question goes with this yes, and the services cannot be added to a running fleet later.
+question goes with this yes.
 
 Then ask the person for a yes. Tell them, in your own plain words:
 
@@ -124,14 +124,22 @@ Other flags:
 
 ## To have it start with the computer
 
-Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+On Linux, and only if the person wants it. Tell them what becomes a service (a
 program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
 With it, all of their services start with the computer too. The coordinator does not come back by
-itself: after a restart `agent-fleet setup` is still needed. Say that before they answer. After
-their yes, add `--service --agreed services` to the setup command of step 2. With herdr the agents do
+itself: after a restart `agent-fleet setup` is still needed. The services run under their user's
+service manager: if it ends (memory running out can end it), they all stay down until the person runs
+`sudo systemctl start user@$(id -u)` or restarts the computer. Say all that before they answer. After
+their yes, for a new fleet, add `--service --agreed services` to the setup command of step 2. With herdr the agents do
 not come back whole yet: one that herdr brings back runs without the fleet's settings.
 
-A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+A fleet that `setup` started in panes can be moved, and no agent is ended or started again. For a
+fleet that runs, do not pass `--agreed` at first: run `agent-fleet setup --service`, which changes
+nothing and lists what it would stop, close and turn on. Tell the person that list, and only after
+their yes run `agent-fleet setup --service --agreed services`. If it says that a service cannot read a
+repository, tell them, and only on their word add `--agreed unreadable` too. The way back into panes
+is the same in two steps: `agent-fleet setup --no-service`, then, after their yes,
+`agent-fleet setup --no-service --agreed services`.
 
 ## A second fleet, or a fleet with a name
 

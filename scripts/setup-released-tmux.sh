@@ -74,11 +74,6 @@ end() {
 trap end EXIT
 trap 'exit 1' INT TERM
 
-setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
-said() { grep -qF "$1" "$t/out" || { echo "setup-tmux: no \"$1\"" >&2; exit 1; }; }
-show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
-exits() { [ "$code" -eq "$1" ] || { echo "setup-tmux: exit $code, not $1" >&2; exit 1; }; }
-
 echo "setup-tmux: $(uname -sr), $(run tmux -V), SHELL=$shell, bash $(/bin/bash -c 'echo $BASH_VERSION')"
 run git -C "$t/repo" init -q
 run git -C "$t/repo" remote add origin https://github.com/o/r.git
@@ -91,7 +86,26 @@ run git -C "$t/repo" remote add origin https://github.com/o/r.git
 } >"$t/fleet.toml"
 mv "$t/fleet.toml" "$config/fleet.toml"
 
+setup() { (cd "$t/repo" && run agent-fleet setup "$@" </dev/null); }
+said() { grep -qF "$1" "$t/out" || { echo "setup-tmux: no \"$1\"" >&2; exit 1; }; }
+show() { echo "\$ agent-fleet setup $*"; setup "$@" >"$t/out" 2>&1 && code=0 || code=$?; cat "$t/out"; }
+exits() { [ "$code" -eq "$1" ] || { echo "setup-tmux: exit $code, not $1" >&2; exit 1; }; }
+
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+# Its claude has not been told to trust the checkout: `setup` stops for the person, before it
+# starts anything (#2495). 0.1.4 and older have no such stop.
+case $(run agent-fleet --version) in
+"agent-fleet 0.1.4 "*) ;;
+*)
+  show --program claude --port "$port"
+  exits 1
+  said "setup has started nothing yet"
+  said "tell Claude that you trust"
+  ;;
+esac
+# The person says yes, as that claude would write it down.
+printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
+
 # Everything there is before setup, to tell at the end what it left. Not counted: what it says it
 # keeps, the checkout's git data, the history of the person's own shell, and `gh`'s own state: a
 # login shell of a Mac puts the real `gh` before the stand-in, and the host runs it.
