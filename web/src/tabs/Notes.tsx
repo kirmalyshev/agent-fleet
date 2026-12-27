@@ -12,6 +12,7 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from '../answers.ts';
+import {cardOf, keepWords, useKept, wordsArrived, wordsPlace} from '../inboxStore.ts';
 import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
 import {postPress} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
@@ -85,8 +86,13 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const undo = usePress(token);
   const tell = usePress(token);
-  const [right, setRight] = useState('');
-  const [isSaying, setSaying] = useState(told !== undefined);
+  const place = wordsPlace('note', note.id);
+  const right = useKept().cards[place]?.draft ?? '';
+  const [isSaying, setSaying] = useState(told !== undefined || !!right);
+  const say = () => {
+    const sent = cardOf(place);
+    void tell.send({do: 'tell', note: note.id, words: right.trim()}, () => wordsArrived(place, sent));
+  };
   const who = short(note.by);
   return (
     <VStack gap={2} hAlign="start">
@@ -99,9 +105,9 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
       {tell.state.at === 'done' ? <Dim>{toldSays(tell.state.told, 'was told', 'were told')}</Dim> : isSaying && (
         <HStack gap={2} vAlign="end" wrap="wrap" style={{alignSelf: 'stretch', maxWidth: 560}}>
           <StackItem size="fill" style={{minWidth: 200}}>
-            <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={setRight} />
+            <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={draft => keepWords(place, draft ? {draft} : null)} />
           </StackItem>
-          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => void tell.send({do: 'tell', note: note.id, words: right.trim()})} />
+          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={say} />
         </HStack>
       )}
       <Failed press={tell} />

@@ -604,7 +604,8 @@ mod tests {
     }
 
     /// One asked again in place of another is one question, and a text is given only for what
-    /// the Inbox lists: the state also holds one of an agent with no declared role.
+    /// the Inbox lists: the state also holds one of an agent with no declared role, which is the
+    /// coordinator's while one is up (#2714).
     #[test]
     fn a_question_is_one_square_with_the_inboxs_words() {
         let ask = |n, text: &str| {
@@ -626,7 +627,16 @@ mod tests {
             json!({"reason": "replaced by a clearer one"}),
         );
         back.re = Some(format!("01J{:023}", 1));
-        let got = field(&[ask(1, "which?"), ask(2, "which of the two?"), back]);
+        let root = "agent:h/s/root";
+        let up = json!({"agent": root, "host": "h", "state": "idle"});
+        let role = json!({"agent": root, "level": "root-coordinator"});
+        let got = field(&[
+            event(4, 3, "host:h", "agent.up", None, up),
+            event(5, 3, "host:h", "agent.role", None, role),
+            ask(1, "which?"),
+            ask(2, "which of the two?"),
+            back,
+        ]);
         let texts: Vec<_> = got.questions.iter().map(|q| q.text.as_deref()).collect();
         assert_eq!(texts, [None]);
     }

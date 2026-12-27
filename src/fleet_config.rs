@@ -279,6 +279,11 @@ pub struct MergeConfig {
     /// the key comes out.
     #[serde(default)]
     pub label_checks: Vec<LabelCheck>,
+    /// The workflows, by the name GitHub shows, whose push runs of a merge `merge --batch` cancels
+    /// once it has merged over it (#2696). Off when empty: elsewhere a push run may be a deploy.
+    /// Set it only once every machine that merges runs a binary that knows the key, as above.
+    #[serde(default)]
+    pub ends_older_runs: Vec<String>,
     /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
     /// in place of the machine-wide keys. A repository's file refuses it.
     #[serde(default)]

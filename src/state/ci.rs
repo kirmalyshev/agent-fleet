@@ -40,6 +40,15 @@ impl State {
         self.dismissed.get(&dismissed_key(repo, workflow))
     }
 
+    /// Who may dismiss a red of `repo`: those who are told of a red branch, and nobody else.
+    pub fn may_dismiss(&self, who: &str, repo: &str) -> bool {
+        self.coordinator() == Some(who)
+            || self.roles.get(who).is_some_and(|r| {
+                matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                    && self.leads_repo(who, repo) != Some(false)
+            })
+    }
+
     /// The fold of the events only the watch of CI reads.
     // `match`, not `if let`: the fold's own test reads an arm for each variant.
     #[allow(clippy::single_match)]
@@ -47,13 +56,7 @@ impl State {
         match k {
             Known::RedDismissed(d) => {
                 let who = e.actor.id.as_str();
-                // Those who are told of a red branch, and nobody else.
-                let may = self.coordinator() == Some(who)
-                    || self.roles.get(who).is_some_and(|r| {
-                        matches!(r.level, Level::DomainLead | Level::ImplementationLead)
-                            && self.leads_repo(who, &d.repo) != Some(false)
-                    });
-                if !may || d.reason.trim().is_empty() {
+                if !self.may_dismiss(who, &d.repo) || d.reason.trim().is_empty() {
                     return;
                 }
                 let key = dismissed_key(&d.repo, &d.workflow);

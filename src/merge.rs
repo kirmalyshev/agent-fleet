@@ -27,6 +27,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod old_runs;
 mod rebuild;
 mod serve;
 pub(crate) mod server;
