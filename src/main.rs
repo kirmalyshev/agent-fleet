@@ -71,6 +71,7 @@ mod pane;
 mod pane_input;
 mod pane_setup;
 mod pane_shell;
+mod peers;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -710,13 +711,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             .await?;
         }
         Cmd::Panes { cmd } => return cli::panes::run(&ctx, cmd),
+        Cmd::Peer { .. } => return cli::peers::peer(&ctx).await,
         Cmd::MintToken { scope, out } => {
+            if scope.starts_with("peer:") {
+                cli::peers::operator_only(&ctx).await?;
+            }
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
             // The hub reads pane tokens at each connection, the others when it starts.
             let next = match scope.strip_prefix("panes:") {
                 Some(host) => {
                     format!("copy it to {host} and run `agent-fleet panes on <the copy>` there")
                 }
+                None if scope.starts_with("peer:") => "copy it to the other hub's machine and run \
+                     `agent-fleet peer add <name> <url of this hub> --token-file <the copy>` there"
+                    .into(),
                 None => "restart the hub to accept it".into(),
             };
             eprintln!("wrote a {scope} token to {}; {next}", out.display());

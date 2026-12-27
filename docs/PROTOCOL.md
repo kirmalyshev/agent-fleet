@@ -1000,10 +1000,28 @@ are final and kept 24 h.
 
 ### Tells across hubs
 
-An address on another hub is `peer:<peer>/<name>` (#2570). This section is what readers accept;
-**nothing writes it yet**. The hub refuses a posted `msg.sent` to such an address (400). No token
-can post a `peer:` actor: a posted actor's id starts with its kind, and these are written under
-kind `hub`, which posts none of these types; the receiving hub appends them itself.
+An address on another hub is `peer:<peer>/<name>` (#2570), `<name>` a short name or
+`coordinator`, `<peer>` this hub's name for that one.
+
+**The link.** Hub B mints `peer:<a>` into `peer-tokens` beside its token table; hub A keeps
+`<name> <url> <token> <hours>` in `peers` (`agent-fleet peer add`). Both files are 0600, and no
+older hub reads them. A dials `GET /peer/link` (a WebSocket, `Authorization: Bearer`), pings it,
+takes 45 s of silence for down and dials again. A peer token opens that route and nothing else.
+Frames are JSON, `{"frame": "tell" | "receipt" | "reply", "req": n, …}`, and only these:
+
+- `tell`: `{id, from, to, kind, ref, text, answers?}`, short names. The receiving hub checks the
+  kind (`ASK QUESTION ANSWER ACK INFO FYI BLOCKED DONE`), the sizes, that no file is named and
+  that `to` is one agent up there, and writes the `msg.sent` itself. An `id` it holds is taken
+  once more without a second event.
+- `receipt`: `{id, what: "delivered" | "read" | "failed"}`, only for a tell sent to that peer.
+- `reply`: `{req, refused?}`.
+
+`POST /peer/tell` `{actor, project, to, kind, ref, text, answers?}` (an agent's own token) sends
+one: `200 {id}` once the far hub took it, after which this hub logs the `msg.sent` under the same
+id; `400`, or `409` with the reason (no link, refused there, no reply), and nothing logged.
+`/events` refuses a `msg.sent` to `peer:…` (400). The hub writes receipts and tells that came over
+the link under actor kind `hub`, which no token can post for these types. A `msg.sent` under
+`peer:` opens and settles no lead's wait and gives nobody work.
 
 - A `msg.sent` to `peer:<peer>/<name>` from an agent or a person is no mail here: no host rings,
   digests, reroutes or dead-letters it.
@@ -1015,7 +1033,7 @@ kind `hub`, which posts none of these types; the receiving hub appends them itse
 |---|---|---|
 | `sent` | the far hub's `msg.delivered` or `msg.read` | `delivered`, `read`, or `failed` (`attempts` 0) |
 | `delivered` | the far hub's `msg.read`, or `msg.delivered` with `attempts` 0 | `read`, `failed` |
-| `sent`, `delivered`, `read`, `failed` | an `ACK` or `ANSWER` the other way, same ref, same agent here and same peer | `answered` |
+| `sent`, `delivered`, `read`, `failed` | an `ACK` or `ANSWER` the other way between the same agent here and the same peer: the tell its `re` names, else every one on its ref | `answered` |
 
 The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
 `{kind: hub, id: peer:<peer>}`; from any other actor they change nothing. For a tell that came
