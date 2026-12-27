@@ -506,6 +506,8 @@ where
 enum Post {
     Ok {
         duplicate: bool,
+        /// The hub's id for it: where a retry stands for an older event, that one's.
+        id: Option<String>,
     },
     Refused(Refused),
     /// Unreachable, timed out, or any answer that says nothing about the event (401, 404, 429,
@@ -677,6 +679,7 @@ impl Client {
         if status.is_success() {
             Post::Ok {
                 duplicate: body["duplicate"].as_bool().unwrap_or(false),
+                id: body["id"].as_str().map(str::to_string),
             }
         } else if matches!(
             status,
@@ -727,7 +730,7 @@ impl Client {
         let (f, own_post) = self.flush_spool_or_append(Some(&raw), None).await?;
         if let Some(post) = own_post {
             return match post {
-                Post::Ok { duplicate } => Ok(Sent::Accepted { duplicate }),
+                Post::Ok { duplicate, .. } => Ok(Sent::Accepted { duplicate }),
                 Post::Refused(r) => Err(r.into()),
                 Post::Transient(why) => Ok(Sent::Spooled(why)),
             };
@@ -742,7 +745,7 @@ impl Client {
             )));
         }
         match self.post(&raw).await {
-            Post::Ok { duplicate } => Ok(Sent::Accepted { duplicate }),
+            Post::Ok { duplicate, .. } => Ok(Sent::Accepted { duplicate }),
             Post::Refused(r) => Err(r.into()),
             Post::Transient(why) => {
                 self.spool_append(&raw)?;
@@ -823,6 +826,11 @@ impl Client {
     /// An exclusive write needs the sequencer: with the hub unreachable it fails instead of spooling.
     /// It also waits for the spool: overtaking a spooled release would earn a false 409.
     pub async fn write_exclusive(&self, e: &Envelope<Known>) -> Result<bool> {
+        Ok(self.write_exclusive_id(e).await?.0)
+    }
+
+    /// `write_exclusive`, with the id the hub answered.
+    pub async fn write_exclusive_id(&self, e: &Envelope<Known>) -> Result<(bool, String)> {
         let raw = self.check(e)?;
         let f = self.flush_spool().await?;
         if f.left > 0 {
@@ -835,7 +843,7 @@ impl Client {
             );
         }
         match self.post(&raw).await {
-            Post::Ok { duplicate } => Ok(duplicate),
+            Post::Ok { duplicate, id } => Ok((duplicate, id.unwrap_or_else(|| e.id.clone()))),
             Post::Refused(r) => Err(r.into()),
             Post::Transient(why) => {
                 bail!(

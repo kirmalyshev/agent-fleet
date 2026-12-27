@@ -368,8 +368,11 @@ async fn migrate_tasks(
             }
         }
     }
+    // Only GitHub is asked: a namesake there would answer for a repository that is elsewhere.
+    let (asked, elsewhere) = on_github(by_repo, crate::forge::to_ask);
+    stay += elsewhere;
     let mut closed: Vec<(String, TaskState)> = Vec::new();
-    for (repo, want) in by_repo {
+    for (repo, want) in asked {
         let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
         match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
@@ -901,6 +904,22 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let e = Envelope::new(me, &ctx.cli.project, body).re(&id);
             ctx.client()?.write_unspooled(&e).await?;
             println!("answered {id}; its asker is told");
+        }
+        Some(AskCmd::Mark { ask, decision, .. }) => {
+            let events = ctx.client()?.events_of(&asklog::TYPES, None).await?;
+            let Some(answer) = asklog::answer_of(&events, ask) else {
+                bail!("{ask} has no answer");
+            };
+            let body = Known::AnswerMarked(AnswerMarked {
+                decision: *decision,
+            });
+            // Not spooled: the hub may refuse it, and the one who marks must hear that.
+            let e = Envelope::new(ctx.me().await?, &ctx.cli.project, body).re(answer);
+            ctx.client()?.write_unspooled(&e).await?;
+            match decision {
+                true => println!("marked: {answer} is a decision"),
+                false => println!("marked: {answer} is only a question or a comment"),
+            }
         }
         Some(AskCmd::Log {
             since,
@@ -2497,5 +2516,42 @@ mod tests {
             "one refused task must not keep the rest orphaned"
         );
         server.abort();
+    }
+}
+
+/// The repositories of `by_repo` that are on GitHub, and how many entries the others held.
+fn on_github<T>(
+    by_repo: BTreeMap<String, Vec<T>>,
+    forge_of: impl Fn(&str) -> crate::forge::Forge,
+) -> (BTreeMap<String, Vec<T>>, usize) {
+    let mut asked = by_repo;
+    let mut left = 0;
+    asked.retain(|repo, want| {
+        let github = forge_of(repo) == crate::forge::Forge::GitHub;
+        if !github {
+            left += want.len();
+        }
+        github
+    });
+    (asked, left)
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use std::collections::BTreeMap;
+
+    use crate::forge::Forge;
+
+    #[test]
+    fn migrate_asks_github_for_no_repository_that_is_elsewhere() {
+        let tasks = |repo: &str| (repo.to_string(), vec![1, 2]);
+        let by_repo = BTreeMap::from([tasks("o/r"), tasks("team/app"), tasks("team/local")]);
+        let (asked, left) = super::on_github(by_repo, |repo| match repo {
+            "o/r" => Forge::GitHub,
+            "team/app" => Forge::Elsewhere,
+            _ => Forge::None,
+        });
+        assert_eq!(asked.into_keys().collect::<Vec<_>>(), ["o/r"]);
+        assert_eq!(left, 4);
     }
 }

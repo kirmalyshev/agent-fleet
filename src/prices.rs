@@ -79,6 +79,11 @@ impl Table {
         }
         Ok(table)
     }
+
+    /// The prompt size above which `model`'s requests have rates of their own.
+    pub fn priced_apart_above(&self, model: &str) -> Option<u64> {
+        Some(self.rows.get(model)?.above.as_ref()?.prompt_over)
+    }
 }
 
 /// Why some tokens have no price.
