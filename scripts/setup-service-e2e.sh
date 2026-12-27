@@ -467,5 +467,10 @@ echo "== --remove without a record of the panes takes the services away"
 user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
   { cat "$out"; fail "the move failed"; }
 root rm /home/u/.local/share/agent-fleet/setup.json
+# `--remove` takes nothing while an agent other than the coordinator runs.
+user "agent-fleet retire s-after-the-move --as $coordinator </dev/null" >"$out" 2>&1 ||
+  { cat "$out"; fail "the agent was not retired"; }
+for _ in $(seq 120); do windows | grep -qi move || break; sleep 1; done
+! windows | grep -qi move || { user 'agent-fleet ps' || true; fail "the agent is still there"; }
 remove_with_yes
 echo "setup-service-e2e: ok"
