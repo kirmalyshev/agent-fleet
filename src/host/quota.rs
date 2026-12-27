@@ -402,6 +402,10 @@ impl Host {
             }
         }
         let Ok(view) = self.view() else { return };
+        // The coordinator waits while a lead's handover is under way (#2506).
+        if crate::rotate::lead_handover(&view.state, &view.events, Utc::now()).is_some() {
+            return;
+        }
         let Some(due) = crate::rotate::due(
             &view.state,
             &self.cfg.host,
@@ -2037,7 +2041,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_default_cap_nudges_over_400k_and_not_under() {
+    async fn the_default_cap_nudges_over_150k_and_not_under() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
@@ -2050,24 +2054,16 @@ mod tests {
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": "sess-1",
-                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
-            }),
-        );
         let under = |tokens: u64| {
             json!({
                 "session_id": "sess-1",
                 "context_window": { "current_usage": { "cache_read_input_tokens": tokens } }
             })
         };
-        crate::rotate::store_context(dir.path(), root, &under(300_000));
+        crate::rotate::store_context(dir.path(), root, &under(140_000));
         host.rotate_once(&mut false).await;
-        assert!(rotate_nudges(&host).is_empty(), "under the default 400k");
-        crate::rotate::store_context(dir.path(), root, &under(450_000));
+        assert!(rotate_nudges(&host).is_empty(), "under the default 150k");
+        crate::rotate::store_context(dir.path(), root, &under(160_000));
         host.rotate_once(&mut false).await;
         assert_eq!(rotate_nudges(&host).len(), 1, "over the default cap");
         host.rotate_once(&mut false).await;

@@ -1554,9 +1554,15 @@ refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
-sets `[coordinator] rotate_at_tokens` (default 400000, #1168; it also caps the domain-leads, never an implementer), the host watches the context size the
+sets `[coordinator] rotate_at_tokens` (default 150000), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
-It also tells it after 3 automatic compactions in one session, once its turn is over. A
+It also tells it after 3 automatic compactions in one session, once its turn is over. The
+domain-leads are asked to hand themselves over by the same two rules, one at a time; their default
+is 250000. A value set in the machine's fleet.toml counts for both, and a repository's own
+`.agent-fleet/fleet.toml` may set the key for its leads, which then wins over the machine's. A
+file that holds only that key adds to the machine's; a binary from before refuses it, so add it
+once every host runs one that knows it. Implementers are never asked by size. `agent-fleet
+doctor` says when a threshold lies above what an agent ever held before it compacted. A
 coordinator that does not rotate, or whose rotation failed and left it in place, is told again
 after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to

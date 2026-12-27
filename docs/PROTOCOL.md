@@ -3011,7 +3011,7 @@ the lead is no longer remembered. While no host has room nothing is sent and not
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
-400000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the
+150000, #2506) and its snapshot is fresh (written in the last 10 minutes) and at or over the
 threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
 `State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
@@ -3033,16 +3033,26 @@ the `BLOCKED` tell to `coordinator` carries the start command and waits for the 
 holder. The fresh session a rotation starts counts anew. The projection is evidence for
 `doctor` and the other machines; it is not the host's gate.
 
-The same `rotate_at_tokens` applies to domain-leads (#458, the operator's decision of 12 Dec). A
-lead's size is its `agent.usage` `context_tokens`, else its host's fresh statusline snapshot. A
-`domain-lead` with a spawn record at or over the threshold gets one `ROTATE` tell per program
-session (`ref` `rotate:<session>`, again after 6 h) telling it to write its handover and run
-`agent-fleet handoff <name> --note '<handover>'`. Its host hands it over itself (`Why::Worn`, the
-handoff an implementer worn out by compactions gets) once it is `idle` or `done` and either at twice
-the threshold or idle 4 h past it; without `--stuck-act` its lead gets the `HANDOFF?` suggestion
-instead. A running background job postpones either handoff (#1221). A lead whose handoff is open or replaced, failed less than 6 h ago, or that a rate limit
-holds is left alone. The replacement keeps the replaced agent's domain, and when its `agent.down` does not fold in time the lead is told that work released by it was not checked (#1223). A lead's sub-agents are repointed by the handoff; one still naming the old id
-reaches the replacement through `escalate`.
+A domain-lead with a spawn record is asked to hand itself over (#458, #2506) when its size is at
+or over its threshold, or it was compacted automatically 3 times in this session and its turn is
+over (the coordinator's rule). The threshold is `[coordinator] rotate_at_tokens` of its
+repository's `.agent-fleet/fleet.toml`, else of the machine's, else 250000. A lead's size is its
+`agent.usage` `context_tokens`, else its host's fresh statusline snapshot. It gets one `ROTATE`
+tell (`ref` `rotate:<session>`, again after 6 h) saying why, what to write in its handover (open
+work and who waits on it, what it promised in words, what it decided and why, what it was about
+to do) and to run `agent-fleet handoff <name> --note '<handover>'`. It is only asked: no host
+hands a lead over by its size. One lead is asked at a time over the whole hub: the next once that
+one was handed over or refused, or after 6 h, the one asked longest ago first (two hosts that
+look in the same moment may each ask one). The coordinator is not asked while a lead's handover is
+under way. A lead handed over less than 3 h ago, one whose handoff is open or replaced or failed
+less than 6 h ago, and one a rate limit holds are left alone. The replacement keeps the replaced
+agent's domain, and when its `agent.down` does not fold in time the lead is told that work
+released by it was not checked (#1223). A lead's sub-agents are repointed by the handoff; one
+still naming the old id reaches the replacement through `escalate`.
+
+`State.compacted_peak` keeps the highest size an agent's sessions held when one was compacted.
+`doctor` names a coordinator or lead whose threshold lies above it (`context-limit`): that
+threshold is never met.
 
 The machine's own authority is `coordinator-rotation.json` in its config dir, written whole and
 renamed: `Idle`, `Nudged`, `Rotating` (with the rotating agent id, its finish process pid

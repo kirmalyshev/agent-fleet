@@ -1423,12 +1423,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }
                 }
             }
-            if let Some(t) = crate::fleet_config::machine_dir(&ctx.cli.instance).and_then(|d| {
-                crate::fleet_config::coordinator_rotate_at_tokens(&d)
-                    .ok()
-                    .flatten()
-            }) {
-                f.extend(doctor::context_findings(&state, t));
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
+                && let Ok(Some(root)) = crate::fleet_config::coordinator_rotate_at_tokens(&d)
+                && let Ok(lead) = crate::fleet_config::lead_rotate_at_tokens(&d)
+            {
+                let checkouts = crate::fleet_config::registered(&d).unwrap_or_default();
+                let limit = |id: &str| match state.coordinator() == Some(id) {
+                    true => root,
+                    false => rotate::lead_limit(&state, id, lead, &checkouts),
+                };
+                f.extend(doctor::context_findings(&state, &limit));
+                f.extend(doctor::unmet_limit_findings(&state, &limit));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 let onedev = forge::server_findings(&d).await;

@@ -1496,19 +1496,46 @@ pub const TARGET_MAX: u64 = 5 << 30;
 /// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
 /// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
 /// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
-/// #458: an up agent whose known context size reached the machine's `rotate_at_tokens`.
-pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
+/// #458: an up agent whose known context size reached its `limit` in tokens.
+pub fn context_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
     s.context
         .iter()
-        .filter(|(id, c)| c.tokens >= threshold && s.agents.contains_key(id))
+        .filter(|(id, c)| c.tokens >= limit(id) && s.agents.contains_key(id))
         .map(|(id, c)| {
             finding(
                 "context",
                 id.clone(),
                 format!(
-                    "{} tokens of context (session {}), past rotate_at_tokens {threshold}: hand it over (`agent-fleet handoff`) or let it rotate",
+                    "{} tokens of context (session {}), past rotate_at_tokens {}: hand it over (`agent-fleet handoff`) or let it rotate",
                     c.tokens,
-                    c.session.as_deref().unwrap_or("unknown")
+                    c.session.as_deref().unwrap_or("unknown"),
+                    limit(id)
+                ),
+            )
+        })
+        .collect()
+}
+
+/// #2506: an up coordinator or lead whose `limit` lies above the highest size it held when a
+/// session of it was compacted: the limit is never met. Nothing is said while no compaction was
+/// seen.
+pub fn unmet_limit_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Finding> {
+    s.compacted_peak
+        .iter()
+        .filter(|(id, peak)| {
+            let rotates = s.coordinator() == Some(id.as_str())
+                || s.roles
+                    .get(*id)
+                    .is_some_and(|r| r.level == crate::event::Level::DomainLead);
+            rotates && s.agents.contains_key(id) && limit(id) > **peak
+        })
+        .map(|(id, peak)| {
+            finding(
+                "context-limit",
+                id.clone(),
+                format!(
+                    "rotate_at_tokens {} lies above the highest size it reached before a compaction ({peak}), so it is never met: set `[coordinator] rotate_at_tokens` below that",
+                    limit(id)
                 ),
             )
         })
