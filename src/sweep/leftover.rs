@@ -321,13 +321,15 @@ async fn work(repo: &Path, dir: &Path) -> Option<&'static str> {
 async fn unproven(g: &Ground<'_>, dir: &Path, repos: &[&PathBuf]) -> Option<String> {
     let temp = crate::tmpdir::repos::temp_roots(dir);
     let all: Vec<PathBuf> = repos.iter().map(|r| (*r).clone()).collect();
-    let lent = match super::lent(&all) {
+    let lent = match super::proof::lent_among(&all) {
         Ok(lent) => lent,
         Err(why) => return Some(format!("not known: {why}")),
     };
     let mut prover = super::proof::Prover::new(g.checkouts, g.pr_head);
     for repo in repos {
-        if !crate::tmpdir::repos::could_be_work(repo, &temp) {
+        if !crate::tmpdir::repos::could_be_work(repo, &temp)
+            || super::proof::a_tests(repo, dir, g.checkouts)
+        {
             continue;
         }
         let verdict = prover.judge(repo, &lent).await;
@@ -343,7 +345,7 @@ async fn unproven(g: &Ground<'_>, dir: &Path, repos: &[&PathBuf]) -> Option<Stri
 }
 
 /// Whether one of our tests gives a repository at `repo` under `dir` this name.
-fn a_tests_name(repo: &Path, dir: &Path) -> bool {
+pub(super) fn a_tests_name(repo: &Path, dir: &Path) -> bool {
     repo.strip_prefix(dir)
         .unwrap_or(repo)
         .components()

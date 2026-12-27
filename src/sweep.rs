@@ -3237,6 +3237,49 @@ fn stop_leaked_in(
     }
 }
 
+async fn relieve_holders(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let holders = probe(dir).await?.holders;
+    // Only what started before the agent went away is its leak.
+    stop(
+        holders
+            .into_iter()
+            .filter(|&h| since.is_some_and(|t| crate::scan::started_of(h).is_some_and(|s| s <= t)))
+            .collect(),
+    );
+    Ok(probe(dir).await?.holders.is_empty())
+}
+
+/// Whether the retired agent's scratch `dir` was moved aside: it holds a repository that may be
+/// somebody's work. A process still in it keeps it where it is.
+async fn aside_first(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let temp = crate::tmpdir::repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir));
+    let repos = crate::tmpdir::repos::find(dir);
+    if repos.unread.is_empty()
+        && !repos
+            .found
+            .iter()
+            .any(|r| crate::tmpdir::repos::could_be_work(r, &temp))
+    {
+        return Ok(false);
+    }
+    if !relieve_holders(dir, probe, stop, since).await? {
+        return Err("a process is in it".into());
+    }
+    crate::tmpdir::repos::set_aside(dir, &temp)
+        .map(|held| held.is_some())
+        .map_err(|e| e.to_string())
+}
+
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
 /// open: no age, grace or person waited for. A retired agent's dir goes only while
@@ -3268,6 +3311,25 @@ pub async fn relieve(
             None => {
                 rep.keep(path, 0, Keep::problem(Phrase::FreeSpace.text()));
                 continue;
+            }
+        }
+        // #2567: a retired agent's scratch with a repository in it that may be work is never
+        // removed whole: it is moved aside and proved, as at the pane's close.
+        if c.class == Regen::Retired {
+            match aside_first(&c.path, probe, &stop, since).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    rep.keep(
+                        path,
+                        0,
+                        Keep::quiet("moved aside to prove its repositories"),
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    rep.keep(path, measured_size(&c.path).await, Keep::unproven(why));
+                    continue;
+                }
             }
         }
         let mut got = crate::cache::remove_unused_with(&c.path, probe).await;

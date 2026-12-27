@@ -12,11 +12,13 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Keep, PrHead, Prober, Report, ask, judge_submodules, lent, scratch_merge};
+use super::{Keep, PrHead, Prober, Report, ask, borrowed, judge_submodules, lent, scratch_merge};
 use crate::tmpdir::repos;
 
 /// How long one folder may take. A repository not looked at by then is kept.
 const FOLDER_LIMIT: Duration = Duration::from_secs(120);
+/// How long a retire's report may take, all folders together.
+const RETIRE_LIMIT: Duration = Duration::from_secs(20);
 const FETCH_LIMIT: Duration = Duration::from_secs(60);
 /// Past either, ignored files are not compared, and the copy is kept.
 const MAX_FILES: usize = 20_000;
@@ -107,29 +109,89 @@ fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// What one remote URL stands for, so two spellings of one remote compare.
-fn remote_key(url: &str, at: &Path) -> String {
-    if let Some(path) = repos::local_path(url) {
-        return real(&at.join(path)).to_string_lossy().into_owned();
-    }
-    crate::fleet_config::slug_from_url(url).unwrap_or_else(|| {
-        url.trim_end_matches('/')
-            .trim_end_matches(".git")
-            .to_string()
-    })
+/// `lent` among the clones of `repos`: a linked worktree borrows through its repository.
+pub(super) fn lent_among(repos: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Keep> {
+    let clones: Vec<PathBuf> = repos
+        .iter()
+        .filter(|r| r.join(".git").is_dir())
+        .cloned()
+        .collect();
+    lent(&clones)
 }
 
-fn origin(repo: &Path) -> Option<String> {
-    let common = repos::common_dir(repo)?;
-    let out = crate::git::untrusted(repo, &["config", "--file"])
+fn origin_url(common: &Path) -> Option<String> {
+    let out = crate::git::untrusted(common, &["config", "--file"])
         .arg(common.join("config"))
         .args(["--get", "remote.origin.url"])
         .output()
         .ok()?;
     let url = String::from_utf8(out.stdout).ok()?;
     let url = url.trim();
-    let at = common.parent().unwrap_or(repo);
-    (!url.is_empty()).then(|| remote_key(url, at))
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+/// The checkout among `checkouts` the repository with `common` is a copy of: it has the same
+/// remote, or it was cloned from that checkout, a worktree of it, or a copy of one.
+fn checkout_of(common: &Path, checkouts: &[PathBuf], follow: usize) -> Option<PathBuf> {
+    let url = origin_url(common)?;
+    let path = repos::local_remote(common, &url);
+    if let Some(from) = path.as_deref().and_then(repos::repository_at) {
+        let from = real(&from);
+        let same = |c: &&PathBuf| repos::common_dir(c).is_some_and(|d| real(&d) == from);
+        if let Some(checkout) = checkouts.iter().find(same) {
+            return Some(checkout.clone());
+        }
+        if follow > 0
+            && let Some(checkout) = checkout_of(&from, checkouts, follow - 1)
+        {
+            return Some(checkout);
+        }
+    }
+    let key = |url: &str, path: Option<PathBuf>| match path {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => crate::fleet_config::slug_from_url(url).unwrap_or_else(|| {
+            url.trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string()
+        }),
+    };
+    let wanted = key(&url, path);
+    checkouts.iter().find_map(|c| {
+        let theirs = repos::common_dir(c)?;
+        let url = origin_url(&theirs)?;
+        let path = repos::local_remote(&theirs, &url);
+        (key(&url, path) == wanted).then(|| c.clone())
+    })
+}
+
+/// Whether the repository at `repo`, under `root`, is one a test left though its remote looks
+/// real: it lies in a folder a test names (`.tmp…`, `af-sweep-…`) or its remote is on this
+/// machine's loopback, and no connected checkout has that remote.
+pub(super) fn a_tests(repo: &Path, root: &Path, checkouts: &[PathBuf]) -> bool {
+    let Some(common) = repos::common_dir(repo) else {
+        return false;
+    };
+    let loopback = origin_url(&common).is_some_and(|url| {
+        ["://127.0.0.1", "://localhost", "://[::1]"]
+            .iter()
+            .any(|h| url.contains(h))
+    });
+    (loopback || super::leftover::a_tests_name(repo, root))
+        && checkout_of(&common, checkouts, 5).is_none()
+}
+
+/// Of `found` under `root`, the repositories that could be somebody's work.
+fn of_work(
+    found: &[PathBuf],
+    root: &Path,
+    temp: &[PathBuf],
+    checkouts: &[PathBuf],
+) -> Vec<PathBuf> {
+    found
+        .iter()
+        .filter(|r| repos::could_be_work(r, temp) && !a_tests(r, root, checkouts))
+        .cloned()
+        .collect()
 }
 
 /// The proof, with what it asked a checkout once.
@@ -166,14 +228,13 @@ impl Prover {
         if nothing_in_it(&dir).await {
             return Verdict::default();
         }
-        let Some(url) = origin(&dir) else {
-            return Verdict::failing("it has no origin to compare with");
+        let Some(common) = repos::common_dir(&dir) else {
+            return Verdict::failing("its .git cannot be read");
         };
-        let checkout = self
-            .checkouts
-            .iter()
-            .find(|c| origin(c).as_deref() == Some(url.as_str()));
-        let Some(checkout) = checkout.cloned() else {
+        if origin_url(&common).is_none() {
+            return Verdict::failing("it has no origin to compare with");
+        }
+        let Some(checkout) = checkout_of(&common, &self.checkouts, 5) else {
             return Verdict::failing("no connected checkout on this host has its remote");
         };
         let (env, ignored) = compare_ignored(&dir, &checkout).await;
@@ -297,24 +358,56 @@ impl Prover {
             return known.clone();
         }
         let at = checkout.to_path_buf();
-        let fetched = tokio::task::spawn_blocking(move || {
-            let args = ["fetch", "--quiet", "--prune", "origin"];
-            let mut fetch = crate::git::untrusted(&at, &args);
-            fetch.env("GIT_TERMINAL_PROMPT", "0");
-            crate::kill::limited_sync(fetch, FETCH_LIMIT).is_ok_and(|o| o.status.success())
-        })
-        .await
-        .unwrap_or(false);
+        let tips = tokio::task::spawn_blocking(move || fetch_tips(&at))
+            .await
+            .unwrap_or_default();
         let mut all = None;
-        if fetched {
-            let args = ["--no-replace-objects", "rev-list", "--remotes=origin"];
-            if let Ok(list) = say(checkout, &args).await {
-                all = Some(list.lines().map(str::to_string).collect());
+        match tips {
+            Some(tips) if tips.is_empty() => all = Some(HashSet::new()),
+            Some(tips) => {
+                let mut args = vec!["--no-replace-objects", "rev-list"];
+                args.extend(tips.iter().map(String::as_str));
+                if let Ok(list) = say(checkout, &args).await {
+                    all = Some(list.lines().map(str::to_string).collect());
+                }
             }
+            None => {}
         }
         self.upstream.insert(checkout.to_path_buf(), all.clone());
         all
     }
+}
+
+/// The tips of the branches `origin` has now, their objects fetched into the checkout at `at`.
+/// No ref of it and no `FETCH_HEAD` is written: a remote-tracking ref of a deleted branch can be
+/// the last thing that holds its commits.
+fn fetch_tips(at: &Path) -> Option<Vec<String>> {
+    let run = |args: &[&str]| {
+        let mut all = vec!["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+        all.extend(args);
+        let mut git = crate::git::untrusted(at, &all);
+        git.env("GIT_TERMINAL_PROMPT", "0");
+        crate::kill::limited_sync(git, FETCH_LIMIT)
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let heads = run(&["ls-remote", "--heads", "origin"])?;
+    let heads = String::from_utf8(heads.stdout).ok()?;
+    let (tips, names): (Vec<&str>, Vec<&str>) =
+        heads.lines().filter_map(|l| l.split_once('\t')).unzip();
+    if !names.is_empty() {
+        let mut args = vec![
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+        ];
+        args.extend(names);
+        run(&args)?;
+    }
+    Some(tips.into_iter().map(str::to_string).collect())
 }
 
 fn scratch_in_progress(dir: &Path) -> bool {
@@ -591,20 +684,16 @@ pub(crate) async fn settle(
     let held = real(held);
     match probe(&held).await {
         Ok(p) if p.holders.is_empty() => {}
-        Ok(_) => return Err("a process is in it".into()),
+        Ok(_) => return Err(BUSY.into()),
         Err(e) => return Err(e),
     }
     let walk = held.clone();
+    let connected = checkouts.to_vec();
     let (repos, work) = tokio::task::spawn_blocking(move || {
         let repos = repos::find(&walk);
         // `<base>/.held/<session>/<name>`: what was in the scratch names remotes under `base`.
         let temp = repos::temp_roots(walk.ancestors().nth(3).unwrap_or(&walk));
-        let work: Vec<PathBuf> = repos
-            .found
-            .iter()
-            .filter(|r| repos::could_be_work(r, &temp))
-            .cloned()
-            .collect();
+        let work = of_work(&repos.found, &walk, &temp, &connected);
         (repos, work)
     })
     .await
@@ -613,28 +702,43 @@ pub(crate) async fn settle(
     for tree in work.iter().filter(|r| r.join(".git").is_file()) {
         let _ = super::git(tree, &["worktree", "repair"]).await;
     }
-    let lent = lent(&repos.found).map_err(|k| k.to_string())?;
+    let lent = lent_among(&work).map_err(|k| k.to_string())?;
     let mut prover = Prover::new(checkouts, pr_head);
     let mut out = Settled {
         rubbish: repos.found.len() - work.len(),
         ..Settled::default()
     };
+    let mut keep: Vec<PathBuf> = repos.unread.iter().map(|p| real(p)).collect();
+    let mut passing = Vec::new();
     for repo in &work {
-        let mut verdict = match Instant::now() < until {
+        let verdict = match Instant::now() < until {
             true => prover.judge(repo, &lent).await,
             false => Verdict::failing("not looked at in time"),
         };
-        // Asked again right before the removal.
-        if verdict.fails.is_none() {
-            verdict = prover.judge(repo, &lent).await;
-        }
         match verdict.fails {
-            None => crate::tmpdir::remove(repo).map_err(|e| e.to_string())?,
-            Some(_) => out.kept.push((repo.clone(), verdict.line())),
+            None => passing.push(repo.clone()),
+            Some(_) => {
+                keep.extend(needed_by(repo, &held));
+                out.kept.push((repo.clone(), verdict.line()));
+            }
         }
     }
-    let mut keep: Vec<PathBuf> = out.kept.iter().map(|(r, _)| r.clone()).collect();
-    keep.extend(repos.unread.iter().map(|p| real(p)));
+    // The innermost first, so one that holds a kept one is seen to.
+    passing.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for repo in passing {
+        if keep.iter().any(|k| k.starts_with(&repo)) {
+            continue;
+        }
+        // Asked again right before the removal.
+        let verdict = prover.judge(&repo, &lent).await;
+        match verdict.fails {
+            None => crate::tmpdir::remove(&repo).map_err(|e| e.to_string())?,
+            Some(_) => {
+                keep.extend(needed_by(&repo, &held));
+                out.kept.push((repo, verdict.line()));
+            }
+        }
+    }
     let root = held.clone();
     tokio::task::spawn_blocking(move || prune(&root, &keep))
         .await
@@ -642,6 +746,44 @@ pub(crate) async fn settle(
         .map_err(|e| e.to_string())?;
     out.gone = !held.exists();
     Ok(out)
+}
+
+/// The folders in `held` that the kept repository at `repo` cannot do without: itself, its git
+/// dir, the stores it borrows objects from, and a remote that is a repository here.
+fn needed_by(repo: &Path, held: &Path) -> Vec<PathBuf> {
+    let mut out = vec![repo.to_path_buf()];
+    let mut todo = vec![repo.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        let Some(common) = repos::repository_at(&at) else {
+            continue;
+        };
+        let remotes = repos::remotes(&common).unwrap_or_default();
+        let from = remotes
+            .iter()
+            .filter_map(|url| repos::local_remote(&common, url));
+        let stores = borrowed(&at).unwrap_or_default();
+        // `<repository>/.git/objects`, or `<bare>/objects`.
+        let stores = stores.iter().filter_map(|s| {
+            let git = s.parent()?;
+            match git.file_name() {
+                Some(n) if n == ".git" => git.parent(),
+                _ => Some(git),
+            }
+        });
+        let next: Vec<PathBuf> = from
+            .chain(stores.map(Path::to_path_buf))
+            // The whole clone a worktree belongs to, or a bare repository.
+            .chain([match common.file_name() {
+                Some(n) if n == ".git" => common.parent().unwrap_or(&common).to_path_buf(),
+                _ => common.clone(),
+            }])
+            .map(|p| real(&p))
+            .filter(|p| p.starts_with(held) && !out.contains(p))
+            .collect();
+        out.extend(next.iter().cloned());
+        todo.extend(next);
+    }
+    out
 }
 
 /// Removes `at` but for the folders of `keep` and what leads to them.
@@ -661,6 +803,9 @@ fn prune(at: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// A process still in the folder: it is asked again, and nothing is said yet.
+const BUSY: &str = "a process is in it";
 
 /// The record beside a kept folder: its first line is the folder, the rest what is said of it.
 fn record_of(held: &Path) -> PathBuf {
@@ -712,21 +857,35 @@ pub(crate) async fn sweep_held(
     let mut tell = Vec::new();
     for (held, agent) in held_dirs(base, host) {
         let record = record_of(&held);
-        let said = record.exists();
+        // One a process was in is told once it can be looked at.
+        let said =
+            std::fs::read_to_string(&record).is_ok_and(|t| !t.ends_with(&format!("{BUSY}\n")));
         if said && !again {
             continue;
         }
-        let settled = match settle(&held, checkouts, probe, pr_head).await {
-            Ok(s) => s,
+        let words = match settle(&held, checkouts, probe, pr_head).await {
+            Ok(settled) => {
+                if settled.gone {
+                    rep.removed.push(held.display().to_string());
+                }
+                settled.words(&real(&held))
+            }
             Err(why) => {
-                rep.keep(held.display().to_string(), 0, Keep::unproven(why));
-                continue;
+                rep.keep(held.display().to_string(), 0, Keep::unproven(&why));
+                if why == BUSY {
+                    let text = format!("{}\nnot looked at yet: {BUSY}\n", held.display());
+                    if !said && let Err(e) = std::fs::write(&record, text) {
+                        eprintln!("agent-fleet host: {}: {e}", record.display());
+                    }
+                    continue;
+                }
+                let at = held.display();
+                Some(format!(
+                    "kept from a closed agent's scratch, in {at}: not looked into: {why}"
+                ))
             }
         };
-        if settled.gone {
-            rep.removed.push(held.display().to_string());
-        }
-        match settled.words(&real(&held)) {
+        match words {
             Some(words) => {
                 let text = format!("{}\n{words}\n", held.display());
                 if let Err(e) = std::fs::write(&record, text) {
@@ -759,28 +918,27 @@ pub(crate) fn held_records(base: &Path, host: &str) -> Vec<(PathBuf, String, Str
 }
 
 /// What a retire says of one folder the fleet knows an agent leaves: its size, its secret files,
-/// and each repository with what becomes of it.
-pub(crate) async fn stays(folder: &Path, checkouts: &[PathBuf], pr_head: PrHead) -> String {
-    let until = Instant::now() + FOLDER_LIMIT;
+/// and each repository with what becomes of it. What is not looked at by `until` is said so.
+pub(crate) async fn stays(
+    folder: &Path,
+    checkouts: &[PathBuf],
+    pr_head: PrHead,
+    until: tokio::time::Instant,
+) -> String {
     let at = folder.to_path_buf();
-    let (size, repos, work, mut loose) = match tokio::task::spawn_blocking(move || {
+    let connected = checkouts.to_vec();
+    let looked = tokio::task::spawn_blocking(move || {
         let size = crate::tmpdir::sizes(&at);
         let repos = repos::find(&at);
         let temp = repos::temp_roots(&at);
-        let work: Vec<PathBuf> = repos
-            .found
-            .iter()
-            .filter(|r| repos::could_be_work(r, &temp))
-            .cloned()
-            .collect();
+        let work = of_work(&repos.found, &at, &temp, &connected);
         let mut loose = Vec::new();
         secret_files(&at, &at, &repos.found, &mut loose);
         (size, repos, work, loose)
-    })
-    .await
-    {
-        Ok(found) => found,
-        Err(e) => return format!("{}: not looked at: {e}", folder.display()),
+    });
+    let (size, repos, work, mut loose) = match tokio::time::timeout_at(until, looked).await {
+        Ok(Ok(found)) => found,
+        _ => return format!("{}: not looked at in time", folder.display()),
     };
     // What removing it would free is known only where no two files share blocks.
     let size = match size.exact && size.own_blocks {
@@ -795,22 +953,25 @@ pub(crate) async fn stays(folder: &Path, checkouts: &[PathBuf], pr_head: PrHead)
             named(&loose)
         ));
     }
-    let lent = match lent(&repos.found) {
+    let lent = match lent_among(&work) {
         Ok(lent) => lent,
         Err(why) => return format!("{out}; not looked into: {why}"),
     };
     let mut prover = Prover::new(checkouts, pr_head);
     for repo in work.iter().take(NAMED) {
-        let verdict = match Instant::now() < until {
-            true => prover.judge(repo, &lent).await,
-            false => Verdict::failing("not looked at in time"),
-        };
+        let verdict = tokio::time::timeout_at(until, prover.judge(repo, &lent))
+            .await
+            .unwrap_or_else(|_| Verdict::failing("not looked at in time"));
         let at = repo.strip_prefix(folder).unwrap_or(repo);
+        let at = match at.as_os_str().is_empty() {
+            true => ".".into(),
+            false => at.display().to_string(),
+        };
         let fate = match verdict.fails {
             None => "goes",
             Some(_) => "stays",
         };
-        out.push_str(&format!("; {} {fate}: {}", at.display(), verdict.line()));
+        out.push_str(&format!("; {at} {fate}: {}", verdict.line()));
     }
     if work.len() > NAMED {
         out.push_str(&format!("; {} more repositories", work.len() - NAMED));
@@ -822,30 +983,45 @@ pub(crate) async fn stays(folder: &Path, checkouts: &[PathBuf], pr_head: PrHead)
     out
 }
 
-/// What a retire of `agent` says it leaves outside its worktree `own`: its temp dir, the
-/// scratchpads its running sessions record, and the other trees its processes ran in. `None`:
-/// the fleet knows of none.
-pub(crate) async fn left(
-    agent: &str,
-    own: Option<&str>,
-    data_dir: &Path,
-    temp: Option<PathBuf>,
-    configs: Vec<PathBuf>,
-    checkouts: &[PathBuf],
-    pr_head: PrHead,
-) -> Option<String> {
+/// The scratchpads the running processes of `agent` record. Asked before its pane closes.
+pub(crate) async fn pads_of(agent: &str, configs: Vec<PathBuf>) -> BTreeSet<PathBuf> {
     let id = agent.to_string();
-    let pads = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let procs = crate::scan::Procs::read();
         let pids = procs.0.keys().filter(|&&pid| {
             crate::scan::env_mark(pid).and_then(|m| m.agent).as_deref() == Some(id.as_str())
         });
         pids.flat_map(|&pid| crate::transcripts::scratchpads_of(&configs, pid))
-            .collect::<BTreeSet<_>>()
+            .collect()
     })
     .await
-    .unwrap_or_default();
-    let temp = temp.filter(|t| t.is_dir());
+    .unwrap_or_default()
+}
+
+/// What a retire of `agent` says it leaves outside its worktree `own`: its temp dir `temp` or
+/// what was moved aside of it, the scratchpads `pads`, and the other trees its processes ran in.
+/// `None`: the fleet knows of none.
+pub(crate) async fn left(
+    agent: &str,
+    own: Option<&str>,
+    data_dir: &Path,
+    temp: Option<PathBuf>,
+    pads: BTreeSet<PathBuf>,
+    checkouts: &[PathBuf],
+    pr_head: PrHead,
+) -> Option<String> {
+    let until = tokio::time::Instant::now() + RETIRE_LIMIT;
+    let temp = temp.and_then(|t| {
+        if t.is_dir() {
+            return Some(t);
+        }
+        let base = t.ancestors().nth(2)?;
+        let host = crate::state::agent_host(agent)?;
+        held_dirs(base, host)
+            .into_iter()
+            .rfind(|(_, a)| a == agent)
+            .map(|(held, _)| held)
+    });
     let mut folders: Vec<PathBuf> = temp.iter().cloned().collect();
     folders
         .extend(pads.into_iter().filter(|p| {
@@ -871,7 +1047,7 @@ pub(crate) async fn left(
     }
     let mut lines = Vec::new();
     for folder in &folders {
-        lines.push(stays(folder, checkouts, pr_head).await);
+        lines.push(stays(folder, checkouts, pr_head, until).await);
     }
     lines.extend(
         trees
@@ -1193,11 +1369,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_that_cannot_be_looked_into_is_said_once_and_stays() {
+        let f = Fixture::new();
+        let copy = f.clone_of("copy");
+        std::fs::create_dir_all(copy.join(".git/objects/info/alternates")).unwrap();
+        crate::tmpdir::remove_logged(&f.scratch);
+        let mut rep = Report::default();
+        let told = sweep_held(&f.base, "h", &[], false, idle(), no_pr, &mut rep).await;
+        assert!(
+            told.len() == 1 && told[0].1.contains("not looked into"),
+            "{told:?}"
+        );
+        let again = sweep_held(&f.base, "h", &[], true, idle(), no_pr, &mut rep).await;
+        assert!(again.is_empty());
+        assert!(held_records(&f.base, "h")[0].0.join("copy").is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_and_a_borrower_of_a_clone_in_the_same_scratch_are_work_after_the_move() {
+        let f = Fixture::new();
+        let main = f.clone_of("main");
+        git(&main, &["worktree", "add", "-q", "--detach", "../tree"]);
+        put(&f.scratch.join("tree/new"), "uncommitted");
+        let from = main.to_str().unwrap();
+        git(&f.scratch, &["clone", "-q", "--shared", from, "shared"]);
+        put(&f.scratch.join("shared/new"), "uncommitted");
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h")[0].0.clone();
+        f.settle(&held, no_pr).await;
+        assert!(held.join("tree/new").is_file() && held.join("shared/new").is_file());
+        // git still reads both: the worktree's repository and the borrowed objects are there.
+        git(&held.join("tree"), &["status"]);
+        git(&held.join("shared"), &["log", "--oneline"]);
+    }
+
+    #[tokio::test]
+    async fn a_clone_of_a_clone_in_the_scratch_keeps_its_commits_at_every_pass() {
+        let f = Fixture::new();
+        let review = f.clone_of("review");
+        let from = review.to_str().unwrap();
+        git(&f.scratch, &["clone", "-q", from, "try"]);
+        let tried = f.scratch.join("try");
+        git(&tried, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h")[0].0.clone();
+        for _ in 0..2 {
+            let got = f.settle(&held, no_pr).await;
+            assert_eq!(got.kept.len(), 1, "{got:?}");
+            assert!(held.join("try/.git").is_dir() && held.join("review/.git").is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_inside_a_test_repository_and_one_at_the_root_are_found() {
+        let f = Fixture::new();
+        rubbish(&f.scratch.join("test"), None);
+        let from = f.origin.to_str().unwrap();
+        git(&f.scratch, &["clone", "-q", from, "test/real"]);
+        let real = f.scratch.join("test/real");
+        git(&real, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h")[0].0.clone();
+        let got = f.settle(&held, no_pr).await;
+        assert!(held.join("test/real/.git").is_dir(), "{got:?}");
+        assert!(!held.join("test/f").exists());
+
+        std::fs::create_dir_all(&f.scratch).unwrap();
+        git(&f.scratch, &["clone", "-q", from, "."]);
+        git(&f.scratch, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h");
+        assert_eq!(held.len(), 2);
+        let root = held.iter().find(|(h, _)| h.join(".git").is_dir()).unwrap();
+        assert_eq!(f.settle(&root.0, no_pr).await.kept.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_copy_cloned_from_the_checkout_is_its_copy_and_no_ref_of_the_checkout_moves() {
+        let f = Fixture::new();
+        git(&f.origin, &["branch", "gone"]);
+        git(&f.checkout, &["fetch", "-q", "origin"]);
+        git(&f.origin, &["branch", "-D", "gone"]);
+        let from = f.checkout.to_str().unwrap();
+        git(&f.scratch, &["clone", "-q", from, "local"]);
+        assert_eq!(f.judge(&f.scratch.join("local")).await.fails, None);
+        git(
+            &f.checkout,
+            &["rev-parse", "--verify", "refs/remotes/origin/gone"],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_test_folders_repository_with_a_made_up_remote_goes_unless_a_checkout_has_it() {
+        let f = Fixture::new();
+        for (at, url) in [
+            (".tmpAbc/co", "https://github.com/o/r"),
+            ("forge/co", "http://127.0.0.1:1/team/app"),
+        ] {
+            put(
+                &f.scratch.join(at).join(".git/config"),
+                &format!("[remote \"origin\"]\n\turl = {url}\n"),
+            );
+        }
+        let real = f.clone_of(".tmpReal");
+        git(&real, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        crate::tmpdir::remove_logged(&f.scratch);
+        let held = held_dirs(&f.base, "h")[0].0.clone();
+        let got = f.settle(&held, no_pr).await;
+        assert_eq!((got.kept.len(), got.rubbish), (1, 2), "{got:?}");
+        assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc").exists());
+    }
+
+    #[tokio::test]
     async fn a_retire_names_what_it_leaves_env_files_first() {
         let f = Fixture::new();
         put(&f.clone_of("copy").join(".env"), "K=9");
         put(&f.scratch.join("x/prod.pem"), "p");
-        let said = stays(&f.scratch, std::slice::from_ref(&f.checkout), no_pr).await;
+        let until = tokio::time::Instant::now() + RETIRE_LIMIT;
+        let said = stays(&f.scratch, std::slice::from_ref(&f.checkout), no_pr, until).await;
         assert!(
             said.contains("; env or secret files outside repositories: x/prod.pem"),
             "{said}"
