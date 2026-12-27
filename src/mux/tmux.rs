@@ -1559,8 +1559,6 @@ mod tests {
         fake.to_string_lossy().into_owned()
     }
 
-    /// A pane that ends between the list and the process table is not one its agent left: that
-    /// would take the agent down before its close, which then cleans nothing.
     /// A list asks for the arguments of no process, also with an `agent-fleet` one running.
     #[tokio::test]
     async fn a_list_of_panes_reads_no_process_arguments() {
@@ -1582,6 +1580,8 @@ mod tests {
         assert_eq!(srv.tmux.args_read.load(Ordering::Relaxed), 0);
     }
 
+    /// A pane that ends between the list and the process table is not one its agent left: that
+    /// would take the agent down before its close, which then cleans nothing.
     #[tokio::test]
     async fn a_pane_that_ends_during_a_poll_is_gone_not_left_by_its_agent() {
         let Some(srv) = Server::start() else { return };
