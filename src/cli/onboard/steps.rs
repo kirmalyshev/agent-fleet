@@ -637,13 +637,33 @@ fn herdr_command(session: &str) -> String {
 }
 
 /// The command that closes `pane` alone: its window or workspace may hold the person's own.
-fn close_command(kind: MuxKind, instance: &str, session: &str, pane: &str) -> String {
-    let pane = sh_quote(&visible_line(pane));
-    if kind == MuxKind::Tmux {
-        let server = sh_quote(&format!("agent-fleet-{instance}"));
-        return format!("tmux -L {server} kill-pane -t {pane}");
+/// `ours`: the session `setup` works in. None for an agent of another session or multiplexer: a
+/// pane of the same name there is some other pane, maybe the person's own.
+fn close_command(
+    kind: MuxKind,
+    instance: &str,
+    ours: &str,
+    session: &str,
+    pane: &str,
+) -> Option<String> {
+    // What runs in a pane shows in its name, as `remote_pane::find` reads it.
+    let tmux = pane.starts_with('%');
+    let same = match kind {
+        MuxKind::Tmux => tmux,
+        MuxKind::Herdr => !tmux && !pane.starts_with("term_") && !pane.starts_with("t3"),
+        _ => false,
+    };
+    if !same || session != ours {
+        return None;
     }
-    format!("{} pane close {pane}", herdr_command(session))
+    let pane = sh_quote(&visible_line(pane));
+    Some(match kind {
+        MuxKind::Tmux => {
+            let server = sh_quote(&format!("agent-fleet-{instance}"));
+            format!("tmux -L {server} kill-pane -t {pane}")
+        }
+        _ => format!("{} pane close {pane}", herdr_command(session)),
+    })
 }
 
 /// What a person reads when herdr will not close the `name`'s pane without the worktree
@@ -2107,6 +2127,8 @@ fn visible_line(s: &str) -> String {
 struct InTheWay<'a> {
     id: &'a str,
     host: &'a str,
+    /// The session its id names.
+    session: &'a str,
     /// Its pane, when it is on this computer.
     pane: Option<&'a str>,
     here: bool,
@@ -2119,7 +2141,7 @@ fn how_to_end(
     agents: &[InTheWay<'_>],
     coordinator: bool,
     attach: &str,
-    close: &dyn Fn(&str) -> String,
+    close: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Vec<String> {
     let name = |a: &InTheWay<'_>| visible_line(agent_id::short(a.id));
     if coordinator {
@@ -2142,10 +2164,17 @@ fn how_to_end(
     // No comment behind a command: zsh, typed at, takes `#` for one more argument.
     for a in agents {
         match a.pane {
-            Some(pane) => {
-                lines.push(format!("  {}:", name(a)));
-                lines.push(format!("    {}", close(pane)));
-            }
+            Some(pane) => match close(a.session, pane) {
+                Some(command) => {
+                    lines.push(format!("  {}:", name(a)));
+                    lines.push(format!("    {command}"));
+                }
+                None => lines.push(format!(
+                    "  {}: it runs in the session `{}`, not where setup works, end it there",
+                    name(a),
+                    visible_line(a.session)
+                )),
+            },
             None if a.here => lines.push(format!("  {}: it has no pane to close", name(a))),
             None => lines.push(format!(
                 "  {}: it runs on {}, end it there",
@@ -2164,7 +2193,7 @@ async fn refuse_with_agents(
     ctx: &Ctx,
     ours: Option<&str>,
     attach: &str,
-    close: &dyn Fn(&str) -> String,
+    close: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Result<()> {
     let known = state(ctx).await;
     if known.is_none() {
@@ -2199,6 +2228,7 @@ async fn refuse_with_agents(
                     Some(InTheWay {
                         id,
                         host: &agent.host,
+                        session: agent_id::agent_place(id).map_or("", |(_, session)| session),
                         pane: agent.pane.as_deref().filter(|_| here),
                         here,
                     })
@@ -2336,8 +2366,11 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 MuxKind::Tmux => format!("tmux -L agent-fleet-{} attach", ctx.cli.instance),
                 _ => "herdr".to_string(),
             };
-            // No pane or server on record: the session is the default one.
-            let shut = |pane: &str| close_command(kind, &ctx.cli.instance, "default", pane);
+            let answers = Answers::default();
+            let ours = session_of(dir, &answers, &made, None, kind, &ctx.cli.instance);
+            let shut = |session: &str, pane: &str| {
+                close_command(kind, &ctx.cli.instance, &ours, session, pane)
+            };
             refuse_with_agents(&ctx, None, &attach, &shut).await?;
             let _moving = removing(&ctx.paths.dir)?;
             remove_services(&ctx)?;
@@ -2381,7 +2414,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         Some(mux) => to_open(mux, &session).0,
         None => herdr_command(&session),
     };
-    let shut = |pane: &str| close_command(kind, &ctx.cli.instance, &session, pane);
+    let shut = |its: &str, pane: &str| close_command(kind, &ctx.cli.instance, &session, its, pane);
     refuse_with_agents(&ctx, ours.as_deref(), &attach, &shut).await?;
     if let Some(pane) = made.pane(Role::Coordinator).filter(|_| ours.is_some()) {
         let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
@@ -2552,10 +2585,13 @@ mod tests {
         let agent = |pane| InTheWay {
             id: "agent:h/s/s-one",
             host: "h",
+            session: "work",
             pane,
             here: true,
         };
-        let shut = |pane: &str| close_command(MuxKind::Herdr, "default", "work", pane);
+        let shut = |session: &str, pane: &str| {
+            close_command(MuxKind::Herdr, "default", "work", session, pane)
+        };
         let asked = how_to_end(&[agent(Some("w4:p1"))], true, "herdr", &shut).join("\n");
         assert!(
             asked.contains("End the agent s-one, then tell me."),
@@ -2571,7 +2607,20 @@ mod tests {
             "{alone}"
         );
         assert!(!alone.contains('#'), "{alone}");
-        let tmux = close_command(MuxKind::Tmux, "default", "s", "%3");
+        // The same pane name in another session is another pane.
+        let elsewhere = InTheWay {
+            session: "mine",
+            ..agent(Some("w4:p1"))
+        };
+        let both = [agent(Some("w4:p1")), elsewhere];
+        let said = how_to_end(&both, false, "herdr", &shut).join("\n");
+        assert_eq!(said.matches("pane close w4:p1").count(), 1, "{said}");
+        assert!(said.contains("it runs in the session `mine`"), "{said}");
+        // Nor is a tmux or a chat pane one of herdr's.
+        for pane in ["%3", "term_1", "t3seat"] {
+            assert_eq!(shut("work", pane), None, "{pane}");
+        }
+        let tmux = close_command(MuxKind::Tmux, "default", "s", "s", "%3").unwrap();
         assert!(tmux.contains(" kill-pane -t "), "{tmux}");
         assert!(alone.contains("ends that agent"), "{alone}");
     }
