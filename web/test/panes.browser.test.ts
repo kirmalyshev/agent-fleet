@@ -238,6 +238,22 @@ test('the light theme colours the terminal for a light screen, and the dark one 
 /** One more write at the pane's own size. */
 const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
 
+test('the terminal made anew under the one who types keeps the keys: the system turns dark (#2719)', () =>
+  hub.open('#tab=kanban&token=good', {...DESK, colorScheme: 'light'}, async page => {
+    const pane = await live(page);
+    await page.locator('[data-pane] .xterm-screen').click();
+    const fill = () => page.locator('[data-pane] .xterm-scrollable-element').evaluate(node => getComputedStyle(node).backgroundColor);
+    const light = await fill();
+    await page.emulateMedia({colorScheme: 'dark'});
+    await page.waitForFunction(was => getComputedStyle(document.querySelector('[data-pane] .xterm-scrollable-element')!).backgroundColor !== was, light);
+    await page.getByText('Typing goes to this pane.').waitFor();
+    const address = page.url();
+    await page.keyboard.type('gi');
+    await page.waitForTimeout(300);
+    assert.equal(page.url(), address);
+    assert.deepEqual(pane.said.flatMap(m => ((m as {type: string}).type === 'text' ? [(m as {text: string}).text] : [])), ['g', 'i']);
+  }));
+
 // A program that prints what its terminal answered a colour query sets that colour (#1850).
 test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {

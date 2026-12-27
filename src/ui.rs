@@ -1519,6 +1519,7 @@ mod tests {
         let withdrawn = Known::AskWithdrawn(AskWithdrawn {
             reason: "moot".into(),
             answer: Some("drop it".into()),
+            standing: None,
         });
         s.apply(&event(now, asker, Some(&second), withdrawn));
         let text = Card::of(&s, &second, now).unwrap().text();

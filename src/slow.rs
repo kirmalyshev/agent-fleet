@@ -1277,6 +1277,7 @@ pub(crate) async fn slow(host: &Host, state: &State, events: &[Event]) {
                     host.presence(Known::AskWithdrawn(crate::event::AskWithdrawn {
                         answer: None,
                         reason,
+                        standing: None,
                     }))
                     .re(ask),
                 )
@@ -3719,6 +3720,7 @@ mod tests {
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "cleared".into(),
+                standing: None,
             }),
         );
         w.re = Some("esc1".into());
