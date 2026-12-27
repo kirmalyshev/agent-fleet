@@ -854,6 +854,7 @@ impl Ask<'_> {
                 "  a service cannot read {repo}: the host could then not fetch it"
             ));
         }
+        lines.push(format!("  {}", units::MANAGER_ENDS));
         lines.push("No agent is ended or started again.".to_string());
         lines
     }

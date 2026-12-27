@@ -14,6 +14,11 @@ use crate::{kill, platform, service_unit, setup};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// Said with every yes to services: what keeps them all down, and what brings them back.
+pub(super) const MANAGER_ENDS: &str = "The services run under your user's service manager. If it \
+     ends (memory running out can end it), they all stay down until you run `sudo systemctl start \
+     user@$(id -u)` or restart the computer.";
+
 /// The services, in the order `--remove` takes them: the host reports its end to the hub, and
 /// tmux's end takes its panes.
 const ROLES: [&str; 3] = ["host", "hub", "tmux"];

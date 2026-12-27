@@ -346,12 +346,15 @@ fn wants_services(
     let what = format!(
         "{names} become services that start with the computer (and so do your other services)"
     );
+    if person {
+        say(note(units::MANAGER_ENDS));
+    }
     if person && ask(&format!("Shall {what} (yes/no)"), "no")? == "yes" {
         answers.agreed.push(Agreed::Services);
         return Ok(true);
     }
     Err(Halt::person(
-        format!("services need your yes: {what}"),
+        format!("services need your yes: {what}. {}", units::MANAGER_ENDS),
         "say yes with `agent-fleet setup --service --agreed services`, or leave out --service",
     ))
 }
