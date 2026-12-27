@@ -200,6 +200,11 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the untagged images a build left, each on its own proof (#2473). Off unless set:
+    /// without it the sweep only says how many would go. An older binary refuses the key: set
+    /// it once every binary on the machine knows it.
+    #[serde(default)]
+    pub docker_untagged: bool,
     /// Remove the scratch folders of agents that are not up, which the host otherwise only
     /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
     /// refuses the key: set it once every binary on the machine knows it.
@@ -242,6 +247,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            docker_untagged: false,
             remove_leftover_scratch: false,
             every: default_every(),
         }
@@ -637,31 +643,35 @@ pub enum Follows {
     Releases,
 }
 
-#[derive(Default, Deserialize)]
+/// The machine's `[update]` table.
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-struct UpdateConfig {
-    follow: Follows,
+pub struct UpdateConfig {
+    pub follow: Follows,
+    /// `false`: no program made on GitHub is downloaded (#2374). Nothing reads it yet; it is
+    /// accepted first, since a release that does not know a key here takes nothing.
+    #[allow(dead_code)]
+    pub download: Option<bool>,
 }
 
-/// The machine's `[update] follow`, `main` when there is no fleet.toml or no table. Only this
+/// The machine's `[update]`, `follow = "main"` when there is no fleet.toml or no table. Only this
 /// table is read: a mistake in another, or a key a newer version knows, must not keep a host from
 /// updating. An unknown value here, or a file that is no TOML, is an error: taking `main` for it
 /// would move a machine past every release, for good.
-pub fn update_follows(dir: &Path) -> Result<Follows> {
+pub fn update_config(dir: &Path) -> Result<UpdateConfig> {
     let p = file(dir);
     let src = match std::fs::read_to_string(&p) {
         Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Follows::Main),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
     };
     let mut table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
     let Some(update) = table.remove("update") else {
-        return Ok(Follows::Main);
+        return Ok(Default::default());
     };
-    let c: UpdateConfig = update
+    update
         .try_into()
-        .with_context(|| format!("{}: [update]", p.display()))?;
-    Ok(c.follow)
+        .with_context(|| format!("{}: [update]", p.display()))
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or

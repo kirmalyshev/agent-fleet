@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
+use super::commit::{NOT_WRITTEN, Since};
 use super::{Accepted, Hub, Reject, Scope, Shared, Tokens, canonical, error, reject, same};
 use crate::agent_id::{peer_of, short};
 use crate::event::{
@@ -173,6 +174,7 @@ impl Seat {
         let Ok(frame) = serde_json::from_str::<Frame>(said) else {
             return;
         };
+        let since = Since::now(&self.hub);
         let (req, done) = match frame {
             Frame::Reply { req, refused } => {
                 if let Some(waits) = self.link.pending.lock().unwrap().remove(&req) {
@@ -188,13 +190,23 @@ impl Seat {
                 (req, hub.peer_heard(&self.peer, &id, what))
             }
         };
-        let reply = Frame::Reply {
-            req,
-            refused: done.err(),
-        };
-        if let Ok(reply) = serde_json::to_string(&reply) {
-            let _ = self.link.out.send(reply);
-        }
+        // The far hub logs on this reply, so it waits for the commit as a request's answer does
+        // (`commit::committed`), off the link's own loop.
+        let (hub, out) = (self.hub.clone(), self.link.out.clone());
+        tokio::spawn(async move {
+            let done = if since.committed(&hub).await {
+                done
+            } else {
+                Err(NOT_WRITTEN.into())
+            };
+            let reply = Frame::Reply {
+                req,
+                refused: done.err(),
+            };
+            if let Ok(reply) = serde_json::to_string(&reply) {
+                let _ = out.send(reply);
+            }
+        });
     }
 }
 

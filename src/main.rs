@@ -34,6 +34,7 @@ mod dev;
 mod devin;
 mod did;
 mod doctor;
+mod ended;
 mod event;
 mod files;
 mod fleet_config;
@@ -65,6 +66,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_input;
 mod pane_setup;
 mod pane_shell;
 mod peers;
@@ -683,29 +685,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             )
             .await?;
         }
-        Cmd::Panes { cmd } => {
-            let Some(dir) = crate::fleet_config::machine_dir(&ctx.cli.instance) else {
-                bail!("this machine has no config folder");
-            };
-            let token_file = match cmd {
-                cli::PanesCmd::On { token_file } => Some(token_file.as_path()),
-                cli::PanesCmd::Off => None,
-            };
-            if token_file.is_some() {
-                println!(
-                    "{} `agent-fleet panes off` ends it.",
-                    remote_pane::WHO_READS
-                );
-            }
-            remote_pane::turn(&dir, token_file)?;
-            match token_file {
-                Some(_) => println!(
-                    "on: its running host connects by itself (`agent-fleet doctor` says if it \
-                     cannot)"
-                ),
-                None => println!("off: the board reads no pane of this machine"),
-            }
-        }
+        Cmd::Panes { cmd } => return cli::panes::run(&ctx, cmd),
         Cmd::Peer { .. } => return cli::peers::peer(&ctx).await,
         Cmd::MintToken { scope, out } => {
             if scope.starts_with("peer:") {
@@ -1467,6 +1447,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            f.extend(doctor::free_lead_findings(&lead_watch::offered(
+                &state,
+                crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
+            )));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1715,7 +1699,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}", ui::doctor(&f));
+                print!("{}{}", ui::doctor(&f), ui::heavy(&state, now));
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,

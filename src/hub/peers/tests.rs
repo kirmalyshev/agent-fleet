@@ -1,6 +1,7 @@
 //! Two hubs in one test (#2570): one dials the other, and a tell goes over and comes back.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -21,9 +22,13 @@ struct Side {
 }
 
 async fn side() -> Side {
-    let dir = tempfile::tempdir().unwrap();
     let hub = Hub::new(Store::memory().unwrap()).unwrap();
-    let hub: Shared = Arc::new(Mutex::new(hub));
+    serve(Arc::new(Mutex::new(hub))).await
+}
+
+/// `hub` over HTTP, with token files of its own.
+async fn serve(hub: Shared) -> Side {
+    let dir = tempfile::tempdir().unwrap();
     let tokens = Tokens::load(TOKEN.into(), &dir.path().join("hub-tokens")).unwrap();
     let app = super::super::router_shared(hub.clone(), tokens);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,6 +215,38 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     }
     let (status, said) = a.tell(LEAD, "peer:b/boss", "ASK").await;
     assert_eq!(status, 409, "{said}");
+}
+
+/// The far hub logs a tell on this hub's reply, so no reply says "taken" before the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tell_over_the_link_that_its_hub_cannot_commit_is_refused_and_logged_nowhere() {
+    let bed = crate::hub::commit::tests::bed();
+    let (a, b) = (side().await, serve(bed.hub.clone()).await);
+    a.up(LEAD, "ha").await;
+    b.up(BOSS, "hb").await;
+    let token = b.dir.path().join("for-a");
+    crate::hub::mint(&b.dir.path().join("hub-tokens"), "peer:a", &token).unwrap();
+    peers::add(a.dir.path(), &dialed("b", &b.url, &token)).unwrap();
+    while a.tell(LEAD, "peer:b/boss", "FYI").await.0 != 200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    bed.fail.store(true, Ordering::SeqCst);
+    let before = a.events();
+    let (status, said) = a.tell(LEAD, "peer:b/boss", "ASK").await;
+    assert_eq!(status, 409, "{said}");
+    assert!(said["error"].as_str().unwrap().contains("send it again"));
+    assert_eq!(a.events(), before);
+    assert!(
+        b.state()
+            .mail
+            .values()
+            .all(|m| m.msg.kind != TellKind::Ask.wire())
+    );
+
+    bed.fail.store(false, Ordering::SeqCst);
+    crate::hub::commit::tests::until_open(&bed).await;
+    assert_eq!(a.tell(LEAD, "peer:b/boss", "ASK").await.0, 200);
 }
 
 #[test]

@@ -153,8 +153,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `free-lead`, `old-tasks`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `ownerless`, `free-lead` and `old-tasks` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -818,6 +818,16 @@ fn mb(kb: u64) -> String {
     format!("{:.0} MB", kb as f64 / 1024.0)
 }
 
+/// `mb` of what lies at `path`, which may cost memory rather than disk (#2631).
+fn mb_at(path: &std::path::Path, kb: u64) -> String {
+    let of = if crate::sweep::lies_in_memory(path) {
+        " of memory"
+    } else {
+        ""
+    };
+    format!("{}{of}", mb(kb))
+}
+
 /// Adds to each `tmp` line what the host's last list of leftover scratch says keeps the dir.
 pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<String, String>) {
     for f in found {
@@ -897,7 +907,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
                 } else {
                     "; no agent up".into()
                 };
-                let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
+                let size = mb_at(&ae.path(), b / 1024);
+                let detail = format!("{size} in {}{up}", ae.path().display());
                 out.push(finding("tmp", &id, detail));
             }
         }
@@ -999,7 +1010,7 @@ pub async fn scratchpad_findings(
             format!(
                 "{secrets}{}{}; {owner}",
                 if exact { "" } else { "at least " },
-                mb(b / 1024)
+                mb_at(&pad, b / 1024)
             ),
         ));
     }
@@ -1305,6 +1316,35 @@ pub fn lead_findings(
             )
         })
         .collect()
+}
+
+/// `free-lead`: work a free lead could be given (#2576). `old-tasks`: tasks nobody holds that
+/// are too old to be offered.
+pub fn free_lead_findings(found: &crate::lead_advice::Offers) -> Vec<Finding> {
+    let mut out: Vec<Finding> = found
+        .offers
+        .iter()
+        .map(|o| {
+            let mut text = o.text();
+            if found.no_room {
+                text += " (no host has room now: the coordinator is not asked)";
+            }
+            finding("free-lead", &o.lead, text)
+        })
+        .collect();
+    if found.old > 0 {
+        out.push(finding(
+            "old-tasks",
+            "tasks",
+            format!(
+                "{} task(s) with no owner that nobody moved for {} days: give or close each \
+                 (`agent-fleet task ls`; `task add <task> --to <agent>`, `task rm <task>`)",
+                found.old,
+                crate::lead_advice::OLD.num_days()
+            ),
+        ));
+    }
+    out
 }
 
 /// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
@@ -3236,6 +3276,7 @@ mod tests {
             succeeds: false,
             scanned_at: Some(old),
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             with_cleanup: Vec::new(),
             session: String::new(),
@@ -4370,6 +4411,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -4458,6 +4500,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
@@ -4540,6 +4583,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now,
             started: None,
@@ -4606,6 +4650,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
@@ -4689,6 +4734,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now - reported_ago,
             started: None,
@@ -4753,6 +4799,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
@@ -5372,6 +5419,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -5453,6 +5501,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
@@ -5540,6 +5589,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -7235,6 +7285,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,

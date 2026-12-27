@@ -7,7 +7,7 @@
 //! proved by matching each level's real directory entries by their own encoding, never by
 //! guessing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::program::account::{Sessions, sessions_of};
@@ -171,6 +171,57 @@ fn named_in(
         owned.extend(mentioned.into_iter().cloned());
     }
     Ok(())
+}
+
+/// The herdr session an agent last ran: `agent_session.value`, and its program.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Session {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+}
+
+/// Where the host keeps, in its data folder, the session each of its agents last ran.
+pub(crate) const SESSIONS: &str = "sessions.json";
+
+/// What `save_sessions` wrote, for a reader that must change nothing: a file that cannot be
+/// read is said and stays where it is.
+pub(crate) fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>, String> {
+    let file = dir.join(SESSIONS);
+    let said = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
+    match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(said(&e)),
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| said(&e)),
+    }
+}
+
+/// The session process `pid` says it runs, by its `sessions/<pid>.json` in its own config
+/// folder; `None` when it wrote none. `Err`: its environment or the record cannot be read.
+pub fn session_held(pid: u32) -> Result<Option<String>, String> {
+    let env = crate::platform::environ(pid).ok_or("its environment cannot be read")?;
+    let var = |key: &str| {
+        env.split(|&b| b == 0)
+            .filter_map(|e| std::str::from_utf8(e).ok())
+            .find_map(|e| e.strip_prefix(key)?.strip_prefix('='))
+            .filter(|v| !v.is_empty())
+    };
+    let config = match (var("CLAUDE_CONFIG_DIR"), var("HOME")) {
+        (Some(set), _) => PathBuf::from(set),
+        (None, Some(home)) => Path::new(home).join(".claude"),
+        (None, None) => return Err("its environment names no home".into()),
+    };
+    let file = config.join(format!("sessions/{pid}.json"));
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("its session record cannot be read: {e}")),
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("its session record cannot be read: {e}"))?;
+    match record["sessionId"].as_str() {
+        Some(id) => Ok(Some(id.to_string())),
+        None => Err("its session record names no session".into()),
+    }
 }
 
 /// The scratchpads the session running as process `pid` records (#2033): its
