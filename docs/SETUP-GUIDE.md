@@ -70,9 +70,9 @@ You need the repository, written `OWNER/NAME`, and the folder on this computer t
 it. Find them yourself where you can. No copy yet: ask which folder to put it in, then
 `gh repo clone OWNER/NAME <folder>`.
 
-On Linux, and only for a new fleet, read
+On Linux, read
 [To have it start with the computer](#to-have-it-start-with-the-computer) before you go on: that
-question goes with this yes, and the services cannot be added to a running fleet later.
+question goes with this yes.
 
 Then ask the person for a yes. Tell them, in your own plain words:
 
