@@ -212,8 +212,9 @@ impl Server {
         })
     }
 
-    /// The builds of the commit `sha` as checks: the newest of each name, from its pipelines'
-    /// jobs, triggers and outside reports alike.
+    /// The builds of the commit `sha` as checks, triggers and outside reports too: GitLab lists
+    /// the last try of each job, of every pipeline of the commit, so a red job of an older
+    /// pipeline stays red.
     async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
         let path = format!("projects/{}/repository/commits/{sha}/statuses", self.id());
         let count = PAGE.to_string();
