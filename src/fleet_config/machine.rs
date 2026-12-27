@@ -648,9 +648,9 @@ pub enum Follows {
 #[serde(deny_unknown_fields, default)]
 pub struct UpdateConfig {
     pub follow: Follows,
-    /// `false`: no program made on GitHub is downloaded (#2374). Nothing reads it yet; it is
-    /// accepted first, since a release that does not know a key here takes nothing.
-    #[allow(dead_code)]
+    /// `false`: no program made on GitHub is downloaded (#2374); the host builds. A release that
+    /// does not know the key takes nothing, so it is written only once every host runs one that
+    /// does.
     pub download: Option<bool>,
 }
 

@@ -1224,7 +1224,7 @@ and neither is a change to wake on (#2097).
 
 Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
 `[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
-as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that `merge` does not merge there yet and a line starting with `/` is sent escaped, since GitLab runs such a line as a command. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+as not GitHub. A `gitlab` entry has `url` and `token_file` too, and is read and written as a `onedev` one below (`open`, `comment`, `READY`, review, `verdict` on `name#pr<n>`), except that a line starting with `/` is sent escaped, since GitLab runs such a line as a command, and that its `merge` takes only a branch of the same project that holds its base, judges every job of every pipeline of the head (the builds OneDev runs on the preview run there on the head) and pushes only when GitLab itself says `mergeable`. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. A `READY`, its review and `verdict` work there on `name#pr<n>`: a `READY` and a verdict are taken only at the head the pull request has now (an open one's is its source branch), since the server's updates also hold heads a force push threw away. `merge` there takes the server's preview commit (`refs/pulls/<n>/merge`, its parents the base's tip and the reviewed head), wants a green build of it from every job the entry's `required_jobs` names (none named: nothing is merged) and from every other job, runs the `[merge] gate` on it and pushes it to the base branch without force, the token in git's environment. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
@@ -1845,7 +1845,7 @@ how many worktrees may hold any of a set of resources at once.
 | `stale` | an agent idle, done or blocked for 2 h |
 | `hung` | working for 30 min at under 2% CPU, its worktree unchanged as long; or (subject `<host>:<pid>`) a process the watch tick reported in `proc.hung` |
 | `heavy` | an agent's tree, or a worktree's processes, over 4 GB or 200% CPU (the machine `[doctor]` limits); an agent's finding names the top three resident-memory holders on its host |
-| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
+| `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles, and files that 10 or more worked worktrees change, aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `missing` | a connected checkout whose `.agent-fleet/rebuild.sh` at the default branch has a line `# needs-bun: <file>` (#1989), and neither this shell's `PATH` nor `$BUN_INSTALL` (else `~/.bun`) holds the Bun that `packageManager` in that file names: `agent-fleet merge` here cannot rebuild the built files. The script is read, never run. A host service that merges has a `PATH` of its own, which this does not see. Reported only |
 | `ownerless` | a linked worktree on this host that no agent is in, no spawn record names and no mark gives an owner (#1830): its size, the unpushed commits, uncommitted files and running processes that hold it, and the likely maker when its name fits one agent — a hint, not a proof. The host follows them up (below) |
@@ -2558,6 +2558,10 @@ the host re-reads it each minute.
   all the same, and at most once in 24 h one kept line gives how many would go, the sum of
   their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
   record that cannot be read or written makes no line.
+- A due sweep removes, from the `objects/pack` of each connected repository, the plain files
+  named `tmp_pack_*`, `tmp_idx_*` or `tmp_rev_*` that were last written 24 hours ago or more and
+  that no process has open (#2650); a probe that cannot be read keeps the file, said in the
+  report. It runs no `git gc` and no `git prune`, which would also take unreachable commits.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -2903,6 +2907,12 @@ calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0),
 (30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
 fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
 remove it before a rollback.
+
+The same pass of the root coordinator's host sends the coordinator an `ADVICE` tell with `ref`
+`free:<lead>` when a lead has been free for 30 minutes and a task in its repositories has no
+owner (#2576). It is said once per free stretch of the lead; `lead_offers.json` in the host's
+data dir keeps what was said, and an entry goes once something has waited on the lead again or
+the lead is no longer remembered. While no host has room nothing is sent and nothing is kept. No event or `State` field is added.
 
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
@@ -4666,8 +4676,32 @@ when that path's `origin` is the repository the program names, else the built-in
 With no clone at the path, the host takes nothing: where a record names one, it says why, as below
 for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
 it asks and tells nothing, and answers a request `failed` with the reason.
-Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
-write it only once every host runs a release that knows the key.
+The host writes it before a downloaded program takes its place.
+
+**A downloaded program** (#2374). From a clone of the repository that publishes, two kinds of host
+take a program made on GitHub instead of building, and need no seat in the heavy queue for it:
+
+| Host | File | Attested by `gh attestation verify` as signed by |
+|---|---|---|
+| Linux x86_64 following `main` | on `linux-<commit>`, the newest among the last 5 commits that have one | `rust.yml` on `refs/heads/main` |
+| Linux x86_64 or Apple Silicon Mac following releases | the newest release's own | `release-build.yml` on `refs/heads/release-candidate/<version>` |
+
+Both name the commit as signer and source and refuse a self-hosted runner, and the program's
+`--version` must name the commit. A release is taken only when its commit is on `main`, checked
+before anything is fetched: the release's ref is a branch, so this is what makes its workflow
+`main`'s. A Mac following `main` builds.
+
+With no file the host builds; a host of `main` first waits for it 40 minutes from when there was a
+commit to take. With no `gh` that can check (none, or one too old), it builds, and `doctor` says
+so. When the check cannot be made (GitHub or its trust root does not answer, `gh` cannot write its
+copy), nothing is installed or built, the next look tries again, and after an hour `doctor` says so
+in `gh`'s words. **A refusal by `gh`** (the signature, or what the certificate claims) removes the
+file, answers `failed` with "the downloaded program failed its check" and tells the root
+coordinator. The commit is listed in `agent-fleet.refused` beside the program: its file is not
+fetched again and it is not built; `agent-fleet self-update` builds it all the same. A download
+waits for the load limit as a build does.
+`[update] download = false` makes
+the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
 again each few seconds; `main`, the default, is what the paragraph above says), a host takes the

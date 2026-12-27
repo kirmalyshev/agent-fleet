@@ -7,7 +7,6 @@
 //! own goes through.
 
 use std::fmt::Arguments;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -33,11 +32,6 @@ pub(super) struct Progress {
 /// What runs before each commit: nothing, or a test's hold or failure. `true`: a commit of
 /// waiting writes; `false`: the committer's own try.
 pub(super) type Before = Box<dyn Fn(bool) -> Result<()> + Send + Sync>;
-
-/// `eprintln!` panics when stderr cannot be written, and that may be on the disk that is full.
-fn say(line: Arguments) {
-    let _ = writeln!(std::io::stderr(), "agent-fleet hub: {line}");
-}
 
 /// The wait before the first try, the longest one, and how long the list has to stay open for
 /// the next failure to count as a new one.
@@ -122,7 +116,7 @@ const READ_PAUSE: Duration = Duration::from_millis(2500);
 /// The hub cannot go on. A service manager starts it again (exit 75); in a bare pane a person
 /// does.
 fn end(why: &str) -> ! {
-    say(format_args!("{why}; ending"));
+    eprintln!("agent-fleet hub: {why}; ending");
     std::process::exit(75);
 }
 
@@ -151,7 +145,7 @@ fn run(committer: &Committer, hub: &Weak<Mutex<Hub>>, db: &Path) {
                 committer.waiting.open();
                 pause.opened = Some(Instant::now());
                 wait = None;
-                say(format_args!("the log takes writes again"));
+                eprintln!("agent-fleet hub: the log takes writes again");
             }
             continue;
         }
@@ -181,7 +175,7 @@ impl Hub {
     /// closed, which was said once and would be met on every pass.
     pub(super) fn complain(&self, line: Arguments) {
         if self.store.closed_since().is_none() {
-            say(line);
+            eprintln!("agent-fleet hub: {line}");
         }
     }
 
@@ -211,10 +205,10 @@ impl Hub {
             return false;
         };
         committer.waiting.close();
-        say(format_args!(
-            "COMMIT FAILED, the writes that waited are refused, no write is taken until one \
+        eprintln!(
+            "agent-fleet hub: COMMIT FAILED, the writes that waited are refused, no write is taken until one \
              goes through, and the state is read from the log again: {why:#}"
-        ));
+        );
         let read = || {
             let state = crate::checkpoint::state_of(&self.store)?;
             Ok::<_, anyhow::Error>((state, self.store.len()?))
@@ -224,7 +218,7 @@ impl Hub {
             match read() {
                 Ok(read) => break read,
                 Err(e) if tries < READ_TRIES => {
-                    say(format_args!("the log cannot be read yet: {e:#}"));
+                    eprintln!("agent-fleet hub: the log cannot be read yet: {e:#}");
                     tries += 1;
                     std::thread::sleep(READ_PAUSE);
                 }

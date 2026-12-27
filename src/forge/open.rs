@@ -79,3 +79,19 @@ pub struct Opened {
     /// It was open before this call.
     pub existed: bool,
 }
+
+/// What a merge reads of a pull request on a server of the settings.
+pub(crate) struct Landing {
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: &'static str,
+    pub head: String,
+    /// The branch it goes into, and the server's number of that branch's project.
+    pub base: String,
+    pub project: u64,
+    /// The branch it comes from, with its project's number.
+    pub source: Option<(u64, String)>,
+    /// The merge strategy chosen for it, in the server's words.
+    pub strategy: String,
+    /// Why the fleet does not merge it at all, however its builds end.
+    pub refused: Option<String>,
+}

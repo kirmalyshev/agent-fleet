@@ -26,6 +26,7 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: None,
     maxrss_unit: 1024,
     oom_score: None,
     lower_shell: None,

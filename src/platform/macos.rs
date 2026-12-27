@@ -49,6 +49,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: false,
     unpacked_debuginfo: true,
     published_only: true,
+    download: if cfg!(target_arch = "aarch64") {
+        Some("agent-fleet-aarch64-apple-darwin")
+    } else {
+        None
+    },
     maxrss_unit: 1,
     oom_score: None,
     lower_shell: Some(super::REPLACE_SHELL),
