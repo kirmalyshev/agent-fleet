@@ -20,6 +20,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use super::commit::{NOT_WRITTEN, Since};
+use super::phones::invisible;
 use super::{Accepted, Hub, Reject, Scope, Shared, Tokens, canonical, error, reject, same};
 use crate::agent_id::{peer_of, short};
 use crate::event::{
@@ -37,6 +38,8 @@ const SILENT: Duration = Duration::from_secs(45);
 /// How long one frame waits for its reply.
 const REPLY: Duration = Duration::from_secs(10);
 const REDIAL: Duration = Duration::from_secs(5);
+/// The longest a failing dial waits before the next.
+const REDIAL_MOST: Duration = Duration::from_secs(60);
 /// The longest a refused receipt waits before it goes again.
 const REFUSED_AGAIN: Duration = Duration::from_secs(3600);
 /// Unread tells of one peer this hub holds before it takes no more.
@@ -91,8 +94,9 @@ pub(super) struct Peers {
     receipted: BTreeMap<String, Receipt>,
     /// The receipts the far hub refused: which, how often, and not to go again before when.
     refused: BTreeMap<String, (Receipt, u32, Instant)>,
-    /// What the last dial of each peer failed with, until a link to it is up.
-    failing: BTreeMap<String, String>,
+    /// What the last dial of each peer failed with and how long it then waited, until a link
+    /// to it is up.
+    failing: BTreeMap<String, (String, Duration)>,
 }
 
 impl Peers {
@@ -116,11 +120,15 @@ impl Peers {
             .is_some_and(|(was, _, until)| *was == what && now < *until)
     }
 
-    /// Whether a failed dial says something the last one did not.
-    fn dial_failed(&mut self, peer: &str, why: &str) -> bool {
+    /// A dial that failed: whether it says something the last one did not, and how long to wait
+    /// before the next.
+    fn dial_failed(&mut self, peer: &str, why: &str) -> (bool, Duration) {
+        let was = self.failing.get(peer);
+        let new = was.is_none_or(|(said, _)| said != why);
+        let wait = was.map_or(REDIAL, |(_, wait)| (*wait * 2).min(REDIAL_MOST));
         self.failing
-            .insert(peer.to_string(), why.to_string())
-            .is_none_or(|was| was != why)
+            .insert(peer.to_string(), (why.to_string(), wait));
+        (new, wait)
     }
 }
 
@@ -213,7 +221,7 @@ impl Seat {
         let (req, done) = match frame {
             Frame::Reply { req, refused } => {
                 if let Some(waits) = self.link.pending.lock().unwrap().remove(&req) {
-                    let _ = waits.send(refused);
+                    let _ = waits.send(refused.as_deref().map(one_line));
                 }
                 return;
             }
@@ -252,9 +260,20 @@ fn why(r: Reject) -> String {
     }
 }
 
+/// Words from another hub as they may be typed into a pane: one line, so that none of them
+/// reads as a fleet line of its own, and nothing a reader does not see or that reorders them.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match invisible(c) {
+            false => Some(c),
+            true => c.is_whitespace().then_some(' '),
+        })
+        .collect()
+}
+
 /// A short name as it crosses: one word, no path.
 fn is_name(name: &str) -> bool {
-    let bad = |c: char| c == '/' || c.is_whitespace() || c.is_control();
+    let bad = |c: char| c == '/' || c.is_whitespace() || invisible(c);
     !name.is_empty() && name.len() <= 100 && !name.contains(bad)
 }
 
@@ -291,13 +310,17 @@ impl Hub {
         if !is_name(&tell.from) || !is_name(&tell.to) {
             return Err("a name is one word".into());
         }
+        let text = one_line(&tell.text);
+        if text.trim().is_empty() {
+            return Err("the text is empty".into());
+        }
         if tell.text.len() > peers::MAX_TEXT
             || tell.reference.len() > 200
             || tell.reference.contains(['\n', '\r'])
         {
             return Err("the text or the ref is too long".into());
         }
-        if !crate::files::found(&tell.text).is_empty() {
+        if !crate::files::found(&text).is_empty() {
             return Err("a file does not cross hubs".into());
         }
         let prefix = format!("peer:{peer}/");
@@ -323,8 +346,8 @@ impl Hub {
         let body = Known::MsgSent(MsgSent {
             to,
             kind: TellKind::parse(&tell.kind).wire().into(),
-            reference: tell.reference,
-            text: tell.text,
+            reference: one_line(&tell.reference),
+            text,
             closes: Vec::new(),
             group: None,
         });
@@ -657,13 +680,16 @@ async fn run(hub: std::sync::Weak<Mutex<Hub>>, dir: PathBuf) {
             if !up.contains_key(&to.name) {
                 let (hub, entry) = (hub.clone(), to.clone());
                 let task = dials.spawn(async move {
+                    let mut wait = REDIAL;
                     if let Err(e) = dial(&hub, &entry).await {
                         let why = format!("{e:#}");
-                        if hub.lock().unwrap().peers.dial_failed(&entry.name, &why) {
+                        let (new, next) = hub.lock().unwrap().peers.dial_failed(&entry.name, &why);
+                        if new {
                             eprintln!("agent-fleet hub: cannot dial hub {}: {why}", entry.name);
                         }
+                        wait = next;
                     }
-                    tokio::time::sleep(REDIAL).await;
+                    tokio::time::sleep(wait).await;
                 });
                 up.insert(to.name.clone(), (to.clone(), task));
             }

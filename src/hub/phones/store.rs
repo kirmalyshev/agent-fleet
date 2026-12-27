@@ -463,8 +463,8 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Shows as nothing, or changes how its neighbours show: a name holding one could not be typed
-/// as it is listed.
-fn invisible(c: char) -> bool {
+/// as it is listed, and words holding one do not read as they are.
+pub(in crate::hub) fn invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
