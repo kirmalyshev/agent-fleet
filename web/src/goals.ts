@@ -251,7 +251,9 @@ export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500,
  *  taken back first. */
 export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string;
   /** Of a strike: the id "Undo" names. */
-  strike?: string; until?: string};
+  strike?: string; until?: string;
+  /** Of a press on a decision, or of `tell`: whom the hub told. */
+  told?: string[]};
 
 export type GoalPress = {press: string} & (
   | {do: 'accept'; goal: string; version: number}

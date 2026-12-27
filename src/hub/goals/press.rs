@@ -39,6 +39,8 @@ const EVENTS_SEARCHED: u32 = 20_000;
 
 /// `MAX_CHARS.name` of `web/src/goals.ts`.
 const MAX_PROJECT: usize = 100;
+/// `MAX_CHARS.words` of `web/src/goals.ts`.
+const MAX_WORDS: usize = 500;
 
 /// The project a press names.
 fn project_named(name: &str) -> Result<&str, Refused> {
@@ -271,6 +273,13 @@ fn said(what: &str, words: &str, wrote: bool, own: bool) -> String {
             format!("the operator {what} what {who} written down as theirs: \"{words}\"")
         }
     }
+}
+
+/// The answer of a press on a decision: whom the hub told, by name.
+fn told(now: DateTime<Utc>, to: Vec<String>) -> Value {
+    let mut answer = answer(now, to == [crate::event::COORDINATOR]);
+    answer["told"] = json!(to);
+    answer
 }
 
 /// The tell of the press `press` to `to`.
@@ -760,10 +769,10 @@ impl Hub {
             return Err(conflict(&refused));
         }
         let strike = Known::DecisionStruck(DecisionStruck {});
-        let (coordinator, strike) = self.write_on(note, note, strike, "struck out", press, now)?;
+        let (to, strike) = self.write_on(note, note, strike, "struck out", press, now)?;
         // It does not come back as new with an Undo.
         self.clear_notes(&[note.to_string()])?;
-        let mut answer = answer(now, coordinator);
+        let mut answer = told(now, to);
         answer["strike"] = json!(strike);
         Ok(answer)
     }
@@ -787,7 +796,7 @@ impl Hub {
             return Err(conflict(&because("what it changed no longer holds", why)));
         }
         let restored = Known::DecisionRestored(DecisionRestored {});
-        let (coordinator, _) = self.write_on(
+        let (to, _) = self.write_on(
             &note,
             strike,
             restored,
@@ -795,7 +804,7 @@ impl Hub {
             press,
             now,
         )?;
-        Ok(answer(now, coordinator))
+        Ok(told(now, to))
     }
 
     fn press_seen(&mut self, notes: &[String], now: DateTime<Utc>) -> Result<Value, Refused> {
@@ -825,27 +834,25 @@ impl Hub {
                 "only a note you said is wrong takes what is right",
             ));
         }
-        if words.trim().is_empty() {
-            return Err(Reject::BadRequest("there are no words to tell".into()).into());
+        let length = words.trim().chars().count();
+        if length == 0 || length > MAX_WORDS {
+            let why = format!("say it in 1 to {MAX_WORDS} characters");
+            return Err(Reject::BadRequest(why).into());
         }
         let wrong = e.words.clone();
         let what = with(
             "says what is right in place of what was written down as theirs",
             Some(words),
         );
-        let (project, to, coordinator) = self.those_who_go_by(note, now)?;
+        let (project, to, _) = self.those_who_go_by(note, now)?;
         let text = format!("the operator {what}\nNot: \"{wrong}\"");
         let mut events = Vec::new();
-        for to in to {
-            events.push(checked(event(
-                &project,
-                now,
-                fyi(to, press, text.clone()),
-                None,
-            ))?);
+        for to in &to {
+            let tell = fyi(to.clone(), press, text.clone());
+            events.push(checked(event(&project, now, tell, None))?);
         }
         self.append_all(events)?;
-        Ok(answer(now, coordinator))
+        Ok(told(now, to))
     }
 
     fn press_is_decision(
@@ -861,8 +868,8 @@ impl Hub {
         (book.marked(&self.state, &board_operator(), answer_id, true)).map_err(conflict)?;
         let mark = Known::AnswerMarked(AnswerMarked { decision: true });
         let what = "said it is a decision";
-        let (coordinator, _) = self.write_on(answer_id, answer_id, mark, what, press, now)?;
-        Ok(answer(now, coordinator))
+        let (to, _) = self.write_on(answer_id, answer_id, mark, what, press, now)?;
+        Ok(told(now, to))
     }
 
     /// Writes `body` on the decision `note`, and tells who asked or wrote it down and its goal's
@@ -875,8 +882,8 @@ impl Hub {
         what: &str,
         press: &str,
         now: DateTime<Utc>,
-    ) -> Result<(bool, String), Refused> {
-        let (project, to, coordinator) = self.those_who_go_by(note, now)?;
+    ) -> Result<(Vec<String>, String), Refused> {
+        let (project, to, _) = self.those_who_go_by(note, now)?;
         let Some(e) = self.book()?.entries.get(note) else {
             return Err(Reject::BadRequest(format!("no note {note}")).into());
         };
@@ -886,12 +893,17 @@ impl Hub {
         let written = checked(event(&project, now, body, Some(re)))?;
         let id = written.id.clone();
         let mut events = vec![written];
-        for to in to {
-            let text = said(what, &words, wrote, to == theirs);
-            events.push(checked(event(&project, now, fyi(to, press, text), None))?);
+        for to in &to {
+            let text = said(what, &words, wrote, *to == theirs);
+            events.push(checked(event(
+                &project,
+                now,
+                fyi(to.clone(), press, text),
+                None,
+            ))?);
         }
         self.append_all(events)?;
-        Ok((coordinator, id))
+        Ok((to, id))
     }
 
     /// Who hears of a press on the decision `note`: who wrote it down or asked for it, and its

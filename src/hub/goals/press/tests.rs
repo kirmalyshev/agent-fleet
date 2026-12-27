@@ -656,9 +656,13 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
     let strike = json!({"do": "strike", "note": note});
     let struck = press(&mut h, "p8", now(), strike).unwrap();
     assert!(struck["strike"].is_string(), "{struck}");
-    let empty = json!({"do": "tell", "note": note, "words": " "});
-    why(press(&mut h, "p9", now(), empty));
-    press(&mut h, "p10", now(), tell).unwrap();
+    assert_eq!(struck["told"], json!([LEAD]));
+    for (id, words) in [("p9", " ".to_string()), ("p9b", "a".repeat(501))] {
+        let refused = json!({"do": "tell", "note": note, "words": words});
+        why(press(&mut h, id, now(), refused));
+    }
+    let answer = press(&mut h, "p10", now(), tell).unwrap();
+    assert_eq!(answer["told"], json!([LEAD]));
     let last = h.state.mail.values().map(|m| &m.msg);
     let told: Vec<_> = last.filter(|m| m.text.contains("only for firms")).collect();
     assert_eq!(told.len(), 1);

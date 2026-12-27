@@ -10,9 +10,9 @@ import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {TextArea} from '@astryxdesign/core/TextArea';
 import {pressId} from '../answers.ts';
-import {GOAL_PATHS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
+import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
 import {postPress} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
@@ -32,46 +32,71 @@ function about(n: Note): string {
   return n.goal ? `About the goal: ${n.goal.text}` : `About all of ${n.project}`;
 }
 
-/** The notes on screen are seen: they are not new the next time. */
+/** How long the notes must be before someone's eyes to count as seen. */
+const SEEN_AFTER_MS = 2000;
+
+/** The notes drawn are seen, and are not new the next time: only while the page is visible and
+ *  has the focus, so one left open on a screen with nobody at it sees none. */
 function useSeen(ids: string[], token: string) {
   const key = ids.join(' ');
   useEffect(() => {
-    if (key) void postPress(token, {do: 'seen', notes: key.split(' '), press: pressId()});
+    if (!key) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      timer = setTimeout(() => void postPress(token, {do: 'seen', notes: key.split(' '), press: pressId()}), SEEN_AFTER_MS);
+    };
+    arm();
+    const moves = [[document, 'visibilitychange'], [window, 'focus'], [window, 'blur']] as const;
+    for (const [on, event] of moves) on.addEventListener(event, arm);
+    return () => {
+      clearTimeout(timer);
+      for (const [on, event] of moves) on.removeEventListener(event, arm);
+    };
   }, [key, token]);
 }
 
-function Wrong({note, token, onStruck}: {note: Note; token: string; onStruck: (strike: string, coordinator: boolean) => void}) {
+/** Who was told, as the hub named them. */
+const names = (told: string[]) => [...new Set(told.map(a => (a === 'coordinator' ? 'the coordinator' : short(a))))].join(' and ');
+const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const toldSays = (told: string[] | undefined, one: string, more: string) => (told?.length ? sentence(`${names(told)} ${new Set(told).size > 1 ? more : one}.`) : '');
+
+function Wrong({note, token, onStruck}: {note: Note; token: string; onStruck: (strike: string, told: string[]) => void}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (
     <VStack gap={1} hAlign={isMobile ? 'start' : 'end'}>
-      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="That is wrong" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'strike', note: note.id}, reply => onStruck(reply.strike!, reply.said === 'coordinator'))} />
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="That is wrong" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'strike', note: note.id}, reply => onStruck(reply.strike!, reply.told ?? []))} />
       <Failed press={press} />
     </VStack>
   );
 }
 
-/** Under a note said to be wrong. `told`: who the hub said it told, on this page. */
-function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: string; told?: string; token: string; onUndone: () => void}) {
+/** Under a note said to be wrong. `told`: whom the hub said it told, for a press on this page;
+ *  an older one has its field folded away. */
+function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: string; told?: string[]; token: string; onUndone: () => void}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const undo = usePress(token);
   const tell = usePress(token);
   const [right, setRight] = useState('');
+  const [isSaying, setSaying] = useState(told !== undefined);
   const who = short(note.by);
   return (
     <VStack gap={2} hAlign="start">
       <HStack gap={2} vAlign="center" wrap="wrap">
-        <Text>{told ? `Withdrawn. ${told} is told.` : 'Withdrawn.'}</Text>
+        <Text>{`Withdrawn. ${toldSays(told, 'is told', 'are told')}`.trim()}</Text>
         {(note.struck === undefined || note.canUndo) && <Button size={size} variant="ghost" label="Undo" isDisabled={undo.isOff} isLoading={undo.isSending} onClick={() => void undo.send({do: 'undo', strike}, onUndone)} />}
+        {!isSaying && <Button size={size} variant="ghost" label="Say what is right" onClick={() => setSaying(true)} />}
       </HStack>
       <Failed press={undo} />
-      {tell.state.at === 'done' ? <Dim>{`${tell.state.said === 'coordinator' ? 'The coordinator' : who} was told.`}</Dim> : (
+      {tell.state.at === 'done' ? <Dim>{toldSays(tell.state.told, 'was told', 'were told')}</Dim> : isSaying && (
         <HStack gap={2} vAlign="end" wrap="wrap" style={{alignSelf: 'stretch', maxWidth: 560}}>
           <StackItem size="fill" style={{minWidth: 200}}>
-            <TextInput label={`Tell ${who} what is right (if you like)`} value={right} onChange={setRight} />
+            <TextArea label={`Tell ${who} what is right (if you like)`} rows={1} value={right} maxLength={MAX_CHARS.words} onChange={setRight} />
           </StackItem>
-          <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => void tell.send({do: 'tell', note: note.id, words: right.trim()})} />
+          <Button size={size} variant="secondary" label="Tell" isDisabled={tell.isOff || !right.trim()} isLoading={tell.isSending} onClick={() => void tell.send({do: 'tell', note: note.id, words: right.trim()})} />
         </HStack>
       )}
       <Failed press={tell} />
@@ -82,9 +107,9 @@ function Withdrawn({note, strike, told, token, onUndone}: {note: Note; strike: s
 function NoteRow({note, token}: {note: Note; token: string}) {
   const {isMobile} = useAppShellMobile();
   // What a press here did, until the hub's list says the same.
-  const [here, setHere] = useState<{strike: string | null; told?: string}>();
+  const [here, setHere] = useState<{strike: string | null; told?: string[]}>();
   const strike = here ? here.strike : (note.struck ?? null);
-  const wrong = strike === null && <Wrong note={note} token={token} onStruck={(id, coordinator) => setHere({strike: id, told: coordinator ? 'The coordinator' : short(note.by)})} />;
+  const wrong = strike === null && <Wrong note={note} token={token} onStruck={(id, told) => setHere({strike: id, told})} />;
   return (
     <ListItem
       align="first-line"
@@ -119,9 +144,12 @@ export function NewNotes({goals, token}: {goals: GoalsBoard; token: string}) {
   const [kept] = useState(() => new Map<string, Note>());
   for (const n of goals.noted) kept.set(n.id, n);
   const open = [...kept.values()].sort((a, b) => b.at.localeCompare(a.at)).slice(0, OPEN);
-  useSeen(goals.noted.map(n => n.id), token);
+  // Only those drawn are seen: the rest stay new, and the next visit shows the next of them.
+  const fresh = new Set(goals.noted.map(n => n.id));
+  useSeen(open.filter(n => fresh.has(n.id)).map(n => n.id), token);
   if (!goals.notedAll) return null;
-  const all = `All notes (${goals.notedAll})`;
+  const more = goals.noted.filter(n => !open.some(o => o.id === n.id)).length;
+  const all = `All notes (${goals.notedAll})${more ? `, ${more} more ${more === 1 ? 'is' : 'are'} new` : ''}`;
   if (!open.length) {
     return <Dim>{`${TITLE}: `}<Link href={NOTES_ADDRESS} type="supporting" hasUnderline>{all}</Link></Dim>;
   }

@@ -153,26 +153,43 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
   test(`a note is seen, said to be wrong, and what is right is told, on ${name}`, () =>
     at('goals', size, async (tab, sent) => {
       board.goals = {...board.goals!, noted: ['one', 'two', 'three', 'four'].map(w => note(`n-${w}`, `words ${w}`)), notedAll: 12};
-      await tab.route('**/board/goals', route => (route.request().postDataJSON().do === 'strike' ? (sent.push(route.request().postDataJSON()), route.fulfill({json: {now: '', strike: 's1'}})) : route.fallback()));
+      await tab.route('**/board/goals', route => (route.request().postDataJSON().do === 'tell' ? (sent.push(route.request().postDataJSON()), route.fulfill({json: {now: '', told: ['coordinator']}})) : route.request().postDataJSON().do === 'strike' ? (sent.push(route.request().postDataJSON()), route.fulfill({json: {now: '', strike: 's1', told: [agent('checkout-lead'), agent('goal-lead')]}})) : route.fallback()));
       await tab.getByText('words three').waitFor();
       assert.equal(await tab.getByText('words four').count(), 0, 'three stand open');
-      await tab.getByRole('link', {name: 'All notes (12)'}).waitFor();
+      await tab.getByRole('link', {name: 'All notes (12), 1 more is new'}).waitFor();
       await tab.getByText('About acme/storefront#41, Invoice payment').first().waitFor();
       await fits(tab);
       await until(tab, () => sent.length === 1);
-      assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one', 'n-two', 'n-three', 'n-four']});
+      assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one', 'n-two', 'n-three']});
       await tab.getByRole('button', {name: 'That is wrong'}).first().click();
-      await tab.getByText('Withdrawn. checkout-lead is told.').waitFor();
+      await tab.getByText('Withdrawn. Checkout-lead and goal-lead are told.').waitFor();
       assert.equal(await tab.getByText(/was told/).count(), 0);
       await tab.getByLabel('Tell checkout-lead what is right (if you like)').fill('only for firms');
       await tab.getByRole('button', {name: 'Tell', exact: true}).click();
-      await tab.getByText('checkout-lead was told.').waitFor();
+      await tab.getByText('The coordinator was told.').waitFor();
       await tab.getByRole('button', {name: 'Undo'}).click();
       await until(tab, () => sent.length === 4);
       assert.deepEqual(sent.slice(1).map(without), [{do: 'strike', note: 'n-one'}, {do: 'tell', note: 'n-one', words: 'only for firms'}, {do: 'undo', strike: 's1'}]);
       await fits(tab);
     }));
 }
+
+test('a note is seen only after a while with the page before someone’s eyes', () =>
+  at('goals', COMPUTER, async (tab, sent) => {
+    await tab.evaluate(() => void (document.hasFocus = () => false));
+    board.goals = {...board.goals!, noted: [note('n-one', 'keep it')], notedAll: 1};
+    await tab.getByText('keep it', {exact: true}).waitFor();
+    await tab.waitForTimeout(3000);
+    assert.equal(sent.length, 0, 'nobody is there');
+    await tab.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event('focus'));
+    });
+    await tab.waitForTimeout(500);
+    assert.equal(sent.length, 0, 'not at once');
+    await until(tab, () => sent.length === 1);
+    assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one']});
+  }));
 
 test('all the notes are a page of their own', () =>
   at('goals', COMPUTER, async tab => {
@@ -182,6 +199,9 @@ test('all the notes are a page of their own', () =>
     await tab.getByText('drop it').waitFor();
     await tab.getByText('Withdrawn.', {exact: true}).waitFor();
     await tab.getByRole('button', {name: 'Undo'}).waitFor();
+    assert.equal(await tab.getByLabel(/Tell checkout-lead/).count(), 0, 'no field stands open for an old one');
+    await tab.getByRole('button', {name: 'Say what is right'}).click();
+    await tab.getByLabel(/Tell checkout-lead/).waitFor();
     await fits(tab);
   }));
 

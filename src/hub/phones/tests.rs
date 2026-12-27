@@ -432,6 +432,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/board/goals/history", None),
     ("/board/goals/none", None),
     ("/board/goals/reached", None),
+    ("/board/goals/notes", None),
     (
         "/host/panes",
         Some("a host's own, opened by its pane token"),
@@ -501,6 +502,37 @@ fn every_path_of_the_hub_says_whether_a_phone_has_it() {
     let listed: BTreeSet<&str> = PATHS.iter().map(|(path, _)| *path).collect();
     assert_eq!(served, listed);
     assert_eq!(listed.len(), PATHS.len(), "a path listed twice");
+}
+
+/// The page's addresses are written once, in `web/src/goals.ts`: each is asked of both routers,
+/// so none is left out of one. `405`: the path is routed.
+#[tokio::test]
+async fn every_goal_address_of_the_page_is_on_the_hubs_router_and_the_phones() {
+    let page = include_str!("../../../web/src/goals.ts");
+    let block = &page[page.find("export const GOAL_PATHS").unwrap()..];
+    let block = &block[..block.find("} as const").unwrap()];
+    let asked: BTreeSet<&str> = (block.match_indices("/board/"))
+        .map(|(at, _)| block[at..].split(['?', '\'', '`']).next().unwrap())
+        .collect();
+    assert!(asked.contains("/board/goals/notes"), "{asked:?}");
+    let new = || crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, _phones) = test_peer(dir.path());
+    let phone = phone_router(
+        Arc::new(std::sync::Mutex::new(new())),
+        crate::hub::Scope::Shared(Default::default()),
+    )
+    .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    for app in [crate::hub::router(new(), "t".into()), phone] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for path in &asked {
+            let request = reqwest::Client::new().patch(format!("http://{addr}{path}"));
+            let code = request.bearer_auth("t").send().await.unwrap().status();
+            assert_eq!(code.as_u16(), 405, "{path}");
+        }
+    }
 }
 
 /// The phone's router has exactly the paths the list allows, and a removed phone none.
