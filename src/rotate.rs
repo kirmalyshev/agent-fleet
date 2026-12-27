@@ -1203,6 +1203,7 @@ async fn swap(
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
+    let mut kind = String::new();
     for _ in 0..REST_TRIES {
         herdr_call(
             sock,
@@ -1214,6 +1215,10 @@ async fn swap(
         let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
         let status = got["agent"]["agent_status"].as_str().unwrap_or_default();
         if matches!(status, "idle" | "done") {
+            got["agent"]["agent"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut kind);
             resting = true;
             break;
         }
@@ -1226,6 +1231,9 @@ async fn swap(
         folder_reachable(sock, pane, folder.path)
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
+    }
+    if crate::stuck::box_text(sock, pane, &kind).await.is_some() {
+        bail!("its input box holds unsent text in {pane}; it is still the coordinator");
     }
     herdr_call(
         sock,
@@ -3439,9 +3447,17 @@ mod tests {
 
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
+        // The box is read right before `/exit`, so it is never typed over a person's text.
         assert_eq!(
-            calls[..5],
-            [rest[0], rest[1], rest[0], rest[1], "agent.prompt"],
+            calls[..6],
+            [
+                rest[0],
+                rest[1],
+                rest[0],
+                rest[1],
+                "agent.read",
+                "agent.prompt"
+            ],
             "{calls:?}"
         );
         assert_eq!(*fake.prompts.lock().unwrap(), ["/exit"]);

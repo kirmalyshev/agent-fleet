@@ -755,7 +755,13 @@ pub(crate) async fn nudge(
                     prompt(host, p, t).await
                 }
             }
-            Act::Continue => prompt(host, p, CONTINUE).await,
+            Act::Continue => {
+                let kind = a.kind.as_deref().unwrap_or_default();
+                crate::stuck::box_text(&host.cfg.mux, p, kind)
+                    .await
+                    .is_none()
+                    && prompt(host, p, CONTINUE).await
+            }
             Act::Unhang => {
                 let k = keys(host, p, &["escape"]).await;
                 tokio::time::sleep(Wait::from_millis(400)).await;

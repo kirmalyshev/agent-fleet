@@ -47,6 +47,8 @@ impl Host {
         let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
         let mut saved = Vec::new();
         let mut digest_cfg_warned = false;
+        // Recipients whose input box holds what a person may have typed.
+        let mut drafts: HashMap<String, Draft> = HashMap::new();
         // No mail survives from a previous run (`Mailed` is not persisted): a doorbell a previous run left would never be taken back, and
         // could reach the pane's next agent or one already read. Pending tells are posted anew.
         let root = self.paths().mail_root();
@@ -603,7 +605,15 @@ impl Host {
                         ring.apply(id, Move::Block);
                         ring.skip(id, to, "whether its chat has a question cannot be read");
                         let why = "its chat cannot be read for an open question";
-                        self.held_alert(ring, &view.state, to, msg, why).await;
+                        self.held_alert(
+                            &mut ring.held,
+                            &mut ring.alerted,
+                            &view.state,
+                            to,
+                            msg,
+                            why,
+                        )
+                        .await;
                         continue;
                     }
                 }
@@ -621,7 +631,8 @@ impl Host {
                     } else {
                         "screen unreadable"
                     };
-                    self.held_alert(ring, &view.state, to, msg, why).await;
+                    self.held_alert(&mut ring.held, &mut ring.alerted, &view.state, to, msg, why)
+                        .await;
                     continue;
                 }
                 // The screen is clear: a later dialog is held from its own start.
@@ -683,6 +694,29 @@ impl Host {
                     ring.skip(id, to, "this host restarts for an update");
                     continue;
                 };
+                // Right before the typing, under its lock: a prompt is appended to what the box
+                // holds and submits both.
+                let typing = self.typing.lock().await;
+                let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
+                let held = match kind {
+                    Some(kind) => crate::stuck::box_text(&self.cfg.mux, &pane, kind).await,
+                    None => None,
+                };
+                if held.is_some_and(|t| !our_ring(&view.state, &t)) {
+                    drop(typing);
+                    let draft = Draft::seen(&mut drafts, to);
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "its input box holds unsent text");
+                    let why = format!(
+                        "its input box holds unsent text since {}",
+                        draft.since.format("%H:%MZ")
+                    );
+                    let (held, alerted) = (&mut draft.held, &mut draft.alerted);
+                    self.held_alert(held, alerted, &view.state, to, msg, &why)
+                        .await;
+                    continue;
+                }
+                drafts.remove(to);
                 woke.insert(to.to_string());
                 ring.attempts += 1;
                 let attempt = ring.attempts;
@@ -706,14 +740,12 @@ impl Host {
                         continue;
                     }
                 }
-                let answer = {
-                    // A restart that sends `/exit` holds the lock over its mark.
-                    let _typing = self.typing.lock().await;
-                    match self.restart_holds(&pane) {
-                        true => Err(NotTaken("a restart holds the pane".into()).into()),
-                        false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
-                    }
+                // A restart that sends `/exit` holds the lock over its mark.
+                let answer = match self.restart_holds(&pane) {
+                    true => Err(NotTaken("a restart holds the pane".into()).into()),
+                    false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
                 };
+                drop(typing);
                 let Some(ring) = rings.get_mut(id) else {
                     continue;
                 };
@@ -1087,10 +1119,18 @@ impl Host {
     }
 
     /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
-    /// once.
-    async fn held_alert(&self, ring: &mut Ring, state: &State, to: &str, msg: &Msg, why: &str) {
-        let since = *ring.held.get_or_insert_with(Instant::now);
-        if ring.alerted || since.elapsed() < HELD_ALERT {
+    /// once: `held` and `alerted` are those of what holds it.
+    async fn held_alert(
+        &self,
+        held: &mut Option<Instant>,
+        alerted: &mut bool,
+        state: &State,
+        to: &str,
+        msg: &Msg,
+        why: &str,
+    ) {
+        let since = *held.get_or_insert_with(Instant::now);
+        if *alerted || since.elapsed() < HELD_ALERT {
             return;
         }
         // Never a lead outside the tree, as `stuck::tell`.
@@ -1100,7 +1140,7 @@ impl Host {
         else {
             return;
         };
-        ring.alerted = true;
+        *alerted = true;
         eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
         self.publish(self.presence(Known::MsgSent(MsgSent {
             to: lead.to_string(),
@@ -1134,6 +1174,44 @@ impl Host {
             }
         }
     }
+}
+
+/// One recipient's input box found holding text, over all of its rings.
+struct Draft {
+    since: DateTime<Utc>,
+    looked: Instant,
+    held: Option<Instant>,
+    alerted: bool,
+}
+
+impl Draft {
+    /// The box of `to` was just found holding text. One not looked at for a few retries is a
+    /// new one: its tells were read meanwhile, and the box with it may have been emptied.
+    fn seen<'a>(drafts: &'a mut HashMap<String, Self>, to: &str) -> &'a mut Self {
+        let new = || Self {
+            since: chrono::Utc::now(),
+            looked: Instant::now(),
+            held: None,
+            alerted: false,
+        };
+        let draft = drafts.entry(to.to_string()).or_insert_with(new);
+        if draft.looked.elapsed() > RETRY_AFTER * 3 {
+            *draft = new();
+        }
+        draft.looked = Instant::now();
+        draft
+    }
+}
+
+/// Whether `text`, the box's with no white space, is a doorbell of this fleet and nothing else:
+/// one whose Enter did not land. The next ring must not wait for it.
+fn our_ring(state: &State, text: &str) -> bool {
+    let tail = text.strip_suffix(";runagent-fleetread)");
+    let tail = tail.or_else(|| text.strip_suffix(')'));
+    text.starts_with("[fleet")
+        && tail
+            .and_then(|t| t.rsplit_once("(ack"))
+            .is_some_and(|(_, id)| state.mail.contains_key(id))
 }
 
 /// One tell's ring on this host: the state, written by `apply` alone, and its counters.
@@ -2820,6 +2898,103 @@ mod tests {
         let a = alerts();
         assert_eq!(a.len(), 1, "{a:?}");
         assert!(a[0].contains("screen unreadable"), "{}", a[0]);
+    }
+
+    /// Claude Code's box holding `inside`, styled as herdr reads it.
+    fn box_holding(inside: &str) -> String {
+        let rule = format!("\x1b[38;2;136;136;136m{}\x1b[0m", "─".repeat(20));
+        format!("⏺ Done.\n{rule}\n❯\u{a0}{inside}\n{rule}\n  ? for shortcuts\n")
+    }
+
+    /// A lead, its implementer `a`, one tell to it, and `a` idle with `inside` in its box.
+    async fn told_with_a_box(
+        dir: &std::path::Path,
+        inside: impl Fn(&str) -> String,
+    ) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", false)).await;
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        let implementer = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            "p",
+            Known::AgentRole(AgentRole {
+                agent: "agent:h/s/a".into(),
+                level: Some(Level::Implementer),
+                lead: Some("agent:h/s/lead".into()),
+                domain: None,
+            }),
+        );
+        let tell = tell("OK").into_event();
+        *fake.screen.lock().unwrap() = box_holding(&inside(&tell.id));
+        for e in [
+            coordinator_role("agent:h/s/lead").into_event(),
+            implementer.into_event(),
+            tell,
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        (host, fake)
+    }
+
+    fn stalled(host: &Host) -> Vec<String> {
+        let all = host.replica.lock().unwrap().all().unwrap();
+        all.iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "STALLED" => Some(m.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #2566: a ring is never typed into a person's half-written text; the lead is told once,
+    /// without the words, and the ring goes when the text is gone.
+    #[tokio::test]
+    async fn typed_text_holds_the_ring_until_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) = told_with_a_box(dir.path(), |_| "half a thought".into()).await;
+        for _ in 0..4 {
+            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+            host.wake.notify_one();
+        }
+        assert!(until(|| !stalled(&host).is_empty()).await, "no alert");
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
+        let told = stalled(&host);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("holds unsent text since "), "{}", told[0]);
+        assert!(!told[0].contains("half"), "{}", told[0]);
+
+        *fake.screen.lock().unwrap() = box_holding("");
+        tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    /// A suggestion (SGR 2), and a doorbell of ours whose Enter did not land, hold nothing.
+    #[tokio::test]
+    async fn a_suggestion_or_our_own_ring_in_the_box_holds_nothing() {
+        let suggestion = |_: &str| "\x1b[2mTry the tests\x1b[0m".to_string();
+        let ours = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id})");
+        let again =
+            |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}; run agent-fleet read)");
+        for inside in [&suggestion as &dyn Fn(&str) -> String, &ours, &again] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake) = told_with_a_box(dir.path(), inside).await;
+            assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        }
+    }
+
+    /// A person's words after our own unsent doorbell are still theirs.
+    #[tokio::test]
+    async fn words_typed_after_our_ring_hold_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed = |id: &str| format!("[fleet lead→a] OK r#1: go (ack {id}) wait");
+        let (_host, fake) = told_with_a_box(dir.path(), typed).await;
+        tokio::time::sleep(RETRY_AFTER * 2).await;
+        assert!(fake.prompts.lock().unwrap().is_empty(), "typed over it");
     }
 
     /// #1223: once the screen is clear the held time starts over, so a later dialog is not

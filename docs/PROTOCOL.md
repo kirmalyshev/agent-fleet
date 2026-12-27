@@ -1102,6 +1102,15 @@ be read, or says neither `waitingForInput: false` (the list) nor `pendingRequest
 counts as open, and a tell held 10 minutes by
 that is told to the recipient's lead (`STALLED`). A `CARD` also waits for the turn to end.
 
+**A box a person is writing in (#2566).** herdr appends a prompt to what an input box holds and
+submits both. So right before it types a tell, the host reads the styled screen, and types nothing
+while the box holds text the program's reader counts as typed (for claude and codex: neither dim
+nor inverse). Told once to the recipient's lead after 10 minutes (`STALLED`), with the time the
+text was first seen and never the text. A doorbell of the fleet left there unsent, and nothing
+else, holds nothing. A program with no reader of its box, a box that is not on the screen, a read
+with no style in it (Orca, T3 Code) and a T3 Code chat are typed into as before. The nudge's
+`continue` and the `/exit` of a coordinator's rotation look the same way.
+
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
 answer's command in the tell reads the person's words from a here-document whose end mark is new
