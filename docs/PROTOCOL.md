@@ -4677,11 +4677,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
 8. With a `gate`: this machine's checkout (the connected one, `agent-fleet repo add`, else the
    current one, or a host's `--repo`, when its `origin` is the repository) is only the source of
    the repository's objects and locks. When that checkout is itself on `<base>`, it must be at a
-   commit on a freshly fetched `origin/<base>` with the script unmodified, and the gate runs in
-   it only when that commit is `origin/<base>` itself. A checkout behind by any commit (#2552:
-   the gate or a script it calls may be old), on any other branch or detached gets the gate in a
-   fresh detached worktree of `origin/<base>` instead, removed after the run; a file git ignores
-   in the checkout is not in it. One that cannot be removed changes no verdict: the gate says
+   commit on a freshly fetched `origin/<base>` with the script unmodified. The gate never runs in
+   it: it runs in a fresh detached worktree of `origin/<base>`, removed after the run, so what
+   moves the checkout meanwhile (a host's update) changes nothing the gate reads (#2374); a file
+   git ignores in the checkout is not in it. One that cannot be removed changes no verdict: the gate says
    it, its path is noted in the git common dir (`agent-fleet-merge.left`), and each later gate
    tries again without being stopped by it. A `merge-gate.base.*` worktree still registered there once the lock is held is
    a crashed gate's and is removed first. So is a gate script's own temporary checkout (#2348):
