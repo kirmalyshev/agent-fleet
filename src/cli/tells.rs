@@ -262,6 +262,18 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
             crate::tell::mail_line(id, &state.sender(&m.from, now), m)
         );
     }
+    let mine = state.current(&me.id);
+    let waiting_there: Vec<_> = state
+        .across()
+        .into_iter()
+        .filter(|(_, p)| p.outgoing() && p.unanswered() && state.current(&p.from) == mine)
+        .collect();
+    if !waiting_there.is_empty() {
+        println!("asked of another hub, not answered:");
+        for (id, p) in waiting_there {
+            print!("{}", ui::peer_line(id, p, now));
+        }
+    }
     // One whose file is still to come stays unread: its ring brings the path.
     let mut marked = Vec::new();
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
@@ -285,12 +297,18 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
 }
 
 pub(crate) async fn sent(ctx: &Ctx) -> Result<()> {
-    let Cmd::Sent = &ctx.cli.cmd else {
+    let Cmd::Sent { across } = &ctx.cli.cmd else {
         unreachable!()
     };
+    let now = chrono::Utc::now();
+    if *across {
+        // Everyone's: it needs no agent to ask as.
+        print!("{}", ui::across(&ctx.state_to_show().await?, now));
+        return Ok(());
+    }
     let me = ctx.me().await?;
     let state = ctx.state_to_show().await?;
-    print!("{}", ui::outbox(&state, &me.id, chrono::Utc::now()));
+    print!("{}", ui::outbox(&state, &me.id, now));
     Ok(())
 }
 

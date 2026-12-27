@@ -121,6 +121,7 @@ installers goes there.
 | `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
 | `src/state/mail.rs` | The reducer's read model of tells: doorbells, dead letters, escalations, the tell and report digests, where a tell is raised, the broadcast loop window (`LOOP_WINDOW`). |
+| `src/state/peers.rs` | The reducer's tells across hubs (#2570): who asked whom, the phase table from `sent` to `answered`, and which records are dropped. |
 | `src/state/org.rs` | The reducer's org chart and renames: lead chains, the root and the coordinator role, where a report or an outcome goes, the fleet tree, and `agent.renamed` with its aliases. |
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
@@ -224,9 +225,11 @@ installers goes there.
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session; the breaker of a profile whose agents never start (`Closed -> Open -> Probing`), keyed `host:profile`. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/red_main/filters.rs` | #2254: a workflow file's `paths` filters, read strictly, so that a red one holds only what it can concern. |
+| `src/red_main/gone.rs` | #2586: a red or red night whose workflow is gone or disabled by hand is taken back once; asked of GitHub only while the notice is open. |
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
+| `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |
 | `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
 | `src/merge/gate_trees.rs` | The removal of a gate script's own `merge-gate.XXXXXX` checkouts that nothing uses (#2348). |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
@@ -237,6 +240,7 @@ installers goes there.
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
+| `src/tmpdir/repos.rs` | The repositories in a scratch dir, read from their config alone, and the move aside of a dir holding one that could be somebody's work (#2567). |
 | `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. `src/tokens/codex.rs` reads Codex's files, `src/tokens/billing.rs` keeps and sums what a price needs. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |

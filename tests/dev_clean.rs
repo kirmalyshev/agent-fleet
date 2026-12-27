@@ -1,5 +1,8 @@
 //! `agent-fleet dev clean` over two connected throwaway repositories and a fake `gh`.
 
+#[allow(dead_code)]
+mod common;
+use common::ClosedHome as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -201,6 +204,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
             .args(["--hub", "http://127.0.0.1:1", "--host-name", "h"])
             .args(args)
             .current_dir(dir)
+            .closed_home(&home)
             .env("AGENT_FLEET_HOME", &home)
             .env("AGENT_FLEET_DEV_SHARED", t.join("claims"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)

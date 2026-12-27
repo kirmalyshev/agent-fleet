@@ -114,6 +114,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
                 project.clone(),
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Canceled,
+                    reason: None,
                 }),
             )
             .task(task.clone());
@@ -208,6 +209,7 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
             project.clone(),
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task(task.clone());
@@ -434,7 +436,10 @@ async fn migrate_tasks(
         let mut end = Envelope::new(
             me.clone(),
             project.clone(),
-            Known::TaskState(TaskStateChanged { state: *outcome }),
+            Known::TaskState(TaskStateChanged {
+                state: *outcome,
+                reason: None,
+            }),
         )
         .task(task.clone());
         if let Some(attempt) = attempt {
@@ -673,6 +678,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 task,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Canceled,
+                    reason: None,
                 }),
             )
             .await?;
@@ -686,8 +692,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             } else {
                 TaskState::Completed
             };
-            ctx.task_event(task, Known::TaskState(TaskStateChanged { state }))
-                .await?;
+            ctx.task_event(
+                task,
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
+            )
+            .await?;
         }
         TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
@@ -2547,6 +2559,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")

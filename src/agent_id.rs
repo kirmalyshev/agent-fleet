@@ -4,7 +4,18 @@
 use std::path::Path;
 
 pub(crate) fn short(id: &str) -> &str {
+    // An address on another hub (#2570) is never shortened to a name a local agent may hold.
+    if peer_of(id).is_some() {
+        return id;
+    }
     id.rsplit('/').next().unwrap_or(id)
+}
+
+/// The peer's name in `peer:<peer>` or `peer:<peer>/<name>`: another hub, or an agent on one
+/// (#2570).
+pub(crate) fn peer_of(id: &str) -> Option<&str> {
+    let peer = id.strip_prefix("peer:")?.split('/').next()?;
+    (!peer.is_empty()).then_some(peer)
 }
 
 /// The host part of `agent:<host>/<session>/<name>`.
@@ -76,6 +87,16 @@ mod tests {
         assert_eq!(short("agent:h"), "agent:h", "no slash: the id itself");
         assert_eq!(short(""), "");
         assert_eq!(short("agent:h/s/"), "", "a trailing slash leaves no name");
+    }
+
+    #[test]
+    fn an_address_on_another_hub_names_its_peer_and_stays_whole() {
+        assert_eq!(peer_of("peer:b/lead"), Some("b"));
+        assert_eq!(peer_of("peer:b"), Some("b"), "the hub itself");
+        for id in ["peer:", "peer:/lead", "agent:h/s/n", "lead"] {
+            assert_eq!(peer_of(id), None, "{id}");
+        }
+        assert_eq!(short("peer:b/lead"), "peer:b/lead");
     }
 
     #[test]
