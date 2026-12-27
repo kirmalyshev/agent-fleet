@@ -897,6 +897,10 @@ merges on a busy day, typically more than an hour after the merge, so wait for t
 two steps of a wire change). Pulling `main` in the clone past that commit does not hold it back.
 `doctor` names it after 2 hours with no
 build to take. In a fork whose CI publishes no builds, a Mac does not update.
+A Linux host of `main` takes only a commit whose Linux checks passed. When none ahead has, it
+stays where it is; to build the head anyway, copy the running program aside first (this keeps no
+`.prev`), then run `cargo install --locked --path .` in the clone and restart the service.
+
 A machine can follow releases instead of `main`, with this in its own `fleet.toml`:
 
 ```toml
