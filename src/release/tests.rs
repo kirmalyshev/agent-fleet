@@ -131,8 +131,15 @@ fn every_job_of_the_rust_workflow_is_judged_or_said_not_to_be() {
         .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
         .filter(|l| !l.starts_with([' ', '#']))
         .collect();
-    // Neither is a check of the commit: `publish` needs the Mac, `prune-caches` cleans up.
-    let mut judged = [&LINUX[..], &MAC, &["publish", "prune-caches"]].concat();
+    // Why a release stands on none of these:
+    let others = [
+        "publish",       // it needs the Mac job, which is asked for by itself
+        "prune-caches",  // cleans up
+        "mac-program",   // a program a host downloads (#2374); `build-macos` checks the Mac
+        "attach-mac",    // puts that file on the build release
+        "linux-program", // publishes what `binary` built, after the checks asked for here
+    ];
+    let mut judged = [&LINUX[..], &MAC, &others].concat();
     said.sort_unstable();
     judged.sort_unstable();
     assert_eq!(said, judged);
