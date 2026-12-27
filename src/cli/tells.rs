@@ -165,7 +165,7 @@ async fn ack_shown(ctx: &Ctx, me: &Actor) -> Result<()> {
 fn tell_to(s: &State, agent: &str) -> Result<String> {
     if agent == COORDINATOR {
         if s.coordinator().is_none() {
-            if s.new_chat_refused() {
+            if s.new_chat_refused(chrono::Utc::now()) {
                 bail!("not sent: {}", crate::state::AWAY_NEW_REFUSED);
             }
             // The coordinator's chat asks before it has taken the role (#2227).

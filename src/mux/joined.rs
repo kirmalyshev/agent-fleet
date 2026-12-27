@@ -456,6 +456,9 @@ impl Joined {
     pub(crate) fn new_refused(&self) -> bool {
         let rests = *self.seat.new_rests.lock().unwrap();
         rests.is_some_and(|since| since.elapsed() >= REFUSED_AFTER)
+            // The seat now: the last look may be older than the claim or the way back.
+            && matches!(crate::seat::read(&self.seat.data_dir), Read::Seat(s)
+                if matches!(s.at, At::Starting { .. }))
     }
 
     /// The program as a line in the chat names it: a chat started by a person has no
@@ -619,9 +622,9 @@ impl SeatSide {
         Panes::from([(SEAT_PANE.to_string(), pane)])
     }
 
-    /// What the chat a move has started does, while it is not yet seated and so not listed.
-    /// It is known once a hook ran in it, and the first thing it runs is the claim: at rest
-    /// with nothing open and no claim made, that was refused.
+    /// What the chat a move has started does, while it is not yet seated and so not listed. The
+    /// first thing it runs is the claim: at rest with nothing open and no claim made, it stopped
+    /// short of it.
     async fn new_chat(&self) -> NewChat {
         let starting = self
             .beside

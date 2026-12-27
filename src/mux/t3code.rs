@@ -412,7 +412,7 @@ impl T3Code {
         title: &str,
         model: &str,
         message: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let projects = self.pages("t3_project_list", json!({}), "projects").await?;
         let project = projects
             .iter()
@@ -432,7 +432,8 @@ impl T3Code {
             "modelSelection": { "instanceId": "claudeAgent", "model": model },
             "message": message,
         });
-        self.tool("t3_thread_launch", args).await.map(drop)
+        let launched = self.tool("t3_thread_launch", args).await?;
+        Ok(launched["threadId"].as_str().map(str::to_string))
     }
 
     pub fn describe(&self) -> String {

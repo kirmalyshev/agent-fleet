@@ -34,7 +34,7 @@ pub(crate) struct Moving {
     pub(super) seated: tokio::sync::Notify,
     /// Whether the log says the new chat's refusal that stands now.
     refused: AtomicBool,
-    /// A refusal was just seen: the host reports now, not at its next minute.
+    /// A refusal began or ended: the host reports now, not at its next minute.
     pub(super) report_now: tokio::sync::Notify,
 }
 
@@ -111,6 +111,8 @@ impl super::Host {
             return;
         }
         self.end_left_launch();
+        // Before the returns below: a seated or removed seat ends a refusal.
+        self.say_refused();
         let Read::Seat(seat) = seat::read(&self.cfg.data_dir) else {
             return;
         };
@@ -152,22 +154,25 @@ impl super::Host {
         });
     }
 
-    /// Says once in the log that the new chat refused its first request, for the command that
-    /// waits on it; again when it asked anew and was refused anew.
-    fn say_refused(&self, seat: &Seat) {
+    /// Says once in the log that the new chat stopped before it took its place, for the command
+    /// that waits on it; again when it went on and stopped anew. The host reports at once when
+    /// that begins and when it ends.
+    fn say_refused(&self) {
         let Mux::Joined(joined) = &self.cfg.mux else {
             return;
         };
-        let refused = matches!(seat.at, At::Starting { .. }) && joined.new_refused();
-        if !self.moving.refused.swap(refused, Ordering::Relaxed) && refused {
-            say(&self.cfg.data_dir, crate::state::AWAY_NEW_REFUSED);
-            self.moving.report_now.notify_one();
+        let refused = joined.new_refused();
+        if self.moving.refused.swap(refused, Ordering::Relaxed) == refused {
+            return;
         }
+        if refused {
+            say(&self.cfg.data_dir, crate::state::AWAY_NEW_REFUSED);
+        }
+        self.moving.report_now.notify_one();
     }
 
     async fn seat_step(&self, seat: &Seat) -> Result<()> {
         let data = &self.cfg.data_dir;
-        self.say_refused(seat);
         let notes = seat_move::noted(data).filter(|n| n.attempt == seat.attempt);
         let facts = self.seat_facts(seat, notes.as_ref()).await;
         match seat_move::due(&seat.at, &facts) {
@@ -765,9 +770,13 @@ impl super::Host {
                 data_dir: data.clone(),
             };
             let server = T3Code::new(settings, "")?.holding(token);
-            server
+            let launched = server
                 .launch_asking(&folder, COORDINATOR, &notes.model, &message)
-                .await
+                .await?;
+            if let Some(thread) = launched {
+                note_launch(data, &seat.attempt, &thread);
+            }
+            Ok(())
         };
         with_launch_token(data, &t3, launch).await
     }
@@ -920,6 +929,18 @@ fn place(at: &At) -> Option<&Place> {
         At::Starting { place, .. } | At::Seated { place, .. } | At::Returning { place, .. } => {
             Some(place)
         }
+    }
+}
+
+/// Notes the chat that was launched. It runs already, so a note that cannot be written takes
+/// nothing back: a hook that runs in it still names it.
+fn note_launch(data: &Path, attempt: &str, thread: &str) {
+    if let Err(e) = seat::launched(data, attempt, thread) {
+        let why = format!(
+            "the new chat's id is not written down, so a first turn of it that fails is not \
+             seen: {e:#}"
+        );
+        say(data, &why);
     }
 }
 
@@ -1415,6 +1436,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_launch_that_cannot_be_noted_is_said_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("coordinator-launched.json")).unwrap();
+        super::note_launch(dir.path(), "a", "mcp:chat");
+        let log = seat_move::said(dir.path());
+        assert!(log.contains("is not written down"), "{log}");
     }
 
     /// #2707: no event announces a chat, so the host is told to read its panes at once.

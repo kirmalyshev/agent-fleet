@@ -452,6 +452,17 @@ mod tests {
             host.cfg.mux.coordinator_away(),
             Some(crate::mux::Away::NewChat)
         );
+        // Its turn failed before anything ran: no hook, only the host's note of the launch.
+        std::fs::remove_file(dir.path().join("coordinator-hook.json")).unwrap();
+        crate::seat::launched(dir.path(), "a", "mcp:chat").unwrap();
+        let (listed, mut read) = idle();
+        read["thread"]["status"] = "failed".into();
+        *says.lock().unwrap() = (listed, read);
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
         // It claimed: at rest until the host seats it, and nothing was refused.
         std::fs::write(
             dir.path().join("coordinator-claim.json"),

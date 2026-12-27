@@ -59,7 +59,7 @@ async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
     let data = ctx.paths.dir.clone();
     let config = crate::fleet_config::machine_dir(&ctx.cli.instance).context("no config dir")?;
     let state = ctx.client()?.state().await?;
-    if state.new_chat_refused() {
+    if refused_here(&data, &state, &ctx.host_name()) {
         return Err(Refused.into());
     }
     let root = state
@@ -218,6 +218,12 @@ impl std::fmt::Display for CalledBack {
 
 impl std::error::Error for CalledBack {}
 
+/// Whether the move under way on this computer stands at a chat that stopped before it took its
+/// place. The seat first: a report about it may be older than the way back.
+pub(crate) fn refused_here(data: &Path, state: &crate::state::State, host: &str) -> bool {
+    waits_for_claim(&seat::read(data)) && state.new_chat_refused_on(host)
+}
+
 /// Says what the move does, and takes the typed yes.
 fn ask(model: &str) -> Result<()> {
     let exe = program();
@@ -301,16 +307,19 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             }
         };
         if let Some(next) = next {
-            if matches!(next, At::Returning { .. }) {
+            let goes = matches!(next, At::Returning { .. });
+            if goes {
                 on_its_way = true;
                 println!("Taking the coordinator back to herdr, about 40 s.");
                 if matches!(seat.at, At::Starting { .. }) {
                     println!("The chat that never took its place may be archived in T3 Code.");
                 }
-                // Before the seat: the command that waits for the move reads both.
-                seat_move::log(&data, seat_move::CALLED_BACK);
             }
             seat::write(&data, &seat.advance(&seat.attempt, next)?)?;
+            // Once written: the command that waits for the move says Done by this line.
+            if goes {
+                seat_move::log(&data, seat_move::CALLED_BACK);
+            }
         }
     }
     let (from, kind) = (seat_move::noted(&data).and_then(|n| n.pane), kind_of(&data));
@@ -692,6 +701,36 @@ fn crash_return_under_way(data: &Path, root: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Only this computer's own move is stopped by a report: not one that went home since,
+    /// nor another host's.
+    #[test]
+    fn an_old_report_of_a_refusal_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut state = crate::state::State::default();
+        let host = |ts: chrono::DateTime<chrono::Utc>| {
+            serde_json::from_value::<crate::state::Host>(serde_json::json!({
+                "disk_free": 1, "disk_total": 2, "agents": 0, "ts": ts,
+                "away": crate::state::AWAY_NEW_REFUSED }))
+            .unwrap()
+        };
+        state.hosts.insert("here".into(), host(now));
+        assert!(!refused_here(dir.path(), &state, "here"), "it went home");
+        std::fs::write(
+            crate::seat::path(dir.path()),
+            r#"{"version":1,"attempt":"a","state":"starting","session":"s","program":"claude",
+                "url":"http://127.0.0.1:1","token_file":"/none","word":"w"}"#,
+        )
+        .unwrap();
+        assert!(refused_here(dir.path(), &state, "here"));
+        assert!(!refused_here(dir.path(), &state, "elsewhere"), "its report");
+        assert!(state.new_chat_refused(now));
+        let later = now + chrono::Duration::minutes(4);
+        assert!(!state.new_chat_refused(later), "a host not heard of");
+    }
+
     /// The words a refused first request and a call back end the waiting command with.
     #[tokio::test]
     async fn a_refused_request_and_a_call_back_end_the_wait_for_the_chat() {
@@ -717,8 +756,6 @@ mod tests {
         assert!(end.is::<super::CalledBack>(), "{end:#}");
         super::watch(data, began, super::To::Home).await.unwrap();
     }
-
-    use super::*;
 
     /// #2227: the ordinary install, instance and session both `default`, moves.
     #[test]

@@ -2807,13 +2807,15 @@ host's report says so (`doctor`, `ps`, the board). Before the new chat has claim
 listing: the host finds it by the hook that ran in it and says its request at once, and a `tell
 coordinator` is refused with the same words. `setup`'s last test says it too.
 
-**A refused first request.** A new chat whose hook ran and that rests with nothing open and no
-claim refused it, or its command failed. After 20 s of that the host says so in the move's log and
+**A new chat that stopped before its place.** One that rests with nothing open and no claim had
+its first request refused, or its turn or command failed. After 20 s of that the host says so in the move's log and
 as the coordinator's absence: the running `move` or `setup` ends with those words (exit 1), and
 `ps`, `doctor`, the board and a `tell coordinator` say them. A second `setup` or `move --to
 t3code` says them too and starts nothing. The seat stays `starting` up to the claim's 30 minutes:
 writing `go on` in the chat makes it claim again, and `move --to herdr` takes the coordinator
-back.
+back. The host reports at once when this begins and ends. `setup` and `move` believe it only of
+their own computer's host while the seat file says `starting`; a `tell` only of a host heard of
+lately, with no coordinator up.
 
 **A line T3 Code queued.** A send into a chat with an open request answers `Queued.`; the line
 runs when the turn ends. After a restart of the app it stays queued while the chat is at rest, and
