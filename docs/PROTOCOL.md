@@ -2759,7 +2759,9 @@ program's records: `daemon/roster.json` (a `slash` worker that names the old tra
 (its pane in the same server, or `AGENT_FLEET_AGENT`): it writes to the hub as that agent (#2617),
 and Claude Code gives every background session the environment of the pane that started its daemon,
 so it may have been started anywhere. It is named with the `claude stop` a person can type, and
-never ended. A record that is there and cannot be read is not proof.
+never ended. A spare worker of the program's daemon that has taken work is such a session, though
+the daemon still calls it spare: it has `jobs/<id>/state.json`, a waiting one has none, and what
+cannot be read is not "waiting". The proof is asked again right before the new session starts. A record that is there and cannot be read is not proof.
 What the program moved on is ended, once at rest, with `claude stop` and then `claude rm` (not for
 a session that may have a worktree, nor where a shell's environment cannot be read), and the
 records are read again. Nothing is ended while a session is in a turn past the exit wait, while

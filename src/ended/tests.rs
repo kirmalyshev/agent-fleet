@@ -169,13 +169,22 @@ fn a_stranger_under_the_pane_s_name_is_still_there_and_not_to_be_ended() {
     assert!(why.to_string().contains("claude stop 7503a6f0"), "{why}");
 }
 
-/// A spare worker waits for work: it is no conversation.
+/// A spare worker that waits for work is no conversation; one that took work stays `spare`.
 #[test]
 fn a_spare_worker_is_no_session() {
     let f = Folder::new();
     f.session(1004, B, "bg", "idle");
     f.roster(&[(B, 1004, "spare", String::new())]);
     assert_eq!(f.records().unwrap().live, Vec::new());
+    f.job(B, None, "none");
+    let live = f.records().unwrap().live;
+    assert_eq!(live.len(), 1, "a session born in the list: {live:?}");
+    assert_eq!(live[0].job.as_deref(), Some("a01fda05"));
+    // What cannot be told is not "waiting": the job's folder is a file here.
+    std::fs::remove_dir_all(f.0.path().join("jobs/a01fda05")).unwrap();
+    std::fs::write(f.0.path().join("jobs/a01fda05"), "").unwrap();
+    assert!(f.records().is_err());
+    assert!(matches!(ask(&f.held(1000), true), Answer::Unknown(_)));
 }
 
 #[test]

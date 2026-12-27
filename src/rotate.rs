@@ -1338,20 +1338,7 @@ async fn swap(
         };
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
-    // The pane at its shell is not proof for a program that can move a session away from it.
-    if let Some(held) = &held
-        && ended::ask(held, true) != ended::Answer::Ended
-    {
-        let more = ended::finish_off(held, true, w.exit, w.retry)
-            .await
-            .map_err(|e| {
-                AtShell(format!(
-                    "the old session left {pane}, but its conversation may still run; no new \
-                     session started, so that there are never two: {e:#}. Look with: claude agents"
-                ))
-            })?;
-        left.extend(more);
-    }
+    left.extend(still_ended(held.as_ref(), pane, w).await?);
     if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
         return Err(AtShell(format!(
             "{e:#}; the old session is already gone from {pane}; inspect the pane and the rotation state before starting its replacement"
@@ -1371,6 +1358,8 @@ async fn swap(
         Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
         None => None,
     };
+    // Those waits can take minutes, and a session may have begun meanwhile: look once more.
+    left.extend(still_ended(held.as_ref(), pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
@@ -1681,6 +1670,23 @@ fn exit_chosen(screen: &str) -> bool {
             .strip_prefix('❯')
             .is_some_and(|r| r.trim() == "1. Exit and stop tasks")
     })
+}
+
+/// The pane at its shell is not proof for a program that can move a session away from it: asked
+/// of its records, and what the program moved on is ended. What had to be left comes back.
+async fn still_ended(held: Option<&Held>, pane: &str, w: &Waits) -> Result<Vec<String>> {
+    let Some(held) = held.filter(|h| ended::ask(h, true) != ended::Answer::Ended) else {
+        return Ok(Vec::new());
+    };
+    let left = ended::finish_off(held, true, w.exit, w.retry)
+        .await
+        .map_err(|e| {
+            AtShell(format!(
+                "the old session left {pane}, but its conversation may still run; no new session \
+                 started, so that there are never two: {e:#}. Look with: claude agents"
+            ))
+        })?;
+    Ok(left)
 }
 
 /// Closes a program's list of sessions, back to the pane's shell: `ctrl+c` twice, once more if
@@ -3595,6 +3601,73 @@ mod tests {
         );
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);
+    }
+
+    /// The waits between the proof and the start take minutes: a session may begin meanwhile.
+    #[tokio::test]
+    async fn a_session_that_begins_after_the_proof_stops_the_start() {
+        // Both carry the pane's name. `read` ends by itself when its pipe closes.
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let named = || {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "read _"])
+                .env("CLAUDE_CONFIG_DIR", &records)
+                .env("AGENT_FLEET_AGENT", "test-coordinator")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        };
+        let (shell, late) = (named(), named());
+        let (pid, late_pid) = (shell.0.id(), late.0.id());
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let pane = Pane {
+            shell: Some(shell),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(pane, 0).await;
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel::<StepWrite>();
+        let roster = records.join("daemon/roster.json");
+        tokio::spawn(async move {
+            while let Some((step, done)) = steps.recv().await {
+                if step == Step::OldGone {
+                    let worker = json!({ "sessionId": "late", "replPid": late_pid,
+                        "startedAt": Utc::now().timestamp_millis(),
+                        "dispatch": { "source": "shell" } });
+                    let all = json!({ "proto": 1, "workers": { "late": worker } });
+                    std::fs::write(&roster, all.to_string()).unwrap();
+                }
+                if let Some(done) = done {
+                    let _ = done.send(Ok(()));
+                }
+            }
+        });
+        let watch = FinishWatch {
+            steps: Some(&tx),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap_err();
+
+        assert!(why.is::<AtShell>(), "{why:#}");
+        assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");
+        assert_eq!(starts(d.path()), 0);
+        drop(late);
     }
 
     #[test]

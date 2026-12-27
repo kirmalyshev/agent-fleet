@@ -49,6 +49,15 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
     }
 }
 
+/// Whether `file` is there. Only a clean "no such file" says it is not.
+fn found(file: &Path) -> Result<bool> {
+    match std::fs::metadata(file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
 fn held(folder: &Path, pid: u32) -> Result<Option<(String, i64)>> {
     let file = folder.join(format!("sessions/{pid}.json"));
     let Some(record) = read(&file)? else {
@@ -109,8 +118,12 @@ fn records(folder: &Path) -> Result<Records> {
                     }
                     bail!("{}: {job} names no session", roster.display());
                 };
-                // One that still waits for work has no conversation, and writes nothing.
-                if source == "spare" {
+                // A spare that still waits has no conversation. One that took work keeps the
+                // source `spare`: its job's state is written before its prompt is recorded or
+                // any hook of it runs (measured on 2.1.358).
+                // Not proved: the state came some 3 s after the keys, so words typed within
+                // that time before a look are not seen by it.
+                if source == "spare" && !found(&folder.join("jobs").join(job).join("state.json"))? {
                     out.live.retain(|l| l.session != session);
                     continue;
                 }
@@ -141,8 +154,15 @@ fn records(folder: &Path) -> Result<Records> {
             }
         }
     }
-    // Beside the jobs' folders there are files of its own (`pins.json`).
-    for job in entries(&folder.join("jobs"))?.iter().filter(|j| j.is_dir()) {
+    for job in entries(&folder.join("jobs"))? {
+        // Beside the jobs' folders there are files of its own (`pins.json`).
+        let meta = std::fs::metadata(&job);
+        if !meta
+            .with_context(|| format!("read {}", job.display()))?
+            .is_dir()
+        {
+            continue;
+        }
         let Some(state) = read(&job.join("state.json"))? else {
             continue;
         };
