@@ -51,10 +51,47 @@ pub(crate) async fn peer(ctx: &Ctx) -> Result<()> {
             }
         }
         cli::PeerCmd::Ls => {
-            for p in peers::dialed(&dir.join(peers::DIALED))? {
-                println!("{}  {}  remind after {}h", p.name, p.url, p.remind_hours);
+            let dialed = peers::dialed(&dir.join(peers::DIALED))?;
+            let links = match ctx.client() {
+                Ok(client) => client.peers().await,
+                Err(e) => Err(e),
+            };
+            let links = links.map_err(|e| {
+                println!("whether a link is up is not known, the hub gave no answer: {e:#}");
+            });
+            let state = |name: &str, dials: bool| match &links {
+                Ok(links) => links
+                    .iter()
+                    .find(|l| l.name == name && l.dials == dials)
+                    .map_or_else(String::new, |l| format!("  {}", said(l))),
+                Err(()) => String::new(),
+            };
+            for p in &dialed {
+                println!(
+                    "{}  dials {}  remind after {}h{}",
+                    p.name,
+                    p.url,
+                    p.remind_hours,
+                    state(&p.name, true)
+                );
+            }
+            let let_in = peers::tokens(&dir.join(peers::TOKENS))?;
+            for (name, _) in &let_in {
+                println!("{name}  may dial in{}", state(name, false));
+            }
+            if dialed.is_empty() && let_in.is_empty() {
+                println!("no peers");
             }
         }
     }
     Ok(())
+}
+
+/// `up since …`, as `peer ls` says it.
+fn said(link: &peers::LinkState) -> String {
+    let word = if link.up { "up" } else { "down" };
+    match link.since {
+        Some(at) => format!("{word} since {}", at.format("%Y-%m-%d %H:%M:%SZ")),
+        None => format!("{word}, not up since its hub started"),
+    }
 }

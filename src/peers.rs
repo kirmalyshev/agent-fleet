@@ -153,6 +153,47 @@ pub(crate) fn dialed(file: &Path) -> Result<Vec<Dialed>> {
     Ok(out)
 }
 
+/// Refuses a token for a hub that is dialed already: each way's link would take the other's
+/// place for ever.
+pub(crate) fn may_let_in(dir: &Path, name: &str) -> Result<()> {
+    ensure!(
+        !dialed(&dir.join(DIALED))?.iter().any(|d| d.name == name),
+        "hub {name} is already dialed; one direction carries both: `agent-fleet peer rm {name}` first"
+    );
+    Ok(())
+}
+
+/// Lets `name` in with `token` and with no older one: a new token is how one is taken back.
+pub(crate) fn let_in(dir: &Path, name: &str, token: &str) -> Result<()> {
+    let scope = format!("peer:{name}");
+    let mut kept = lines(&dir.join(TOKENS))?;
+    kept.retain(|l| l.split_whitespace().next() != Some(&scope));
+    kept.push(format!("{scope} {token}"));
+    write(dir, TOKENS, &kept)
+}
+
+/// Each `peer:<name> <token>` line of `file`, as name and token.
+pub(crate) fn tokens(file: &Path) -> Result<Vec<(String, String)>> {
+    let of = |line: &String| {
+        let (scope, token) = line.split_once(' ')?;
+        let name = scope.strip_prefix("peer:")?;
+        Some((name.to_string(), token.trim().to_string()))
+    };
+    Ok(lines(file)?.iter().filter_map(of).collect())
+}
+
+/// One side of a link as the hub knows it now: `GET /peers`, for `peer ls`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LinkState {
+    pub name: String,
+    /// This hub dials that one; else that one dials in.
+    pub dials: bool,
+    pub up: bool,
+    /// Since when it is up or down; absent for one not up since the hub started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The name of the peer `presented` is the token of, as `file` says now.
 pub(crate) fn accepted(
     file: &Path,
@@ -190,6 +231,13 @@ pub(crate) fn add(dir: &Path, new: &Dialed) -> Result<()> {
         "a url and a token hold no space"
     );
     ensure!(!new.token.is_empty(), "the token file is empty");
+    ensure!(
+        !tokens(&dir.join(TOKENS))?
+            .iter()
+            .any(|(n, _)| *n == new.name),
+        "hub {0} already dials in; one direction carries both: `agent-fleet peer rm {0}` first",
+        new.name
+    );
     let file = dir.join(DIALED);
     let mut kept = lines(&file)?;
     kept.retain(|l| l.split_whitespace().next() != Some(&new.name));

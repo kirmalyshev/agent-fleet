@@ -114,7 +114,7 @@ pub(crate) enum PeerCmd {
     },
     /// Neither dial the hub nor take its dials any more.
     Rm { name: String },
-    /// The hubs this one dials, without their tokens.
+    /// The hubs this one dials and the ones that may dial in, and whether each link is up.
     Ls,
 }
 

@@ -483,6 +483,10 @@ const PATHS: &[(&str, Option<&str>)] = &[
     ("/said/forget", Some("done at the hub's machine")),
     ("/phones/pair", Some("pairing is done at the hub's machine")),
     (
+        "/peers",
+        Some("links between hubs are set up at the hub's machine"),
+    ),
+    (
         "/phones/devices",
         Some("pairing is done at the hub's machine"),
     ),

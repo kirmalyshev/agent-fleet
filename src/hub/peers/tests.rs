@@ -1,6 +1,6 @@
 //! Two hubs in one test (#2570): one dials the other, and a tell goes over and comes back.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use serde_json::Value;
@@ -218,6 +218,144 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
     }
     let (status, said) = a.tell(LEAD, "peer:b/boss", "ASK").await;
     assert_eq!(status, 409, "{said}");
+}
+
+/// Two hubs linked, `a` dialing as `a`'s own `b`, and a tell through.
+async fn linked() -> (Side, Side, PathBuf) {
+    let (a, b) = (side().await, side().await);
+    a.up(LEAD, "ha").await;
+    b.up(BOSS, "hb").await;
+    let token = b.dir.path().join("for-a");
+    crate::hub::mint(&b.dir.path().join("hub-tokens"), "peer:a", &token).unwrap();
+    peers::add(a.dir.path(), &dialed("b", &b.url, &token)).unwrap();
+    crosses_soon(&b, BOSS, "peer:a/lead").await;
+    (a, b, token)
+}
+
+async fn crosses_soon(from: &Side, agent: &str, to: &str) {
+    for _ in 0..600 {
+        if from.tell(agent, to, "FYI").await.0 == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no tell crossed from {agent}");
+}
+
+async fn links(side: &Side) -> Vec<LinkState> {
+    let req = side.http.get(format!("{}/peers", side.url));
+    let res = req.bearer_auth(TOKEN).send().await.unwrap();
+    res.json().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_connection_ends_the_first_which_dials_again_and_takes_its_place_back() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (_a, b, token) = linked().await;
+    let url = format!("{}/peer/link", b.url.replacen("http", "ws", 1));
+    let mut request = url.into_client_request().unwrap();
+    let token = std::fs::read_to_string(token).unwrap();
+    let bearer = format!("Bearer {}", token.trim()).parse().unwrap();
+    request.headers_mut().insert("authorization", bearer);
+    let (mut second, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    // The first one dials again after its wait and takes the place: the second sees the end,
+    // long before the silence limit.
+    let ended = async { while let Some(Ok(_)) = second.next().await {} };
+    tokio::time::timeout(Duration::from_secs(20), ended)
+        .await
+        .expect("the second connection was left running");
+    crosses_soon(&b, BOSS, "peer:a/lead").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_or_new_token_refuses_the_very_next_tell() {
+    // Removed where it was let in.
+    let (a, b, _) = linked().await;
+    peers::remove(b.dir.path(), "a").unwrap();
+    assert_eq!(b.tell(BOSS, "peer:a/lead", "FYI").await.0, 409);
+    let (status, said) = a.tell(LEAD, "peer:b/boss", "FYI").await;
+    assert_eq!(status, 409, "{said}");
+
+    // A new token for the same name.
+    let (a, b, _) = linked().await;
+    let new = b.dir.path().join("for-a-2");
+    crate::hub::mint(&b.dir.path().join("hub-tokens"), "peer:a", &new).unwrap();
+    assert_eq!(b.tell(BOSS, "peer:a/lead", "FYI").await.0, 409);
+    drop(a);
+
+    // Removed where it dials.
+    let (a, _b, _) = linked().await;
+    peers::remove(a.dir.path(), "b").unwrap();
+    assert_eq!(a.tell(LEAD, "peer:b/boss", "FYI").await.0, 409);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_sides_say_whether_the_link_is_up_and_which_of_them_dials() {
+    let (a, b, _) = linked().await;
+    for (side, name, dials) in [(&a, "b", true), (&b, "a", false)] {
+        let got = links(side).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].name.as_str(), got[0].dials, got[0].up),
+            (name, dials, true)
+        );
+        assert!(got[0].since.is_some());
+    }
+    let was = links(&b).await[0].since;
+    peers::remove(a.dir.path(), "b").unwrap();
+    for _ in 0..200 {
+        if !links(&b).await[0].up {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let got = links(&b).await;
+    assert!(!got[0].up && got[0].since > was, "{got:?}");
+    assert!(links(&a).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_way_of_a_link_is_refused_where_it_is_made() {
+    let (a, b, token) = linked().await;
+    let out = a.dir.path().join("for-b");
+    let refused = crate::hub::mint(&a.dir.path().join("hub-tokens"), "peer:b", &out);
+    let why = refused.unwrap_err().to_string();
+    assert!(why.contains("already dialed"), "{why}");
+    assert!(!out.exists(), "a token written for nothing");
+    let why = peers::add(b.dir.path(), &dialed("a", &a.url, &token));
+    let why = why.unwrap_err().to_string();
+    assert!(why.contains("already dials in"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_read_ends_no_link() {
+    let (a, b, _) = linked().await;
+    // A directory in its place: nobody can read it, root neither.
+    for (side, file) in [(&a, peers::DIALED), (&b, peers::TOKENS)] {
+        let path = side.dir.path().join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+    tokio::time::sleep(TICK * 3).await;
+    for (from, agent, to) in [(&a, LEAD, "peer:b/boss"), (&b, BOSS, "peer:a/lead")] {
+        let (status, said) = from.tell(agent, to, "FYI").await;
+        assert_eq!(status, 200, "{said}");
+    }
+}
+
+#[test]
+fn a_link_that_ends_soon_waits_longer_each_time_until_one_has_lived() {
+    let mut peers = Peers::default();
+    let soon = Duration::from_secs(1);
+    let waits: Vec<u64> = (0..6)
+        .map(|_| peers.dial_ended("b", soon).as_secs())
+        .collect();
+    assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
+    assert!(peers.unsteady("b"));
+    assert_eq!(peers.dial_ended("b", LIVED), REDIAL);
+    assert!(!peers.unsteady("b"));
+    assert_eq!(peers.dial_ended("b", soon), REDIAL);
 }
 
 /// The far hub logs a tell on this hub's reply, so no reply says "taken" before the commit.
