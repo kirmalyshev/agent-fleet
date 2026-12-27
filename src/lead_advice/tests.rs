@@ -518,6 +518,47 @@ fn a_task_on_a_goal_comes_before_a_newer_one() {
     assert_eq!(o.offers[0].why, "on goal \"ship it\"");
 }
 
+/// #2576: the offer reads the order of goals and of tasks, not which task is the newest.
+#[test]
+fn an_offer_is_the_next_in_the_order() {
+    let mut s = two_leads();
+    for (min, goal) in [(0, "goal:g1"), (1, "goal:g2")] {
+        let words = json!({"goal": goal, "project": "r", "text": goal});
+        put(
+            &mut s,
+            min,
+            crate::event::BOARD_ACTOR,
+            "goal.created",
+            words,
+        );
+    }
+    for (n, goal) in [(1, "goal:g1"), (2, "goal:g2"), (3, "goal:g2")] {
+        let id = format!("task:r/{n}");
+        task(&mut s, n, &id, "do it");
+        task_ev(&mut s, n, LEAD, &id, "task.goal", json!({"goal": goal}));
+    }
+    let o = offered(&s, 31);
+    assert_eq!(
+        given(&o),
+        [(LEAD, "task:r/1")],
+        "the older goal stands first"
+    );
+    assert_eq!(o.offers[0].goal_no, Some(1));
+    // The person puts the second goal first, and its older task before its newer one.
+    let board = crate::event::BOARD_ACTOR;
+    let goals = json!({"goal": "goal:g2", "before": "goal:g1"});
+    put(&mut s, 6, board, "goal.ordered", goals);
+    let before = json!({"before": "task:r/3"});
+    task_ev(&mut s, 7, board, "task:r/2", "task.ordered", before);
+    let o = offered(&s, 31);
+    assert_eq!(given(&o), [(LEAD, "task:r/2")]);
+    let said = o.offers[0].text();
+    assert!(
+        said.contains("Next in the order: task:r/2 \"do it\", goal 1 "),
+        "{said}"
+    );
+}
+
 #[test]
 fn what_is_held_waits_or_is_old_is_not_offered() {
     let mut s = two_leads();

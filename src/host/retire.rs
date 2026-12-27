@@ -1597,10 +1597,7 @@ impl Host {
             let mut asked: Vec<_> = lost.iter().filter(|s| s.lost_tree(&branch)).collect();
             if !asked.is_empty() {
                 let slug = crate::fleet_config::slug_of(Path::new(repo));
-                let made_at = scan::worktree_gitdir(&t)
-                    .and_then(|g| std::fs::metadata(g.join("commondir")).ok())
-                    .and_then(|m| m.modified().ok())
-                    .map(chrono::DateTime::<chrono::Utc>::from);
+                let made_at = crate::sweep::made_at(&t).map(chrono::DateTime::<chrono::Utc>::from);
                 asked.retain(|s| {
                     slug.as_deref()
                         .is_some_and(|r| r.eq_ignore_ascii_case(&s.request.repo))
@@ -1675,6 +1672,19 @@ impl Host {
             }) {
                 continue;
             }
+            // A record names a path, not the tree that stands there now (#2795).
+            let orphaned = att.record.as_ref().and_then(|w| w.orphaned);
+            if let Some(why) = crate::retire::not_theirs(&state, &os, &t, orphaned) {
+                let lead = os
+                    .iter()
+                    .find_map(|o| {
+                        crate::state::find_spawn(&state, o)
+                            .map(|sp| crate::state::lead_now(&state, sp))
+                    })
+                    .unwrap_or_else(|| crate::event::COORDINATOR.into());
+                reps.entry(lead).or_default().keep(&t, 0, Keep::quiet(why));
+                continue;
+            }
             // The earliest moment the tree provably existed — the oldest claiming
             // spawn's landing (its request while in flight), or the spawn marker's
             // mtime when no spawn claims it.
@@ -1742,6 +1752,13 @@ impl Host {
                     })
                     .unwrap_or(crate::tree::Tree::Foreign),
                 _ => continue,
+            };
+            // No record's clock starts before the tree that stands there.
+            let state_of = match (state_of, crate::sweep::made_at(&t)) {
+                (crate::tree::Tree::Dead { since }, Some(made)) => crate::tree::Tree::Dead {
+                    since: since.max(made.into()),
+                },
+                (other, _) => other,
             };
             // The floor's 10 minutes and its unseen-process pass hold only for a tree whose own
             // filesystem is still short (#577): one with room keeps `dead_tree_after`.
@@ -3253,7 +3270,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        // Minutes, not hours: only an unreadable process started since the tree keeps it.
+        let old = chrono::Utc::now() - chrono::Duration::minutes(3);
         let failed = |name: &str, repo: &str, error: &str| {
             let agent = format!("agent:h/s/{name}");
             let req: SpawnRequested = serde_json::from_value(json!({
@@ -3297,13 +3315,7 @@ mod tests {
                 .current_dir(&co)
                 .status();
             assert!(ok.unwrap().success());
-            let gitdir = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(gitdir.join("commondir"))
-                .unwrap()
-                .set_modified((old + made).into())
-                .unwrap();
+            crate::sweep::made_then(&wt, (old + made).into());
             (wt, co.to_string_lossy().into_owned())
         };
         let soon = chrono::TimeDelta::minutes(1);
@@ -3375,7 +3387,7 @@ mod tests {
         host.retire_dead(
             &mut by_lead,
             &made,
-            Duration::from_secs(3600),
+            Duration::from_secs(60),
             false,
             |_: &str| vec![],
         )
@@ -4408,6 +4420,98 @@ mod tests {
             .0
     }
 
+    /// #2795: a tree made by hand where a gone agent's once stood is not that agent's.
+    #[tokio::test]
+    async fn a_new_tree_at_a_gone_agents_path_is_left_alone_and_its_own_goes() {
+        for dirty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(&root, full_fs).await;
+            let (co, wt) = down_agents_tree(&host, &root, "gone", "gone from herdr", 25);
+            let made = [(co.clone(), wt.clone())];
+            // The tree that stands there now was made just now, long after the agent ended.
+            let gd = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+            std::fs::remove_file(gd.join("made-long-ago")).unwrap();
+            std::fs::remove_file(gd.join(scan::SPAWN_MARK)).unwrap();
+            if dirty {
+                std::fs::write(wt.join("work.rs"), "fn main() {}\n").unwrap();
+            }
+            let kept = dead_pass(&host, &made, false).await;
+            assert!(
+                wt.exists()
+                    && kept
+                        .iter()
+                        .any(|w| w.contains("made after its recorded owner")),
+                "dirty {dirty}: {kept:?}"
+            );
+            assert!(!dirty || wt.join("work.rs").exists());
+            if !dirty {
+                crate::sweep::made_long_ago(&wt);
+                let kept = dead_pass(&host, &made, false).await;
+                assert!(went(&wt, &kept), "its own old tree: {kept:?}");
+            }
+        }
+    }
+
+    /// A tree an agent made itself, long after its spawn's answer, its end forgotten: its own
+    /// marker says it is theirs.
+    #[tokio::test]
+    async fn a_marked_tree_made_after_the_spawn_goes_once_its_maker_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(&root, full_fs).await;
+        let (co, wt) = repo_tree(&root, "own");
+        // Born now, as far as the sweep can tell.
+        let gd = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+        std::fs::remove_file(gd.join("made-long-ago")).unwrap();
+        let agent = "agent:h/s/maker";
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "maker", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "why": "t",
+        }))
+        .unwrap();
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let mut ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(req)));
+        let answer = Known::SpawnResult(crate::event::SpawnResult {
+            branch: None,
+            agent: agent.into(),
+            ok: true,
+            pane: None,
+            worktree: Some(wt.to_string_lossy().into_owned()),
+            error: None,
+        });
+        let mut answer = Envelope::new(by(), "p", answer).re(&ask.id);
+        let long_ago = chrono::Utc::now() - chrono::Duration::hours(30);
+        (ask.ts, answer.ts) = (long_ago, long_ago);
+        for e in [ask.into_event(), answer.into_event()] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let pass = async || {
+            let mut by_lead = BTreeMap::new();
+            host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, |_: &str| vec![])
+                .await;
+            by_lead
+                .values()
+                .flat_map(|r| r.kept.iter().map(|(_, _, why)| why.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let kept = pass().await;
+        assert!(
+            wt.exists()
+                && kept
+                    .iter()
+                    .any(|w| w.contains("made after its recorded owner")),
+            "no mark: {kept:?}"
+        );
+        std::fs::write(gd.join(scan::SPAWN_MARK), agent).unwrap();
+        let kept = pass().await;
+        assert!(went(&wt, &kept), "its maker's own: {kept:?}");
+    }
+
     #[tokio::test]
     async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
         for (down_h, goes) in [(2, false), (25, true)] {
@@ -4624,6 +4728,11 @@ mod tests {
         let (_co7, wt7) = repo_tree(&out_root.path().canonicalize().unwrap(), "out");
         crate::sweep::mark(&wt7.to_string_lossy(), dv);
         let (_co8, wt8) = repo_tree(&out_root.path().canonicalize().unwrap(), "bare");
+        // All made now, inside dv's stretch: an age read as 30 days would let any unreadable
+        // process started since keep them, and the asserts below would not run.
+        for t in [&wt, &wt2, &wt3, &wt4, &wt5, &wt6, &wt7, &wt8] {
+            crate::sweep::made_then(t, std::time::SystemTime::now());
+        }
         let old = chrono::Utc::now() - chrono::Duration::hours(8);
         let host_actor = || Actor {
             kind: ActorKind::Host,

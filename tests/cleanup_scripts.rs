@@ -1,10 +1,12 @@
 //! `.agent-fleet/clean.sh` and `left.sh`: build output goes only from a finished worktree nobody
-//! is in, and `left.sh` lists only what git no longer knows. Both run under this repository's own
+//! is in, an old `target/debug` from the main checkout, and a leftover folder only when it holds no
+//! file. `left.sh` lists only what git no longer knows. Both run under this repository's own
 //! `.gitignore` files.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 const OUTPUT: [&str; 3] = ["target", "web/node_modules", "desktop/target"];
 
@@ -84,6 +86,24 @@ fn build(tree: &Path) {
     }
 }
 
+/// `clean.sh` in `repo`, with a home of the test's own: `left.sh` looks for worktrees there.
+fn clean(t: &Path, repo: &Path) -> String {
+    let mut c = command(script("clean.sh"), repo);
+    c.env("HOME", t);
+    run(c)
+}
+
+/// Sets the last change of `path`, and of all in it, `days` back.
+fn age(path: &Path, days: u64) {
+    if path.is_dir() {
+        for e in fs::read_dir(path).unwrap() {
+            age(&e.unwrap().path(), days);
+        }
+    }
+    let then = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+    fs::File::open(path).unwrap().set_modified(then).unwrap();
+}
+
 /// A process of this test, ended when dropped.
 struct Held(Child);
 
@@ -108,6 +128,7 @@ fn clean_takes_build_output_only_from_a_finished_tree_nobody_is_in() {
         "cwd",
         "open-file",
         "command-line",
+        "caf\u{e9}",
         "merge-gate.result",
         "merge-gate.replay",
     ]
@@ -152,7 +173,7 @@ fn clean_takes_build_output_only_from_a_finished_tree_nobody_is_in() {
             .unwrap(),
     );
 
-    let said = run(command(script("clean.sh"), &repo));
+    let said = clean(&t, &repo);
 
     for dir in OUTPUT {
         assert!(!finished.join(dir).exists(), "{dir} stayed: {said}");
@@ -163,6 +184,68 @@ fn clean_takes_build_output_only_from_a_finished_tree_nobody_is_in() {
                 tree.display()
             );
         }
+    }
+}
+
+#[test]
+fn clean_takes_an_old_debug_build_of_the_main_checkout_and_never_its_release() {
+    let t = tempfile::tempdir().unwrap();
+    let t = t.path().canonicalize().unwrap();
+    let repo = repo(&t);
+    let (debug, release) = (repo.join("target/debug"), repo.join("target/release"));
+    for dir in [&debug, &release] {
+        fs::create_dir_all(dir.join("deps")).unwrap();
+        fs::write(dir.join("deps/out"), "built").unwrap();
+    }
+    age(&repo.join("target"), 30);
+    age(&debug.join("deps/out"), 2);
+    let said = clean(&t, &repo);
+    assert!(debug.exists(), "written into 2 days ago: {said}");
+
+    age(&debug, 30);
+    let held = Held(command("sleep", &debug).arg("600").spawn().unwrap());
+    let said = clean(&t, &repo);
+    assert!(debug.join("deps/out").exists(), "in use: {said}");
+
+    drop(held);
+    let said = clean(&t, &repo);
+    assert!(!debug.exists(), "{said}");
+    assert!(release.join("deps/out").exists(), "{said}");
+}
+
+#[test]
+fn clean_takes_a_leftover_folder_only_when_it_is_old_and_holds_no_file() {
+    let t = tempfile::tempdir().unwrap();
+    let t = t.path().canonicalize().unwrap();
+    let repo = repo(&t);
+    let live = worktree(&t, "live");
+    let trees = t.join("trees/proj");
+    let [empty, file, link, fresh, cwd] =
+        ["empty one", "file", "link", "fresh", "cwd"].map(|n| trees.join(n));
+    for dir in [&empty, &file, &link, &fresh, &cwd] {
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+    }
+    fs::write(file.join("a/b/notes"), "only copy").unwrap();
+    std::os::unix::fs::symlink("/nowhere", link.join("a/l")).unwrap();
+    for dir in [&empty, &file, &cwd] {
+        age(dir, 3);
+    }
+    for dir in [link.join("a/b"), link.join("a"), link.clone()] {
+        let then = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        fs::File::open(dir).unwrap().set_modified(then).unwrap();
+    }
+    let _cwd = Held(command("sleep", &cwd.join("a")).arg("600").spawn().unwrap());
+
+    let said = clean(&t, &repo);
+
+    assert!(!empty.exists(), "{said}");
+    assert!(file.join("a/b/notes").exists(), "{said}");
+    for dir in [link.join("a/l"), fresh.join("a/b"), cwd.join("a/b"), live] {
+        assert!(
+            dir.symlink_metadata().is_ok(),
+            "lost {}: {said}",
+            dir.display()
+        );
     }
 }
 

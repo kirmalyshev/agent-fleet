@@ -362,7 +362,9 @@ impl super::Host {
         let sock = self.cfg.mux.agents();
         {
             // No doorbell is typed between the look and the line.
-            let _typing = self.typing.lock().await;
+            let Some(_typing) = self.typing_lock().await else {
+                return Ok(());
+            };
             // Looked at again, right before: only the coordinator is sent it, at rest, with
             // nothing typed.
             let resting = matches!(self.holds(pane).await,

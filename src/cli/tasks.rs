@@ -658,6 +658,14 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 None => println!("{task} hangs on no goal"),
             }
         }
+        TaskCmd::Before { task, before } => {
+            let task = ctx.task_id(task);
+            let body = Known::TaskOrdered(TaskOrdered {
+                before: before.as_deref().map(|b| ctx.task_id(b)),
+            });
+            let e = Envelope::new(ctx.me().await?, ctx.project_of(&task), body).task(&task);
+            cli::goals::order(ctx, e).await?;
+        }
         TaskCmd::Rm { orphaned: true, .. } => {
             sweep_orphaned_tasks(ctx).await?;
         }

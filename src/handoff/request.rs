@@ -199,10 +199,25 @@ pub(crate) fn name_pending_tell(
     }
 }
 
-/// The HANDOFF paragraph a takeover brief opens with.
-pub fn handoff_note(old: &str, extra: &str) -> String {
+/// The profile a handoff goes to: `--to`, else the fallback of the agent's own, else, for a
+/// domain lead (the `ROTATE` it gets names none it must), its own again.
+pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) -> Option<String> {
+    to.map(str::to_string)
+        .or_else(|| cfg.profiles.get(own).and_then(|p| p.fallback.clone()))
+        .or_else(|| lead.then(|| own.to_string()))
+}
+
+/// The HANDOFF paragraph a takeover brief opens with. `checkout`: the successor's tree, when it
+/// is the repository's main checkout and no worktree of its own.
+pub fn handoff_note(old: &str, extra: &str, checkout: Option<&str>) -> String {
+    let held = match checkout {
+        None => "this worktree already holds its work".to_string(),
+        Some(path) => format!(
+            "you run where it did, in `{path}`: the repository's main checkout, not a fresh worktree on a branch of your own, whatever the brief says of one. Others use this checkout too; its work is there"
+        ),
+    };
     let mut s = format!(
-        "HANDOFF from {old}: it stopped with the issue unfinished and this worktree already holds its work — `git status`, `git log` and any open PR show where it stands. Continue it; do not restart.\n"
+        "HANDOFF from {old}: it stopped with the issue unfinished and {held} — `git status`, `git log` and any open PR show where it stands. Continue it; do not restart.\n"
     );
     if !extra.is_empty() {
         s.push_str(&format!("\n{extra}\n"));
@@ -230,6 +245,17 @@ pub fn canonicalize_worktree_at_writer(r: &mut SpawnRequested, writer_host: &str
     }
 }
 
+/// The host `to` is pinned to, where that keeps an agent of profile `own` on `host` from being
+/// handed over to it. A profile's `host` says where a new agent of it starts; a handoff to the
+/// agent's own profile moves nothing, so it does not ask (#2791).
+pub fn pinned_away<'a>(cfg: &'a FleetConfig, own: &str, to: &str, host: &str) -> Option<&'a str> {
+    if own == to {
+        return None;
+    }
+    let pin = cfg.profiles.get(to)?.host.as_deref()?;
+    (pin != host).then_some(pin)
+}
+
 /// The `spawn.requested` a handoff writes: the agent's repo, issue, branch and EXISTING
 /// worktree to a new agent of `to`, with `replaces` naming the agent to close.
 #[allow(clippy::too_many_arguments)] // ponytail: bundle into a struct if it grows again
@@ -247,9 +273,7 @@ pub fn handoff_request(
     let Some(p) = cfg.profiles.get(to) else {
         bail!("no profile {to:?} in fleet.toml");
     };
-    if let Some(pin) = p.host.as_ref()
-        && pin != &old.host
-    {
+    if let Some(pin) = pinned_away(cfg, &old.profile, to, &old.host) {
         bail!(
             "profile {to:?} is pinned to host {pin}; a handoff cannot move {}'s worktree from {}",
             old.name,
@@ -345,6 +369,13 @@ pub fn handoff_request(
         .and_then(|r| r.worktree.clone())
         .or_else(|| old.worktree.clone())
         .context("the agent has no worktree to hand over")?;
+    // The id's name: after a rename the record still has the old one.
+    let known_as = crate::agent_id::short(&old.agent);
+    // A linked worktree has a `.git` file; a main checkout has the folder.
+    let checkout = std::path::Path::new(&worktree)
+        .join(".git")
+        .is_dir()
+        .then_some(worktree.as_str());
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
     // REF and TASK as `spawn` gives them (#743), unless `[vars]` or `handoff --set` does.
@@ -385,7 +416,7 @@ pub fn handoff_request(
                 .as_deref()
                 .map_or(String::new(), |l| lead_name(state, l)),
         ),
-        ("HANDOFF", &handoff_note(&old.name, &note)),
+        ("HANDOFF", &handoff_note(known_as, &note, checkout)),
     ] {
         vals.insert(k.into(), v.to_string());
     }
@@ -395,7 +426,7 @@ pub fn handoff_request(
         // A replacement coordinator is briefed as one: the handoff note, then the coordinator prompt.
         brief = format!(
             "{}\n\n{}",
-            handoff_note(&old.name, &note),
+            handoff_note(known_as, &note, checkout),
             crate::setup::coordinator_prompt(m)?
         );
     }
@@ -689,34 +720,66 @@ pub async fn host_handoff_request(
     to: &str,
     extra: &str,
 ) -> Result<SpawnRequested> {
-    let checkout = host
-        .cfg
-        .checkouts_now()?
-        .remove(&sp.request.repo)
-        .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (mut cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    // A host told its session by flag has none in its environment for fleet.toml to take.
-    if cfg.session.is_empty() {
-        cfg.session.clone_from(&host.cfg.session);
+    let here = Here {
+        host: &host.cfg.host,
+        session: &host.cfg.session,
+        checkouts: &host.cfg.checkouts_now()?,
+        config_dir: host.cfg.config_dir.as_deref(),
+    };
+    here.request(state, sp, to, extra, &task_title(state, sp).await)
+}
+
+/// What a machine answers a handoff request with: its checkouts and its own config.
+pub(crate) struct Here<'a> {
+    pub host: &'a str,
+    /// For a fleet.toml that takes its session from the environment.
+    pub session: &'a str,
+    pub checkouts: &'a std::collections::BTreeMap<String, std::path::PathBuf>,
+    pub config_dir: Option<&'a Path>,
+}
+
+impl Here<'_> {
+    /// Why a handover of the lead `agent` to its own profile would be refused here: the one
+    /// check behind a `ROTATE` ring and `doctor`'s line (#2791). No task title: it only goes
+    /// into the brief, and the host asks this at every pass, so GitHub is not asked for it.
+    pub(crate) fn own_handover_refusal(&self, state: &State, agent: &str) -> Option<String> {
+        let Some(sp) = state.spawn_of(agent) else {
+            return Some("it has no spawn record".into());
+        };
+        let built = self.request(state, sp, &sp.request.profile, "", "");
+        built.err().map(|e| format!("{e:#}"))
     }
-    let mut req = handoff_request(
-        state,
-        &cfg,
-        &cfg_dir,
-        sp,
-        to,
-        extra,
-        &task_title(state, sp).await,
-        host.cfg.config_dir.as_deref(),
-    )?;
-    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
-    // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
-    // through instead of a plain `handoff` that would fail (#779).
-    handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
-    if state.agents.contains_key(&req.agent) {
-        bail!("{} is already up", req.agent);
+
+    /// The request of a handoff of `sp` to `to` made on this machine, or why it is refused.
+    /// `title` only goes into the brief.
+    pub(crate) fn request(
+        &self,
+        state: &State,
+        sp: &Spawn,
+        to: &str,
+        extra: &str,
+        title: &str,
+    ) -> Result<SpawnRequested> {
+        let checkout = self
+            .checkouts
+            .get(&sp.request.repo)
+            .ok_or_else(|| no_checkout(&sp.request.repo))?;
+        let (mut cfg, cfg_dir) = load_in(checkout, self.config_dir)?;
+        // A host told its session by flag has none in its environment for fleet.toml to take.
+        if cfg.session.is_empty() {
+            self.session.clone_into(&mut cfg.session);
+        }
+        let mut req =
+            handoff_request(state, &cfg, &cfg_dir, sp, to, extra, title, self.config_dir)?;
+        canonicalize_worktree_at_writer(&mut req, self.host);
+        // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
+        // through instead of a plain `handoff` that would fail (#779).
+        handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
+        if state.agents.contains_key(&req.agent) {
+            bail!("{} is already up", req.agent);
+        }
+        Ok(req)
     }
-    Ok(req)
 }
 
 /// The `spawn.requested` handing `sp`'s agent over to profile `to`: the agent's repo, issue,
@@ -773,6 +836,16 @@ mod tests {
         CFG, OLD_SPAWN, actor, cfg, checkout, fold_replacement_success, gone_tree, handed,
         host_actor, replacement_answered, req, run_act, scanned, spawn_of, spawned_old, up_in,
     };
+
+    /// #2791: a profile's pin says where a new agent of it starts.
+    #[test]
+    fn a_pin_keeps_only_another_profile_from_a_handover() {
+        let pinned =
+            cfg(&CFG.replace("[profiles.sonnet]", "[profiles.sonnet]\nhost = \"other\"")).unwrap();
+        assert_eq!(pinned_away(&pinned, "sonnet", "sonnet", "h"), None);
+        assert_eq!(pinned_away(&pinned, "devin", "sonnet", "h"), Some("other"));
+        assert_eq!(pinned_away(&pinned, "devin", "sonnet", "other"), None);
+    }
 
     /// #545: the replacement still inherits open work the replaced agent owned when its own
     /// `agent.down` folded first: the release makes it an orphan of that owner, not free work.
@@ -1723,6 +1796,61 @@ mod tests {
         assert!(out.in_place, "a default in-place lead stays in place");
         assert_eq!(out.worktree.as_deref(), Some("/main"));
         assert_eq!(out.level, Some(Level::DomainLead));
+    }
+
+    /// #2506: a lead that runs in the main checkout has no worktree of its own, and is told so.
+    #[test]
+    fn a_lead_without_a_worktree_is_told_it_runs_in_the_main_checkout() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@HANDOFF@@").unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let brief = || {
+            let path = tree.path().to_str().unwrap().to_string();
+            let sp = spawn_of(req(Some(path)));
+            let state = State::default();
+            handoff_request(&state, &c, dir.path(), &sp, "sonnet", "", "", None)
+                .unwrap()
+                .brief
+        };
+        // A linked worktree has a file of that name.
+        std::fs::write(tree.path().join(".git"), "gitdir: x").unwrap();
+        assert!(brief().contains("this worktree already holds its work"));
+        std::fs::remove_file(tree.path().join(".git")).unwrap();
+        std::fs::create_dir(tree.path().join(".git")).unwrap();
+        let told = brief();
+        let main = format!(
+            "`{}`: the repository's main checkout",
+            tree.path().display()
+        );
+        assert!(told.contains(&main), "{told}");
+        assert!(!told.contains("this worktree already holds"), "{told}");
+        // #2506: a renamed agent is named by its id, not by its record.
+        let mut r = req(Some(tree.path().to_str().unwrap().to_string()));
+        r.agent = "agent:h/s/renamed".into();
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &spawn_of(r),
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(out.brief.contains("HANDOFF from renamed:"), "{}", out.brief);
+    }
+
+    /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.
+    #[test]
+    fn a_leads_handoff_without_to_keeps_its_profile_where_it_has_no_fallback() {
+        let c = cfg(CFG).unwrap();
+        let own = "sonnet";
+        assert!(c.profiles[own].fallback.is_none());
+        assert_eq!(handoff_to(&c, own, None, true).as_deref(), Some(own));
+        assert_eq!(handoff_to(&c, own, None, false), None);
+        assert_eq!(handoff_to(&c, own, Some("x"), true).as_deref(), Some("x"));
     }
 
     #[test]
