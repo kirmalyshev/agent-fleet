@@ -623,6 +623,19 @@ pub(crate) enum Cmd {
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
     },
+    /// Drop the notice of a red workflow by hand: for the run it named and every older one. For
+    /// the coordinator and the repository's leads. A newer failure is told again.
+    DismissRed {
+        /// `<owner/repo>`
+        repo: String,
+        /// The workflow's name, as the notice gives it.
+        workflow: String,
+        /// The failed run the notice named.
+        run: u64,
+        /// Why; whoever heard of the red is told it.
+        #[arg(long)]
+        reason: String,
+    },
     /// Search what was decided: answered cards, what was written down from a chat, notes. Every
     /// word has to match; only what still holds is shown. Look here before you ask.
     Decisions {

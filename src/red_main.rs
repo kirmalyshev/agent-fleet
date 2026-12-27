@@ -29,6 +29,9 @@ pub struct Red {
     pub failed: Vec<String>,
     /// The newest of those runs.
     pub run: u64,
+    /// The oldest run read whose failure still stands: a streak that began after a dismissed run
+    /// is a new one.
+    pub first_run: u64,
     /// The jobs waited for. Empty: a run whose failed jobs are not known, so only a whole green
     /// run clears it.
     pub jobs: Vec<String>,
@@ -359,7 +362,7 @@ async fn lift(look: &Look<'_>, branch: &str, mut red: Vec<Red>) -> (Vec<Red>, Ve
     (red, lifted)
 }
 
-fn failed(run: &Value) -> bool {
+pub(crate) fn failed(run: &Value) -> bool {
     matches!(
         run["conclusion"].as_str(),
         Some("failure" | "timed_out" | "startup_failure")
@@ -441,6 +444,7 @@ fn judge_with(
         let mut unknown = false;
         let mut stands = Vec::new();
         let mut run = 0;
+        let mut first_run = 0;
         let mut workflow_id = 0;
         let mut waiting = None;
         for r in newer {
@@ -465,6 +469,7 @@ fn judge_with(
                     run = id_of(r);
                     workflow_id = r["workflowDatabaseId"].as_u64().unwrap_or_default();
                 }
+                first_run = id_of(r);
                 stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
             } else if stands.is_empty() && waiting.is_none() && r["conclusion"] == "" {
                 let text = |key: &str| r[key].as_str().unwrap_or_default().to_string();
@@ -487,6 +492,7 @@ fn judge_with(
                 green,
                 failed: stands,
                 run,
+                first_run,
                 waiting,
                 jobs: if unknown {
                     Vec::new()
@@ -1007,6 +1013,7 @@ mod tests {
                 green: Some("aaaaaaaaaa".into()),
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
                 run: 3,
+                first_run: 2,
                 jobs: Vec::new(),
                 unsure: None,
                 // The running one is the newest: it may clear this.
@@ -1037,6 +1044,7 @@ mod tests {
             green: Some("aaaaaaaaaa".into()),
             failed: vec!["cccccccccc".into()],
             run: 3,
+            first_run: 3,
             jobs: vec!["test".into()],
             waiting: None,
             unsure: None,
@@ -1861,6 +1869,7 @@ esac
             green: None,
             failed: vec!["abcdef0123".into()],
             run: 5,
+            first_run: 5,
             jobs: Vec::new(),
             waiting: None,
             unsure: None,

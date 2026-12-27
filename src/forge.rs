@@ -106,6 +106,11 @@ pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)>
 }
 
 /// Whether the forge answers for `repo` at all.
+/// The workflow's name, the conclusion and the event of run `id`.
+pub async fn run_of(gh: &str, repo: &str, id: u64) -> Result<serde_json::Value> {
+    github::run_of(gh, repo, id).await
+}
+
 pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
     github::answers_for(gh, repo).await
 }

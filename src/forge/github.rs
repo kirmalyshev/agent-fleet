@@ -148,6 +148,13 @@ pub(super) async fn workflow(bin: &str, repo: &str, id: u64) -> Result<(String, 
     Ok((state.to_string(), path.to_string()))
 }
 
+pub(super) async fn run_of(bin: &str, repo: &str, id: u64) -> Result<Value> {
+    let id = id.to_string();
+    let fields = "workflowName,conclusion,event";
+    let args = ["run", "view", &id, "-R", repo, "--json", fields];
+    serde_json::from_str(&text(bin, &args).await?).context("gh run view: bad JSON")
+}
+
 pub(super) async fn answers_for(bin: &str, repo: &str) -> Result<()> {
     text(bin, &["api", &format!("repos/{repo}"), "--jq", ".id"]).await?;
     Ok(())
