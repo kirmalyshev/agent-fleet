@@ -4647,7 +4647,8 @@ dir).
   `AGENT_FLEET_REPLAY_DB` is unset says `REPLAY SKIPPED`, and passes.
 - **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
   while it lives. Its host ends an open batch of its own runners whose lock is free
-  (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
+  (`stopped`), and so does the next batch of the repository on that host; an open batch of
+  another host is left to its own. A batch leaves nothing else on disk:
   the stack's commits are loose objects for `git gc`.
 
 ## Self-update

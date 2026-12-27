@@ -765,9 +765,12 @@ pub(crate) async fn run<H: Hub>(
     let Some(_held) = crate::lock::try_lock(&lock)? else {
         bail!("a batch of {} runs from this checkout already", s.repo);
     };
-    // Whoever left one open is dead: it held this lock while it lived.
+    // Whoever on this host left one open is dead: it held this lock while it lived. Another
+    // host's runner holds another lock, and its own host ends it (`end_dead`).
+    let host = |id: &str| agent_place(id).map(|(h, _)| h.to_string());
+    let here = host(s.caller);
     for (id, b) in hub.state().await?.batches {
-        if b.repo.eq_ignore_ascii_case(s.repo) && !b.ended() {
+        if b.repo.eq_ignore_ascii_case(s.repo) && !b.ended() && host(&b.by) == here {
             let why = "ended by the next batch of this repository".into();
             let stop = Known::MergeBatch(BatchStep::Stopped { why });
             hub.write(Some(&id), stop).await?;
@@ -1738,6 +1741,27 @@ esac
         });
         assert!(bad.await.is_err());
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_ends_the_open_one_of_its_own_host_and_no_other() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        let [here, there] = [ME, "agent:elsewhere/s/runner"].map(|by| {
+            let mut h = f.hub.0.lock().unwrap();
+            let step = BatchStep::Started {
+                repo: "o/r".into(),
+                members: vec![BatchMember {
+                    pr: 7,
+                    sha: "7".repeat(40),
+                }],
+            };
+            apply(&mut h.0, by, None, Known::MergeBatch(step))
+        });
+        let (ran, said) = f.run().await;
+        ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        let h = f.hub.0.lock().unwrap();
+        assert!(h.0.batches[&here].ended());
+        assert!(!h.0.batches[&there].ended());
     }
 
     #[tokio::test]
