@@ -3067,23 +3067,18 @@ mod tests {
         crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(17)).await;
         let escape = ("w:5".to_string(), json!(["escape"]));
         assert_eq!(*fake.keys.lock().unwrap(), [escape.clone(), escape]);
-        assert!(nudged(&fake).is_empty(), "no line over an unread box");
+        assert!(
+            typed_into_it(&fake).is_empty(),
+            "no line over an unread box"
+        );
     }
 
-    /// The lines a nudge typed: the host's own rings are prompts too.
-    fn nudged(fake: &FakeHerdr) -> Vec<String> {
-        let mine = |p: &&String| {
-            p.starts_with("Continue where you stopped")
-                || p.starts_with("Your last step hung")
-                || *p == "fix the bug"
-        };
-        fake.prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(mine)
-            .cloned()
-            .collect()
+    /// What was typed into the nudged agent's pane, by anybody: the host's rings of the
+    /// fixture's tell go to another agent's.
+    fn typed_into_it(fake: &FakeHerdr) -> Vec<String> {
+        let prompted = fake.prompted.lock().unwrap();
+        let mine = prompted.iter().filter(|(to, _)| to == "w:5");
+        mine.map(|(_, text)| text.clone()).collect()
     }
 
     /// #2714: a typing given up on may still land, so it is not typed again.
@@ -3107,7 +3102,12 @@ mod tests {
             let now = t0 + chrono::Duration::seconds(s);
             crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, now).await;
         }
-        assert_eq!(nudged(&fake).len(), 1, "{:?}", fake.prompts.lock().unwrap());
+        assert_eq!(
+            typed_into_it(&fake).len(),
+            1,
+            "{:?}",
+            fake.prompted.lock().unwrap()
+        );
     }
 
     /// #2714: a program with no box reader gets its Enter as before, and one whose reader
@@ -3169,7 +3169,11 @@ mod tests {
             for pass in 0..4 {
                 crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, at(pass)).await;
             }
-            assert!(nudged(&fake).is_empty(), "{:?}", nudged(&fake));
+            assert!(
+                typed_into_it(&fake).is_empty(),
+                "{:?}",
+                typed_into_it(&fake)
+            );
             assert_eq!(fake.keys.lock().unwrap().len(), 3);
             if freed {
                 *fake.screen.lock().unwrap() = free.clone();
@@ -3194,10 +3198,14 @@ mod tests {
                 })
                 .collect();
             if freed {
-                assert_eq!(nudged(&fake), ["fix the bug"]);
+                assert_eq!(typed_into_it(&fake), ["fix the bug"]);
                 assert!(lost.is_empty(), "{lost:?}");
             } else {
-                assert!(nudged(&fake).is_empty(), "{:?}", nudged(&fake));
+                assert!(
+                    typed_into_it(&fake).is_empty(),
+                    "{:?}",
+                    typed_into_it(&fake)
+                );
                 assert_eq!(lost.len(), 1, "{lost:?}");
                 assert!(!lost[0].contains("fix the bug"), "{lost:?}");
             }

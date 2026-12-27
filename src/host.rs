@@ -4300,6 +4300,8 @@ pub(crate) mod tests {
     pub(super) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
+        /// The `(target, text)` of each `agent.prompt`.
+        pub(super) prompted: Mutex<Vec<(String, String)>>,
         /// The `target` of each `agent.read`.
         pub(super) reads: Mutex<Vec<String>>,
         /// How long `agent.read` and `pane.process_info` take to answer, in ms.
@@ -4446,6 +4448,11 @@ pub(crate) mod tests {
                             if *fake.echo.lock().unwrap() {
                                 fake.screen.lock().unwrap().push_str(&format!("\n> {text}"));
                             }
+                            let to = req["params"]["target"].as_str().unwrap_or_default();
+                            fake.prompted
+                                .lock()
+                                .unwrap()
+                                .push((to.into(), text.clone()));
                             fake.prompts.lock().unwrap().push(text);
                             if *fake.hangup.lock().unwrap() {
                                 return;
