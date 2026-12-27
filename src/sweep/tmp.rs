@@ -138,6 +138,7 @@ pub async fn sweep_tmp(
         .collect();
     let mut clones = others.to_vec();
     clones.extend(walked.iter().flat_map(|w| w.2.clones.clone()));
+    let mut first = super::proof::Prover::new(others, pr_head);
     for (path, is_dir, found, walk_result) in walked {
         // A socket or another user's file inside: not the fleet's to judge, nor to report.
         if found.foreign {
@@ -145,7 +146,7 @@ pub async fn sweep_tmp(
         }
         let why = match walk_result {
             Err((_, why)) => Some(why),
-            Ok(()) => judge(&path, is_dir, &found, &clones, others, probe, pr_head).await,
+            Ok(()) => judge(&path, is_dir, &found, &clones, &mut first, probe, pr_head).await,
         };
         let size = super::measured_sizes(&path).await;
         let bytes = size.disk;
@@ -178,7 +179,7 @@ async fn judge(
     is_dir: bool,
     found: &Found,
     clones: &[PathBuf],
-    checkouts: &[PathBuf],
+    first: &mut super::proof::Prover,
     probe: Prober,
     pr_head: PrHead,
 ) -> Option<Keep> {
@@ -199,7 +200,7 @@ async fn judge(
     if is_dir && let Some(why) = lends(path, clones) {
         return Some(why);
     }
-    prove(path, found, checkouts, pr_head)
+    prove(path, found, first, pr_head)
         .await
         .err()
         .map(|(_, why)| why)
@@ -235,7 +236,14 @@ async fn remove(
     if walk(path, &mut again).is_err()
         || again.foreign
         || !old(&again)
-        || prove(path, &again, checkouts, pr_head).await.is_err()
+        || prove(
+            path,
+            &again,
+            &mut super::proof::Prover::new(checkouts, pr_head),
+            pr_head,
+        )
+        .await
+        .is_err()
     {
         return Err(Keep::plain("changed since the proof"));
     }

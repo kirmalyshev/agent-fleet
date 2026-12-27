@@ -941,7 +941,6 @@ async fn left_behind(
         pads,
         &checkouts,
         crate::sweep::real_pr_head,
-        crate::sweep::real_probe,
     )
     .await
 }

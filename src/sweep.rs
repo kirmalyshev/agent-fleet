@@ -2066,19 +2066,19 @@ const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
 /// What keeps a clone with an ignored file that is no build output.
 const IGNORED: &str = "has ignored files";
 
-/// `judge_clone`, and where only ignored files stand in the way, the whole proof against a
+/// `prover` asks a checkout's remote once: one for a pass's first look, a new one for the look
+/// right before a removal. It asks `judge_clone`, and where only ignored files stand in the way, the whole proof against a
 /// connected checkout (#2567): an ignored file equal to the checkout's is not unique.
 async fn judge_or_prove(
     dir: &Path,
     pad: Option<&Path>,
-    checkouts: &[PathBuf],
+    prover: &mut proof::Prover,
     pr_head: PrHead,
 ) -> Result<String, Keep> {
     match judge_clone(dir, pad, pr_head).await {
         Err(why) if why == Keep::work(IGNORED) => {}
         judged => return judged,
     }
-    let mut prover = proof::Prover::new(checkouts, pr_head);
     let verdict = prover.judge(dir, &BTreeSet::new()).await;
     if verdict.fails.is_some() {
         return Err(Keep::work(IGNORED).seen_now(&verdict.line()));
@@ -2410,6 +2410,7 @@ pub async fn sweep_scratch_clones(
     .unwrap_or_default();
     clones.sort();
     let lent = lent(&clones);
+    let mut first = proof::Prover::new(checkouts, pr_head);
     for c in clones.into_iter().filter(|c| !kept_by_name(c)) {
         let path = c.display().to_string();
         let why = match &lent {
@@ -2430,7 +2431,7 @@ pub async fn sweep_scratch_clones(
         let verdict = match probe(&c).await {
             Err(e) => Err(Keep::unproven(e)),
             Ok(p) if !p.holders.is_empty() => Err(Keep::plain("in use")),
-            Ok(_) => judge_or_prove(&c, None, checkouts, pr_head).await,
+            Ok(_) => judge_or_prove(&c, None, &mut first, pr_head).await,
         };
         let vetted = match verdict {
             Ok(v) => v,
@@ -2440,7 +2441,8 @@ pub async fn sweep_scratch_clones(
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
-        let again = judge_or_prove(&c, None, checkouts, pr_head).await;
+        let mut second = proof::Prover::new(checkouts, pr_head);
+        let again = judge_or_prove(&c, None, &mut second, pr_head).await;
         if again.as_deref() != Ok(vetted.as_str()) {
             let why = Keep::plain("changed since the proof");
             rep.keep(path, measured_size(&c).await, why);

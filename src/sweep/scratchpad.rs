@@ -120,11 +120,11 @@ pub(super) fn lends(pad: &Path, others: &[PathBuf]) -> Option<Keep> {
 pub(super) async fn prove(
     pad: &Path,
     found: &Found,
-    checkouts: &[PathBuf],
+    prover: &mut super::proof::Prover,
     pr_head: PrHead,
 ) -> Result<(), (PathBuf, Keep)> {
     for c in &found.clones {
-        super::judge_or_prove(c, Some(pad), checkouts, pr_head)
+        super::judge_or_prove(c, Some(pad), prover, pr_head)
             .await
             .map_err(|why| (c.clone(), why))?;
     }
@@ -247,6 +247,7 @@ pub async fn sweep_scratchpads(
     let live = owned(configs, &ids).await;
     let mut clones = Vec::new();
     super::scratch_clones(&root, 0, &mut clones);
+    let mut first = super::proof::Prover::new(repos, pr_head);
     for (id, pad) in pads {
         let mut found = Found::default();
         let walked = walk(&pad, &mut found);
@@ -291,7 +292,7 @@ pub async fn sweep_scratchpads(
             keep(rep, &pad, why);
             continue;
         }
-        if let Err((at, why)) = prove(&pad, &found, repos, pr_head).await {
+        if let Err((at, why)) = prove(&pad, &found, &mut first, pr_head).await {
             keep(rep, &at, why);
             continue;
         }
@@ -305,8 +306,9 @@ pub async fn sweep_scratchpads(
             Ok(l) if l.is_empty() => !kept_by_name(&pad) && walk(&pad, &mut again).is_ok(),
             _ => false,
         };
+        let mut second = super::proof::Prover::new(repos, pr_head);
         let copies = match copies::prove(&pad, repos).await {
-            Ok(c) if still && prove(&pad, &again, repos, pr_head).await.is_ok() => c,
+            Ok(c) if still && prove(&pad, &again, &mut second, pr_head).await.is_ok() => c,
             _ => {
                 keep(rep, &pad, Keep::plain("changed since the proof"));
                 continue;

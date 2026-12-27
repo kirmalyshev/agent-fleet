@@ -926,7 +926,7 @@ pub(crate) async fn stays(
     checkouts: &[PathBuf],
     pr_head: PrHead,
     until: tokio::time::Instant,
-    remove: Option<Prober>,
+    goes: &str,
 ) -> String {
     let at = folder.to_path_buf();
     let connected = checkouts.to_vec();
@@ -971,16 +971,9 @@ pub(crate) async fn stays(
             true => ".".into(),
             false => at.display().to_string(),
         };
-        let fate = match (&verdict.fails, remove) {
-            (Some(_), _) => "stays",
-            (None, None) => "goes",
-            (None, Some(probe)) => {
-                let gone = remove_proven(&mut prover, repo, &lent, probe);
-                match tokio::time::timeout_at(until, gone).await {
-                    Ok(Ok(())) => "removed",
-                    _ => "left for the sweep",
-                }
-            }
+        let fate = match verdict.fails {
+            None => goes,
+            Some(_) => "stays",
         };
         out.push_str(&format!("; {at} {fate}: {}", verdict.line()));
     }
@@ -1001,22 +994,6 @@ pub(crate) async fn stays(
         None => out.push_str("; repositories with no remote: not counted"),
     }
     out
-}
-
-/// Removes the proven repository at `repo` when nothing is in it and it proves again.
-async fn remove_proven(
-    prover: &mut Prover,
-    repo: &Path,
-    lent: &BTreeSet<PathBuf>,
-    probe: Prober,
-) -> Result<(), String> {
-    if !probe(repo).await?.holders.is_empty() {
-        return Err(BUSY.into());
-    }
-    match prover.judge(repo, lent).await.fails {
-        Some(why) => Err(why),
-        None => crate::tmpdir::remove(repo).map_err(|e| e.to_string()),
-    }
 }
 
 /// A repository with more commits than this and no remote is counted: a test makes fewer.
@@ -1082,7 +1059,6 @@ pub(crate) async fn left(
     pads: BTreeSet<PathBuf>,
     checkouts: &[PathBuf],
     pr_head: PrHead,
-    probe: Prober,
 ) -> Option<String> {
     let until = tokio::time::Instant::now() + RETIRE_LIMIT;
     let temp = temp.and_then(|t| {
@@ -1121,9 +1097,12 @@ pub(crate) async fn left(
     }
     let mut lines = Vec::new();
     for folder in &folders {
-        // The temp dir is the pane close's to empty; a scratchpad elsewhere is emptied here.
-        let remove = (Some(folder) != temp.as_ref()).then_some(probe);
-        lines.push(stays(folder, checkouts, pr_head, until, remove).await);
+        // The temp dir is emptied at the pane's close; a scratchpad elsewhere by the sweep.
+        let goes = match Some(folder) == temp.as_ref() {
+            true => "goes",
+            false => "goes with the sweep",
+        };
+        lines.push(stays(folder, checkouts, pr_head, until, goes).await);
     }
     lines.extend(
         trees
@@ -1645,7 +1624,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retire_removes_a_proven_clone_outside_the_temp_dir_and_counts_local_ones() {
+    async fn a_retire_leaves_a_proven_clone_to_the_sweep_and_counts_local_ones() {
         let f = Fixture::new();
         let pad = f.base.join("pad");
         std::fs::create_dir_all(&pad).unwrap();
@@ -1661,16 +1640,16 @@ mod tests {
         }
         let until = tokio::time::Instant::now() + RETIRE_LIMIT;
         let checkouts = std::slice::from_ref(&f.checkout);
-        let said = stays(&pad, checkouts, no_pr, until, Some(idle())).await;
+        let said = stays(&pad, checkouts, no_pr, until, "goes with the sweep").await;
         assert!(
-            said.contains("; proven removed: env files: .env equal;"),
+            said.contains("; proven goes with the sweep: env files: .env equal;"),
             "{said}"
         );
         assert!(
             said.ends_with("with no remote and over 10 commits, taken for tests': begun"),
             "{said}"
         );
-        assert!(!pad.join("proven").exists() && begun.exists());
+        assert!(pad.join("proven").exists() && begun.exists());
     }
 
     #[tokio::test]
@@ -1698,7 +1677,7 @@ mod tests {
             std::slice::from_ref(&f.checkout),
             no_pr,
             until,
-            None,
+            "goes",
         )
         .await;
         assert!(
