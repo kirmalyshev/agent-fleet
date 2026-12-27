@@ -34,6 +34,7 @@ mod dev;
 mod devin;
 mod did;
 mod doctor;
+mod ended;
 mod event;
 mod files;
 mod fleet_config;
@@ -1687,7 +1688,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}", ui::doctor(&f));
+                print!("{}{}", ui::doctor(&f), ui::heavy(&state, now));
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,

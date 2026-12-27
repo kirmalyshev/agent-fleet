@@ -179,10 +179,10 @@ pub(super) async fn removed_after(
     let yaml = |n: &&String| n.ends_with(".yml") || n.ends_with(".yaml");
     for other in names.iter().filter(yaml) {
         let text = super::workflow_file(bin, repo, branch, other).await?;
-        let name = super::filters::read(&text).0;
-        // A name in a block is not read here: it could be this one.
-        if name.is_some_and(|n| n == red.workflow || n.starts_with(['>', '|'])) {
-            return Ok(None);
+        // A name that is not read plainly could be this one.
+        match super::filters::plain_name(&text) {
+            Some(name) if name != Some(red.workflow.as_str()) => {}
+            _ => return Ok(None),
         }
     }
     let Some(by) = forge::last_commit_of(bin, repo, branch, &path).await? else {
@@ -463,7 +463,7 @@ esac
     async fn every_other_answer_keeps_the_hold() {
         let server = "!gh: Server Error (HTTP 500)";
         let off = workflow("disabled_manually");
-        let cases: [(&str, &[(&str, &str)]); 11] = [
+        let cases: [(&str, &[(&str, &str)]); 12] = [
             ("removed before the red run", &[("compare", "behind\n")]),
             ("removed on a side branch", &[("compare", "diverged\n")]),
             (
@@ -471,6 +471,7 @@ esac
                 &[("commits", "abcdef0123\n")],
             ),
             ("renamed, the name kept", &[("file", "name: weekly\n")]),
+            ("a name not read plainly", &[("file", "\"name\": x\n")]),
             (
                 "disabled by hand, its file there",
                 &[("workflow", &off), ("folder", "weekly.yml\n")],
