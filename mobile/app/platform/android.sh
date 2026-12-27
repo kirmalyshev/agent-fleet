@@ -15,3 +15,4 @@ if ! grep -q 'android:allowBackup' "$manifest"; then
 fi
 grep -q 'android:allowBackup="false"' "$manifest"
 grep -q 'android:dataExtractionRules=' "$manifest"
+"$here/icons.sh" android
