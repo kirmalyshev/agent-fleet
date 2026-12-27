@@ -1,4 +1,5 @@
 // The Panes tab's logic (#1397): who is shown where, what a key sends, and one socket's state.
+import type {Command} from './command.ts';
 
 export type Seat = {
   agent: string;
@@ -10,6 +11,8 @@ export type Seat = {
   state: string;
   /** Why there is no terminal for it, if there is none. */
   reason: string | null;
+  /** What a person runs about it, in order: for an agent of another machine. */
+  commands?: Command[];
 };
 
 /** One entry of the picker: the coordinator's, or one lead's. It outlives who fills it. */

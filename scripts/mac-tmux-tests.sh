@@ -9,4 +9,4 @@ export AGENT_FLEET_REQUIRE_TMUX=1
 # Not every one has tmux in its name: tests/mac_tmux_workflow.rs finds each file that starts a
 # tmux server and wants it named here.
 cargo test --bins -- tmux a_turn_shorter_than_a_read standin:: lost_server_tests::
-exec cargo test --test two_hosts --test dev_env --test setup_tmux
+exec cargo test --test two_hosts --test dev_env --test setup_tmux --test watch
