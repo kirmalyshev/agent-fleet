@@ -140,18 +140,46 @@ jobs:
     - name: Build the scratch hub
       timeout-minutes: 15
       run: cargo build --locked
-    - name: Build the app
-      timeout-minutes: 25
+    - name: The Android project
+      timeout-minutes: 5
       working-directory: mobile/app
       run: |
         export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
         tauri android init --ci
         platform/android.sh
         platform/gradle_fetch.sh
+    # Gradle's downloads and its wrapper, no build output. This debug job alone: `android-release`
+    # builds the APK that gets signed, from downloads of its own run. `main` alone writes it, and
+    # an old key's entry is never read again, so GitHub drops it after a week.
+    - name: Gradle's downloads of an earlier run
+      id: gradle
+      timeout-minutes: 3
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: &gradle |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/wrapper
+        key: gradle-android-${{ hashFiles('mobile/app/gen/android/**/*.gradle.kts', 'mobile/app/gen/android/**/gradle*.properties') }}
+    - name: Build the app
+      timeout-minutes: 25
+      working-directory: mobile/app
+      run: |
+        export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
         tauri android build --target x86_64 --debug --apk --ci
         apk=$(find gen/android -name '*.apk' | head -1)
         echo "APK=$PWD/$apk" >>"$GITHUB_ENV"
         grep -rq onCreateInputConnection gen/android/app/src/main/java
+    # Before the emulator step, whose npm packages could otherwise write into it. The key is the
+    # one that was asked for: the build writes more Gradle files.
+    - name: Keep Gradle's downloads
+      if: github.ref == 'refs/heads/main' && steps.gradle.outputs.cache-hit != 'true'
+      timeout-minutes: 3
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: *gradle
+        key: ${{ steps.gradle.outputs.cache-primary-key }}
     - name: What the package says of cleartext and backups
       timeout-minutes: 3
       run: mobile/app/platform/check_apk.sh "$APK"

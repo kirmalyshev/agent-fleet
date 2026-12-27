@@ -19,3 +19,26 @@ fn names(jobs: &str) -> Vec<&str> {
         .filter_map(|l| l.trim().strip_suffix(':'))
         .collect()
 }
+
+/// The APK that gets signed is built from downloads of its own run; the debug one's cache is
+/// written by `main` alone and restored under its whole key only.
+#[test]
+fn only_the_debug_android_job_reads_a_cache_and_main_alone_writes_it() {
+    let text = include_str!("../.github/workflows/mobile.yml");
+    let (before, rest) = text.split_once("\n  android:\n").expect("android");
+    let (android, after) = rest
+        .split_once("\n  android-release:\n")
+        .expect("android-release");
+    assert!(!before.contains("actions/cache") && !after.contains("actions/cache"));
+    assert!(!android.contains("restore-keys"));
+    assert_eq!(android.matches("uses: actions/cache").count(), 2);
+    assert!(android.contains("uses: actions/cache/restore@"));
+    let (step, _) = android
+        .split_once("uses: actions/cache/save@")
+        .expect("save");
+    let (_, step) = step.rsplit_once("    - name: ").expect("step");
+    assert!(
+        step.contains("if: github.ref == 'refs/heads/main' &&"),
+        "{step}"
+    );
+}
