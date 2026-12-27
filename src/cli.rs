@@ -1334,8 +1334,18 @@ pub(crate) enum RepoCmd {
         dir: Option<PathBuf>,
         /// The `origin` is on no forge: connect it with none, only git (no pull requests,
         /// issues or checks). Written to `[forge]` of fleet.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "forge")]
         no_forge: bool,
+        /// The server of its own the repository is on [asked on a terminal when `origin` is not
+        /// on GitHub].
+        #[arg(long, value_parser = ["gitlab", "onedev", "none"])]
+        forge: Option<String>,
+        /// The project's address there, `https://<server>/<project path>`.
+        #[arg(long, requires = "forge")]
+        url: Option<String>,
+        /// A job a merge wants a green build of; repeatable. With none, nothing is merged there.
+        #[arg(long = "required-job", requires = "forge")]
+        required_jobs: Vec<String>,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
