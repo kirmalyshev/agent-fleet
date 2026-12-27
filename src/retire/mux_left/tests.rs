@@ -438,10 +438,20 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let procs = Procs::read();
-    let under = procs.tree(left);
+    let mut under = procs.tree(left);
+    under.sort_by_key(|&pid| pid != left);
     assert_eq!(under.len(), 3, "the server, its shell and its stand-in");
 
-    stop(Arc::new(view), "h", "s", &base, &procs).await;
+    // As the host does, pass after pass: any `tmux` process of the machine that cannot be read
+    // in one of them, another test's short-lived one say, keeps the server for that pass.
+    let view = Arc::new(view);
+    for _ in 0..20 {
+        stop(view.clone(), "h", "s", &base, &Procs::read()).await;
+        if !crate::scan::alive(under[0]) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 
     for pid in under {
         assert!(

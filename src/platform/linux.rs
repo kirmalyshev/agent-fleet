@@ -868,6 +868,13 @@ mod socket_tests {
         std::fs::remove_file(&at).unwrap();
         assert_eq!(seen(), Some(1));
         drop((client, taken));
+        // A child another test has just forked holds a copy until it execs.
+        for _ in 0..100 {
+            if seen() == Some(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert_eq!(seen(), Some(0));
     }
 }
