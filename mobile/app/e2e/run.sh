@@ -6,7 +6,7 @@ system=$1 app=$2 work=$3
 here=$(cd "$(dirname "$0")" && pwd)
 if [ "$system" = ios ]; then
   # The shown name, and the id an installed app is updated by.
-  [ "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = 'Agent Fleet' ]
+  [ "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = "$("$here/../platform/name.sh")" ]
   [ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = io.github.kirmalyshev.agentfleet.phone ]
 fi
 "$here/hubs.sh" up a "$work"

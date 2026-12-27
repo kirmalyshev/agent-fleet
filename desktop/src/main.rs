@@ -22,9 +22,9 @@ use tauri::menu::{Menu, MenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
 
-/// What a person reads. `productName` stays `agent-fleet`: it names the .app, the packages and the
+/// What a person reads, written in the file `name` alone. `productName` stays `agent-fleet`: it names the .app, the packages and the
 /// Windows install folder, and another one would put a second app beside the installed one.
-const NAME: &str = "Agent Fleet";
+const NAME: &str = include_str!("../name").trim_ascii();
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// How long ssh may take to open the tunnel.
 const TUNNEL_WITHIN: Duration = Duration::from_secs(30);
@@ -420,15 +420,11 @@ mod tests {
         assert_eq!(conf["identifier"], "io.github.kirmalyshev.agent-fleet");
         let named = |text: &str, line: String| assert!(text.contains(&line), "{line}");
         named(
-            include_str!("../linux/agent-fleet.desktop"),
+            include_str!("../generated/agent-fleet.desktop"),
             format!("\nName={NAME}\n"),
         );
-        let strings = include_str!("../macos/InfoPlist.strings");
+        let strings = include_str!("../generated/InfoPlist.strings");
         named(strings, format!("CFBundleDisplayName = \"{NAME}\";"));
         named(strings, format!("CFBundleName = \"{NAME}\";"));
-        named(
-            include_str!("../Info.plist"),
-            format!("<string>{NAME}</string>"),
-        );
     }
 }

@@ -16,13 +16,13 @@
     "active": true,
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico", "icons/icon.png"],
     "category": "DeveloperTool",
-    "shortDescription": "The Agent Fleet board as a desktop app",
+    "shortDescription": "The agent-fleet board as a desktop app",
     "license": "MIT",
     "linux": {
-      "deb": { "desktopTemplate": "linux/agent-fleet.desktop" }
+      "deb": { "desktopTemplate": "generated/agent-fleet.desktop" }
     },
     "macOS": {
-      "files": { "Resources/en.lproj/InfoPlist.strings": "macos/InfoPlist.strings" }
+      "files": { "Resources/en.lproj/InfoPlist.strings": "generated/InfoPlist.strings" }
     }
   }
 }

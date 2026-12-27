@@ -4,7 +4,7 @@ An app for iOS and Android that shows the hub's own board over an encrypted conn
 `core/` is the connection, without a window; `app/` is the Tauri app around it. It is in no shop:
 it is built from here, for one's own phones.
 
-It is called **Agent Fleet** on the phone (`app/Info.ios.plist`, `app/platform/android.sh`);
+The name a person reads is `CFBundleDisplayName` in `app/Info.ios.plist`, for both systems;
 `productName` stays `agent-fleet`, which names the app's files and its process.
 
 A paired phone is as good as a shell on the hub's machine. The protocol and what a phone reaches

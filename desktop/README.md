@@ -65,7 +65,7 @@ token unencrypted, as a browser does: use ssh or HTTPS.
 
 ## Its name
 
-People read **Agent Fleet**. The files keep `agent-fleet` (`productName`): the `.app`, the
+The name people read is the one line of [name](name). The files keep `agent-fleet` (`productName`): the `.app`, the
 packages and the Windows install folder, so that an update replaces the installed app. On Windows
 the Start menu and the list of installed apps take their name from `productName` too, and still
 read `agent-fleet`.

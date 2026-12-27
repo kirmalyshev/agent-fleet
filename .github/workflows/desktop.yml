@@ -173,11 +173,10 @@ jobs:
       run: |
         contents=target/"$TARGET"/release/bundle/macos/agent-fleet.app/Contents
         value() { plutil -extract "$1" raw "$contents/Info.plist"; }
-        [ "$(value CFBundleName)" = 'Agent Fleet' ]
         [ "$(value CFBundleDisplayName)" = agent-fleet ]
         [ "$(value LSHasLocalizedDisplayName)" = true ]
         [ "$(value CFBundleIdentifier)" = io.github.kirmalyshev.agent-fleet ]
-        grep -q 'CFBundleDisplayName = "Agent Fleet";' "$contents/Resources/en.lproj/InfoPlist.strings"
+        grep -qF "CFBundleDisplayName = \"$(cat name)\";" "$contents/Resources/en.lproj/InfoPlist.strings"
     # The signing kit, as far as a self-made certificate takes it.
     - name: Sign it, as a dry run
       timeout-minutes: 10

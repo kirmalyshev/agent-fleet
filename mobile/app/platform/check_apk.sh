@@ -14,7 +14,8 @@ fail() {
 badging=$("$aapt2" dump badging "$apk")
 # Another id is another app: a phone would keep both.
 grep -q "^package: name='io.github.kirmalyshev.agentfleet.phone'" <<<"$badging" || fail 'the app id changed'
-grep -qx "application-label:'Agent Fleet'" <<<"$badging" || fail 'the app is not called Agent Fleet'
+name=$("$(dirname "$0")/name.sh")
+grep -qxF "application-label:'$name'" <<<"$badging" || fail "the app is not called $name"
 ! grep -q "label='agent-fleet'" <<<"$badging" || fail 'the launcher still says agent-fleet'
 
 manifest=$("$aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
