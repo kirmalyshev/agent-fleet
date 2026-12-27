@@ -3,8 +3,9 @@
 //! here. An entry goes only on the program's word, [`ask`], or on a person's.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{Answer, Held, ask, detaching, lineage};
@@ -59,11 +60,51 @@ fn same(a: &Held, b: &Held) -> bool {
     (a.pid, a.started, &a.session) == (b.pid, b.started, &b.session)
 }
 
+/// Written only where `what` changed it.
 fn change(data_dir: &Path, what: impl FnOnce(&mut Vec<Held>)) -> Result<()> {
     let _held = crate::lock::lock_blocking(&data_dir.join(LOCK))?;
     let mut list = read(data_dir)?;
+    let before = list.sessions.clone();
     what(&mut list.sessions);
-    write(data_dir, &list)
+    match list.sessions == before {
+        true => Ok(()),
+        false => write(data_dir, &list),
+    }
+}
+
+/// What a look at the coordinator's pane found: `now` is noted, and what ended goes. A note of
+/// the same process is replaced only where its session runs nowhere else: after a left arrow one
+/// process holds a new conversation while the old one goes on in the background.
+///
+/// A look that is not done by `until` changes nothing.
+pub(crate) fn seen(data_dir: &Path, now: Option<&Held>, until: Instant) -> Result<()> {
+    if now.is_none() && !path(data_dir).exists() {
+        return Ok(());
+    }
+    let mut late = false;
+    change(data_dir, |list| {
+        let before = list.clone();
+        list.retain(|h| {
+            let answer = ask(h, false);
+            let replaced = now.is_some_and(|n| {
+                (n.pid, n.started) == (h.pid, h.started) && n.session != h.session
+            });
+            answer != Answer::Ended && !(replaced && in_its_pane(&answer))
+        });
+        if let Some(now) = now
+            && !list.iter().any(|h| same(h, now))
+        {
+            list.push(now.clone());
+        }
+        late = Instant::now() > until;
+        if late {
+            *list = before;
+        }
+    })?;
+    if late {
+        bail!("the look took too long; the list is as it was");
+    }
+    Ok(())
 }
 
 /// Kept before anything that could leave the end of `held` unproved. A list that cannot be read
@@ -148,6 +189,10 @@ fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String
 fn says(held: &Held, answer: &Answer) -> String {
     match answer {
         Answer::Still { elsewhere, .. } if !elsewhere.is_empty() => {
+            let what = match elsewhere.iter().all(|o| o.stranger) {
+                true => "a program the earlier coordinator started still runs",
+                false => "the conversation of an earlier coordinator still runs",
+            };
             let stop = detaching(held).map(|d| d.stop);
             let ends: Vec<String> = elsewhere
                 .iter()
@@ -157,10 +202,7 @@ fn says(held: &Held, answer: &Answer) -> String {
                     _ => format!("closing process {}", o.live.pid),
                 })
                 .collect();
-            format!(
-                "the conversation of an earlier coordinator still runs: end it with {}",
-                ends.join(", ")
-            )
+            format!("{what}: end it with {}", ends.join(", "))
         }
         Answer::Unknown(why) => format!("whether an earlier coordinator runs is not known: {why}"),
         _ => "an earlier coordinator still runs".to_string(),
