@@ -871,12 +871,18 @@ server, with the `PATH` of your login shell, and turns lingering on, so that all
 with the computer. A unit that stops after five faults in five minutes stays down, and `setup
 --check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
-fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
+fleet's settings. On a fleet that `setup` started
+in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
+them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+<unit>`. Before you go back to an older version of the program, run `setup --no-service`: an older
+`setup` does not know this move, and its `--remove` leaves the services running. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
 (`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
 restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit
 starts the server: the host waits for it, a spawn asked meanwhile waits too and is refused, with the
-command, while the unit is down.
+command, while the unit is down. A start while another server answers on the fleet's socket is
+skipped, and the host starts the unit once that server is gone: to have it stay off, `systemctl
+--user disable` it, as `stop` on a unit that does not run leaves no trace.
 
 **By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
@@ -2200,6 +2206,38 @@ it refuses agents, panes, the fleet's own daemons and your own ancestors, and si
 agent's process only when the watch reported it hung and a sample confirms it is idle. So an
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
+
+## After the multiplexer's server ends
+
+When the server of the multiplexer ends, the agents in it end with it. The host lists those that
+were up and says in its log who of them can be resumed, and `agent-fleet doctor --comeback` says
+the same before anything happens. By default it starts none of them. To have it start them:
+
+```toml
+# the machine's fleet.toml
+[comeback]
+start = true
+```
+
+herdr resumes sessions by itself too unless its own config says otherwise, and starts them without
+the fleet's settings. Turn that off where the switch is on; `agent-fleet doctor` says when it is
+not:
+
+```toml
+# herdr's config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+A program you started yourself, outside the fleet, then does not come back by itself either.
+
+It then resumes them one after the other, the coordinator first, then leads, then those with open
+work, in the folder and with the arguments they had. It waits while the machine is short of memory
+or too loaded, and it does not start an agent whose session may still run somewhere. Those it
+does not bring back are named to their leads, and on a card if no lead is up.
+
+Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
+older build refuses a fleet.toml with a key it does not know.
 
 ## Restarting agents after an update
 

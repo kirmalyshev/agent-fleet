@@ -552,6 +552,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         port,
         agreed,
         service,
+        no_service,
         test,
         again,
     } = &cli.cmd
@@ -565,6 +566,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             port: *port,
             agreed: agreed.clone(),
             service: *service,
+            no_service: *no_service,
             test: *test,
             again: *again,
         };
@@ -789,22 +791,25 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
             }
+            let mut port = mux::for_host(
+                kind,
+                herdr_socket.clone(),
+                &ctx.cli.instance,
+                &session,
+                match (&config_dir, kind) {
+                    (Some(d), crate::fleet_config::MuxKind::T3Code) => {
+                        mux::t3_settings(d, &ctx.paths.dir)?
+                    }
+                    _ => None,
+                },
+            )?;
+            if scratch.is_some() {
+                port = port.without_units();
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(
-                    kind,
-                    herdr_socket.clone(),
-                    &ctx.cli.instance,
-                    &session,
-                    match (&config_dir, kind) {
-                        (Some(d), crate::fleet_config::MuxKind::T3Code) => {
-                            mux::t3_settings(d, &ctx.paths.dir)?
-                        }
-                        _ => None,
-                    },
-                )?
-                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
+                mux: port.with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -1443,6 +1448,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let waits = host::comeback_waits(&ctx.paths.dir);
+            f.extend(doctor::comeback_findings(waits));
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            // This instance's own multiplexer: herdr installed beside another is not in use.
+            if let Some(dir) = dir
+                && matches!(
+                    crate::fleet_config::mux_kind(&dir),
+                    Ok(crate::fleet_config::MuxKind::Herdr)
+                )
+                && let Some(config) = scan::herdr_config()
+            {
+                let on = crate::fleet_config::comeback_start(&dir);
+                f.extend(doctor::herdr_resume_finding(on, &config));
+            }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(

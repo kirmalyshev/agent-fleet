@@ -270,3 +270,36 @@ fn remove_takes_a_coordinator_that_came_out_of_the_queue() {
     let said = home.remove_in_a_terminal();
     assert!(said.contains("closed the coordinator's pane"), "{said}");
 }
+
+/// The wait that a queued coordinator is given is for its turn: one whose turn comes late in it
+/// has a wait of its own for the start.
+#[test]
+fn a_coordinator_that_leaves_the_queue_late_has_time_to_start() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_TEST_QUEUE_S", "3"));
+    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "20"));
+    // The wait for the start itself is long: only the first one has to be too short for it.
+    home.env.push(("AGENT_FLEET_TEST_LEFT_QUEUE_WAIT_S", "90"));
+    std::fs::write(home.at("h/start-s"), "15").unwrap();
+    home.limit_load("0.000001");
+    let out = std::thread::scope(|scope| {
+        let setup = scope.spawn(|| home.setup(&[]));
+        soon("queued", || {
+            let state = home.agent_fleet(&["state", "--json"]).1;
+            let state = serde_json::from_str::<serde_json::Value>(&state).ok()?;
+            state["queued"].as_object()?.keys().next().map(drop)
+        });
+        // 6 of the 20 s are gone: the 15 s start does not fit in the rest, and the turn comes
+        // well inside them (a pass every 3 s, on a host that looks every 5 s).
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        home.limit_load("100000.0");
+        setup.join().unwrap()
+    });
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator left the queue"),
+        "{said}"
+    );
+}

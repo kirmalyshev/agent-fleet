@@ -84,6 +84,7 @@ jobs:
     - name: Build
       timeout-minutes: 20
       run: cargo build
+    # Three containers side by side. The limit is about twice what the step takes.
     - name: services, a restart and --remove
       timeout-minutes: 15
       run: scripts/setup-service-e2e.sh target/debug/agent-fleet
