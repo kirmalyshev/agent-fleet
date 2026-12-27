@@ -115,6 +115,8 @@ impl Fleet {
     }
 
     fn instance(&self, who: &str) -> String {
+        // The host on the hub's folder is of the hub's instance, so of its tmux server.
+        let who = if who == "near" { "hub" } else { who };
         let run = self.dir.path().file_name().unwrap().to_string_lossy();
         format!("{}{}", &who[..1], run.trim_start_matches(".tmp"))
     }
@@ -212,7 +214,7 @@ impl Fleet {
     }
 
     fn logs(&self) -> String {
-        (["hub", "far", "other"].iter())
+        (["hub", "far", "other", "near"].iter())
             .map(|n| {
                 let log = std::fs::read_to_string(self.path(&format!("{n}.log")));
                 format!("\n--- {n}\n{}", log.unwrap_or_default())
@@ -402,7 +404,11 @@ type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn view(fleet: &Fleet) -> Socket {
-    let url = format!("ws://{}/board/pane?agent={COORD}", fleet.addr);
+    view_of(fleet, COORD).await
+}
+
+async fn view_of(fleet: &Fleet, agent: &str) -> Socket {
+    let url = format!("ws://{}/board/pane?agent={agent}", fleet.addr);
     let mut request = url.into_client_request().unwrap();
     let hex: String = fleet.token().bytes().map(|b| format!("{b:02x}")).collect();
     let headers = request.headers_mut();
@@ -972,4 +978,104 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         logs.contains("host: agent:far/s/coordinator is typed into"),
         "{logs}"
     );
+}
+
+/// #2500: a host on the hub's own data folder under a name that is not the machine's. Its pane
+/// is this machine's while it runs, and another computer's while it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "no tmux"
+        );
+        eprintln!("skipped: no tmux");
+        return;
+    }
+    let (fleet, _line) = Fleet::start();
+    std::fs::create_dir_all(fleet.path("near/cfg")).unwrap();
+    std::fs::write(
+        fleet.path("near/cfg/fleet.toml"),
+        "mux = \"tmux\"\nsession = \"s\"\n",
+    )
+    .unwrap();
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    let server = format!("t/tmux-{uid}/agent-fleet-{}", fleet.instance("near"));
+    fleet.watch.tmux(&fleet.path(&server));
+    let window = ["-x", "100", "-y", "30", "sleep 900"];
+    fleet.tmux(
+        "near",
+        &[&["new-session", "-d", "-s", "s"][..], &window].concat(),
+    );
+    let host = || {
+        let mut host = fleet.command("near");
+        host.env("AGENT_FLEET_HOME", fleet.path("hub/data"))
+            .args(["host", "--session", "s", "--host-name", "near"])
+            .args(["--hub", &format!("http://{}", fleet.addr), "--token-file"])
+            .arg(fleet.path("hub/data/token"))
+            .stdout(Stdio::null())
+            .stderr(fleet.log("near"));
+        let child = host.spawn().unwrap();
+        fleet.watch.process(child.id());
+        child
+    };
+    let started = Instant::now();
+    let mut running = host();
+    let pid = format!("\"pid\":{},", running.id());
+    fleet.until("the host says its name", || {
+        let said = std::fs::read_to_string(fleet.path("hub/data/host-here.json")).ok()?;
+        said.contains(&pid).then_some(())
+    });
+    eprintln!("said its name {:?} after its start", started.elapsed());
+
+    const BOSS: &str = "agent:near/s/boss";
+    fleet.agent("near", "boss");
+    let role = json!({
+        "id": "01ARZ3NDEKTSV4RRFFQ69G5FA2", "v": 1, "ts": "2030-01-01T00:00:00Z",
+        "actor": {"kind": "agent", "id": BOSS}, "project": "p", "type": "agent.role",
+        "data": {"agent": BOSS, "level": "domain-lead", "domain": "here"},
+    });
+    let here = || {
+        let seat = fleet.seat(BOSS)?;
+        (seat["remote"].is_null() && seat["reason"].is_null()).then_some(())
+    };
+    fleet.until("its pane is this machine's", || {
+        let (status, _) = fleet.http("POST", "/events", &fleet.token(), &role.to_string());
+        (status == 200).then(here)?
+    });
+
+    let typed = async |word: &str| {
+        let mut seen = view_of(&fleet, BOSS).await;
+        screen(&mut seen, "ready-to-be-read").await;
+        let said = json!({"type": "text", "text": word, "n": 1}).to_string();
+        seen.send(Message::Text(said.into())).await.unwrap();
+        fleet.until("the pane got it", || {
+            let got = std::fs::read_to_string(fleet.path("got-boss")).ok()?;
+            got.contains(word).then_some(())
+        });
+        seen
+    };
+    let mut open = typed("first").await;
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let end = loop {
+        let said = next(&mut open).await.expect("closed with no word");
+        if said["type"] == "gone" {
+            break said;
+        }
+    };
+    let why = end["reason"].as_str().unwrap();
+    assert!(why.contains("another computer"), "{end}");
+    assert!(end["final"].is_null(), "{end}");
+    fleet.until("another computer", || {
+        fleet.seat(BOSS).filter(|s| s["remote"] == true)
+    });
+
+    let mut running = host();
+    fleet.until("it is back", here);
+    typed("second").await;
+    running.kill().unwrap();
+    running.wait().unwrap();
 }
