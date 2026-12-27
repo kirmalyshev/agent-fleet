@@ -375,7 +375,7 @@ fn adopted(f: &Folder, env: &[(&str, &std::ffi::OsStr)]) -> u32 {
     let started = Command::new("sh")
         .args([
             "-c",
-            "sh -c 'n=0; while [ -e \"$0\" ] && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done' \"$0\" \
+            ": >\"$0\"; sh -c 'n=0; while [ -e \"$0\" ] && [ $n -lt 75 ]; do sleep 0.2; n=$((n+1)); done' \"$0\" \
              >/dev/null 2>&1 & echo $! >\"$0\"",
         ])
         .arg(&pid_file)
