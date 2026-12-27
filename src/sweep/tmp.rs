@@ -145,7 +145,7 @@ pub async fn sweep_tmp(
         }
         let why = match walk_result {
             Err((_, why)) => Some(why),
-            Ok(()) => judge(&path, is_dir, &found, &clones, probe, pr_head).await,
+            Ok(()) => judge(&path, is_dir, &found, &clones, others, probe, pr_head).await,
         };
         let size = super::measured_sizes(&path).await;
         let bytes = size.disk;
@@ -153,7 +153,7 @@ pub async fn sweep_tmp(
             rep.keep(path.display().to_string(), size.held, why);
             continue;
         }
-        match remove(&path, is_dir, uid, probe, pr_head).await {
+        match remove(&path, is_dir, uid, others, probe, pr_head).await {
             Ok(()) => {
                 rep.freed += bytes;
                 rep.measured += size.measured();
@@ -178,6 +178,7 @@ async fn judge(
     is_dir: bool,
     found: &Found,
     clones: &[PathBuf],
+    checkouts: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
 ) -> Option<Keep> {
@@ -198,7 +199,10 @@ async fn judge(
     if is_dir && let Some(why) = lends(path, clones) {
         return Some(why);
     }
-    prove(path, found, pr_head).await.err().map(|(_, why)| why)
+    prove(path, found, checkouts, pr_head)
+        .await
+        .err()
+        .map(|(_, why)| why)
 }
 
 /// Remove `path`, proven by `judge`. The PR lookups take time: it is walked and proven again.
@@ -206,6 +210,7 @@ async fn remove(
     path: &Path,
     is_dir: bool,
     uid: u32,
+    checkouts: &[PathBuf],
     probe: Prober,
     pr_head: PrHead,
 ) -> Result<(), Keep> {
@@ -230,7 +235,7 @@ async fn remove(
     if walk(path, &mut again).is_err()
         || again.foreign
         || !old(&again)
-        || prove(path, &again, pr_head).await.is_err()
+        || prove(path, &again, checkouts, pr_head).await.is_err()
     {
         return Err(Keep::plain("changed since the proof"));
     }

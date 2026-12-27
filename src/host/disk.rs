@@ -1245,6 +1245,7 @@ impl Host {
             // unpushed go whatever the free space.
             crate::sweep::sweep_scratch_clones(
                 &crate::transcripts::scratch_root(),
+                &job.repos.iter().map(PathBuf::from).collect::<Vec<_>>(),
                 probe,
                 crate::sweep::real_pr_head,
                 &mut trep,

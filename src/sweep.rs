@@ -2063,6 +2063,29 @@ fn scratch_clones(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
 /// The directory names of build output and packages: made again from what is committed.
 const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
 
+/// What keeps a clone with an ignored file that is no build output.
+const IGNORED: &str = "has ignored files";
+
+/// `judge_clone`, and where only ignored files stand in the way, the whole proof against a
+/// connected checkout (#2567): an ignored file equal to the checkout's is not unique.
+async fn judge_or_prove(
+    dir: &Path,
+    pad: Option<&Path>,
+    checkouts: &[PathBuf],
+    pr_head: PrHead,
+) -> Result<String, Keep> {
+    match judge_clone(dir, pad, pr_head).await {
+        Err(why) if why == Keep::work(IGNORED) => {}
+        judged => return judged,
+    }
+    let mut prover = proof::Prover::new(checkouts, pr_head);
+    let verdict = prover.judge(dir, &BTreeSet::new()).await;
+    if verdict.fails.is_some() {
+        return Err(Keep::work(IGNORED).seen_now(&verdict.line()));
+    }
+    Ok(ask(dir, &["rev-parse", "HEAD"]).await?.trim().to_string())
+}
+
 /// Ignored files can be the only copy of a `.env` or review notes: a clean tree may hold only
 /// regenerable build output among them. `changed` words any other change.
 async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Keep> {
@@ -2082,7 +2105,7 @@ async fn only_build_output_ignored(dir: &Path, changed: Phrase) -> Result<(), Ke
             .is_some_and(|d| REGENERABLE.contains(&d));
         if !regenerable {
             return Err(if l.starts_with("!! ") {
-                Keep::work("has ignored files")
+                Keep::work(IGNORED)
             } else {
                 Keep::work(changed.text())
             });
@@ -2366,7 +2389,13 @@ fn clone_touch(dir: &Path) -> Option<SystemTime> {
 /// the orphan sweep (linked worktrees only) nor `sweep_scratch_targets` takes them. One goes
 /// when it was untouched for `TREE_IDLE`, nothing has it open and `judge_clone` proves nothing
 /// in it exists nowhere else. Not gated on free disk: each is gigabytes, and idle for hours.
-pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, rep: &mut Report) {
+pub async fn sweep_scratch_clones(
+    root: &Path,
+    checkouts: &[PathBuf],
+    probe: Prober,
+    pr_head: PrHead,
+    rep: &mut Report,
+) {
     // Like the targets: only a root this user made and no one else may write in is walked.
     if !std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m)) {
         return;
@@ -2401,7 +2430,7 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
         let verdict = match probe(&c).await {
             Err(e) => Err(Keep::unproven(e)),
             Ok(p) if !p.holders.is_empty() => Err(Keep::plain("in use")),
-            Ok(_) => judge_clone(&c, None, pr_head).await,
+            Ok(_) => judge_or_prove(&c, None, checkouts, pr_head).await,
         };
         let vetted = match verdict {
             Ok(v) => v,
@@ -2411,7 +2440,8 @@ pub async fn sweep_scratch_clones(root: &Path, probe: Prober, pr_head: PrHead, r
             }
         };
         // The PR lookups take time: the whole proof is read again right before the move.
-        if judge_clone(&c, None, pr_head).await.as_deref() != Ok(vetted.as_str()) {
+        let again = judge_or_prove(&c, None, checkouts, pr_head).await;
+        if again.as_deref() != Ok(vetted.as_str()) {
             let why = Keep::plain("changed since the proof");
             rep.keep(path, measured_size(&c).await, why);
             continue;
@@ -3048,6 +3078,26 @@ pub struct Regenerable {
     pub path: PathBuf,
 }
 
+/// The build and package folders git ignores in the repositories under `base/.held`.
+fn held_build_output(base: &Path) -> Vec<PathBuf> {
+    let held = base.join(crate::tmpdir::repos::HELD);
+    let mut out = Vec::new();
+    for repo in crate::tmpdir::repos::find(&held).found {
+        for name in REGENERABLE {
+            let at = repo.join(name);
+            let git = |args: &[&str]| crate::git::untrusted(&repo, args).arg(name).output();
+            // Ignored, and nothing of it committed.
+            if at.is_dir()
+                && git(&["check-ignore", "-q", "--"]).is_ok_and(|o| o.status.success())
+                && git(&["ls-files", "--"]).is_ok_and(|o| o.status.success() && o.stdout.is_empty())
+            {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
 /// The floor pass's candidates (#577): build output under `cache` (a cargo target, a
 /// `*-target` dir), cargo targets anywhere under the agents' scratch `base`, every child of
 /// each of `build` (ccache, DerivedData; files there stay), and the `retired` agents'
@@ -3089,6 +3139,10 @@ pub fn floor_candidates(
             }) || std::fs::read_to_string(d.join("CACHEDIR.TAG"))
                 .is_ok_and(|t| t.lines().any(|l| l.trim_end() == CARGO_TAG))
         }));
+    }
+    // What a kept repository built can be made again, unlike the repository (#2567).
+    if let Some(b) = base {
+        out.extend(held_build_output(b));
     }
     // Each agent's dir, `<base>/<session>/<name>`, is walked as a scratch root of its own.
     // From each child of an agent's dir: `claude-<uid>/s/<id>/scratchpad` is then three down,
@@ -6099,9 +6153,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut rep = Report::default();
-        sweep_scratch_clones(&root, busy_probe(), no_pr, &mut rep).await;
+        sweep_scratch_clones(&root, &[], busy_probe(), no_pr, &mut rep).await;
         assert!(good.exists() && busy.exists(), "in use: {rep:?}");
-        sweep_scratch_clones(&root, idle_probe(), no_pr, &mut rep).await;
+        sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(!good.exists() && !busy.exists(), "{rep:?}");
         for d in [
             &fresh, &dirty, &stash, &unpushed, &merged, &linked, &ignored, &notes, &merging,
@@ -6125,7 +6179,7 @@ mod tests {
         }
         assert_eq!(told(&linked) + told(&lender), 0, "{rep:?}");
         // A closed PR's head proves the local commit.
-        sweep_scratch_clones(&root, idle_probe(), a_pr, &mut rep).await;
+        sweep_scratch_clones(&root, &[], idle_probe(), a_pr, &mut rep).await;
         assert!(!merged.exists() && !unpushed.exists(), "{rep:?}");
         assert!(dirty.exists() && stash.exists() && linked.exists() && fresh.exists());
     }
@@ -6155,7 +6209,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut rep = Report::default();
-        sweep_scratch_clones(&root, idle_probe(), stashes_then_yes, &mut rep).await;
+        sweep_scratch_clones(&root, &[], idle_probe(), stashes_then_yes, &mut rep).await;
         assert!(d.exists(), "{rep:?}");
         assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
     }
@@ -7198,8 +7252,32 @@ mod tests {
         assert!(stopped.lock().unwrap().is_empty());
     }
 
-    /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
-    /// the dir, so one no longer retired stays.
+    #[tokio::test]
+    async fn the_floor_pass_leaves_a_folder_with_work_where_a_process_is_still_in_it() {
+        let root = tmp("t2567h");
+        let work = root.join("sess/work");
+        std::fs::create_dir_all(work.join("repo/.git")).unwrap();
+        std::fs::write(
+            work.join("repo/.git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/thing.git\n",
+        )
+        .unwrap();
+        let cands = floor_candidates(None, None, std::slice::from_ref(&work), &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            busy_probe(),
+            |_| {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(work.join("repo/.git/config").is_file(), "{rep:?}");
+        assert!(!root.join(".held").exists(), "{rep:?}");
+    }
+
     #[tokio::test]
     async fn the_floor_pass_moves_a_repository_that_may_be_work_aside_and_takes_the_rest() {
         let root = tmp("t2567f");
@@ -7235,6 +7313,8 @@ mod tests {
         assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
     }
 
+    /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
+    /// the dir, so one no longer retired stays.
     #[tokio::test]
     async fn a_dir_no_longer_retired_stays() {
         let root = tmp("t577r");
@@ -7450,7 +7530,7 @@ mod tests {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let mut rep = Report::default();
-        sweep_scratch_clones(&root, idle_probe(), no_pr, &mut rep).await;
+        sweep_scratch_clones(&root, &[], idle_probe(), no_pr, &mut rep).await;
         assert!(pad.join("photo").exists(), "{rep:?}");
     }
 }
