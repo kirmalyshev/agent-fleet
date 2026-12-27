@@ -4854,9 +4854,12 @@ commit beside it is what counts), and `doctor` reports `build` when live hosts d
 commit that binary-affecting `origin/main` commits have been ahead of for 15 min.
 
 A host starts no update, neither its timer's nor a person's, while a `merge.requested` for it is
-unanswered and at most 75 min old, or a merge or a merge gate (also one run by hand in a
-connected checkout) runs on it (#1285): the request waits for the next tick. A gate that runs
-when the build ends is waited out as below.
+unanswered and at most 75 min old, or a merge of this host's runs on it (#1285): the request
+waits for the next tick. A gate of another process (a batch or a merge run in a pane) holds no
+start and no download (#2374): the host's exit ends no process of that one, and its reads of the
+hub wait while the hub restarts. Only a build waits for it, where it would take its seat, for at
+most 3 h; past that nothing was built, which is no failed try. The restart after a build waits for
+it too.
 
 A due update goes before the next merge gate (#1468), decided on the host, since several leads
 send merges to it. One value in the host's run state says who goes first: `open`, `update next`
@@ -4867,7 +4870,7 @@ checkout. A gate that has just got the gate lock and finds that one held gives t
 back and waits, whether the host or `agent-fleet merge` in a process of its own runs it; then
 its merge starts over. Running gates are not cut, and a merge with no gate does not wait. A
 `merge.requested` not yet at its gate no longer holds the update; only a running merge or gate
-does, and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
+does (a gate of another process only a build, above), and the timer asks as soon as it ends. The restart lets the lock go, as does the host's
 death. An update that ends with no restart (`current`, `skipped`, `failed`), a host no longer
 behind, or one not asking because of its load, makes it `open`. One that has not got through
 30 min after it went first is `gave up`: gates start again, the host logs it, and it can go
@@ -5034,7 +5037,7 @@ The update is hardened:
   user scope can be started (no user bus), the gate stops with the host, and the waits below apply.
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
   off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`. While a
-  merge or a merge gate runs on it (#1285) it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
+  merge of its own runs, or after a build a merge gate of another process (#1285), it then stays `serving`, taking spawns, merges and doorbells, and logs that the restart waits; after
   3 h it tells the root coordinator and goes on. Then it moves
   its run mode from `serving` to `draining` — one explicit state behind the one lock the work
   list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
