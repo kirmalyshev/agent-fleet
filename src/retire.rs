@@ -3415,6 +3415,32 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 .or_else(|| sp.result().and_then(|r| r.pane.clone())),
             None => sp.result().and_then(|r| r.pane.clone()),
         };
+        // A borrowed reviewer answered failed that is up all the same names no pane: close
+        // only the one proved to be this request's (#2437). The tree is its author's.
+        let pane = match pane {
+            None if borrowed && up && replaced.is_none() => {
+                let since = sp.start().map_or(sp.since, |s| s.at);
+                let up = h.state.agents.get(&sp.request.agent);
+                let up = up.map(|a| (a.life.as_str(), a.pane.as_deref()));
+                let (name, tree) = (&sp.request.name, sp.request.worktree.as_deref());
+                let proof = match h.sock.as_ref() {
+                    Some(s) => crate::mux::proven_pane(s, name, tree, since, up).await,
+                    None => Err("there is no multiplexer here"),
+                };
+                match proof {
+                    Ok(p) => Some(p),
+                    Err(missing) => {
+                        return Ok(done(
+                            RetireOutcome::Refused,
+                            format!(
+                                "{agent}: its spawn has no pane on record, and {missing}; nothing closed"
+                            ),
+                        ));
+                    }
+                }
+            }
+            pane => pane,
+        };
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
@@ -5840,6 +5866,64 @@ mod tests {
         );
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(f.wt.exists(), "the tree is the author's");
+    }
+
+    /// #2437: a borrowed reviewer answered failed that is up names no pane. Its pane is closed
+    /// only when proved to be that request's; the tree is the author's.
+    #[tokio::test]
+    async fn a_borrowed_reviewer_answered_failed_and_up_is_closed_only_when_proved() {
+        for proved in [true, false] {
+            let f = fx();
+            let id = "agent:h/s/t-1";
+            f.mark(id);
+            let (mut s, _) = spawned_in(&f, id);
+            let name = "agent:h/s/s-rv1-01234567";
+            let mut request = s.spawns["e1"].request.clone();
+            request.agent = name.into();
+            request.name = "s-rv1-01234567".into();
+            request.worktree = Some(f.wt().into());
+            request.why =
+                format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+            let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+            let rv = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(crate::event::SpawnResult {
+                        branch: None,
+                        agent: name.into(),
+                        ok: false,
+                        pane: None,
+                        worktree: None,
+                        error: Some("host restarted".into()),
+                    }),
+                    Some(since),
+                );
+            assert!(rv.result().is_some_and(|r| !r.ok && r.pane.is_none()));
+            assert!(crate::state::borrowed(&s, &rv));
+            s.spawns.insert("rv".into(), rv.clone());
+            let mut up = crate::spawn::tests::live_agent();
+            up.life = ulid::Ulid::new().to_string();
+            up.pane = Some("p1".into());
+            s.agents.insert(name.into(), up);
+            let cwd = if proved { f.wt() } else { "/" };
+            let reply = format!(
+                r#"{{"id":"fleet","result":{{"agent":{{"agent":"x","name":"s-rv1-01234567","pane_id":"p1","cwd":"{cwd}"}}}}}}"#
+            );
+            let (sock, calls) = herdr_replying(f.co.parent().unwrap(), reply.leak());
+            assert!(s.retire_target(id, "h").is_none(), "the reviewer holds it");
+            let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+            if proved {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+                assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+                s.agents.remove(name);
+                s.agents.insert_away(name.into(), chrono::Utc::now());
+                assert!(s.retire_target(id, "h").is_some(), "the author retires now");
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                assert!(d.text.contains("not in the tree"), "{}", d.text);
+                assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+            }
+            assert!(f.wt.exists(), "the tree is the author's");
+        }
     }
 
     /// `e1` of `spawned_in(f, id)` marked `Replaced` by `by` — a handoff-replaced spawn.

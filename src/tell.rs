@@ -439,6 +439,17 @@ pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
     tail.split([';', ')']).next().map(str::trim)
 }
 
+/// Whether `text`, an input box's with no white space, is a doorbell of a tell `known` and
+/// nothing else: one whose Enter did not land. Words before or after it are a person's.
+pub(crate) fn our_ring(text: &str, known: impl Fn(&str) -> bool) -> bool {
+    let tail = text.strip_suffix(";runagent-fleetread)");
+    let tail = tail.or_else(|| text.strip_suffix(')'));
+    text.starts_with("[fleet")
+        && tail
+            .and_then(|t| t.rsplit_once("(ack"))
+            .is_some_and(|(_, id)| known(id))
+}
+
 /// Whether `text` names the tell `id` as a printed tell (`mail_line`) ends.
 pub(crate) fn names_tell(text: &str, id: &str) -> bool {
     TELL_FORMS

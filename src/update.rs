@@ -21,15 +21,86 @@ use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::{HostUpdate, State};
 
+/// The file beside the program that names its clone, for a program not built on this machine
+/// (#2374). Nothing writes it yet.
+const CLONE_RECORD: &str = "agent-fleet.clone";
+
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
 /// A build from the updater's own tree (`own_tree`) names the clone in `AGENT_FLEET_CLONE`.
-pub(crate) const CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
+pub(crate) const COMPILED_CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
     Some(clone) => clone,
     None => env!("CARGO_MANIFEST_DIR"),
 };
-/// What `CLONE` above is read with: a commit without it is not built from the updater's own tree,
-/// since that binary would take the tree, which is removed, for its clone.
+/// What `COMPILED_CLONE` above is read with: a commit without it is not built from the updater's
+/// own tree, since that binary would take the tree, which is removed, for its clone.
 const NAMES_ITS_CLONE: &str = "option_env!(\"AGENT_FLEET_CLONE\")";
+
+/// What the record beside the program says, checked or not.
+pub(crate) fn recorded_clone() -> Option<PathBuf> {
+    record_in(
+        &crate::cmdline::this_exe()
+            .ok()?
+            .with_file_name(CLONE_RECORD),
+    )
+}
+
+fn record_in(record: &Path) -> Option<PathBuf> {
+    let named = PathBuf::from(std::fs::read_to_string(record).ok()?.trim());
+    Some(named)
+}
+
+/// The clone this program updates itself from: the recorded one, when its `origin` is the
+/// repository the program names, else the path compiled in.
+pub(crate) fn clone_dir() -> PathBuf {
+    believed(recorded_clone(), Path::new(COMPILED_CLONE))
+}
+
+fn believed(recorded: Option<PathBuf>, compiled: &Path) -> PathBuf {
+    let ours = crate::fleet_config::slug_from_url(env!("CARGO_PKG_REPOSITORY"));
+    recorded
+        .filter(|p| {
+            p.is_absolute()
+                && crate::fleet_config::slug_of(p)
+                    .zip(ours)
+                    .is_some_and(|(its, ours)| its.eq_ignore_ascii_case(&ours))
+        })
+        .unwrap_or_else(|| compiled.into())
+}
+
+/// What a round of the update loop does.
+#[derive(Debug, PartialEq)]
+enum Round {
+    Take(Follows),
+    /// Somebody meant updates to work: said where `doctor` looks, unasked.
+    Say(String),
+    /// Nothing is wrong, this program just has no clone (the desktop app installs one built on
+    /// GitHub): nothing is asked or told, and a request is answered with the reason.
+    Refuse(String),
+}
+
+/// `clone` is what [`clone_dir`] answered, `recorded` what the record names, if there is one.
+fn round(
+    config: Result<crate::fleet_config::UpdateConfig>,
+    recorded: Option<&Path>,
+    clone: &Path,
+) -> Round {
+    let follow = match config {
+        Ok(config) => config.follow,
+        Err(e) => return Round::Say(format!("{e:#}")),
+    };
+    if clone.join(".git").exists() {
+        return Round::Take(follow);
+    }
+    let none = format!("there is no clone at {} to update from", clone.display());
+    match recorded {
+        Some(named) => Round::Say(format!(
+            "{CLONE_RECORD} names {}, which is no clone of this program, and {none}",
+            named.display()
+        )),
+        None => Round::Refuse(none),
+    }
+}
+
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
 /// (even with `SuccessfulExit=false`) both start the new binary.
 pub const RESTART_STATUS: i32 = 75;
@@ -84,6 +155,9 @@ const DUE_OVER_LOAD: chrono::Duration = chrono::Duration::minutes(30);
 /// How an update that got no seat begins its error. Not a try that failed: `settled` asks again,
 /// and `doctor` says it only once such tries have gone on for an hour.
 pub(crate) const NO_SEAT: &str = "no seat in the heavy queue";
+/// The same where a build goes behind every job (`heavy::Rule::builds_last`): `doctor` says it
+/// only once no quiet moment has come for hours.
+pub(crate) const NO_QUIET: &str = "no seat in the heavy queue: no quiet moment";
 
 /// The machine's heavy queue, where a build waits its turn like any other heavy job.
 #[derive(Clone)]
@@ -97,11 +171,17 @@ struct Queue {
 
 /// Waits for the build's seat. While it waits no merge gate is held for the update: one that has
 /// a seat in the queue would wait for the update, which waits for the queue.
-async fn seat_in<I: Io>(io: &I, q: Queue, clone: &Path) -> Result<heavy::Seat> {
+async fn seat_in<I: Io>(
+    io: &I,
+    q: Queue,
+    clone: &Path,
+    due: Option<chrono::DateTime<Utc>>,
+) -> Result<Held> {
     let mut seat = heavy::Seat::new(&q.root, q.rule, clone);
     let until = tokio::time::Instant::now() + q.wait;
     let mut waited = false;
-    while !seat.try_take(&*q.measure)? {
+    let overdue = || due.is_some_and(|due| Utc::now() - due >= DUE_OVER_LOAD);
+    while !seat.try_take(&*q.measure, overdue())? {
         if !std::mem::replace(&mut waited, true) {
             io.note("update: the build queues behind the machine's heavy jobs".into());
             io.order(OrderEvent::Clear).await;
@@ -110,7 +190,11 @@ async fn seat_in<I: Io>(io: &I, q: Queue, clone: &Path) -> Result<heavy::Seat> {
             let why = heavy::list(&q.root, &q.rule, &(q.measure)(), Utc::now().timestamp())?
                 .pop()
                 .unwrap_or_default();
-            bail!("{NO_SEAT} in {} min: {why}", q.wait.as_secs() / 60);
+            let min = q.wait.as_secs() / 60;
+            if q.rule.builds_last() {
+                bail!("{NO_QUIET} in {min} min: a job ran or waited, or memory was short");
+            }
+            bail!("{NO_SEAT} in {min} min: {why}");
         }
         tokio::time::sleep(q.poll).await;
     }
@@ -118,7 +202,27 @@ async fn seat_in<I: Io>(io: &I, q: Queue, clone: &Path) -> Result<heavy::Seat> {
         let at = tokio::time::Instant::now();
         io.order(OrderEvent::Due { at }).await;
     }
-    Ok(seat)
+    Ok(Held { seat, q })
+}
+
+/// The build's seat, held.
+struct Held {
+    seat: heavy::Seat,
+    q: Queue,
+}
+
+impl Held {
+    /// Returns once the build is to be ended for another job (`heavy::gives_way`).
+    async fn given_way(&self) {
+        loop {
+            match self.seat.gives_way(&*self.q.measure) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => eprintln!("agent-fleet host: update: the heavy queue: {e:#}"),
+            }
+            tokio::time::sleep(self.q.poll).await;
+        }
+    }
 }
 
 /// Which commits an update takes.
@@ -488,7 +592,7 @@ async fn update_waiting(
     wait: Duration,
     takes: Takes,
 ) -> Result<Outcome> {
-    let no_queue = None::<std::future::Ready<Result<heavy::Seat>>>;
+    let no_queue = None::<std::future::Ready<Result<Held>>>;
     update_seated(clone, exe, running, wait, takes, no_queue).await
 }
 
@@ -500,7 +604,7 @@ async fn update_seated(
     running: Option<&str>,
     wait: Duration,
     takes: Takes,
-    seat: Option<impl Future<Output = Result<heavy::Seat>>>,
+    seat: Option<impl Future<Output = Result<Held>>>,
 ) -> Result<Outcome> {
     let mut found = look(clone, running, wait, takes).await?;
     // Given back when this returns, whatever the second look finds.
@@ -518,8 +622,18 @@ async fn update_seated(
             own,
             release,
         } => {
-            let token = held.as_ref().map(heavy::Seat::token);
-            install(clone, exe, head, own, release, token).await
+            let token = held.as_ref().map(|h| h.seat.token().to_string());
+            let build = install(clone, exe, head, own, release, token.as_deref());
+            let Some(held) = &held else {
+                return build.await;
+            };
+            // Dropped, the build's process group goes with it (`kill::limited`).
+            tokio::select! {
+                done = build => done,
+                () = held.given_way() => bail!(
+                    "{NO_QUIET}: memory ran short beside another job, so the build was ended"
+                ),
+            }
         }
     }
 }
@@ -700,7 +814,10 @@ async fn build(
     release: Option<&str>,
     token: Option<&str>,
 ) -> Result<()> {
-    let mut build = tokio::process::Command::new(cargo);
+    // Below the person's own programs, as a heavy job runs (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut build =
+        tokio::process::Command::from(crate::platform::class_command(cargo.as_os_str(), lower));
     // A `run --heavy` inside the build must not queue behind the build.
     if let Some(token) = token {
         build.env(heavy::ENV, token);
@@ -726,7 +843,9 @@ async fn build(
         }
     };
     // In the source: rustup picks the toolchain by the current directory, and the clone pins it.
+    // Not the whole machine (#1370): a job may run beside this one.
     build
+        .env("CARGO_BUILD_JOBS", "4")
         .current_dir(&src)
         .args(["--locked", "--path"])
         .arg(&src)
@@ -960,6 +1079,16 @@ impl Io for HostIo {
         *self.0.update_target.lock().unwrap() = target.map(str::to_string);
     }
 
+    /// Where a build goes behind every job, no merge gate waits for an update either.
+    async fn order(&self, event: OrderEvent) {
+        if matches!(event, OrderEvent::Due { .. })
+            && self.queue().is_some_and(|q| q.rule.builds_last())
+        {
+            return;
+        }
+        self.0.order(event).await;
+    }
+
     /// Read each time, as `run --heavy` does; its place on disk is the one the host took at
     /// its start.
     fn queue(&self) -> Option<Queue> {
@@ -996,10 +1125,6 @@ impl Io for HostIo {
         }
         let v = self.0.view().ok()?;
         merge_under_way(&v.state, &self.0.cfg.host, Utc::now())
-    }
-
-    async fn order(&self, event: OrderEvent) {
-        self.0.order(event).await;
     }
 
     async fn gate_running(&self) -> Option<String> {
@@ -1227,6 +1352,8 @@ struct Timer {
 /// What a tick runs against.
 struct Ctx<'a> {
     me: &'a str,
+    /// Since when there has been a commit to take (`Timer::due_since`).
+    due: Option<chrono::DateTime<Utc>>,
     clone: &'a Path,
     /// This binary's path; when it cannot be told, every request is answered with the error.
     exe: &'a Result<PathBuf>,
@@ -1373,7 +1500,8 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
     let exe = crate::cmdline::this_exe();
     let c = Ctx {
         me: &me,
-        clone: Path::new(CLONE),
+        due: None,
+        clone: &clone_dir(),
         exe: &exe,
         running: COMMIT,
         poll: DRAIN_POLL,
@@ -1453,7 +1581,7 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
                 Ok(Outcome::Current(target.to_string()))
             }
             (_, Ok(exe)) => {
-                let seat = io.queue().map(|q| seat_in(io, q, c.clone));
+                let seat = io.queue().map(|q| seat_in(io, q, c.clone, c.due));
                 update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes, seat).await
             }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
@@ -1845,24 +1973,31 @@ pub async fn update_loop(host: Arc<Host>) {
             }
         }
         // Read each time: a change applies with no restart.
-        let follows = host
+        let config = host
             .cfg
             .config_dir
             .as_deref()
-            .map_or(Ok(Follows::Main), crate::fleet_config::update_follows);
-        let takes = match follows {
-            Ok(follows) => {
+            .map_or(Ok(Default::default()), crate::fleet_config::update_config);
+        let clone = clone_dir();
+        let takes = match round(config, recorded_clone().as_deref(), &clone) {
+            Round::Take(follows) => {
                 told = None;
                 Takes::here(follows)
             }
-            Err(e) => {
-                take_nothing(&io, &me, COMMIT, &format!("{e:#}"), &mut told).await;
+            Round::Say(why) => {
+                take_nothing(&io, &me, COMMIT, &why, &mut told).await;
+                continue;
+            }
+            Round::Refuse(why) => {
+                told = None;
+                refuse_updates(&io, &me, COMMIT, &why).await;
                 continue;
             }
         };
         let c = Ctx {
             me: &me,
-            clone: Path::new(CLONE),
+            due: timer_state.due_since,
+            clone: &clone,
             exe: &exe,
             running: COMMIT,
             poll: DRAIN_POLL,
@@ -2138,6 +2273,7 @@ chmod +x "$root/bin/agent-fleet"
         let q = Queue {
             root: root.to_path_buf(),
             rule: heavy::Rule {
+                update_last: false,
                 max_load_per_core: 1.0,
                 min_memory_free: 0,
             },
@@ -2156,6 +2292,7 @@ chmod +x "$root/bin/agent-fleet"
             cwd: "/w",
             token: "other",
             passed: Default::default(),
+            overdue: false,
         };
         let mut register = || Ok(job);
         let got = heavy::take(&q.root, &q.rule, &me, &*q.measure, &mut register, &Utc::now);
@@ -2210,7 +2347,7 @@ chmod +x "$root/bin/agent-fleet"
             }
             at(&load, 150);
             let io = Fake::default();
-            let build = seat_in(&io, q.clone(), t.path());
+            let build = seat_in(&io, q.clone(), t.path(), None);
             let others = async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(*io.order.borrow(), ["clear"], "no gate is held meanwhile");
@@ -2231,6 +2368,68 @@ chmod +x "$root/bin/agent-fleet"
         }
     }
 
+    /// Where builds go last: a job arrives while memory is short, the build is ended, and the
+    /// answer is no failed try, so it is asked again.
+    #[tokio::test]
+    async fn a_build_is_ended_for_a_job_that_comes_while_memory_is_short() {
+        let (t, origin, clone, exe) = fixture_with("exec sleep 60");
+        let running = sh(&origin, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let (mut q, _) = queue(&t.path().join("queue"), Duration::from_secs(30));
+        q.rule.max_load_per_core = 0.0;
+        let short = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (read, calm) = (short.clone(), q.measure.clone());
+        q.measure = Arc::new(move || heavy::Measure {
+            pressed: read.load(std::sync::atomic::Ordering::SeqCst),
+            ..calm()
+        });
+        let io = Fake::default();
+        let seat = seat_in(&io, q.clone(), &clone, None);
+        let build = update_seated(
+            &clone,
+            &exe,
+            Some(&running),
+            LOCK_WAIT,
+            Takes::Head,
+            Some(seat),
+        );
+        let job = Other::new();
+        let comes = async {
+            while seated(&q).is_empty() {
+                tokio::time::sleep(POLL).await;
+            }
+            short.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(!other_takes(&q, job.0.id(), "cargo test"), "not beside it");
+        };
+        let (done, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(build, comes)
+        })
+        .await
+        .expect("the build was ended");
+        let why = format!("{:#}", done.unwrap_err());
+        assert!(why.starts_with(NO_QUIET), "{why}");
+        assert!(seated(&q).is_empty(), "the seat is given back");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    }
+
+    /// #2374: where jobs overlap, a job running at load 0.6 over the ceiling: a build due over
+    /// half an hour goes beside it, a younger one waits.
+    #[tokio::test]
+    async fn an_update_due_long_enough_is_built_beside_a_running_job() {
+        for (minutes, goes) in [(29, false), (31, true)] {
+            let t = tempfile::tempdir().unwrap();
+            let (mut q, load) = queue(t.path(), Duration::ZERO);
+            q.rule.max_load_per_core = 0.5;
+            let job = Other::new();
+            assert!(other_takes(&q, job.0.id(), "cargo test"));
+            std::fs::write(q.root.join("heavy/last"), "0").unwrap();
+            load.store(60, std::sync::atomic::Ordering::SeqCst);
+            let due = Utc::now() - chrono::Duration::minutes(minutes);
+            let seat = seat_in(&Fake::default(), q.clone(), t.path(), Some(due)).await;
+            assert_eq!(seat.is_ok(), goes, "due {minutes} min");
+        }
+    }
+
     #[tokio::test]
     async fn a_build_that_gets_no_seat_says_why_and_keeps_its_place() {
         let t = tempfile::tempdir().unwrap();
@@ -2241,7 +2440,7 @@ chmod +x "$root/bin/agent-fleet"
         let io = Fake::default();
         let why = format!(
             "{:#}",
-            seat_in(&io, q.clone(), t.path()).await.err().unwrap()
+            seat_in(&io, q.clone(), t.path(), None).await.err().unwrap()
         );
         assert!(why.starts_with(NO_SEAT), "{why}");
         assert!(why.contains("held by load"), "{why}");
@@ -2292,7 +2491,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
                 drop(lock(&clone).await.unwrap());
                 commit_file(&origin, "src/lib.rs", "// three\n", "three");
                 *newest.borrow_mut() = sh(&origin, &["rev-parse", "HEAD"]);
-                seat_in(&io, q.clone(), &clone).await
+                seat_in(&io, q.clone(), &clone, None).await
             };
             let done = update_seated(&clone, &exe, None, LOCK_WAIT, Takes::Head, Some(seat)).await;
             match done {
@@ -2326,7 +2525,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         let (q, _) = queue(&t.path().join("queue"), Duration::from_secs(30));
         let io = Fake::default();
         let seat = async {
-            let seat = seat_in(&io, q.clone(), &clone).await;
+            let seat = seat_in(&io, q.clone(), &clone, None).await;
             std::fs::write(clone.join("f"), "changed by hand").unwrap();
             seat
         };
@@ -2835,6 +3034,7 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     fn ctx<'a>(clone: &'a Path, exe: &'a Result<PathBuf>, running: Option<&'a str>) -> Ctx<'a> {
         Ctx {
             me: "h",
+            due: None,
             clone,
             exe,
             running,
@@ -3132,9 +3332,61 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     }
 
     #[test]
+    fn a_recorded_clone_is_believed_only_when_it_is_of_this_repository() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join(CLONE_RECORD);
+        let compiled = Path::new("/compiled/in");
+        let read = || believed(record_in(&record), compiled);
+        assert_eq!(read(), compiled, "no record: as before");
+
+        let repo = |name: &str, origin: &str| {
+            let dir = t.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            sh(&dir, &["init", "-q"]);
+            sh(&dir, &["remote", "add", "origin", origin]);
+            dir
+        };
+        let ours = repo("ours", &format!("{}.git", env!("CARGO_PKG_REPOSITORY")));
+        let other = repo("other", "https://github.com/someone/else.git");
+        for (named, want) in [
+            (ours.clone(), ours),
+            (other, compiled.to_path_buf()),
+            (t.path().join("gone"), compiled.to_path_buf()),
+            (PathBuf::from("relative"), compiled.to_path_buf()),
+        ] {
+            std::fs::write(&record, format!("{}\n", named.display())).unwrap();
+            assert_eq!(read(), want, "{named:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_record_or_a_wrong_setting_is_said_unasked_where_there_is_no_clone() {
+        let t = tempfile::tempdir().unwrap();
+        let (clone, none) = (t.path().join("clone"), t.path().join("none"));
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let ok = || Ok(Default::default());
+        assert_eq!(round(ok(), None, &clone), Round::Take(Follows::Main));
+        // A record not believed, with the compiled clone there: that one counts.
+        assert_eq!(round(ok(), Some(&none), &clone), Round::Take(Follows::Main));
+        // No record, no clone: the desktop app's program. Silent until asked.
+        let Round::Refuse(why) = round(ok(), None, &none) else {
+            panic!("said unasked");
+        };
+        assert!(why.contains("there is no clone at"), "{why}");
+        // A record that names no clone of this program: somebody meant it to work.
+        let gone = t.path().join("gone");
+        let Round::Say(why) = round(ok(), Some(&gone), &none) else {
+            panic!("kept quiet");
+        };
+        assert!(why.contains(CLONE_RECORD) && why.contains("gone"), "{why}");
+        let wrong = round(Err(anyhow::anyhow!("[update] is wrong")), None, &none);
+        assert_eq!(wrong, Round::Say("[update] is wrong".into()));
+    }
+
+    #[test]
     fn the_update_setting_is_main_unless_the_machine_asks_for_releases() {
         let t = tempfile::tempdir().unwrap();
-        let read = || crate::fleet_config::update_follows(t.path());
+        let read = || crate::fleet_config::update_config(t.path()).map(|c| c.follow);
         assert_eq!(read().unwrap(), Follows::Main, "no fleet.toml");
         for (toml, want) in [
             ("", Follows::Main),
@@ -3144,6 +3396,15 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         ] {
             std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
             assert_eq!(read().unwrap(), want, "{toml:?}");
+        }
+        // The key of #2374, accepted before anything reads it; without it, the old shape.
+        for (toml, want) in [
+            ("[update]\nfollow = \"releases\"\n", None),
+            ("[update]\ndownload = false\n", Some(false)),
+        ] {
+            std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
+            let config = crate::fleet_config::update_config(t.path()).unwrap();
+            assert_eq!(config.download, want, "{toml:?}");
         }
         // A mistake in another table, or a key of a newer version, is not this setting's.
         for (update, want) in [

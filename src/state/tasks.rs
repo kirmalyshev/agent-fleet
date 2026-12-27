@@ -1049,6 +1049,18 @@ impl State {
                                     terminal: Some(e.id.clone()),
                                 })
                             }
+                        } else if d.state == TaskState::Submitted
+                            && (e.re.is_some() || assignment == LEGACY_ASSIGNMENT)
+                        {
+                            // #2576: nobody works on it, so it is work to claim again. It names
+                            // the release's assignment, or a late write of an older one could.
+                            if e.actor.kind == ActorKind::Host
+                                || self.may_write_task(actor, last_owner)
+                            {
+                                Ok(TaskPhase::Queued)
+                            } else {
+                                Err(format!("{actor} did not own the task and is not its lead"))
+                            }
                         } else {
                             Err("an ownerless task has no owner to report progress".into())
                         }
@@ -1537,6 +1549,7 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
@@ -1708,6 +1721,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -1730,6 +1744,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -1988,6 +2003,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::InputRequired,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2114,7 +2130,7 @@ mod tests {
             [
                 "owned/input-required",
                 "orphaned/input-required",
-                "-",
+                "queued",
                 "-",
                 "-",
                 "finished/completed",
@@ -2151,7 +2167,12 @@ mod tests {
         let s = State::default();
         for (row, (phase_name, phase)) in phases.iter().enumerate() {
             for (col, mv) in moves.iter().enumerate() {
-                let state = |state| Known::TaskState(TaskStateChanged { state });
+                let state = |state| {
+                    Known::TaskState(TaskStateChanged {
+                        state,
+                        reason: None,
+                    })
+                };
                 let body = match *mv {
                     "owner-ended" | "owner-ended-bare" => {
                         for strict in [false, true] {
@@ -2211,6 +2232,7 @@ mod tests {
                 Known::TaskUnassigned(TaskUnassigned { reason: None }),
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             ] {
                 let bare = task_ev(owner, body.clone()).into_event();
@@ -2261,6 +2283,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -2319,6 +2342,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2351,6 +2375,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2370,12 +2395,64 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
         .into_event();
         let s = State::fold(&[assigned, release, done]);
         assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    /// #2576: the one road from a released task back to `submitted`, and who may not take it.
+    #[test]
+    fn a_released_task_goes_back_to_submitted_only_by_a_write_that_names_it() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let released = [assigned.clone(), release];
+        // A release as it was always written folds as it did: the owner is kept.
+        let s = State::fold(&released);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].owner_or_last_owner(), Some(a));
+
+        let back = |actor: &str, re: &str| {
+            let reason = Some("released".into());
+            let state = TaskState::Submitted;
+            task_ev(actor, Known::TaskState(TaskStateChanged { state, reason }))
+                .re(re)
+                .into_event()
+        };
+        let mut host = back("host:h", &assigned.id);
+        host.actor.kind = ActorKind::Host;
+        assert_eq!(s.refuses_task_event(&host), None);
+        let mut bare = back(a, &assigned.id);
+        bare.re = None;
+        for refused in [back(b, &assigned.id), back(a, "older"), bare] {
+            let s = State::fold(released.iter().chain([&refused]));
+            assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        }
+
+        // Back in the queue, a late write of the old owner changes nothing.
+        let state = TaskState::Completed;
+        let done = Known::TaskState(TaskStateChanged {
+            state,
+            reason: None,
+        });
+        let late = task_ev(a, done).re(&assigned.id).into_event();
+        let s = State::fold(released.iter().chain([&host, &late]));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Submitted);
+        assert_eq!(s.tasks["task:p/1"].owner_or_last_owner(), None);
+    }
+
+    #[test]
+    fn a_task_state_written_without_a_reason_reads_and_writes_as_it_did() {
+        let old = serde_json::json!({"state": "working"});
+        let d: TaskStateChanged = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(d.reason, None);
+        assert_eq!(serde_json::to_value(&d).unwrap(), old);
     }
 
     #[test]
@@ -2416,6 +2493,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .re(re)
@@ -2475,9 +2553,15 @@ mod tests {
         let assigned = assign_ev(a, a).into_event();
         s.apply(&assigned);
         let host_write = |state| {
-            by("host:h", Known::TaskState(TaskStateChanged { state }))
-                .task("task:p/1")
-                .re(&assigned.id)
+            by(
+                "host:h",
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
+            )
+            .task("task:p/1")
+            .re(&assigned.id)
         };
         for (state, ok) in [
             (TaskState::Completed, true),
@@ -2512,6 +2596,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -2534,6 +2619,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -2570,6 +2656,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:x/review-fix")
@@ -2598,6 +2685,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task("task:p/fix")
@@ -2616,6 +2704,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2624,6 +2713,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Working,
+                reason: None,
             }),
         )
         .into_event();
@@ -2631,6 +2721,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Failed,
+                reason: None,
             }),
         )
         .into_event();
@@ -2725,6 +2816,7 @@ mod tests {
             "agent:h/s/a",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .into_event();
@@ -2743,6 +2835,7 @@ mod tests {
             "agent:h/s/a",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Submitted,
+                reason: None,
             }),
         )
         .into_event();
@@ -2820,10 +2913,13 @@ mod tests {
             }))
             .task("task:p/1")
             .into_event();
-            let ended = agent_ev(Known::TaskState(TaskStateChanged { state }))
-                .task("task:p/1")
-                .re(&assigned.id)
-                .into_event();
+            let ended = agent_ev(Known::TaskState(TaskStateChanged {
+                state,
+                reason: None,
+            }))
+            .task("task:p/1")
+            .re(&assigned.id)
+            .into_event();
             let s = State::fold(&[
                 up_ev(owner),
                 assigned,
@@ -3475,6 +3571,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task("task:p/fix")
@@ -3697,6 +3794,7 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
@@ -3720,6 +3818,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3738,6 +3837,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3775,6 +3875,7 @@ mod tests {
             sweeper,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .into_event();
@@ -3791,6 +3892,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3830,12 +3932,14 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Working,
+                reason: None,
             }))
             .into_event(),
         );
@@ -3980,6 +4084,7 @@ mod tests {
         s3.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .task("task:app/7")
             .into_event(),

@@ -14,12 +14,15 @@ use serde_json::Value;
 use crate::event::{Level, MsgSent};
 
 mod filters;
+pub mod gone;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Red {
     pub workflow: String,
+    /// GitHub's id of the workflow of `run`; 0 when the list did not say.
+    pub workflow_id: u64,
     /// The newest green run's commit; `None` when none of the runs read is green.
     pub green: Option<String>,
     /// The commits whose failure still stands, newest first; never empty.
@@ -139,6 +142,8 @@ pub struct Ci {
     pub unread: Vec<String>,
     /// Scheduled runs with something to say; only [`read_gated`] reads them.
     pub nights: Vec<night::Night>,
+    /// Notices whose workflow cannot turn green; only [`read_gated`] looks.
+    pub gone: Vec<gone::Finding>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -436,6 +441,7 @@ fn judge_with(
         let mut unknown = false;
         let mut stands = Vec::new();
         let mut run = 0;
+        let mut workflow_id = 0;
         let mut waiting = None;
         for r in newer {
             let found = jobs.get(&id_of(r));
@@ -457,6 +463,7 @@ fn judge_with(
             if dark || !still.is_empty() {
                 if stands.is_empty() {
                     run = id_of(r);
+                    workflow_id = r["workflowDatabaseId"].as_u64().unwrap_or_default();
                 }
                 stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
             } else if stands.is_empty() && waiting.is_none() && r["conclusion"] == "" {
@@ -476,6 +483,7 @@ fn judge_with(
             out.push(Red {
                 unsure: None,
                 workflow,
+                workflow_id,
                 green,
                 failed: stands,
                 run,
@@ -567,7 +575,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             "--event",
             "push",
             "--json",
-            "workflowName,conclusion,status,attempt,headSha,databaseId,createdAt,startedAt",
+            "workflowName,workflowDatabaseId,conclusion,status,attempt,headSha,databaseId,createdAt,startedAt",
         ],
         vec!["--branch".into(), branch.into()],
     )
@@ -662,6 +670,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         dropped,
         unread,
         nights: Vec::new(),
+        gone: Vec::new(),
     })
 }
 
@@ -692,6 +701,7 @@ pub async fn read_gated(
     {
         return Ok(None);
     }
+    gone::look(bin, repo, &branch, &mut ci, cache).await;
     Ok(Some((branch, ci)))
 }
 
@@ -965,6 +975,7 @@ mod tests {
         assert_eq!(
             red(push),
             [Red {
+                workflow_id: 0,
                 workflow: "ci".into(),
                 green: Some("aaaaaaaaaa".into()),
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
@@ -994,6 +1005,7 @@ mod tests {
 
     fn reds() -> Vec<Red> {
         vec![Red {
+            workflow_id: 0,
             workflow: "ci".into(),
             green: Some("aaaaaaaaaa".into()),
             failed: vec!["cccccccccc".into()],
@@ -1086,6 +1098,7 @@ mod tests {
             ),
         );
         let red = |workflow: &str| Red {
+            workflow_id: 0,
             workflow: workflow.into(),
             ..reds().remove(0)
         };
@@ -1816,6 +1829,7 @@ esac
         }];
         assert!(lifted_rings(&s, "o/r", "main", &lifted, &[]).is_empty());
         let red = Red {
+            workflow_id: 0,
             workflow: "ci".into(),
             green: None,
             failed: vec!["abcdef0123".into()],
