@@ -1,5 +1,5 @@
 //! `scripts/replay-files.txt` names what the merge gate replays the event log for (#2714): every
-//! module the fold's code names is on it, or in `tests/replay_exempt.txt` with its reason.
+//! module the fold's code names is on it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -80,38 +80,31 @@ fn named(code: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn every_module_the_fold_names_is_replayed_for_or_excused() {
+fn every_module_the_fold_names_is_replayed_for() {
     let mut files = vec![root().join("src/state.rs")];
     fold_files(&root().join("src/state"), &mut files);
     let used: BTreeSet<String> = files.iter().flat_map(|f| named(&code(f))).collect();
     let listed = lines("scripts/replay-files.txt");
-    let excused: Vec<String> = lines("tests/replay_exempt.txt")
-        .iter()
-        .map(|l| {
-            let (module, why) = l.split_once(": ").expect("a module, then why");
-            assert!(!why.trim().is_empty(), "{module} needs its reason");
-            module.to_string()
-        })
-        .collect();
     for module in &used {
         let file = format!("src/{module}.rs");
-        // A name of the crate root that is no module is none of this list's business.
+        let folder = format!("src/{module}/");
+        let has_folder = root().join(&folder).is_dir();
         if !root().join(&file).exists() {
+            // A name of the crate root that is no module is none of this list's business.
+            assert!(
+                !has_folder,
+                "{folder} has no {file}: this test cannot hold it"
+            );
             continue;
         }
         assert!(
-            listed.contains(&file) != excused.contains(module),
-            "the fold names {module}: put {file} in scripts/replay-files.txt, or in \
-             tests/replay_exempt.txt with why a change of it cannot change the fold (one of them)"
+            listed.contains(&file),
+            "the fold names {module}: put {file} in scripts/replay-files.txt"
         );
         // Its folder goes where it goes.
-        let folder = format!("src/{module}/");
-        if listed.contains(&file) && root().join(&folder).is_dir() && module != "state" {
+        if has_folder {
             assert!(listed.contains(&folder), "{folder} beside {file}");
         }
-    }
-    for module in &excused {
-        assert!(used.contains(module), "{module} is excused and not named");
     }
     for path in &listed {
         assert!(root().join(path).exists(), "{path} is listed and not there");
