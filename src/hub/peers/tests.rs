@@ -153,10 +153,13 @@ async fn a_tell_to_another_hub_is_delivered_read_and_answered_and_refused_withou
         (there.from.as_str(), there.to.as_str()),
         ("peer:a/lead", BOSS)
     );
-    assert!(crate::tell::mail_line(&id, &there).starts_with(&format!(
-        "{}  [fleet peer:a/lead→boss] ASK",
-        there.since.format("%Y-%m-%d %H:%M:%SZ")
-    )));
+    assert!(
+        crate::tell::mail_line(&id, &b.state().sender(&there.from, Utc::now()), &there)
+            .starts_with(&format!(
+                "{}  [fleet peer:a/lead→boss] ASK",
+                there.since.format("%Y-%m-%d %H:%M:%SZ")
+            ))
+    );
 
     let phase = |want: &'static str| {
         let id = id.clone();
