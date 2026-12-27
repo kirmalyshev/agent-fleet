@@ -91,6 +91,17 @@ pub(crate) fn waiting_work(s: &State, id: &str, a: &crate::state::Agent) -> bool
     told_unanswered(s, id, a) || assigned_in_stretch(s, id, a)
 }
 
+/// Whether `id` is a reviewer at rest with its review recorded and nothing new waiting for it:
+/// the fact the `review.recorded` cleanup acts on, which frees its profile's seat too (#2437).
+pub(crate) fn rests_reviewed(s: &State, id: &str) -> bool {
+    s.agents.get(id).is_some_and(|a| {
+        matches!(a.state, AgentState::Idle | AgentState::Done)
+            && !a.bg_job
+            && crate::review::recorded_at(s, id).is_some()
+            && !waiting_work(s, id, a)
+    })
+}
+
 /// The `task.ended` rule's view of waiting work (#913), judged the same when the ask is
 /// decided (`due`) and when it is re-judged before it runs (`retire::serve::stale`). A
 /// task assigned in the stretch always counts; a lead's unanswered tell stops counting
@@ -1264,6 +1275,34 @@ mod tests {
             .values_mut()
             .for_each(|sp| sp.request.worktree = None);
         assert!(!retires(&own, now + hour), "not borrowed");
+    }
+
+    /// #2437: a finished reviewer does not count against its profile's cap.
+    #[test]
+    fn a_reviewer_at_rest_with_its_review_recorded_holds_no_seat() {
+        let (s, reviewer) = reviewed_reviewer();
+        let load = |s: &State| crate::spawn::profile_load(s, "sonnet", "o/r");
+        assert_eq!(load(&s), 0);
+        let mut working = s.clone();
+        working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
+        assert_eq!(load(&working), 1, "it works");
+        let mut tasked = s.clone();
+        let task = crate::state::task_for_test(
+            "p",
+            "next",
+            crate::event::TaskState::Working,
+            Some(reviewer.clone()),
+            Utc::now(),
+        );
+        tasked.tasks.insert("task:p/next".into(), task);
+        assert_eq!(load(&tasked), 1, "a new task");
+        let mut not_yet = s;
+        let mut up = State::default();
+        ready(&mut up, REVIEW_SHA);
+        let fresh = running_reviewer(&mut up, REVIEW_SHA);
+        assert_eq!(fresh, reviewer);
+        not_yet.prs = up.prs;
+        assert_eq!(load(&not_yet), 1, "no review recorded");
     }
 
     /// #713: the reviewer that stopped on its borrowed tree's HEAD mismatch never posts, but

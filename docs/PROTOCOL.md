@@ -4062,7 +4062,8 @@ machine with no snapshot takes what it sees as its baseline, but for PRs that fa
 change line of a `TICK` that another machine told within two intervals is taken into the snapshot
 and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
-names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
+names, an optional per-repo `cap` (the live and pending agents of the profile; a reviewer at rest with
+its review recorded and nothing new waiting for it is not counted, #2437), a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
 opt-in, and `browser` (see Browser
 tools) — and `[[rules]]`, first
