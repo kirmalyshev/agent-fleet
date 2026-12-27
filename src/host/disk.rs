@@ -1241,6 +1241,7 @@ impl Host {
             )
             .await;
             if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_sessions(&cli, &mut trep).await;
                 crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
             }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
