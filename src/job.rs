@@ -381,6 +381,9 @@ mod tests {
         assert!(!alive(&owner));
         let old = serde_json::json!({ "pid": me, "started": crate::scan::started_of(me).unwrap() });
         assert!(alive(&serde_json::from_value(old).unwrap()));
+        // A live process whose start cannot be read, or has nothing to compare with, is taken
+        // for alive: a running gate is never given up for lost on a doubt.
+        assert!(!crate::scan::gone(me, None, None));
     }
 
     /// What the job's process notes reaches the host that follows it (#1607).
