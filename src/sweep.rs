@@ -20,6 +20,7 @@ pub(crate) use keep::{Class, Keep};
 
 mod copies;
 pub(crate) mod deletions;
+pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
 mod scratchpad;
@@ -1603,8 +1604,13 @@ pub fn real_fs(p: &Path) -> Option<(u64, u64, u64)> {
 fn docker_reclaimed(out: &str) -> Option<u64> {
     let v = out
         .lines()
-        .find_map(|l| l.trim().strip_prefix("Total reclaimed space:"))?
-        .trim();
+        .find_map(|l| l.trim().strip_prefix("Total reclaimed space:"))?;
+    docker_size(v)
+}
+
+/// A size as docker prints it: `5.514GB`.
+fn docker_size(v: &str) -> Option<u64> {
+    let v = v.trim();
     let unit_at = v.find(|c: char| c.is_ascii_alphabetic())?;
     let n: f64 = v[..unit_at].parse().ok()?;
     let mult = match &v[unit_at..] {
@@ -1646,6 +1652,24 @@ async fn docker_run(docker: &str, args: &[&str]) -> Option<Result<std::process::
     }
 }
 
+/// Whether `docker` talks to a daemon on this machine: `docker_host` and the current context's
+/// endpoint both `unix://`.
+async fn local_daemon(docker: &str, docker_host: Option<&str>) -> bool {
+    let local = |h: &str| h.trim().starts_with("unix://");
+    if docker_host.is_some_and(|h| !h.is_empty() && !local(h)) {
+        return false;
+    }
+    let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let endpoint = [
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    matches!(docker_run(docker, &endpoint).await,
+        Some(Ok(o)) if o.status.success() && local(&out(&o)))
+}
+
 /// `docker_prune` with the `docker` to run, its `DOCKER_HOST` and whether a path's filesystem
 /// is `short`. Only a local daemon (a `unix://` endpoint, the current context's and
 /// `docker_host`'s) whose data root sits on a short filesystem is pruned: a remote one, or one
@@ -1657,21 +1681,10 @@ async fn docker_prune_with(
     short: impl Fn(&Path) -> bool,
     rep: &mut Report,
 ) {
-    let local = |h: &str| h.trim().starts_with("unix://");
-    if docker_host.is_some_and(|h| !h.is_empty() && !local(h)) {
+    if !local_daemon(docker, docker_host).await {
         return;
     }
     let out = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
-    let endpoint = [
-        "context",
-        "inspect",
-        "--format",
-        "{{.Endpoints.docker.Host}}",
-    ];
-    match docker_run(docker, &endpoint).await {
-        Some(Ok(o)) if o.status.success() && local(&out(&o)) => {}
-        _ => return,
-    }
     // On macOS the data root is inside Docker's VM: no such path here, never short.
     match docker_run(docker, &["info", "--format", "{{.DockerRootDir}}"]).await {
         Some(Ok(o)) if o.status.success() && short(Path::new(&out(&o))) => {}

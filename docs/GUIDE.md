@@ -592,6 +592,13 @@ argv only, no shell, 15-minute limit — and reports each exit status and the GB
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
 
+Every due sweep on a host with a local Docker daemon also removes untagged images that
+BuildKit built over 24 hours ago and that no container, running or stopped, uses. An image that
+a build of this moment is still making is younger than that. It never forces a removal, never
+takes an image's parents with it, and touches no tagged image and no volume. Any other old
+untagged image (one from `docker commit` or the classic builder) stays and is reported with its
+size.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.
