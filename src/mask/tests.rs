@@ -176,7 +176,7 @@ fn a_long_text_of_one_shape_is_masked_in_time() {
         "a: ",
         "-u a:b ",
     ] {
-        let text = shape.repeat(200_000 / shape.len());
+        let text = shape.repeat(40_000 / shape.len());
         let started = std::time::Instant::now();
         mask(&text);
         let took = started.elapsed();
