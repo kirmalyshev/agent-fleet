@@ -113,6 +113,24 @@ pub(crate) fn running_exe() -> Result<PathBuf> {
     Ok(not_deleted(std::env::current_exe()?))
 }
 
+const RUNNING: &str = "host-build";
+
+/// What tells this build from another: its commit, else its version name.
+pub(crate) fn build() -> &'static str {
+    COMMIT.unwrap_or(VERSION)
+}
+
+/// Written by a host at its start, so that a command beside it knows what runs.
+pub(crate) fn note_running_build(data_dir: &std::path::Path) {
+    if let Err(e) = std::fs::write(data_dir.join(RUNNING), build()) {
+        eprintln!("agent-fleet host: note the build: {e}");
+    }
+}
+
+pub(crate) fn running_build(data_dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(data_dir.join(RUNNING)).ok()
+}
+
 /// The path that starts this program, to run now or to write into a file: the running binary's,
 /// but for a Homebrew install the one that stays across upgrades. `brew upgrade` removes the
 /// versioned folder a process runs from.

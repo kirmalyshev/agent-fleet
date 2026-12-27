@@ -444,6 +444,20 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     )?)
 }
 
+/// The process of this user that listens on the TCP `port` of this machine, as `lsof` says.
+pub fn listener(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-t", "-sTCP:LISTEN", &format!("-iTCP:{port}")])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 pub fn power() -> Option<crate::platform::Power> {
     let within = std::time::Duration::from_secs(5);
     output_within("pmset", &["-g", "batt"], within).and_then(|s| parse_pmset(&s))
