@@ -66,6 +66,25 @@ impl Host {
         recent.drain(..over);
     }
 
+    /// Lists what stands in this host's update (#2374, #2696), for `doctor`, in one entry that
+    /// no counter counts; `None` marks it past.
+    pub(crate) fn update_says(&self, line: Option<String>) {
+        let Some(text) = line else {
+            return self.mark(|e| e.kind == crate::state::NO_CHECK);
+        };
+        let mut recent = self.n.recent.lock().unwrap();
+        recent.retain(|e| e.kind != crate::state::NO_CHECK);
+        recent.push(HostError {
+            at: Utc::now(),
+            kind: crate::state::NO_CHECK.into(),
+            subject: "update".into(),
+            text,
+            recovered_at: None,
+        });
+        let over = recent.len().saturating_sub(KEEP);
+        recent.drain(..over);
+    }
+
     /// A later try of `subject` ended well.
     pub(crate) fn recovered(&self, of: Counted, subject: &str) {
         self.mark(|e| e.kind == of.name() && e.subject == subject);

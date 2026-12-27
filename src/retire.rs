@@ -253,6 +253,11 @@ pub(crate) fn repos_pushed_in_pass(tree: &Path) -> Result<(), Keep> {
     repos_pushed_by(tree, false, &|t| merged_heads(t, ONE_PASS))
 }
 
+/// `merged_heads` for one tree of a pass.
+pub(crate) fn merged_pr_heads(tree: &Path) -> Result<Vec<String>, String> {
+    merged_heads(tree, ONE_PASS)
+}
+
 /// The merged PR heads of a tree's repository, or why they are unknown.
 type MergedHeads<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>, String>;
 

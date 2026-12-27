@@ -575,7 +575,38 @@ impl Ctx {
         if let Some(attempt) = attempt {
             e = e.re(attempt);
         }
-        self.write_unspooled(&e).await
+        let id = self.write_unspooled(&e).await?;
+        if matches!(e.body, Known::TaskUnassigned(_)) {
+            self.give_back(&e).await.map_err(|err| {
+                anyhow::anyhow!("{task} is released, and still reads working: {err:#}")
+            })?;
+        }
+        Ok(id)
+    }
+
+    /// #2576: what a release left `working` with no owner is work to claim again, so it goes
+    /// back to `submitted`, written by who released it.
+    async fn give_back(&self, release: &Envelope<Known>) -> Result<()> {
+        let s = self.client()?.state().await?;
+        let id = release.task.as_deref().unwrap_or_default();
+        let left = s.tasks.get(id);
+        let Some(t) = left.filter(|t| t.state() == TaskState::Working && t.owner().is_none())
+        else {
+            return Ok(());
+        };
+        let body = Known::TaskState(TaskStateChanged {
+            state: TaskState::Submitted,
+            reason: Some("released".into()),
+        });
+        let mut back = Envelope::new(release.actor.clone(), &release.project, body).task(id);
+        if let Some(attempt) = t.attempt() {
+            back = back.re(attempt);
+        }
+        // Releasing what was ownerless is anybody's no-op; giving it back is not.
+        if s.refuses_task_event(&back.clone().into_event()).is_none() {
+            self.write_unspooled(&back).await?;
+        }
+        Ok(())
     }
 
     /// A write decided against the hub's present: sent or refused, never spooled, so a read
@@ -1049,6 +1080,75 @@ mod tests {
             .find(|e| matches!(&e.body, Body::Known(Known::TaskState(_))))
             .expect("the state write reached the hub");
         assert_eq!(done.re.as_deref(), Some(assignment.id.as_str()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_release_by_hand_leaves_no_working_task_without_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let owner = "agent:h/s/a";
+        let seed = Client::new(&base, "tok".into(), dir.path().join("seed-spool.jsonl"));
+        let me = Actor {
+            kind: ActorKind::Agent,
+            id: owner.into(),
+        };
+        for task in ["task:p/1", "task:p/2"] {
+            let claim = Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            });
+            seed.write_exclusive(&Envelope::new(me.clone(), "p", claim).task(task))
+                .await
+                .unwrap();
+        }
+        let cli = Cli::try_parse_from(vec![
+            "agent-fleet".into(),
+            "--hub".into(),
+            base,
+            "--token-file".into(),
+            token.to_string_lossy().into_owned(),
+            "--as".into(),
+            owner.into(),
+            "--project".into(),
+            "p".into(),
+            "tui".into(),
+        ])
+        .unwrap();
+        let ctx = Ctx {
+            cli,
+            paths: Paths { dir: data },
+        };
+        let release = || Known::TaskUnassigned(TaskUnassigned { reason: None });
+        // The command line's road.
+        ctx.task_event("task:p/1", release()).await.unwrap();
+        // One that waits for input keeps saying so, on the screen's road.
+        let waits = Known::TaskState(TaskStateChanged {
+            state: TaskState::InputRequired,
+            reason: None,
+        });
+        ctx.task_event("task:p/2", waits).await.unwrap();
+        let attempt = seed.state().await.unwrap().tasks["task:p/2"]
+            .attempt()
+            .map(String::from);
+        <Ctx as tui::Fleet>::task(&ctx, "task:p/2", release(), attempt)
+            .await
+            .unwrap();
+
+        let s = seed.state().await.unwrap();
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Submitted);
+        assert_eq!(s.tasks["task:p/2"].state(), TaskState::InputRequired);
         server.abort();
     }
 
