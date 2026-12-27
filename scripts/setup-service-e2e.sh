@@ -70,7 +70,9 @@ first() {
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
 box
 while IFS= read -r line; do
-  while IFS= read -r -t 0.2 more; do line=$more; done
+  # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
+  pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
+  while IFS= read -r -t "$pause" more; do line=$more; done
   /usr/bin/clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box
   case " $* " in *" --name coordinator "*) first >>"$HOME/coordinator.log" 2>&1 & ;; esac
   /usr/bin/sleep 2; /usr/bin/clear; printf '%s\n' "$line"; box
