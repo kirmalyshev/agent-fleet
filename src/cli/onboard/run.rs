@@ -20,6 +20,8 @@ pub(crate) enum Agreed {
     WorkWithoutAsking,
     /// The hub, the host and tmux's server are services that start with the computer.
     Services,
+    /// The test at the end: one small task, on the person's plan.
+    TestTask,
 }
 
 impl Agreed {
@@ -27,6 +29,7 @@ impl Agreed {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
             Agreed::Services => "services",
+            Agreed::TestTask => "test-task",
         }
     }
 }
@@ -204,6 +207,14 @@ pub(crate) struct Services {
     pub linger: bool,
 }
 
+/// The test that passed: its task, when, and by which version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Proof {
+    pub task: String,
+    pub at: DateTime<Utc>,
+    pub version: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
     #[serde(default)]
@@ -217,6 +228,9 @@ pub(crate) struct Record {
     pub skills: Vec<Wrote>,
     #[serde(default)]
     pub services: Services,
+    /// The test of the fleet that passed (#2151 1c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -281,6 +295,20 @@ pub(super) fn said_yes(data_dir: &Path, what: Agreed) -> Result<bool> {
         .yes
         .iter()
         .any(|y| y.what == what.word()))
+}
+
+pub(super) fn proof(data_dir: &Path) -> Result<Option<Proof>> {
+    Ok(Record::load(data_dir)?.proof)
+}
+
+pub(super) fn note_proof(data_dir: &Path, task: &str) -> Result<()> {
+    Record::change(data_dir, |r| {
+        r.proof = Some(Proof {
+            task: task.into(),
+            at: Utc::now(),
+            version: env!("AGENT_FLEET_VERSION").into(),
+        });
+    })
 }
 
 fn sum(file: &Path) -> Option<String> {
@@ -427,6 +455,29 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2151: a release before the test reads a record that holds its yes and its proof, and
+    /// keeps both through a save.
+    #[test]
+    fn a_release_before_the_test_keeps_its_yes_and_its_proof() {
+        /// The record as 0.1.3 declares it.
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            run: Run,
+            yes: Vec<Yes>,
+            settings: Vec<Wrote>,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, serde_json::Value>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        note_yes(dir.path(), &[Agreed::TestTask.word()]).unwrap();
+        note_proof(dir.path(), "01TASK").unwrap();
+        let new = std::fs::read(file(dir.path())).unwrap();
+        let before: Before = serde_json::from_slice(&new).unwrap();
+        std::fs::write(file(dir.path()), serde_json::to_vec(&before).unwrap()).unwrap();
+        assert!(said_yes(dir.path(), Agreed::TestTask).unwrap());
+        assert_eq!(proof(dir.path()).unwrap().unwrap().task, "01TASK");
+    }
 
     const STEPS: [Step; 8] = [
         Step::Looking,
