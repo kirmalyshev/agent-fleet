@@ -1535,6 +1535,12 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Put a goal before another one in the order work is offered by; with no other, last of the
+    /// placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        goal: String,
+        before: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1571,6 +1577,12 @@ pub(crate) enum TaskCmd {
     /// a lead above either, the coordinator or the person.
     OffGoal {
         task: String,
+    },
+    /// Put a task before another one of its goal in the order work is offered by; with no other,
+    /// last of the placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        task: String,
+        before: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
