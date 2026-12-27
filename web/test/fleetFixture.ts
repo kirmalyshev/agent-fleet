@@ -4,7 +4,7 @@ import type {Flow, Rest, Stats} from '../src/rest.ts';
 
 /**
  * The moment this data is made at. Its days count from it, so a page that shows them is held at it
- * (`fakeHub`'s `now`): with its own clock, a run over 00:00 UTC is a day ahead of them (#2515).
+ * (`fakeHub`'s `now`): with its own clock, a run over 00:00 UTC is a day ahead of them (#2516).
  */
 export const NOW = Date.now();
 
