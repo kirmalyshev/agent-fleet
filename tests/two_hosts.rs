@@ -19,9 +19,7 @@ box() { printf '%s\n' '───────────────────
 stty -echo; clear; box
 # A prompt of many lines is one turn: what follows the first line at once is part of it.
 while IFS= read -r line; do
-  # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
-  pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
-  while IFS= read -r -t "$pause" more; do line=$more; done
+  while IFS= read -r -t 0.2 more; do line=$more; done
   clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
 done
 "#;

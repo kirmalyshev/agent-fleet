@@ -21,9 +21,7 @@ esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
 box
 while IFS= read -r line; do
-  # The bash of a Mac (3.2) refuses a fraction: it would take a long prompt line by line.
-  pause=0.2; [ "${BASH_VERSINFO[0]}" -ge 4 ] || pause=1
-  while IFS= read -r -t "$pause" more; do line=$more; done
+  while IFS= read -r -t 0.2 more; do line=$more; done
   [ "$line" = /exit ] && exit 0
   clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
 done
@@ -295,6 +293,24 @@ impl Home {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// Ends the host that this home's `setup` started, and waits until it is gone.
+    fn kill_the_host(&self) {
+        let home = self;
+        let record = std::fs::read(home.at("data/setup.json")).unwrap();
+        let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        let host = made["panes"].as_array().unwrap().iter();
+        let pid = host
+            .filter(|p| p["role"] == "host")
+            .find_map(|p| p["program"]["pid"].as_i64())
+            .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
+        // SAFETY: the pid of the host that this test's own `setup` started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        soon("the host ended", || {
+            // SAFETY: signal 0 only asks whether the process is there.
+            (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+        });
+    }
+
     /// `setup --remove` typed in a terminal and answered with yes; what it said.
     fn remove_in_a_terminal(&self) -> String {
         let new = [
@@ -406,19 +422,7 @@ fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     let Some(home) = tmux_machine() else { return };
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
-    let record = std::fs::read(home.at("data/setup.json")).unwrap();
-    let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
-    let host = made["panes"].as_array().unwrap().iter();
-    let pid = host
-        .filter(|p| p["role"] == "host")
-        .find_map(|p| p["program"]["pid"].as_i64())
-        .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
-    // SAFETY: the pid of the host that this test's own `setup` started.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    soon("the host ended", || {
-        // SAFETY: signal 0 only asks whether the process is there.
-        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
-    });
+    home.kill_the_host();
 
     let own = home
         .command("tmux")
@@ -433,9 +437,17 @@ fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     assert!(!home.at("data/host-ended").exists());
     assert!(!said.contains("left "), "{said}");
     assert_eq!(home.sessions().as_deref(), Some("theirs"));
+}
 
-    // Its last report is a moment old, of this very build, and its lock is free: it is gone,
-    // and `setup` starts one with no wait.
+/// The host's last report is a moment old, of this very build, and its lock is free: it is
+/// gone, and `setup` starts one with no wait.
+#[test]
+fn setup_starts_a_host_at_once_for_one_that_is_gone() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.kill_the_host();
+
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
