@@ -216,6 +216,19 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// #2791: a lead past its limit that no host asks to hand itself over, and why.
+pub fn rotate_refused_findings(refused: Vec<(String, String)>) -> Vec<Finding> {
+    refused
+        .into_iter()
+        .map(|(lead, why)| {
+            let detail = format!(
+                "due to hand itself over and not asked, as the handover would be refused: {why}"
+            );
+            finding("rotate-refused", lead, detail)
+        })
+        .collect()
+}
+
 /// How long a move of the coordinator may stand in one state before it is said.
 const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
 

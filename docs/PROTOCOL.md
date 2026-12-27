@@ -3178,7 +3178,10 @@ repository's `.agent-fleet/fleet.toml`, else of the machine's, else 250000. A le
 tell (`ref` `rotate:<session>`, the same session again after 6 h) saying why, what to write in its handover (open
 work and who waits on it, what it promised in words, what it decided and why, what it was about
 to do) and to run `agent-fleet handoff <name> --note '<handover>'`. It is only asked: no host
-hands a lead over by its size. One lead is asked at a time over the whole hub: the next once that
+hands a lead over by its size. The host first builds the request of a handover to the lead's own profile; where
+that would be refused it sends no `ROTATE`, asks the next lead that is due, and `doctor` on that
+machine names the lead and why (`rotate-refused`). A handoff to the agent's own profile does not ask
+the profile's `host`, which says where a new agent of it starts; a handoff to another profile does. One lead is asked at a time over the whole hub: the next once that
 one was handed over or refused, or after 1 h, the one asked longest ago first (two hosts that
 look in the same moment may each ask one). The coordinator is not asked while a lead's handover is
 open (`spawn.requested` with no result yet). Of a repository's `[coordinator]` table only
