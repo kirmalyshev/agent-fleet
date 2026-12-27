@@ -1108,6 +1108,39 @@ fn what_maps_to_no_test_runs_the_whole_suite_and_says_why() {
 }
 
 #[test]
+fn a_changed_script_runs_the_tests_that_name_it() {
+    let base = [
+        ("tests/y.rs", "const S: &str = \"scripts/run.sh\";\n"),
+        ("tests/z.rs", "const S: &str = \"scripts/outer.sh\";\n"),
+        ("src/a.rs", "// scripts/run.sh\n#[test]\nfn t() {}\n"),
+        ("scripts/outer.sh", "scripts/inner.sh\n"),
+        (".github/workflows/w.yml", "run: scripts/ci-only.sh\n"),
+    ];
+    let changes = [
+        ("scripts/run.sh", "x\n"),
+        ("scripts/inner.sh", "x\n"),
+        ("scripts/ci-only.sh", "x\n"),
+        ("scripts/nobody.sh", "x\n"),
+    ];
+    let (ok, out, err, args) = short_gate(&base, &changes, &[], &["a::t"]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(out.contains("no test names scripts/nobody.sh"), "{out}");
+    for target in ["--test y ", "--test z ", "--test ci_workflow "] {
+        assert!(args.contains(target), "{target}: {args}");
+    }
+    assert!(args.contains(" a::t"), "{args}");
+}
+
+#[test]
+fn a_change_of_the_gates_own_script_runs_the_whole_suite() {
+    let (ok, out, err, args) = short_gate(&[], &[("scripts/webkit-gate.sh", "exit 0\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("is the gate's own"), "{out}");
+    assert!(args.contains("test --no-fail-fast --bins "), "{args}");
+}
+
+#[test]
 fn a_short_check_that_fails_or_runs_nothing_is_red() {
     let change = [("src/a.rs", "")];
     for env in [("FAKE_CARGO_FAIL", "short"), ("FAKE_PASSED", "0")] {

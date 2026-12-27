@@ -315,6 +315,25 @@ includes() {
           full = path[1]; for (i = 2; i <= top; i++) full = full "/" path[i]
           print full " " by }'
 }
+# The files that name the script $1: in src/, tests/ and build.rs, and those of the scripts and
+# workflows that call it. A script another script calls is named by what names that one too.
+named_by() {
+    todo=$1
+    done_=
+    while [ -n "$todo" ]; do
+        s=${todo%% *}
+        case $todo in *" "*) todo=${todo#* } ;; *) todo= ;; esac
+        case " $done_ " in *" $s "*) continue ;; esac
+        done_="$done_ $s"
+        for by in $(git grep -lF -e "${s##*/}" -- src tests build.rs scripts .github 2>/dev/null); do
+            case $by in
+            "$s") ;;
+            scripts/*) todo="${todo:+$todo }$by" ;;
+            *) echo "$by" ;;
+            esac
+        done
+    done | sort -u
+}
 # Sorts the changed files into `sources` (whose unit tests run) and `targets` (of tests/), or sets
 # `why`, the reason for the whole suite.
 pick() {
@@ -339,7 +358,24 @@ pick() {
         # The guard of the schema covers it.
         schema/*) ;;
         .github/*) targets="$targets ci_workflow" ;;
-        Cargo.* | build.rs | .cargo/* | scripts/* | programs/*) why="$f changes what is built or run" ;;
+        # The gate's own: what decides what runs and what is red.
+        scripts/merge-gate* | scripts/gate-report.sh | scripts/webkit-gate.sh | scripts/lint-agents.sh)
+            why="$f is the gate's own" ;;
+        # Any other script runs the tests that name it (#2696); one nothing names is like a doc.
+        scripts/*)
+            named=$(named_by "$f")
+            [ -n "$named" ] || step "no test names $f"
+            for b in $named; do
+                case $b in
+                src/*.rs) sources="$sources $b" ;;
+                tests/*/main.rs) t=${b#tests/}; targets="$targets ${t%/main.rs}" ;;
+                tests/*/*) why="$f is named by $b, which the tests share" ;;
+                tests/*.rs) t=${b#tests/}; targets="$targets ${t%.rs}" ;;
+                .github/*) targets="$targets ci_workflow" ;;
+                build.rs) why="$f is named by build.rs" ;;
+                esac
+            done ;;
+        Cargo.* | build.rs | .cargo/* | programs/*) why="$f changes what is built or run" ;;
         # Workspaces of their own, which no run of this gate tests; web/ has the step above.
         desktop/* | mobile/* | web/*) step "no test here for $f" ;;
         src/*) [ -n "$by" ] || why="$f is in src/ and no source includes it" ;;
