@@ -1415,7 +1415,7 @@ fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
 fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
     for whole in [false, true] {
         for (min, said, early) in [
-            ("0", "the fold runs beside the compile", true),
+            ("0", "the fold runs beside the other steps", true),
             ("999999999", "the fold starts after the compile", false),
         ] {
             let mut env = vec![
@@ -1432,6 +1432,8 @@ fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
             let at = |line: &str| out.find(line).unwrap_or_else(|| panic!("{line}: {out}"));
             let compile = at("merge gate: cargo test --no-run");
             assert_eq!(at("replay: the fold starts") < compile, early, "{out}");
+            let clippy = at("merge gate: cargo clippy");
+            assert_eq!(at("replay: the fold starts") < clippy, early, "{out}");
             at("replay: building the merged program took");
             at("replay: folding the log both ways took");
         }
@@ -1445,6 +1447,7 @@ fn a_fold_beside_the_compile_is_stopped_by_a_red_step_and_still_refuses() {
     let beside = ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0");
     let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
     for red in [
+        ("FAKE_CLIPPY", waits),
         ("FAKE_COMPILE", waits),
         ("FAKE_CARGO_FAIL", "test --no-fail-fast"),
     ] {
@@ -1487,4 +1490,63 @@ fn a_term_to_the_gate_alone_ends_it_at_once_with_its_steps() {
     for pid in [container, front] {
         assert!(!runs_still(&pid.unwrap()), "{out}{err}");
     }
+}
+
+/// A PR of the reducer as the head of #7: (the checkout, its head, the base tip).
+fn reducer_pr(t: &Path) -> (PathBuf, String, String) {
+    let (work, _) = setup(t);
+    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(&work, "src/state.rs", "x");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    (work, head, tip)
+}
+
+/// With memory to spare both programs are built before clippy, so that the fold runs beside every
+/// cargo step; short of it, the merged one after the compile. A red build of it blames the PR.
+#[test]
+fn both_programs_of_the_replay_are_built_first_when_the_memory_holds_the_fold() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let cargo = t.path().join("cargo.log.args");
+    for (min, order) in [
+        ("0", ["build -q", "build -q", "clippy", "test"]),
+        ("999999999", ["build -q", "clippy", "test", "build -q"]),
+    ] {
+        let _ = std::fs::remove_file(&cargo);
+        let env = [
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", min),
+        ];
+        let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+        assert!(ok, "{err}");
+        let ran = std::fs::read_to_string(&cargo).unwrap();
+        let at: Vec<&str> = ran
+            .lines()
+            .filter(|l| *l != "fmt --check")
+            .take(4)
+            .collect();
+        for (ran, meant) in at.iter().zip(order) {
+            assert!(ran.starts_with(meant), "{min}: {at:?}");
+        }
+    }
+    let env = [
+        ("AGENT_FLEET_REPLAY_DB", db),
+        ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ("FAKE_CARGO_FAIL", "build -q"),
+        // The base tip's build alone is let through.
+        ("FAKE_BASE", "FAKE_CARGO_FAIL=none"),
+    ];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(
+        !ok && err.contains("cargo build failed on the merge result"),
+        "{err}"
+    );
 }

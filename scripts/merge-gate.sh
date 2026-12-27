@@ -650,7 +650,7 @@ build_base() {
     front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
         fail "cannot build the base tip for the replay"
 }
-# The memory the fold beside the compile of the tests asks for, in MB: the compile takes some 13 GB
+# The memory the fold beside the cargo steps asks for, in MB: the compile takes some 13 GB
 # and the fold 9 (#2696, measured here), and 8 GB stay for the rest of the machine.
 fold_min_mb=${AGENT_FLEET_GATE_FOLD_MIN_MB:-30720}
 # The memory available now, in MB; nothing where it cannot be read.
@@ -660,7 +660,7 @@ start_fold() {
     [ -n "$based" ] || return 0
     based=
     from=$(now)
-    front cargo build -q || fail "cannot build the merge result for the replay"
+    build build -q
     step "replay: building the merged program took $(($(now) - from))s"
     cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
     step "replay: the fold starts"
@@ -697,27 +697,27 @@ else
         step "the board page changed: WebKit, $runs run(s), beside the cargo steps"
         side webkit sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit"
     fi
-    # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
-    # compiles the tests.
-    build clippy --all-targets -- -D warnings
-    # In the chain of builds, not beside it: with WebKit beside, two builds at once took more
-    # memory than the machine often has free.
+    # Both programs of the replay first, so that the fold runs beside clippy, the compile and the
+    # tests and is not the last to end. In the chain of builds, not beside it: with WebKit beside,
+    # two builds at once took more memory than the machine often has free. Short of memory, the
+    # merged program is built and the fold started after the compile of the tests.
     if replay_wanted; then
         prepare_old
         from=$(now)
         build_base
         step "replay: building the base tip took $(($(now) - from))s"
         based=1
-        # Beside the compile where the memory holds both, so that the fold is not the last to end;
-        # else after it, beside the tests.
         free=$(free_mb)
         if [ "${free:-0}" -ge "$fold_min_mb" ]; then
-            step "replay: ${free:-0} MB available: the fold runs beside the compile"
+            step "replay: ${free:-0} MB available: the fold runs beside the other steps"
             start_fold
         else
             step "replay: ${free:-0} MB available, under $fold_min_mb: the fold starts after the compile"
         fi
     fi
+    # No `cargo build` before these: `cargo test` builds the binary too, and alone it does that while
+    # it compiles the tests. The first red stops the fold.
+    build clippy --all-targets -- -D warnings
     if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
         step "whole suite: AGENT_FLEET_GATE_FULL is set"
         run_tests
