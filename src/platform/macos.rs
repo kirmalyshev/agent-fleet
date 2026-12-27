@@ -9,8 +9,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
-    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
+    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -49,6 +49,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: false,
     unpacked_debuginfo: true,
     published_only: true,
+    download: if cfg!(target_arch = "aarch64") {
+        Some("agent-fleet-aarch64-apple-darwin")
+    } else {
+        None
+    },
     maxrss_unit: 1,
     oom_score: None,
     lower_shell: Some(super::REPLACE_SHELL),
@@ -128,6 +133,11 @@ pub fn started(pid: u32) -> Option<DateTime<Utc>> {
         .output()
         .ok()?;
     parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // Kept as the clock read at the start, to the microsecond.
+    started_exact(pid)
 }
 
 /// Only for a process of the same user: `ps` may read any.
@@ -446,6 +456,11 @@ pub fn listener(port: u16) -> Option<u32> {
         .trim()
         .parse()
         .ok()
+}
+
+pub fn power() -> Option<crate::platform::Power> {
+    let within = std::time::Duration::from_secs(5);
+    output_within("pmset", &["-g", "batt"], within).and_then(|s| parse_pmset(&s))
 }
 
 #[cfg(test)]

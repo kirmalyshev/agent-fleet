@@ -1,14 +1,160 @@
 //! Append-only SQLite log, idempotent on event id. Used by the hub and by every host replica.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::event::{Body, Event};
 
+/// A write that waits for the common commit (#2649).
+#[derive(Clone)]
+pub enum Held {
+    Event(Arc<(Event, String)>),
+    Meta(String, String),
+    /// The text of a `said.kept`, in one unit with its event; `None` once forgotten. The row
+    /// stays, so that whoever waits for its ticket is answered.
+    Said(Arc<(Event, String)>, Option<String>),
+}
+
+/// The writes of a [`Store`] turned to deferred, each with its ticket: a number that only grows.
+/// A row leaves only after its commit, so a look in the list and then in the log finds it.
+#[derive(Default)]
+pub struct Deferred {
+    list: Mutex<List>,
+    more: Condvar,
+}
+
+#[derive(Default)]
+struct List {
+    rows: Vec<(u64, Held)>,
+    /// The ticket of the newest row ever pushed.
+    ticket: u64,
+    gate: Gate,
+}
+
+/// Whether the list takes writes. Closed from a failed commit until a write went through, so
+/// that a disk that stays full costs one read of the state and not one for each batch.
+/// [`Deferred::close`] and [`Deferred::open`] alone move it.
+#[derive(Default, Clone, Copy)]
+enum Gate {
+    #[default]
+    Open,
+    Closed {
+        since: DateTime<Utc>,
+    },
+}
+
+impl Deferred {
+    fn lock(&self) -> MutexGuard<'_, List> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Pushes `items` as one unit: a batch takes all of them or none.
+    /// Rows that stand or fall together go in one unit, a variant of [`Held`] for each kind:
+    /// the batch is one transaction.
+    fn push(&self, items: impl IntoIterator<Item = Held>) {
+        let mut list = self.lock();
+        for item in items {
+            list.ticket += 1;
+            let ticket = list.ticket;
+            list.rows.push((ticket, item));
+        }
+        self.more.notify_one();
+    }
+
+    /// The ticket of the newest write ever held, 0 for none.
+    pub fn last(&self) -> u64 {
+        self.lock().ticket
+    }
+
+    /// What waits now, waiting at most `limit` for the first.
+    pub fn batch(&self, limit: Duration) -> Vec<(u64, Held)> {
+        let list = self.lock();
+        let (list, _) = self
+            .more
+            .wait_timeout_while(list, limit, |l| l.rows.is_empty())
+            .unwrap_or_else(|e| e.into_inner());
+        list.rows.clone()
+    }
+
+    /// Takes out what has a ticket up to `through`: it is committed.
+    pub fn take_through(&self, through: u64) -> Vec<Held> {
+        let mut list = self.lock();
+        let n = list.rows.partition_point(|(t, _)| *t <= through);
+        list.rows.drain(..n).map(|(_, held)| held).collect()
+    }
+
+    /// A commit failed: forgets all that waits, what came after was checked against it, and
+    /// takes no write until [`Deferred::open`].
+    pub fn close(&self) {
+        let mut list = self.lock();
+        list.rows.clear();
+        if matches!(list.gate, Gate::Open) {
+            list.gate = Gate::Closed { since: Utc::now() };
+        }
+    }
+
+    pub fn open(&self) {
+        self.lock().gate = Gate::Open;
+    }
+
+    pub fn closed_since(&self) -> Option<DateTime<Utc>> {
+        match self.lock().gate {
+            Gate::Open => None,
+            Gate::Closed { since } => Some(since),
+        }
+    }
+
+    /// Forgets the waiting texts of what `which` picks, and returns their ids.
+    pub fn forget_said(&self, which: &Said) -> Vec<String> {
+        let mut gone = Vec::new();
+        for (_, held) in &mut self.lock().rows {
+            if let Held::Said(e, text) = held
+                && which.picks(&e.1)
+                && text.take().is_some()
+            {
+                gone.push(e.0.id.clone());
+            }
+        }
+        gone
+    }
+
+    fn refuse_closed(&self) -> Result<()> {
+        if let Some(since) = self.closed_since() {
+            anyhow::bail!(
+                "the hub cannot write its log since {}: send it again",
+                since.to_rfc3339_opts(SecondsFormat::Secs, true)
+            );
+        }
+        Ok(())
+    }
+
+    fn events<T>(&self, find: impl FnMut(&Arc<(Event, String)>) -> Option<T>) -> Option<T> {
+        let list = self.lock();
+        let events = list.rows.iter().filter_map(|(_, h)| match h {
+            Held::Event(e) => Some(e),
+            Held::Meta(..) | Held::Said(..) => None,
+        });
+        events.map(find).find(Option::is_some).flatten()
+    }
+}
+
+fn type_of(e: &Event) -> String {
+    match &e.body {
+        Body::Known(k) => k.type_name().to_string(),
+        Body::Unknown(v) => v["type"].as_str().unwrap_or("?").to_string(),
+    }
+}
+
 pub struct Store {
     conn: Connection,
+    /// `Some`: writes wait in it for [`Store::commit`] on another connection.
+    deferred: Option<Arc<Deferred>>,
     /// The tail query. A read-only open migrates nothing, so it cannot name `standing`: it
     /// reads a hub log, which holds no refused rows.
     tail_sql: &'static str,
@@ -80,6 +226,54 @@ impl Standing {
     }
 }
 
+/// Which of what was said (#2509): all that is given has to match.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub id: Option<String>,
+    pub agent: Option<String>,
+    /// `2026-01-31`, in UTC.
+    pub day: Option<String>,
+}
+
+impl Said {
+    /// As [`SAID`] does, for an event that is not in the log yet, by its JSON.
+    fn picks(&self, json: &str) -> bool {
+        let e: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let is = |want: &Option<String>, got: Option<&str>| {
+            want.as_deref().is_none_or(|w| got == Some(w))
+        };
+        is(&self.id, e["id"].as_str())
+            && is(&self.agent, e["actor"]["id"].as_str())
+            && is(&self.day, e["ts"].as_str().and_then(|t| t.get(..10)))
+    }
+}
+
+/// [`Said`] as SQL over `events e`, its fields bound as `?1` to `?3`.
+const SAID: &str = "e.type = 'said.kept'
+    AND (?1 IS NULL OR e.id = ?1)
+    AND (?2 IS NULL OR json_extract(e.json, '$.actor.id') = ?2)
+    AND (?3 IS NULL OR substr(json_extract(e.json, '$.ts'), 1, 10) = ?3)";
+
+/// How long a write waits for another one's lock: SQLite's binding sets this at open.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Takes the log at `path`, and what SQLite keeps beside it, from everyone but its owner.
+fn owner_only(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for end in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(end);
+        let file = Path::new(&file);
+        match std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("make {} private", file.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_as(path, cfg!(test))
@@ -90,6 +284,9 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        // It holds what people typed (#2509): before SQLite makes the files beside it, which
+        // take its mode.
+        owner_only(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // An fsync per event is most of the time of a test that writes thousands (#1563), and
         // no test cuts the power. Every other pragma and the WAL stay as shipped.
@@ -108,6 +305,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(Self {
             conn,
+            deferred: None,
             tail_sql: Self::HUB_TAIL_SQL,
             path: Some(path.to_path_buf()),
             #[cfg(test)]
@@ -120,6 +318,8 @@ impl Store {
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         self.conn
             .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        // The copy holds what the log holds.
+        owner_only(dest)?;
         Ok(())
     }
 
@@ -143,7 +343,8 @@ impl Store {
                 at   INTEGER,
                 standing TEXT
             );
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS said (id TEXT PRIMARY KEY, text TEXT NOT NULL);",
         )?;
         for (name, ty) in [("at", "INTEGER"), ("standing", "TEXT")] {
             let has: bool = conn.query_row(
@@ -160,6 +361,7 @@ impl Store {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS events_type ON events(type)")?;
         Ok(Self {
             conn,
+            deferred: None,
             tail_sql: Self::TAIL_SQL,
             path: None,
             #[cfg(test)]
@@ -167,13 +369,91 @@ impl Store {
         })
     }
 
+    /// Since when the writes are refused: [`Deferred::close`].
+    pub fn closed_since(&self) -> Option<DateTime<Utc>> {
+        self.deferred.as_ref()?.closed_since()
+    }
+
+    /// Turns `append`, `bulk` and `set_meta` to wait in the list this returns; the looks
+    /// (`contains`, `event`, `mentions_*`, `meta`) see what waits, the reads of the log do not.
+    pub fn defer(&mut self) -> Arc<Deferred> {
+        self.deferred.get_or_insert_default().clone()
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    /// The events that wait, in order.
+    pub fn waiting(&self) -> Vec<Arc<(Event, String)>> {
+        let Some(deferred) = &self.deferred else {
+            return Vec::new();
+        };
+        let mut all = Vec::new();
+        deferred.events(|e| {
+            all.push(e.clone());
+            None::<()>
+        });
+        all
+    }
+
+    pub fn waiting_ids(&self) -> HashSet<String> {
+        self.waiting().iter().map(|e| e.0.id.clone()).collect()
+    }
+
+    fn waits(&self, id: &str) -> bool {
+        let found = |d: &Arc<Deferred>| d.events(|e| (e.0.id == id).then_some(()));
+        self.deferred.as_ref().and_then(found).is_some()
+    }
+
+    /// Writes a batch of the list in one transaction, on this connection.
+    pub fn commit(&self, batch: &[(u64, Held)]) -> Result<()> {
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
+        for (_, held) in batch {
+            match held {
+                Held::Event(e) => {
+                    self.insert(&e.0, Standing::Accepted)?;
+                }
+                Held::Meta(key, value) => self.set_meta(key, value)?,
+                Held::Said(e, Some(text)) => self.keep_text(&e.0.id, text)?,
+                Held::Said(_, None) => {}
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Appends `e` unless an event with its id is already in the log. Returns whether it was new.
     pub fn append(&self, e: &Event) -> Result<bool> {
-        self.insert(e, Standing::Accepted)
+        let Some(deferred) = &self.deferred else {
+            return self.insert(e, Standing::Accepted);
+        };
+        if self.contains(&e.id)? {
+            return Ok(false);
+        }
+        deferred.refuse_closed()?;
+        let json = serde_json::to_string(e)?;
+        deferred.push([Held::Event(Arc::new((e.clone(), json)))]);
+        Ok(true)
     }
 
     /// `append` for a batch, in one transaction: all of it is in the log, or none.
     pub fn bulk(&self, events: &[Event]) -> Result<()> {
+        if let Some(deferred) = &self.deferred {
+            let mut unit = Vec::new();
+            for e in events {
+                if !self.contains(&e.id)? {
+                    let json = serde_json::to_string(e)?;
+                    unit.push(Held::Event(Arc::new((e.clone(), json))));
+                }
+            }
+            if !unit.is_empty() {
+                deferred.refuse_closed()?;
+                deferred.push(unit);
+            }
+            return Ok(());
+        }
         // Dropped without a commit, it rolls back.
         let tx = self.conn.unchecked_transaction()?;
         for e in events {
@@ -181,6 +461,85 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Appends a `said.kept` and keeps its `text` beside the log (#2509), both or neither.
+    pub fn append_said(&self, e: &Event, text: &str) -> Result<bool> {
+        if let Some(deferred) = &self.deferred {
+            if self.contains(&e.id)? {
+                return Ok(false);
+            }
+            deferred.refuse_closed()?;
+            let held = Arc::new((e.clone(), serde_json::to_string(e)?));
+            deferred.push([
+                Held::Event(held.clone()),
+                Held::Said(held, Some(text.into())),
+            ]);
+            return Ok(true);
+        }
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
+        let new = self.append(e)?;
+        if new {
+            self.keep_text(&e.id, text)?;
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    fn keep_text(&self, id: &str, text: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO said (id, text) VALUES (?1, ?2)",
+            params![id, text],
+        )?;
+        Ok(())
+    }
+
+    /// The `said.kept` events `which` picks, the oldest first, the newest `limit` of them; each
+    /// with its text, `None` when that was forgotten.
+    pub fn said(&self, which: &Said, limit: usize) -> Result<Vec<(Event, Option<String>)>> {
+        let sql = format!(
+            "SELECT e.json, s.text FROM events e LEFT JOIN said s ON s.id = e.id
+             WHERE {SAID} ORDER BY e.seq DESC LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![which.id, which.agent, which.day, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, text) = row?;
+            out.push((serde_json::from_str(&json)?, text));
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
+    /// stay. Returns their ids. The pages from before are still in the write-ahead file until
+    /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.
+    pub fn forget_said(&self, which: &Said) -> Result<Vec<String>> {
+        self.conn.execute_batch("PRAGMA secure_delete = ON")?;
+        let sql = format!(
+            "DELETE FROM said WHERE id IN (SELECT e.id FROM events e WHERE {SAID}) RETURNING id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let gone = stmt.query_map(params![which.id, which.agent, which.day], |r| r.get(0))?;
+        Ok(gone.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes the write-ahead file into the log and empties it; `false` when a reader or a
+    /// writer stood in the way. It does not wait for them: the caller tries again.
+    pub fn clear_wal(&self) -> Result<bool> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let busy = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+        self.conn.busy_timeout(BUSY_WAIT)?;
+        Ok(busy? == 0)
     }
 
     /// `append` for a write that only reached the spool.
@@ -213,10 +572,7 @@ impl Store {
     }
 
     fn insert(&self, e: &Event, standing: Standing) -> Result<bool> {
-        let ty = match &e.body {
-            Body::Known(k) => k.type_name().to_string(),
-            Body::Unknown(v) => v["type"].as_str().unwrap_or("?").to_string(),
-        };
+        let ty = type_of(e);
         let n = self.conn.execute(
             "INSERT OR IGNORE INTO events (id, type, json, at, standing)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -303,11 +659,15 @@ impl Store {
     }
 
     pub fn contains(&self, id: &str) -> Result<bool> {
-        Ok(self.seq_of(id)?.is_some())
+        Ok(self.waits(id) || self.seq_of(id)?.is_some())
     }
 
     /// The logged event `id`.
     pub fn event(&self, id: &str) -> Result<Option<Event>> {
+        let found = |d: &Arc<Deferred>| d.events(|e| (e.0.id == id).then(|| e.0.clone()));
+        if let Some(e) = self.deferred.as_ref().and_then(found) {
+            return Ok(Some(e));
+        }
         let json: Option<String> = self
             .conn
             .prepare_cached("SELECT json FROM events WHERE id = ?1")?
@@ -318,7 +678,8 @@ impl Store {
 
     /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
     /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
-    /// reads every row after `after`. Under the hub's lock only the rows appended since a
+    /// reads every row after `after`. All that waits for its commit is looked at, whatever
+    /// `after` is. Under the hub's lock only the rows appended since a
     /// search made outside it (`hub::Searched`).
     pub fn mentions_after(&self, value: &str, ty: Option<&str>, after: i64) -> Result<bool> {
         #[cfg(test)]
@@ -326,6 +687,15 @@ impl Store {
             self.scans.set(self.scans.get() + 1);
         }
         let quoted = serde_json::to_string(value)?;
+        let found = |d: &Arc<Deferred>| {
+            d.events(|e| {
+                let of_type = ty.is_none_or(|ty| type_of(&e.0) == ty);
+                (of_type && e.1.contains(&quoted)).then_some(())
+            })
+        };
+        if self.deferred.as_ref().and_then(found).is_some() {
+            return Ok(true);
+        }
         Ok(match ty {
             Some(ty) => self
                 .conn
@@ -353,6 +723,10 @@ impl Store {
     /// As `mentions_after`, of the newest `newest` events only.
     pub fn mentions_newest(&self, value: &str, newest: u32) -> Result<bool> {
         let quoted = serde_json::to_string(value)?;
+        let found = |d: &Arc<Deferred>| d.events(|e| e.1.contains(&quoted).then_some(()));
+        if self.deferred.as_ref().and_then(found).is_some() {
+            return Ok(true);
+        }
         let sql = "SELECT 1 FROM (SELECT json FROM events ORDER BY seq DESC LIMIT ?2) \
                    WHERE instr(json, ?1) > 0 LIMIT 1";
         let mut stmt = self.conn.prepare_cached(sql)?;
@@ -366,6 +740,8 @@ impl Store {
             None => 0,
             Some(id) => match self.seq_of(id)? {
                 Some(seq) => seq,
+                // Read from the state ahead of its commit: nothing stands after it yet.
+                None if self.waits(id) => return Ok(Vec::new()),
                 None => return Err(UnknownCursor(id.to_string()).into()),
             },
         };
@@ -420,9 +796,11 @@ impl Store {
     pub fn position(&self, id: Option<&str>) -> Result<i64> {
         match id {
             None => Ok(0),
-            Some(id) => self
-                .seq_of(id)?
-                .ok_or_else(|| UnknownCursor(id.to_string()).into()),
+            Some(id) => match self.seq_of(id)? {
+                Some(seq) => Ok(seq),
+                None if self.waits(id) => Ok(i64::MAX),
+                None => Err(UnknownCursor(id.to_string()).into()),
+            },
         }
     }
 
@@ -440,6 +818,16 @@ impl Store {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        if let Some(deferred) = &self.deferred {
+            let list = deferred.lock();
+            let waiting = list.rows.iter().rev().find_map(|(_, h)| match h {
+                Held::Meta(k, v) if k == key => Some(v.clone()),
+                _ => None,
+            });
+            if waiting.is_some() {
+                return Ok(waiting);
+            }
+        }
         Ok(self
             .conn
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -447,6 +835,11 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        if let Some(deferred) = &self.deferred {
+            deferred.refuse_closed()?;
+            deferred.push([Held::Meta(key.into(), value.into())]);
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
             params![key, value],

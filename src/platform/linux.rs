@@ -15,7 +15,7 @@ use super::procfs::{
     parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
     stat_zombie, unless_own,
 };
-use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+use super::{BootStart, Facts, Glance, Memory, Power, Proc, Services};
 
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
@@ -28,6 +28,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: if cfg!(target_arch = "x86_64") {
+        Some("agent-fleet-x86_64-unknown-linux-gnu")
+    } else {
+        None
+    },
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
     lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),
@@ -164,6 +169,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
         booted()? + (ticks / hz) as i64,
         ((ticks % hz) * 1_000_000_000 / hz) as u32,
     )
+}
+
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // The age since boot, both sides in the kernel's own units, taken from the clock of now.
+    let up: f64 = text("/proc/uptime")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = up - start_ticks(pid)? as f64 / clock_tick() as f64;
+    Some(Utc::now() - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
 }
 
 pub fn memory_pressed() -> bool {
@@ -719,5 +735,83 @@ mod group_tests {
         ] {
             assert!(!of(&format!("{user}{other}")), "{other}");
         }
+    }
+}
+
+pub fn power() -> Option<Power> {
+    power_in(Path::new("/sys/class/power_supply"))
+}
+
+/// The machine's own battery under `dir`: a mouse's, a headset's or a phone's says `scope`
+/// `Device`. On battery while one discharges and no supply is online: a weak charger lets a
+/// plugged machine discharge. The lowest charge counts where there are two.
+fn power_in(dir: &Path) -> Option<Power> {
+    let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
+    let own: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !read(p, "scope").is_ok_and(|s| s == "Device"))
+        .collect();
+    let plugged = own.iter().any(|p| {
+        read(p, "type").is_ok_and(|t| t != "Battery") && read(p, "online").is_ok_and(|o| o == "1")
+    });
+    let batteries: Vec<(bool, u8)> = own
+        .iter()
+        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
+        .filter_map(|p| {
+            let percent = read(p, "capacity").ok()?.parse().ok()?;
+            Some((read(p, "status").ok()? == "Discharging", percent))
+        })
+        .collect();
+    Some(Power {
+        on_battery: !plugged && batteries.iter().any(|b| b.0),
+        percent: batteries.iter().map(|b| b.1).min()?,
+    })
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn the_machines_own_battery_is_read_and_no_peripherals() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            for (f, v) in files {
+                std::fs::write(p.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        supply(
+            "mouse",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("capacity", "3"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert_eq!(power_in(dir.path()), None, "a desktop");
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "41"),
+                ("status", "Discharging"),
+            ],
+        );
+        let on = Power {
+            on_battery: true,
+            percent: 41,
+        };
+        assert_eq!(power_in(dir.path()), Some(on));
+        std::fs::write(dir.path().join("AC/online"), "1\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery, "a weak charger");
+        std::fs::write(dir.path().join("AC/online"), "0\n").unwrap();
+        std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery);
     }
 }

@@ -521,7 +521,7 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
 /// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
 /// under the move.
 fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
-    use crate::seat::{At, Read, Seat};
+    use crate::seat::{At, MayStart, Read, Seat};
     if matches!(
         crate::seat::read(data_dir),
         Read::Seat(Seat {
@@ -535,9 +535,36 @@ fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
              done, `agent-fleet coordinator move --to t3code`"
         );
     }
-    if crate::seat::may_start_coordinator(data_dir) != crate::seat::MayStart::Yes {
-        bail!("the coordinator is being moved, or sits in a chat: not rotating");
+    match crate::seat::may_start_coordinator(data_dir) {
+        // A rotation replaces the coordinator and ends the old one with its own proof: it is how
+        // one that went to the background is ended, so a note of it does not stop it (#2409).
+        MayStart::Yes | MayStart::Unproved(_) => Ok(()),
+        MayStart::No | MayStart::Unreadable(_) => {
+            bail!("the coordinator is being moved, or sits in a chat: not rotating")
+        }
     }
+}
+
+/// `coordinator forget`: a person's word that no earlier coordinator runs (#2409). An agent
+/// could start a second one with it, so it takes a terminal and a typed yes.
+pub(crate) fn forget(data_dir: &std::path::Path) -> Result<()> {
+    crate::cli::coordinator_move::person_at_a_terminal()?;
+    let Some(why) = crate::ended::unproved::refusal(data_dir) else {
+        println!("nothing stands in the way of a coordinator: nothing was taken off");
+        return Ok(());
+    };
+    println!("{why}");
+    println!(
+        "\nTake the record off only where no earlier coordinator runs: a second one beside it \
+         would answer for the fleet twice. Type yes:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "yes" {
+        bail!("nothing was taken off");
+    }
+    crate::ended::unproved::forget(data_dir)?;
+    println!("taken off: a coordinator may be started again");
     Ok(())
 }
 
@@ -1256,6 +1283,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             None => std::env::current_dir().unwrap_or_default(),
         };
         let start_args = argv.clone();
+        let data = ctx.paths.dir.clone();
         let swap = async move {
             let done = rotate::finish_watched(
                 &sock,
@@ -1268,6 +1296,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
                     tells: Some(&tells),
+                    data: Some(&data),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),

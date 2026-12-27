@@ -974,6 +974,7 @@ pub async fn finish(
             steps: None,
             folder: None,
             tells: None,
+            data: None,
         },
     )
     .await
@@ -989,6 +990,8 @@ pub struct FinishWatch<'a> {
     pub folder: Option<Folder<'a>>,
     /// The fleet's tells by id: a doorbell of one left unsent in the box is the fleet's own.
     pub tells: Option<&'a std::collections::BTreeSet<String>>,
+    /// The data folder, where the old session is noted until it is proved ended (#2409).
+    pub data: Option<&'a Path>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1313,7 +1316,20 @@ async fn swap(
         steps,
         folder,
         tells,
+        data,
     } = watch;
+    // Noted while the pane surely holds it: it may be moved to the background during the wait
+    // below, and then the pane tells no session at all (#2409). The capture after the wait is
+    // the one that decides and says why it failed.
+    let early = match data {
+        Some(_) => ended::capture(sock, pane).await.ok().flatten(),
+        None => None,
+    };
+    if let (Some(data), Some(held)) = (data, &early) {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -1361,11 +1377,24 @@ async fn swap(
         "tell the old session apart before /exit; it was not told to exit and is still the \
          coordinator",
     )?;
+    // Noted before anything could leave its end unproved: this process may die at any step.
+    if let (Some(data), Some(held)) = (data, &held) {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
     if held.is_none() {
         left.push(ended::PANE_ONLY.to_string());
     }
+    // Moved away during the wait, the pane tells none, or another: the early one is then proved
+    // ended beside it.
+    let same =
+        |a: &Held, b: &Held| (a.pid, a.started, &a.session) == (b.pid, b.started, &b.session);
+    let earlier = early
+        .as_ref()
+        .filter(|e| held.as_ref().is_none_or(|h| !same(h, e)));
     // Already in the background, and the pane only views it: `/exit` would end nothing.
     let moved = match held.as_ref() {
         Some(h) => ended::elsewhere(h).context(
@@ -1381,6 +1410,11 @@ async fn swap(
              typed there and the old session was not told to exit. Open the coordinator's \
              session there (enter), or close the list, then rotate again"
         );
+    }
+    // Before `/exit`: an earlier coordinator that this rotation cannot end would leave its
+    // successor refused (#2409).
+    if let Some(why) = data.and_then(|d| ended::unproved::refusal_beside(d, held.as_ref())) {
+        bail!("{why}; the old session was not told to exit and is still the coordinator");
     }
     match held.as_ref().filter(|_| moved) {
         Some(held) => {
@@ -1429,6 +1463,7 @@ async fn swap(
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
     left.extend(still_ended(held.as_ref(), pane, w).await?);
+    left.extend(still_ended(earlier, pane, w).await?);
     if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
         return Err(AtShell(format!(
             "{e:#}; the old session is already gone from {pane}; inspect the pane and the rotation state before starting its replacement"
@@ -1450,7 +1485,23 @@ async fn swap(
     };
     // Those waits can take minutes, and a session may have begun meanwhile: look once more.
     left.extend(still_ended(held.as_ref(), pane, w).await?);
+    left.extend(still_ended(earlier, pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
+    // The old one is proved ended, so its notes go. The very last look is the gate every other
+    // start asks: any note left that still runs refuses.
+    if let Some(data) = data {
+        for proved in [held.as_ref(), earlier].into_iter().flatten() {
+            if let Err(e) = ended::unproved::remove(data, proved) {
+                eprintln!("agent-fleet: rotate: {e:#}");
+            }
+        }
+        if let Some(why) = ended::unproved::refusal(data) {
+            return Err(AtShell(format!(
+                "the old session left {pane}; no new session started: {why}"
+            ))
+            .into());
+        }
+    }
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
     for try_n in 1..=START_TRIES {
@@ -2755,6 +2806,7 @@ mod tests {
                 steps: Some(&step_tx),
                 folder: None,
                 tells: None,
+                data: None,
             },
         )
         .await
@@ -3089,6 +3141,8 @@ mod tests {
         shell: Option<Shell>,
         /// What was typed into the shell.
         typed: Mutex<Vec<String>>,
+        /// Run once, at the first `agent.wait`: what a person does during the rest.
+        at_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The shell never gets what is typed.
         cd_lost: bool,
     }
@@ -3498,7 +3552,12 @@ mod tests {
                 let method = req["method"].as_str().unwrap().to_string();
                 fake.calls.lock().unwrap().push(method.clone());
                 let result = match method.as_str() {
-                    "agent.wait" => json!({ "agent": { "agent_status": "idle" } }),
+                    "agent.wait" => {
+                        if let Some(then) = fake.at_wait.lock().unwrap().take() {
+                            then();
+                        }
+                        json!({ "agent": { "agent_status": "idle" } })
+                    }
                     "agent.prompt" => {
                         let text = req["params"]["text"].as_str().unwrap().to_string();
                         *fake.exited.lock().unwrap() = text == "/exit";
@@ -3795,9 +3854,51 @@ mod tests {
         assert_eq!(starts(d.path()), 0);
     }
 
+    #[tokio::test]
+    async fn no_session_is_told_to_exit_beside_a_note_the_rotation_cannot_end() {
+        let data = tempfile::tempdir().unwrap();
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        // Of a program that keeps no records: whether it runs stays not known.
+        let other = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: Utc::now(),
+            session: "other".into(),
+            folder: data.path().into(),
+            folder_set: None,
+            program: data.path().join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data.path(), &other).unwrap();
+        let watch = FinishWatch {
+            data: Some(data.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap_err();
+
+        let why = format!("{why:#}");
+        assert!(why.contains("was not told to exit"), "{why}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
     /// The waits between the proof and the start take minutes: a session may begin meanwhile.
     #[tokio::test]
     async fn a_session_that_begins_after_the_proof_stops_the_start() {
+        after_the_proof(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_that_proves_the_old_one_ended_keeps_no_note_of_it() {
+        after_the_proof(false).await;
+    }
+
+    async fn after_the_proof(begins: bool) {
         // Both carry the pane's name. `read` ends by itself when its pipe closes.
         let dir = tempfile::tempdir().unwrap();
         let records = dir.path().join("claude");
@@ -3834,7 +3935,7 @@ mod tests {
         let roster = records.join("daemon/roster.json");
         tokio::spawn(async move {
             while let Some((step, done)) = steps.recv().await {
-                if step == Step::OldGone {
+                if step == Step::OldGone && begins {
                     let worker = json!({ "sessionId": "late", "replPid": late_pid,
                         "startedAt": Utc::now().timestamp_millis(),
                         "dispatch": { "source": "shell" } });
@@ -3848,18 +3949,129 @@ mod tests {
         });
         let watch = FinishWatch {
             steps: Some(&tx),
+            data: Some(dir.path()),
             ..FinishWatch::default()
         };
         let backup = rotating_path(d.path());
 
-        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
-            .await
-            .unwrap_err();
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let noted = crate::ended::unproved::path(dir.path()).exists();
+        if !begins {
+            done.unwrap();
+            assert!(!noted, "taken off before the start");
+            drop(late);
+            return;
+        }
+        assert!(noted, "a later start is to ask");
+        let why = done.unwrap_err();
 
         assert!(why.is::<AtShell>(), "{why:#}");
         assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");
         assert_eq!(starts(d.path()), 0);
         drop(late);
+    }
+
+    #[tokio::test]
+    async fn an_old_session_moved_away_while_the_pane_tells_none_stops_the_start() {
+        moved_during_the_wait(None, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_session_moved_away_while_the_pane_tells_another_stops_the_start() {
+        moved_during_the_wait(Some("other"), true).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_cleared_during_the_wait_is_still_rotated() {
+        moved_during_the_wait(Some("other"), false).await;
+    }
+
+    /// The pane's session `s` is noted, then during the rest the pane tells `then` instead; with
+    /// `moved`, `s` runs on in the background, and shows there only after the pane was left.
+    async fn moved_during_the_wait(then: Option<&str>, moved: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let shell = std::process::Command::new("sh")
+            .args(["-c", "read _"])
+            .env("CLAUDE_CONFIG_DIR", &records)
+            .env("AGENT_FLEET_AGENT", "test-coordinator")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The background copy carries no mark of the pane's: only its lineage tells it.
+        let copy = std::process::Command::new("sh")
+            .args(["-c", "read _"])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (shell, copy) = (Shell(shell), Shell(copy));
+        let (pid, copy_pid) = (shell.0.id(), copy.0.id());
+        let record = records.join(format!("sessions/{pid}.json"));
+        let now = Utc::now().timestamp_millis();
+        let said = |session: &str| {
+            json!({ "pid": pid, "sessionId": session, "startedAt": now }).to_string()
+        };
+        std::fs::write(&record, said("s")).unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let after = then.map(said);
+        let during = record.clone();
+        let pane = Pane {
+            shell: Some(shell),
+            at_wait: Mutex::new(Some(Box::new(move || match &after {
+                Some(text) => std::fs::write(&during, text).unwrap(),
+                None => std::fs::remove_file(&during).unwrap(),
+            }))),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(pane, 0).await;
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel::<StepWrite>();
+        let roster = records.join("daemon/roster.json");
+        tokio::spawn(async move {
+            while let Some((step, done)) = steps.recv().await {
+                if step == Step::OldGone && moved {
+                    let from = "/h/.claude/projects/-w/s.jsonl";
+                    let worker = json!({ "sessionId": "copy", "replPid": copy_pid,
+                        "startedAt": Utc::now().timestamp_millis(),
+                        "dispatch": { "source": "slash",
+                            "launch": { "sessionId": from, "fork": true } } });
+                    let all = json!({ "proto": 1, "workers": { "copy": worker } });
+                    std::fs::write(&roster, all.to_string()).unwrap();
+                }
+                if let Some(done) = done {
+                    let _ = done.send(Ok(()));
+                }
+            }
+        });
+        let watch = FinishWatch {
+            steps: Some(&tx),
+            data: Some(dir.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+
+        let noted = crate::ended::unproved::path(dir.path()).exists();
+        if moved {
+            let why = format!("{:#}", done.unwrap_err());
+            assert!(
+                why.contains("never two: session copy is in a turn"),
+                "{why}"
+            );
+            assert_eq!(starts(d.path()), 0);
+            assert!(noted, "a later start is to ask");
+        } else {
+            done.unwrap();
+            assert_eq!(starts(d.path()), 1);
+            assert!(!noted, "taken off before the start");
+        }
+        drop(copy);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -20,6 +21,7 @@ use crate::agent_id::agent_place;
 use crate::batch::{Batch, MemberState, Next};
 use crate::event::{BatchMember, BatchStep, Envelope, Known, MsgSent, TellKind};
 use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::red_main::Cache;
 use crate::state::State;
 
 /// The most a `report` or a `why` holds: an event has a size limit (`event::MAX_EVENT_BYTES`),
@@ -94,6 +96,7 @@ fn in_reducer(file: &str) -> bool {
 pub(crate) struct Covered {
     pub before: String,
     pub after: String,
+    pub ci: Arc<Cache>,
 }
 
 impl Covered {
@@ -168,6 +171,8 @@ pub(crate) struct Setup<'a> {
     pub caller: &'a str,
     pub project: &'a str,
     pub machine: &'a Config,
+    /// The jobs of ended runs of the base, asked once for the whole batch.
+    pub ci: Arc<Cache>,
     pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
     pub hub_now: &'a HubNow,
     pub tick: std::time::Duration,
@@ -209,8 +214,18 @@ pub(crate) struct Candidate {
     at: usize,
     /// The files it changes.
     files: Vec<String>,
-    /// It changes the reducer, under a gate that replays the log for one.
-    reducer: bool,
+    reducer: Reducer,
+}
+
+/// What a PR does to the reducer, under a gate that replays the log for one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reducer {
+    Untouched,
+    Changes,
+    /// And its body names differences the replay may show (`replay: expected /path`). The gate
+    /// joins these lines over the whole stack, so one could hide another PR's unmeant difference
+    /// at the same path.
+    Expects,
 }
 
 /// The batch this run would take, in merge order, at most `max`; `say` names each PR left out
@@ -266,7 +281,7 @@ pub(crate) async fn gather(
     let Some(base) = ready.first().map(|c| c.base.clone()) else {
         return Ok(ready);
     };
-    let ci = crate::red_main::read(s.gh, s.repo, &base, &Default::default())
+    let ci = crate::red_main::read(s.gh, s.repo, &base, &s.ci)
         .await
         .with_context(|| format!("cannot tell whether {base} is red"))?;
     for note in &ci.unread {
@@ -303,8 +318,9 @@ async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
 /// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
 /// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a batch of its own when it is
 /// first, else waits. The one that changes a built file goes last. At most one changes a built file: two built files that merge without a
-/// conflict may match no source, and the batch builds only on one. At most one changes the
-/// reducer, so a replay difference has one owner.
+/// conflict may match no source, and the batch builds only on one. Any number change the
+/// reducer: the gate replays once over the stack, and a difference no body names halves the stack
+/// until its owner is found. One that names expected differences is the only one of them.
 fn order(
     mut ready: Vec<Candidate>,
     max: usize,
@@ -340,7 +356,8 @@ fn order(
         }
         return vec![first];
     }
-    let (mut building, mut reducing) = (None, None);
+    // The first taken PR that changes the reducer, and the first that changes a built file.
+    let (mut building, mut reducing): (_, Option<(u64, Reducer)>) = (None, None);
     ready.retain(|c| {
         let file = c.files.iter().find(|f| built.contains(f));
         let why = if c.alone {
@@ -349,11 +366,20 @@ fn order(
             format!("its base is {}, not {}", c.base, first.base)
         } else if let (Some(f), Some(m)) = (file, building) {
             format!("changes the built file {f}, and so does #{m}: one such PR a batch")
-        } else if let (true, Some(m)) = (c.reducer, reducing) {
-            format!("changes the reducer, and so does #{m}: one such PR a batch")
+        } else if let Some((m, first)) = reducing
+            && c.reducer != Reducer::Untouched
+            && (first == Reducer::Expects || c.reducer == Reducer::Expects)
+        {
+            let expects = if first == Reducer::Expects { m } else { c.pr };
+            format!(
+                "changes the reducer, and so does #{m}: #{expects} names differences with \
+                 `replay: expected`, so it is the only such PR of its batch"
+            )
         } else {
             building = building.or(file.map(|_| c.pr));
-            reducing = reducing.or(c.reducer.then_some(c.pr));
+            if c.reducer != Reducer::Untouched {
+                reducing = reducing.or(Some((c.pr, c.reducer)));
+            }
             return true;
         };
         say(format!("#{} left out: {why}", c.pr));
@@ -375,6 +401,17 @@ fn order(
             c.pr
         ));
         ready.push(c);
+    }
+    let reducing: Vec<String> = ready
+        .iter()
+        .filter(|c| c.reducer != Reducer::Untouched)
+        .map(|c| format!("#{}", c.pr))
+        .collect();
+    if !reducing.is_empty() {
+        say(format!(
+            "changes the reducer: {}; a replay difference is one of theirs",
+            reducing.join(", ")
+        ));
     }
     ready
 }
@@ -426,8 +463,18 @@ async fn candidate(
     let files = crate::forge::changed_paths(super::forge_of(s.gh), s.repo, n).await?;
     let alone = files.iter().any(|f| ALONE.iter().any(|a| f.starts_with(a)));
     let replays = admitted.cfg.merge.gate.as_deref();
-    let reducer = replays.is_some_and(|g| g.ends_with("merge-gate.sh"))
-        && files.iter().any(|f| in_reducer(f));
+    let reducer = if replays.is_some_and(|g| g.ends_with("merge-gate.sh"))
+        && files.iter().any(|f| in_reducer(f))
+    {
+        let body = crate::forge::pr_body_in_json(super::forge_of(s.gh), s.repo, n).await?;
+        // As the gate reads it.
+        match body.lines().any(|l| l.starts_with("replay: expected")) {
+            true => Reducer::Expects,
+            false => Reducer::Changes,
+        }
+    } else {
+        Reducer::Untouched
+    };
     if crate::forge::is_draft(super::forge_of(s.gh), s.repo, n).await? {
         bail!("it is a draft");
     }
@@ -651,6 +698,7 @@ impl<H: Hub> Runner<'_, H> {
                 Covered {
                     before: before.clone(),
                     after: tree.clone(),
+                    ci: self.s.ci.clone(),
                 },
             );
             before = tree;
@@ -923,6 +971,8 @@ mod tests {
     /// and a `gh` that squash-merges into the origin.
     struct Fleet {
         dir: tempfile::TempDir,
+        /// The configured gate: `merge-gate.sh` is the one that replays for a reducer PR.
+        gate: &'static str,
         gh: String,
         work: PathBuf,
         hub: Memory,
@@ -948,6 +998,8 @@ mod tests {
                 &format!(
                     "#!/bin/sh\necho \"$AGENT_FLEET_MERGE_STACK\" >> {d}/gated\n\
                      pair() {{ [ -f {d}/pair ] && case \"$AGENT_FLEET_MERGE_STACK\" in \"1:\"*\" 2:\"*) ;; *) false ;; esac; }}\n\
+                     if git cat-file -e \"$1:src/state/differs\" 2>/dev/null; then\n\
+                     echo 'MERGE GATE: the fold of the event log changed in paths not named' >&2; exit 1; fi\n\
                      if pair || git cat-file -e \"$1:broken\" 2>/dev/null; then\n\
                      echo 'MERGE GATE: cargo test failed on the merge result' >&2; exit 1; fi\n\
                      echo \"merge gate: passed tree $(git rev-parse \"$1^{{tree}}\")\"\n",
@@ -983,6 +1035,7 @@ mod tests {
             }
             for &(n, file) in prs {
                 sh(&work, &["checkout", "-q", "-b", &format!("pr{n}"), "main"]);
+                std::fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
                 if built {
                     std::fs::write(work.join("src").join(file), format!("{n}\n")).unwrap();
                     std::process::Command::new("sh")
@@ -1038,6 +1091,7 @@ case "$*" in
     st=OPEN; mc=null; [ -f $d/merged$3 ] && { st=MERGED; mc="{\"oid\":\"$(cat $d/merged$3)\"}"; }
     echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}" ;;
   "pr view "*" --json isDraft") echo '{"isDraft":false}' ;;
+  "pr view "*" --json body") echo "{\"body\":\"$(cat $d/body$3 2>/dev/null)\"}" ;;
   "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
@@ -1047,12 +1101,17 @@ case "$*" in
     $g show main:.agent-fleet/rebuild.sh 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
   "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
   "api repos/o/r/rules/branches/main") echo '[]' ;;
-  "run list -R o/r --limit 50 --event push "*) echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) cat $d/push 2>/dev/null || echo '[]' ;;
+  "api repos/o/r/actions/runs/9/jobs"*) echo '{"total_count":1,"jobs":[{"name":"build","conclusion":"failure"}]}' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{"workflowName":"ci"}]' ;;
   "pr merge "*)
     tree=$($g merge-tree --write-tree main $(cat $d/head$3)) || exit 1
     c=$($g commit-tree $tree -p main -m "squash $3") || exit 1
     $g update-ref refs/heads/main $c; echo $c > $d/merged$3
+    # A run of main turns red right after the merge named in `reds_after`.
+    if [ "$(cat $d/reds_after 2>/dev/null)" = "$3" ]; then
+      echo "[{\"workflowName\":\"ci\",\"conclusion\":\"failure\",\"status\":\"completed\",\"attempt\":1,\"headSha\":\"$c\",\"databaseId\":9,\"startedAt\":\"t\"}]" > $d/push
+    fi
     # Somebody else's push lands right after the merge named in `elsewhere`.
     if [ "$(cat $d/elsewhere 2>/dev/null)" = "$3" ]; then
       blob=$(echo x | $g hash-object -w --stdin)
@@ -1065,6 +1124,7 @@ esac
             crate::write_script(&gh, &script.replace("@D@", &d.display().to_string()));
             Self {
                 gh: gh.display().to_string(),
+                gate: "gate.sh",
                 dir,
                 work,
                 hub,
@@ -1073,7 +1133,7 @@ esac
 
         async fn run(&self) -> (Result<Ran>, Vec<String>) {
             let machine = Config {
-                gate: Some("gate.sh".into()),
+                gate: Some(self.gate.into()),
                 ..Config::default()
             };
             let work = self.work.clone();
@@ -1090,6 +1150,7 @@ esac
                 caller: ME,
                 project: "p",
                 machine: &machine,
+                ci: Default::default(),
                 checkout: &co,
                 hub_now: &hub_now,
                 tick: std::time::Duration::ZERO,
@@ -1127,6 +1188,61 @@ esac
         // Main's CI: once to gather, then only right before each merge.
         let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
+    }
+
+    /// Two PRs that change the reducer, under a gate that replays, its script beside `gate.sh`.
+    fn reducers(a: &str, b: &str) -> Fleet {
+        let mut f = Fleet::new(&[(1, a), (2, b)]);
+        std::fs::copy(f.work.join("gate.sh"), f.work.join("merge-gate.sh")).unwrap();
+        sh(&f.work, &["add", "-A"]);
+        sh(&f.work, &["commit", "-qm", "merge-gate"]);
+        sh(&f.work, &["push", "-q", "origin", "main"]);
+        f.gate = "merge-gate.sh";
+        f
+    }
+
+    #[tokio::test]
+    async fn two_reducer_prs_are_checked_by_one_gate_and_both_merged() {
+        let f = reducers("src/state/a.rs", "src/state/b.rs");
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2]), "{said:?}");
+        let which = "changes the reducer: #1, #2; a replay difference is one of theirs";
+        assert!(said.iter().any(|l| l == which), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn a_difference_nobody_named_is_found_in_either_order() {
+        for (a, b, broke, merged) in [
+            ("src/state/differs", "src/state/b.rs", 1, 2),
+            ("src/state/a.rs", "src/state/differs", 2, 1),
+        ] {
+            let f = reducers(a, b);
+            let (ran, said) = f.run().await;
+            let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+            assert_eq!(
+                (ran.merged, ran.broke),
+                (vec![merged], vec![broke]),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reducer_pr_that_expects_a_difference_is_the_only_one_of_its_batch() {
+        for expects in [1, 2] {
+            let f = reducers("src/state/a.rs", "src/state/b.rs");
+            let body = "replay: expected /agents";
+            std::fs::write(f.dir.path().join(format!("body{expects}")), body).unwrap();
+            let (ran, said) = f.run().await;
+            let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+            assert_eq!(ran.merged, vec![1], "{said:?}");
+            let why = format!(
+                "#2 left out: changes the reducer, and so does #1: #{expects} names differences \
+                 with `replay: expected`, so it is the only such PR of its batch"
+            );
+            assert!(said.contains(&why), "{said:?}");
+        }
     }
 
     /// Two built files that merge clean may match no source (#1459), so a batch takes one PR
@@ -1247,6 +1363,17 @@ esac
     }
 
     #[tokio::test]
+    async fn a_run_that_turns_red_between_two_merges_stops_the_second() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("reds_after"), "1").unwrap();
+        let (ran, said) = f.run().await;
+        let e = format!("{:#}", ran.expect_err("main turned red"));
+        assert!(e.contains("is red"), "{e}: {said:?}");
+        assert!(f.dir.path().join("merged1").exists());
+        assert!(!f.dir.path().join("merged2").exists());
+    }
+
+    #[tokio::test]
     async fn a_merge_that_is_not_the_batchs_stops_it() {
         let f = Fleet::new(&[(1, "a"), (2, "b")]);
         std::fs::write(f.dir.path().join("elsewhere"), "1").unwrap();
@@ -1280,7 +1407,7 @@ esac
             alone,
             at: 0,
             files: Vec::new(),
-            reducer: false,
+            reducer: Reducer::Untouched,
         };
         let prs = |v: Vec<Candidate>| v.iter().map(|c| c.pr).collect::<Vec<_>>();
         let quiet = |_| {};
@@ -1307,7 +1434,7 @@ esac
     }
 
     #[test]
-    fn only_names_the_order_and_one_pr_each_changes_a_built_file_or_the_reducer() {
+    fn only_names_the_order_and_one_pr_changes_a_built_file_and_the_reducers_are_said() {
         let c = |pr, at, file: &str| Candidate {
             pr,
             sha: String::new(),
@@ -1318,7 +1445,10 @@ esac
             alone: false,
             at,
             files: vec![file.to_string()],
-            reducer: in_reducer(file),
+            reducer: match in_reducer(file) {
+                true => Reducer::Changes,
+                false => Reducer::Untouched,
+            },
         };
         let all = vec![
             c(1, 3, "web/x"),
@@ -1331,15 +1461,16 @@ esac
         let said = std::sync::Mutex::new(Vec::new());
         let say = |l| said.lock().unwrap().push(l);
         let built = ["page.html".to_string()];
-        let taken = order(all, 3, &built, &say);
-        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 2]);
+        let taken = order(all, 4, &built, &say);
+        // #3 and #5 both change the reducer: one batch takes both.
+        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 5, 2]);
         assert_eq!(
             said.into_inner().unwrap(),
             [
                 "#4 left out: changes the built file page.html, and so does #2: one such PR a batch",
-                "#5 left out: changes the reducer, and so does #3: one such PR a batch",
-                "#6 left out: over --max 3",
+                "#6 left out: over --max 4",
                 "#2 goes last: its built files may need a rebuild, and then nothing waits for it",
+                "changes the reducer: #3, #5; a replay difference is one of theirs",
             ]
         );
     }

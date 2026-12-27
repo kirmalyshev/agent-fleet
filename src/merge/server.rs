@@ -1,5 +1,6 @@
-//! The merge of a pull request on OneDev: the server's preview commit, checked and pushed to the
-//! base as a fast-forward, so what was built and gated is what lands.
+//! The merge of a pull request on a server of the settings, OneDev or GitLab: the server's preview
+//! commit, checked and pushed to the base as a fast-forward, so what was built and gated is what
+//! lands.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,22 +9,19 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
     Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, config_of, head_matches,
-    post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
+    last_state, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
-use crate::forge::Check;
-use crate::forge::onedev::Server;
-use crate::forge::onedev::pulls::Landing;
+use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
 
 /// How long the one push may take.
 const PUSH_LIMIT: Duration = Duration::from_secs(120);
 
-/// Fetches the base into its remote-tracking ref, and the pull request's refs.
-async fn fetch(co: &Path, base: &str, n: u64) -> Result<()> {
+/// Fetches the base into its remote-tracking ref, and `other` refs of the pull request.
+async fn fetch(co: &Path, base: &str, other: &[&str]) -> Result<()> {
     let base = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
-    let head = format!("refs/pulls/{n}/head");
-    let merge = format!("refs/pulls/{n}/merge");
-    let args = ["fetch", "-q", "origin", &base, &head, &merge];
+    let mut args = vec!["fetch", "-q", "origin", &base];
+    args.extend_from_slice(other);
     crate::update::retry_fetch(|| git(co, &args))
         .await
         .map(drop)
@@ -80,24 +78,31 @@ pub(crate) async fn plan(
 ) -> Result<Config> {
     required(repo, pr)?;
     let found = server.landing(pr).await?;
-    fetch(co, &found.base, pr).await?;
+    fetch(co, &found.base, &[&server.pr_ref(pr)]).await?;
     let tip = server.tip(found.project, &found.base).await?;
     Ok(base_config(co, repo, &tip, machine).await?.merge)
 }
 
 /// The server's preview of the merge: a commit of exactly the base's tip and the reviewed head.
 /// It follows a push by a moment, so a stale one is read again before it refuses.
-async fn preview(a: &Ask<'_>, co: &Path, found: &Landing, tip: &str) -> Result<String> {
+async fn preview(
+    a: &Ask<'_>,
+    server: &Server,
+    co: &Path,
+    found: &Landing,
+    tip: &str,
+) -> Result<String> {
     let (base, head) = (found.base.as_str(), found.head.as_str());
     let n = a.pr;
-    let merge = format!("refs/pulls/{n}/merge");
+    let merge = server.merge_ref(n);
     let mut seen = String::from("none");
     for _ in 0..5 {
-        fetch(co, base, n).await?;
+        server.make_preview(n).await?;
         let listed = git(co, &["ls-remote", "origin", &merge])
             .await
             .map_err(|e| anyhow!("git ls-remote origin {merge}: {e}"))?;
         if let Some(sha) = listed.split_whitespace().next() {
+            fetch(co, base, &[&server.pr_ref(n), &merge]).await?;
             let parents = git(co, &["rev-list", "--parents", "-n", "1", sha])
                 .await
                 .map_err(|e| anyhow!("git rev-list {sha}: {e}"))?;
@@ -107,9 +112,16 @@ async fn preview(a: &Ask<'_>, co: &Path, found: &Landing, tip: &str) -> Result<S
             }
             // A squash, a rebase or a fast-forward: no wait changes that.
             if let [_] = parents[..] {
+                let set = match server {
+                    Server::OneDev(_) => {
+                        " Set the strategy to Create Merge Commit (for new pull requests: the project's settings, Pull Request, Default Merge Strategy), or"
+                    }
+                    Server::GitLab(_) => " Or",
+                };
                 bail!(
-                    "#{n}: the server's preview of the merge is one commit with one parent: the pull request's merge strategy is {}, and on OneDev the fleet merges only with a merge commit. Set the strategy to Create Merge Commit (for new pull requests: the project's settings, Pull Request, Default Merge Strategy), or a person merges it at {}",
+                    "#{n}: the server's preview of the merge is one commit with one parent: its merge strategy is {}, and on {} the fleet merges only with a merge commit.{set} a person merges it at {}",
                     found.strategy,
+                    server.forge(),
                     crate::forge::pr_url(a.repo, n)
                 );
             }
@@ -137,7 +149,7 @@ fn judge(required: &[String], builds: &[Check], commit: &str) -> Result<(), Stri
     }
     let name = |c: &Check| c.name.clone().unwrap_or_default();
     for job in required {
-        if !builds.iter().any(|c| name(c) == *job) {
+        if !builds.iter().any(|c| of_job(&name(c), job)) {
             return Err(format!("the required job {job} has no build of {at}"));
         }
     }
@@ -152,6 +164,42 @@ fn judge(required: &[String], builds: &[Check], commit: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Whether the build `name` is one of the job `job`: GitLab names each of a matrix
+/// `job: [..]` and each of a parallel one `job 1/3`.
+fn of_job(name: &str, job: &str) -> bool {
+    let Some(rest) = name.strip_prefix(job) else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    rest.is_empty()
+        || rest.starts_with(": [")
+        || rest
+            .strip_prefix(' ')
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(i, n)| number(i) && number(n))
+}
+
+/// The server's own word against the merge, which a push would not ask; it is not said at once.
+async fn server_agrees(a: &Ask<'_>, server: &Server) -> Result<()> {
+    let mut said = None;
+    for _ in 0..5 {
+        said = server.says_no(a.pr).await?;
+        match said.as_deref() {
+            None => return Ok(()),
+            Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
+                tokio::time::sleep(a.tick * 3).await;
+            }
+            Some(_) => break,
+        }
+    }
+    bail!(
+        "#{}: {} says it cannot be merged: {}",
+        a.pr,
+        server.forge(),
+        said.unwrap_or_default()
+    )
+}
+
 /// The refspec of the one push: a full commit to a full branch, never forced.
 fn refspec(commit: &str, branch: &str) -> Result<String> {
     if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -164,6 +212,55 @@ fn refspec(commit: &str, branch: &str) -> Result<String> {
     Ok(format!("{commit}:refs/heads/{branch}"))
 }
 
+/// Whether `head` holds the commit `base`. Git says no with exit code 1; anything else is a
+/// failure, said in its words.
+async fn holds(co: &Path, base: &str, head: &str) -> Result<bool> {
+    let mut cmd = tokio::process::Command::new("git");
+    scrub_git_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(co)
+        .args(["merge-base", "--is-ancestor", base, head]);
+    let out = cmd.output().await.context("git merge-base")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base in {}: {}",
+            co.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// The settings that map `url` to itself.
+fn unrewritten(url: &str) -> [String; 2] {
+    ["insteadOf", "pushInsteadOf"].map(|key| format!("url.{url}.{key}={url}"))
+}
+
+/// Refuses when git would still push `url` somewhere else: a rewrite of exactly this address is
+/// as long as the fleet's own, and the one read first wins. A shorter one loses to the fleet's.
+async fn goes_where_said(co: &Path, url: &str) -> Result<()> {
+    let settings = git(co, &["config", "-z", "--list"])
+        .await
+        .map_err(|e| anyhow!("git config: {e}"))?;
+    let other = settings.split('\0').find_map(|entry| {
+        let (key, value) = entry.split_once('\n')?;
+        let rest = key.strip_prefix("url.")?;
+        let base = rest
+            .strip_suffix(".insteadof")
+            .or_else(|| rest.strip_suffix(".pushinsteadof"))?;
+        (value == url && base != url).then_some(base)
+    });
+    if let Some(base) = other {
+        bail!(
+            "git's settings rewrite {} to {} (url.<x>.insteadOf or pushInsteadOf), so nothing is pushed",
+            crate::cmdline::without_userinfo(url),
+            crate::cmdline::without_userinfo(base)
+        );
+    }
+    Ok(())
+}
+
 /// `git push` of that one refspec. It runs in a person's checkout, with the token in its
 /// environment, so what the checkout's and the person's git settings would add is turned off:
 /// hooks, tags and submodules pushed along, and another account's credentials.
@@ -171,6 +268,11 @@ fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command 
     let mut cmd = tokio::process::Command::new("git");
     scrub_git_env(&mut cmd);
     cmd.arg("-C").arg(co);
+    // `url.<x>.insteadOf` and `pushInsteadOf` of the person's would send the push elsewhere, over
+    // SSH on their own key. The longest match wins, and nothing is longer than the whole address.
+    for set in unrewritten(url) {
+        cmd.args(["-c", &set]);
+    }
     for set in [
         "core.hooksPath=/dev/null",
         "credential.helper=",
@@ -187,10 +289,25 @@ fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command 
     cmd
 }
 
+/// Git's environment that signs the push to `url` in with `header` and no other: the key is the
+/// whole address, the most specific there is, and the empty value first drops whatever headers
+/// the checkout or the person set there, which GitLab answers with a 400 when two arrive.
+fn signed_in(url: &str, header: String) -> [(&'static str, String); 5] {
+    let key = format!("http.{url}.extraHeader");
+    [
+        ("GIT_CONFIG_COUNT", "2".into()),
+        ("GIT_CONFIG_KEY_0", key.clone()),
+        ("GIT_CONFIG_VALUE_0", String::new()),
+        ("GIT_CONFIG_KEY_1", key),
+        ("GIT_CONFIG_VALUE_1", header),
+    ]
+}
+
 /// The one push, with the token in git's environment. An `Err` carries the server's words.
 async fn push(co: &Path, server: &Server, refspec: &str) -> Result<()> {
+    goes_where_said(co, &server.git_url()).await?;
     let mut cmd = push_command(co, &server.git_url(), refspec);
-    cmd.envs(server.git_auth()?);
+    cmd.envs(signed_in(&server.git_url(), server.git_header()?));
     let out = crate::kill::limited(cmd, PUSH_LIMIT).await?;
     if !out.status.success() {
         let said = format!(
@@ -232,14 +349,44 @@ pub(super) async fn run(
     head_matches(&found.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     brake(a, a.hub)?;
     let required = required(a.repo, n)?;
+    if let Some(why) = &found.refused {
+        bail!("#{n}: {why}; a person merges it at {}", server.pr_url(n));
+    }
     let co = (a.checkout)()?;
-    fetch(&co, &found.base, n).await?;
+    fetch(&co, &found.base, &[&server.pr_ref(n)]).await?;
     let tip = server.tip(found.project, &found.base).await?;
-    let merge = preview(a, &co, &found, &tip).await?;
-    let (head, base) = (found.head, found.base);
+    // Where only the head is built, it has to hold the base: then its tree is what lands.
+    if !server.builds_the_preview() && !holds(&co, &tip, &found.head).await? {
+        bail!(
+            "#{n}: the branch is behind {}: its pipeline did not build what would land. Bring the base into the branch and run it again",
+            found.base
+        );
+    }
+    let merge = preview(a, server, &co, &found, &tip).await?;
+    // The head's builds stand for what lands only if the server's merge has the head's tree.
+    if !server.builds_the_preview() {
+        let tree = async |commit: &str| {
+            git(&co, &["rev-parse", &format!("{commit}^{{tree}}")])
+                .await
+                .map_err(|e| anyhow!("git rev-parse {commit}: {e}"))
+        };
+        if tree(&merge).await? != tree(&found.head).await? {
+            bail!(
+                "#{n}: the tree of the server's merge is not the head's, so its pipeline did not build what would land"
+            );
+        }
+    }
+    let (head, base, source) = (found.head, found.base, found.source);
+    let built = match server.builds_the_preview() {
+        true => merge.clone(),
+        false => head.clone(),
+    };
     let mut cfg = base_config(&co, a.repo, &tip, a.machine).await?;
     if !cfg.merge.label_checks.is_empty() {
-        bail!("#{n}: [merge] label_checks is not checked on OneDev, so nothing is merged");
+        bail!(
+            "#{n}: [merge] label_checks is not checked on {}, so nothing is merged",
+            server.forge()
+        );
     }
     // A worker of another repository has its profiles there: not read here, so its review
     // cannot be judged.
@@ -250,14 +397,15 @@ pub(super) async fn run(
     {
         cfg.review
             .unreadable
-            .insert(wr, "not read for a OneDev repository".into());
+            .insert(wr, "not read for a repository on a server".into());
     }
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &co, &tip, &merge, say).await?;
-    let builds = server.builds(&merge).await?;
-    judge(&required, &builds, &merge).map_err(|e| anyhow!("#{n}: {e}"))?;
+    let builds = server.builds(&built).await?;
+    judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
+    server_agrees(a, server).await?;
     if let Some(gate) = &cfg.merge.gate {
         match detach {
             Some(d) => d.run_gate(a, gate, &base, &merge, say).await?,
@@ -268,7 +416,7 @@ pub(super) async fn run(
     }
     // Again right before the push: the gate takes minutes.
     let now = server.landing(n).await?;
-    if now.state != "OPEN" || now.head != head || now.base != base {
+    if now.state != "OPEN" || now.head != head || now.base != base || now.refused.is_some() {
         bail!("#{n}: the head, the base or the state moved during the merge: run it again");
     }
     let tip_now = server.tip(found.project, &base).await?;
@@ -279,21 +427,29 @@ pub(super) async fn run(
             sha8(&tip_now)
         );
     }
-    let fresh = match &a.hub_now {
-        Some(f) => f().await,
-        None => a.hub.cloned(),
-    };
+    let fresh = last_state(a).await?;
     brake(a, fresh.as_ref())?;
     let approved_sha = approved(a, fresh.as_ref(), &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
-    let builds = server.builds(&merge).await?;
-    judge(&required, &builds, &merge).map_err(|e| anyhow!("#{n}: {e}"))?;
+    let builds = server.builds(&built).await?;
+    judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
+    server_agrees(a, server).await?;
     let pushed = push(&co, server, &refspec(&merge, &base)?).await;
     // The server is asked whether it landed: an answer can be lost. Nothing is pushed again.
     if let Err(e) = pushed
         && server.tip(found.project, &base).await.ok().as_deref() != Some(merge.as_str())
     {
         return Err(anyhow!("#{n}: {e:#}"));
+    }
+    // A push of the branch after the look above did not get in, and nobody else would say so.
+    if let Some((project, branch)) = source
+        && let Ok(newer) = server.tip(project, &branch).await
+        && newer != head
+    {
+        say(format!(
+            "#{n}: {branch} has newer commits (it is at {}) which did not land",
+            sha8(&newer)
+        ));
     }
     if let Some(reason) = a.skip_review
         && let Err(e) = post_skip_review(a, &approved_sha, reason).await
@@ -310,7 +466,7 @@ pub(super) async fn run(
 }
 
 /// A submodule pin the merge moves is refused unless a reason allows it: the fleet does not
-/// prove on OneDev that it moves forward.
+/// prove on a server that it moves forward.
 async fn pins(
     a: &Ask<'_>,
     co: &Path,
@@ -333,7 +489,7 @@ async fn pins(
         match a.allow_pin_rewind {
             Some(reason) => say(format!("#{}: ALLOWED pin change: {path} — {reason}", a.pr)),
             None => bail!(
-                "#{}: refused: the submodule pin {path} moves, and on OneDev the fleet cannot tell whether forward; a deliberate one: --allow-pin-rewind=<reason>",
+                "#{}: refused: the submodule pin {path} moves, and on a server the fleet cannot tell whether forward; a deliberate one: --allow-pin-rewind=<reason>",
                 a.pr
             ),
         }

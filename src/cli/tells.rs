@@ -20,13 +20,13 @@ fn report_text(
     if !force {
         let lines: Vec<String> = mail
             .iter()
-            .map(|(id, m)| crate::tell::mail_line(id, m))
+            .map(|(id, m)| crate::tell::mail_line(id, &s.sender(&m.from, now), m))
             .collect();
         return Err(lines.join("\n"));
     }
     let tells: Vec<String> = mail
         .iter()
-        .map(|(_, m)| format!("{} {} from {}", m.kind, m.reference, short(&m.from)))
+        .map(|(_, m)| format!("{} {} from {}", m.kind, m.reference, s.sender(&m.from, now)))
         .collect();
     let plural = if tells.len() == 1 { "" } else { "s" };
     Ok(format!(
@@ -138,7 +138,8 @@ async fn read_again(ctx: &Ctx, me: &Actor) -> Result<()> {
     for (id, m) in read {
         let mut m = m.clone();
         m.text = files::named(&dir, &m.text, chrono::Utc::now());
-        println!("{}", crate::tell::mail_line(id, &m));
+        let from = state.sender(&m.from, chrono::Utc::now());
+        println!("{}", crate::tell::mail_line(id, &from, &m));
     }
     Ok(())
 }
@@ -186,10 +187,41 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
         return up_named(s, agent);
     }
     let agent = s.current(agent);
+    let now = chrono::Utc::now();
+    if let Some(told) = s.told_by_another_hub(now).iter().find(|m| m.from == agent) {
+        bail!(
+            "{agent} is of another hub: this hub has no way to it. Answer with a comment on the issue its tell named ({})",
+            told.reference
+        );
+    }
     if !s.agents.contains_key(agent) {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
     }
     Ok(agent.into())
+}
+
+/// What `tell <short name>` says when an agent of another hub by that name told `me`: the tell
+/// goes to the one here (`to`), and this names the other (#2634).
+fn other_of_the_name(
+    s: &State,
+    me: &str,
+    agent: &str,
+    to: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if agent.starts_with("agent:") {
+        return None;
+    }
+    let me = s.current(me);
+    let other = s
+        .told_by_another_hub(now)
+        .into_iter()
+        .find(|m| short(&m.from) == agent && s.recipient(&m.to) == Some(me))?;
+    Some(format!(
+        "{agent} is this hub's ({}); {} of another hub told you too, and this does not reach it",
+        s.recipient(to).unwrap_or(to),
+        other.from
+    ))
 }
 
 /// `tell human:board DONE press:<press>`: the answer to a board task that needs no work (#1902).
@@ -237,7 +269,10 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
         println!("no unread tells");
     }
     for (id, m) in &mail {
-        println!("{}", crate::tell::mail_line(id, m));
+        println!(
+            "{}",
+            crate::tell::mail_line(id, &state.sender(&m.from, now), m)
+        );
     }
     let mine = state.current(&me.id);
     let waiting_there: Vec<_> = state
@@ -259,7 +294,7 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
         }
         let name = ack.re.as_ref().and_then(|id| state.mail.get(id)).map(|m| {
             let m = &m.msg;
-            format!("{} {} {}", short(&m.from), m.kind, m.reference)
+            format!("{} {} {}", state.sender(&m.from, now), m.kind, m.reference)
         });
         // A refused write ends the command: those marked before it are still named.
         ctx.write(ack)
@@ -534,6 +569,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     {
         // An agent under a domain lead reports to it, not to the root (#803).
         let me = ctx.me().await?;
+        if let Some(line) = other_of_the_name(&state, &me.id, agent, &to, chrono::Utc::now()) {
+            eprintln!("agent-fleet: {line}");
+        }
         if let Some(lead) = state.lead_route(&me.id, &to, kind, reference, chrono::Utc::now()) {
             rerouted = true;
             eprintln!(
@@ -1145,6 +1183,17 @@ mod tests {
             .collect();
         reports.sort_unstable();
         assert_eq!(reports, ["DONE", "MERGED", "READY", "REPORT"]);
+        // The lead is an agent of this hub.
+        s.roles.insert(
+            "agent:h/s/lead".into(),
+            state::Role {
+                level: event::Level::DomainLead,
+                lead: None,
+                domain: None,
+                by: me.into(),
+                since: now,
+            },
+        );
         // Clean path: no unread tells.
         for &k in &reports {
             assert_eq!(send(&s, k, false).unwrap(), "shipped");
@@ -1355,5 +1404,84 @@ mod tests {
             "lead ASK tells carry the answer/pass note: {sent_asks:?}"
         );
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod another_hub {
+    use super::*;
+
+    const ME: &str = "agent:h/s/lead";
+    const HERE: &str = "agent:h/s/coordinator";
+    const THERE: &str = "agent:other/s/coordinator";
+
+    fn state() -> State {
+        let mut s = State::default();
+        for (id, level) in [(ME, Level::DomainLead), (HERE, Level::RootCoordinator)] {
+            let up = Known::AgentUp(event::AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            });
+            let role = Known::AgentRole(event::AgentRole {
+                agent: id.into(),
+                level: Some(level),
+                lead: None,
+                domain: None,
+            });
+            for body in [up, role] {
+                let host = Actor {
+                    kind: event::ActorKind::Host,
+                    id: "host:h".into(),
+                };
+                s.apply(&Envelope::new(host, "p", body).into_event());
+            }
+        }
+        let tell = Known::MsgSent(MsgSent {
+            to: ME.into(),
+            kind: "ASK".into(),
+            reference: "o/r#7".into(),
+            text: "?".into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        let there = Actor {
+            kind: event::ActorKind::Agent,
+            id: THERE.into(),
+        };
+        s.apply(&Envelope::new(there, "p", tell).into_event());
+        s
+    }
+
+    #[test]
+    fn a_sender_of_another_hub_is_named_in_full_and_no_reply_goes_astray() {
+        let (s, now) = (state(), chrono::Utc::now());
+        let (id, m) = s.unread_for(ME, now)[0];
+        let from = s.sender(&m.from, now);
+        assert_eq!(from, format!("{THERE} (of another hub)"));
+        let line = crate::tell::mail_line(id, &from, m);
+        assert!(line.contains(&format!("[fleet {from}→lead] ASK")), "{line}");
+        assert_eq!(
+            crate::tell::doorbell_id(&line[line.find('[').unwrap()..]),
+            Some(id.as_str())
+        );
+        let bell = crate::host::doorbell(&from, &m.to, &m.kind, &m.reference, &m.text, id, false);
+        assert!(bell.starts_with(&format!("[fleet {from}→lead]")), "{bell}");
+        assert_eq!(s.sender(HERE, now), "coordinator");
+        assert_eq!(s.sender("agent:h/chat/1a2b", now), "1a2b", "a hand-in chat");
+
+        let refused = tell_to(&s, THERE).unwrap_err().to_string();
+        assert!(
+            refused.contains("another hub") && refused.contains("o/r#7"),
+            "{refused}"
+        );
+        let to = tell_to(&s, "coordinator").unwrap();
+        assert_eq!(s.recipient(&to), Some(HERE), "the short name is this hub's");
+        let said = other_of_the_name(&s, ME, "coordinator", &to, now).unwrap();
+        assert!(said.contains(HERE) && said.contains(THERE), "{said}");
+        assert_eq!(other_of_the_name(&s, HERE, "coordinator", &to, now), None);
+        assert_eq!(other_of_the_name(&s, ME, "lead", ME, now), None);
     }
 }

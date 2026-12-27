@@ -1,6 +1,7 @@
 //! Records and screens as Claude Code 2.1.358 writes them (#2409), and processes of this test
 //! in place of its own.
 
+use super::unproved;
 use super::*;
 use serde_json::Value;
 use std::process::{Child, Command};
@@ -490,4 +491,199 @@ async fn end_names_the_quiet_shells() {
             "{note}"
         );
     }
+}
+
+/// (a) ended, (b) in its own pane and nowhere else, (c) running outside it: what the gates of a
+/// start get from the list of unproved ends.
+#[test]
+fn the_list_of_unproved_ends_refuses_only_what_may_run_outside_its_pane() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    // Ended, as after a restart of the computer: the pid is another process's or nobody's.
+    unproved::add(data, &f.held(1000)).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(!unproved::path(data).exists(), "the entry is taken off");
+
+    // In its own pane: the gate says nothing and leaves the note, whoever gave up on ending it.
+    let mut sits = f.held(std::process::id());
+    sits.started = crate::platform::started_exact(sits.pid).unwrap();
+    unproved::add(data, &sits).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(unproved::path(data).exists(), "the gate leaves the entry");
+
+    // Then "Move to background" in the dialog that was left up: the same note refuses.
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+    std::fs::remove_file(f.0.path().join(format!("sessions/{}.json", moved.id()))).unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    unproved::forget(data).unwrap();
+
+    // Moved to the background, and a second end that is proved: the first is not overwritten.
+    f.session(std::process::id(), A, "bg", "idle");
+    f.roster(&[(A, std::process::id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    let mut other = f.held(1001);
+    other.session = PERSON.into();
+    unproved::add(data, &other).unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    assert!(why.contains("look first with"), "{why}");
+    assert!(why.contains(unproved::FORGET), "{why}");
+    // `claude stop` was done: the next look takes it off, and no file is deleted by hand.
+    std::fs::remove_file(
+        f.0.path()
+            .join(format!("sessions/{}.json", std::process::id())),
+    )
+    .unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_refuses_is_not_written_over_and_a_person_takes_it_off() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    std::fs::write(unproved::path(data), "{").unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("unproved-coordinators.json"), "{why}");
+    assert!(unproved::add(data, &f.held(1000)).is_err());
+    assert_eq!(std::fs::read_to_string(unproved::path(data)).unwrap(), "{");
+    assert_eq!(unproved::forget(data).unwrap(), 1);
+    assert_eq!(unproved::refusal(data), None);
+}
+
+#[test]
+fn a_rotation_passes_only_a_note_of_its_own_session_and_what_that_was_moved_to() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    // The pane holds the noted session, or the one it was moved to.
+    for session in [S, A] {
+        let mut ours = f.held(1001);
+        ours.session = session.into();
+        assert_eq!(
+            unproved::refusal_beside(data, Some(&ours)),
+            None,
+            "{session}"
+        );
+    }
+    let mut ours = f.held(1001);
+    ours.session = PERSON.into();
+    assert!(unproved::refusal_beside(data, Some(&ours)).is_some());
+    assert!(unproved::refusal_beside(data, None).is_some());
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+}
+
+/// A look notes what the pane holds. After a left arrow the same process holds a new
+/// conversation: the note of the one that runs on stays.
+#[test]
+fn a_look_replaces_a_note_only_where_its_session_runs_nowhere_else() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let mut held = f.held(std::process::id());
+    held.started = crate::platform::started_exact(held.pid).unwrap();
+    let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let noted = || {
+        let text = std::fs::read_to_string(unproved::path(data)).unwrap();
+        [S, PERSON].map(|s| text.contains(s))
+    };
+    let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    assert!(unproved::seen(data, Some(&held), past).is_err());
+    assert!(!unproved::path(data).exists(), "a late look wrote");
+    unproved::seen(data, Some(&held), later()).unwrap();
+    assert_eq!(noted(), [true, false]);
+    // `/clear`: the old conversation runs nowhere.
+    let mut new = held.clone();
+    new.session = PERSON.into();
+    unproved::seen(data, Some(&new), later()).unwrap();
+    assert_eq!(noted(), [false, true]);
+    // `←`: the old one goes on in the background, a new one begins in the pane.
+    unproved::forget(data).unwrap();
+    unproved::seen(data, Some(&held), later()).unwrap();
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::seen(data, Some(&new), later()).unwrap();
+    assert_eq!(noted(), [true, true]);
+    assert!(
+        unproved::refusal(data)
+            .unwrap()
+            .contains("claude stop b7dcd047")
+    );
+    // A look that finds no session changes nothing that still runs.
+    unproved::seen(data, None, later()).unwrap();
+    assert!(unproved::refusal(data).is_some());
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+}
+
+/// A program the coordinator runs carries its marks and writes as it: the refusal says that, not
+/// that the coordinator's conversation runs on.
+#[test]
+fn a_program_the_coordinator_started_is_named_as_that() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let name = "agent:t/probe/coordinator";
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .env("AGENT_FLEET_AGENT", name)
+        .spawn()
+        .unwrap();
+    f.session(child.id(), PERSON, "interactive", "idle");
+    let mut held = f.held(1000);
+    held.marks.insert("AGENT_FLEET_AGENT".into(), name.into());
+    unproved::add(data, &held).unwrap();
+
+    let why = unproved::refusal(data).unwrap();
+
+    assert!(
+        why.contains("a program the earlier coordinator started still runs"),
+        "{why}"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+/// An older build reads the list as sessions alone, and takes every one as the strict kind.
+#[test]
+fn a_note_only_seen_at_work_is_still_read_by_an_older_build() {
+    #[derive(serde::Deserialize)]
+    struct Old {
+        sessions: Vec<Held>,
+    }
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    unproved::seen(data, Some(&f.held(1000)), until).unwrap();
+
+    let text = std::fs::read_to_string(unproved::path(data)).unwrap();
+
+    assert!(text.contains(r#""seen":true"#), "{text}");
+    assert_eq!(
+        serde_json::from_str::<Old>(&text).unwrap().sessions.len(),
+        1
+    );
 }

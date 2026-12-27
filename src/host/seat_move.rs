@@ -29,6 +29,8 @@ pub(crate) struct Moving {
     /// The last reason said for holding `/exit` back.
     held_back: std::sync::Mutex<String>,
     home_empty: Held,
+    /// A chat was just seated: the panes are read at once, not at the next slow re-read.
+    pub(super) seated: tokio::sync::Notify,
 }
 
 /// Counted for one move: another attempt starts from none.
@@ -214,6 +216,12 @@ impl super::Host {
             Step::StartHome => self.start_home(seat).await,
             Step::Done => {
                 *self.moving.home_tries.lock().unwrap() = Tries::default();
+                let old = notes.as_ref().and_then(|n| n.old.as_ref());
+                if let Some(held) = old.filter(|_| !facts.home_up)
+                    && let Err(e) = crate::ended::unproved::add(data, held)
+                {
+                    say(data, &format!("{e:#}"));
+                }
                 self.finish(seat).await?;
                 // Taken back after an `/exit`, the old one may leave a moment later.
                 match facts.home_up {
@@ -398,6 +406,14 @@ impl super::Host {
 
     /// Gives the move up where no coordinator may be left to hear it: the standing leads do.
     async fn no_successor(&self, seat: &Seat, why: &str) -> Result<()> {
+        // Noted before the leads are told, one of whom may start the next one (#2409).
+        let data = &self.cfg.data_dir;
+        let old = seat_move::noted(data).filter(|n| n.attempt == seat.attempt);
+        if let Some(held) = old.and_then(|n| n.old)
+            && let Err(e) = crate::ended::unproved::add(data, &held)
+        {
+            say(data, &format!("{e:#}"));
+        }
         say(
             &self.cfg.data_dir,
             &format!(
@@ -437,7 +453,9 @@ impl super::Host {
             .await
             .is_some_and(|t| crate::program::screen::session_list(Some(program), &t));
         let why = match ansi.map(|a| crate::program::screen::typed(program, &a)) {
-            _ if listed => Some("its pane shows the program's list of sessions"),
+            _ if listed => Some(
+                "its pane shows the program's list of sessions: open the coordinator there (enter)",
+            ),
             Some(Some(false)) => None,
             Some(Some(true)) => Some("its prompt line holds an unsent draft"),
             Some(None) => Some("its prompt line is not on the screen (a dialog?)"),
@@ -596,6 +614,7 @@ impl super::Host {
                         return Ok(());
                     }
                     seat::write(data, &now.advance(&seat.attempt, at)?)?;
+                    self.moving.seated.notify_one();
                 }
                 now => bail!("the seat changed under this step: {now:?}"),
             }
@@ -1365,6 +1384,9 @@ mod tests {
                     assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
                     // No bare start command: the old one may run beside what it starts.
                     assert!(log.contains("look first with: claude agents"), "{log}");
+                    // Kept, so that no later start runs beside it.
+                    let why = crate::ended::unproved::refusal(dir.path()).unwrap();
+                    assert!(why.contains("no second coordinator is started"), "{why}");
                 }
                 false => {
                     let Read::Seat(now) = now else {
@@ -1374,6 +1396,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #2707: no event announces a chat, so the host is told to read its panes at once.
+    #[tokio::test]
+    async fn a_seated_chat_is_looked_for_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let starting = At::Starting {
+            place: place(),
+            word: "w".into(),
+        };
+        let seat = seat_at(dir.path(), starting);
+        let claim = json!({ "attempt": seat.attempt, "thread": "t" });
+        std::fs::write(dir.path().join("coordinator-claim.json"), claim.to_string()).unwrap();
+        host.seat_chat(&seat, "t".into()).unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(1), host.moving.seated.notified());
+        told.await.expect("told");
     }
 
     #[tokio::test]

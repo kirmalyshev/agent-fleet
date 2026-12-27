@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page} from 'playwright';
 import type {Flow} from '../src/rest.ts';
-import {didOfDays} from './didFixture.ts';
 import {rest} from './fleetFixture.ts';
 import {fakeHub, overflow, shortened, widen} from './harness.ts';
 
@@ -22,7 +21,7 @@ const flowNow = (): Flow => ({
 let flow = flowNow();
 const data = rest();
 let board: object = data;
-const {open} = fakeHub(path => ({'/board': board, '/flow': flow, '/did': didOfDays()})[path]);
+const {open} = fakeHub(path => ({'/board': board, '/flow': flow})[path]);
 beforeEach(() => {
   flow = flowNow();
   board = data;

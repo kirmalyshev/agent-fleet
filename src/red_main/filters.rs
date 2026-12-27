@@ -11,6 +11,54 @@ pub(super) fn read(text: &str) -> (Option<&str>, Option<Vec<&str>>) {
     (name, paths(text))
 }
 
+/// A workflow's name where the file says it plainly: `Some(None)` where it plainly has none,
+/// `None` where this reader cannot tell (#2628). Unlike [`read`], for who must not mistake one.
+pub(super) fn plain_name(text: &str) -> Option<Option<&str>> {
+    let mut lines = text
+        .lines()
+        .map(uncommented)
+        .filter(|l| !l.trim().is_empty())
+        .peekable();
+    // A whole document set in from the margin would hide its keys from the check below.
+    if lines.peek().is_some_and(|l| l.starts_with([' ', '\t'])) {
+        return None;
+    }
+    let mut name = None;
+    while let Some(line) = lines.next() {
+        if line.starts_with([' ', '\t']) || line == "---" {
+            continue;
+        }
+        // Every key at the margin is a bare word, or one of them could be `name` in disguise.
+        let (key, value) = line.split_once(':')?;
+        let bare = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        if !key.chars().all(bare) || !(value.is_empty() || value.starts_with(' ')) {
+            return None;
+        }
+        if key != "name" {
+            continue;
+        }
+        // A second name, or one that goes on in the next line.
+        if name.is_some() || lines.peek().is_some_and(|l| l.starts_with([' ', '\t'])) {
+            return None;
+        }
+        name = Some(plain_value(value.trim())?);
+    }
+    Some(name)
+}
+
+/// A one-line value that means what it shows: quoted with nothing to undo inside, or bare and
+/// not the start of another form.
+fn plain_value(v: &str) -> Option<&str> {
+    for quote in ['\'', '"'] {
+        if let Some(rest) = v.strip_prefix(quote) {
+            let inner = rest.strip_suffix(quote)?;
+            return (!inner.contains([quote, '\\'])).then_some(inner);
+        }
+    }
+    let other = ['>', '|', '&', '*', '!', '{', '[', '%', '@', '`'];
+    (!v.is_empty() && !v.starts_with(other) && !v.contains(": ")).then_some(v)
+}
+
 fn uncommented(line: &str) -> &str {
     if line.trim_start().starts_with('#') {
         return "";
@@ -97,5 +145,40 @@ pub(super) fn names(pattern: &str, file: &str) -> bool {
     match pattern.strip_suffix("**") {
         Some(folder) => file.starts_with(folder),
         None => pattern == file,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_is_read_only_where_the_file_says_it_plainly() {
+        for (text, name) in [
+            ("name: weekly\non:\n  push:\n", Some("weekly")),
+            ("name: 'Phone app' # the app\n", Some("Phone app")),
+            ("---\nname: \"web\"\n", Some("web")),
+            ("on:\n  push:\njobs:\n  a:\n    name: weekly\n", None),
+        ] {
+            assert_eq!(super::plain_name(text), Some(name), "{text:?}");
+        }
+        for text in [
+            "\"name\": weekly\n",
+            "'name': weekly\n",
+            "name : weekly\n",
+            "name:weekly\n",
+            "{name: weekly}\n",
+            "? name\n: weekly\n",
+            "  name: weekly\n",
+            "name: \"week\\x6cy\"\n",
+            "name: 'it''s'\n",
+            "name: >\n  weekly\n",
+            "name: weekly\n  report\n",
+            "name:\n  weekly\n",
+            "name: &n weekly\n",
+            "name: *n\n",
+            "name: \"a #1\"\n",
+            "name: a\nname: b\n",
+        ] {
+            assert_eq!(super::plain_name(text), None, "{text:?}");
+        }
     }
 }

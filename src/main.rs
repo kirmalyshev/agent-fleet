@@ -12,6 +12,7 @@ mod agent_id;
 mod asklog;
 mod assess;
 mod batch;
+mod battery;
 mod behind;
 mod bench;
 mod born;
@@ -62,6 +63,7 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod mask;
 mod merge;
 mod mux;
 mod orphanpr;
@@ -656,6 +658,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
         }
         Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Forget),
+            ..
+        } => return cli::coordinator::forget(&ctx.paths.dir),
+        Cmd::Coordinator {
             cmd: Some(CoordinatorCmd::Claim { word }),
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,
@@ -857,7 +863,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
-            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, &cfg.host, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -1360,7 +1366,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     if *json {
                         println!("{}", serde_json::to_string_pretty(&missing)?);
                     } else if !missing.is_empty() {
-                        print!("{}", ui::doctor(&missing));
+                        print!("{}", ui::doctor(&missing, &[]));
                     }
                     return Err(e);
                 }
@@ -1411,6 +1417,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                              commands since the limits went on, start it again or /clear"
                         ),
                     }),
+            );
+            f.extend(
+                client::stalled_replay(&ctx.paths.spool()).map(|detail| doctor::Finding {
+                    kind: "spool",
+                    subject: ctx.host_name(),
+                    detail,
+                }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             let host = ctx.host_name();
@@ -1476,6 +1489,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             }
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::free_lead_findings(&lead_watch::offered(
+                &state,
+                crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
+            )));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1724,7 +1741,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}", ui::doctor(&f));
+                print!(
+                    "{}{}",
+                    ui::doctor(&f, &doctor::shared_files(&state)),
+                    ui::heavy(&state, now)
+                );
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,
@@ -1752,6 +1773,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
+        Cmd::Said { .. } => return cli::said::said(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,

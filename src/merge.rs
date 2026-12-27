@@ -27,9 +27,9 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
-pub(crate) mod onedev;
 mod rebuild;
 mod serve;
+pub(crate) mod server;
 pub(crate) mod stack;
 
 pub(crate) use serve::serve;
@@ -282,7 +282,8 @@ pub struct Ask<'a> {
     pub hub: Option<&'a crate::state::State>,
     /// A fresh hub read for after the gate: `hub`'s snapshot is minutes old by then, and a
     /// verdict written meanwhile (a CHANGES, a READY at another sha) must still refuse. `None`
-    /// reuses `hub`; a read that fails refuses.
+    /// reuses `hub` for those, but never merges: the brake takes only a fresh read
+    /// (`last_state`). A read that fails refuses.
     pub hub_now: Option<&'a HubNow>,
     /// The machine fleet.toml's `[merge]`: used only when `repo`'s base branch has no fleet.toml.
     pub machine: &'a Config,
@@ -1724,12 +1725,14 @@ async fn main_gate(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    // The jobs of ended runs, shared by the looks of a merge and by the merges of a batch.
+    cache: &crate::red_main::Cache,
     // What was said of a red that lets it past: asked twice in a run, said once.
     told: &mut std::collections::BTreeSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
-    let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
+    let ci = crate::red_main::read(a.gh, a.repo, base, cache)
         .await
         .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
     for note in &ci.unread {
@@ -2053,6 +2056,22 @@ fn brake(a: &Ask<'_>, state: Option<&crate::state::State>) -> Result<()> {
     Ok(())
 }
 
+/// The state right before a merge goes out (#2714). `hub` is as old as the gate took, so it
+/// never stands in: a merge with a hub and no way to read it again is refused.
+async fn last_state(a: &Ask<'_>) -> Result<Option<crate::state::State>> {
+    let fresh = match &a.hub_now {
+        Some(f) => f().await,
+        None if a.hub.is_none() => return Ok(None),
+        None => None,
+    };
+    fresh.map(Some).ok_or_else(|| {
+        anyhow!(
+            "#{}: no fresh state right before the merge, so a STOP would not show: run it again",
+            a.pr
+        )
+    })
+}
+
 /// Every rule of one PR that needs no gate: the head asked for, no brake, the verdict, the
 /// review due and the pins.
 async fn admit(a: &Ask<'_>, pr: &Pr, say: &(dyn Fn(String) + Sync)) -> Result<Admitted> {
@@ -2108,17 +2127,14 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
-    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(a.repo) {
-        bail!(
-            "#{n}: agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
-            server.pr_url(n)
-        );
-    }
-    if let Some(server) = crate::forge::onedev_of(a.repo) {
+    if let Some(server) = crate::forge::remote_of(a.repo) {
         if covered.is_some() {
-            bail!("#{n}: no batch on OneDev: merge one pull request at a time");
+            bail!(
+                "#{n}: no batch on {}: merge one pull request at a time",
+                server.forge()
+            );
         }
-        return onedev::run(a, &server, detach, say).await;
+        return server::run(a, &server, detach, say).await;
     }
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
@@ -2145,7 +2161,8 @@ pub(crate) async fn run_detaching(
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
-        if mergeable != "UNKNOWN" {
+        // A batch works conflicts out here, so GitHub's answer is not waited for.
+        if mergeable != "UNKNOWN" || covered.is_some() {
             break;
         }
         tokio::time::sleep(a.tick * 6).await;
@@ -2158,10 +2175,11 @@ pub(crate) async fn run_detaching(
     };
     let pushed = conflicts || mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
+    let ci = covered.map(|c| c.ci.clone()).unwrap_or_default();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2218,11 +2236,17 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, &head, &mut told, say).await?;
+        main_gate(a, &pr.base, &head, &ci, &mut told, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
     }
+    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
+    // stops the merge.
+    last_state(a)
+        .await
+        .and_then(|state| brake(a, state.as_ref()))
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
     // Only the approved head: a push since then fails it.
     let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
     // One that failed or gave no answer may still have merged it: only the forge showing that
@@ -2325,7 +2349,9 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
     match (&m.commit, m.already) {
         (Some(c), false) => format!("{repo}#{pr} MERGED at {c} (head {})", m.head),
         (Some(c), true) => format!("{repo}#{pr} was already MERGED at {c} (head {})", m.head),
-        (None, _) => format!(
+        // A server says it is merged and not at which commit.
+        (None, true) => format!("{repo}#{pr} was already MERGED (head {})", m.head),
+        (None, false) => format!(
             "{repo}#{pr} merge issued at head {}, not seen MERGED yet",
             m.head
         ),
@@ -2716,6 +2742,18 @@ esac
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
+            let kept = hub.cloned();
+            let again = move || {
+                let s = kept.clone();
+                Box::pin(async move { s })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+                    >
+            };
+            let hub_now = match hub_now {
+                None if hub.is_some() => Some(&again as &HubNow),
+                given => given,
+            };
             let a = Ask {
                 gh: &gh,
                 repo: "o/r",
@@ -3084,6 +3122,39 @@ esac
         state.apply(&read.into_event());
         let (r, _) = f.run_review(&H[..9], None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// #2714: a STOP that comes after the merge's own look, while the gate runs, is seen right
+    /// before the merge; and with no state to ask then, nothing is merged.
+    #[tokio::test]
+    async fn a_stop_that_comes_while_the_gate_runs_merges_nothing() {
+        type Read = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+        >;
+        let f = Fake::new();
+        let clean = verdict_state(&f.head());
+        let mut stopped = clean.clone();
+        apply_agent(&mut stopped, "agent:h/s/lead", tell("lead", "STOP", "wait"));
+        for (later, says) in [(Some(stopped), "unread STOP"), (None, "no fresh state")] {
+            let f = Fake::new();
+            // The look after the gate still answers; the one before the merge is what differs.
+            let (first, asked) = (clean.clone(), std::sync::atomic::AtomicUsize::new(0));
+            let hub_now = move || {
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let s = if before {
+                    Some(first.clone())
+                } else {
+                    later.clone()
+                };
+                Box::pin(async move { s }) as Read
+            };
+            let (r, _) = f
+                .run_inner(&H[..9], None, None, Some(&clean), Some(&hub_now))
+                .await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{e}");
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
     }
 
     /// Stops the process a test's gate left, however the test ends.

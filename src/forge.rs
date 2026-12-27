@@ -27,6 +27,7 @@ pub use github::orphans::{
     close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
     orphan_pr_now,
 };
+pub(crate) use open::Landing;
 pub use open::{Check, OpenPr, Opened, Pr};
 pub use reads::*;
 pub use remote::Remote;
@@ -170,13 +171,31 @@ pub async fn closed_prs_headed(
     github::closed_prs_headed(gh, repo, sha, limit).await
 }
 
-/// What `repo`'s records (issues or pull requests) ended as. Only those closed are in the
-/// answer, and a read that failed is an `Err`.
-pub async fn record_states(
-    gh: &str,
-    repo: &str,
-    recs: &[u64],
-) -> Result<BTreeMap<u64, crate::event::TaskState>> {
+/// Where the forge says a record stands, and since when. A reopening has no date of the forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Told {
+    pub state: crate::event::RecordState,
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Told {
+    /// The end it gives a task: none while the record is open.
+    pub fn task_end(&self) -> Option<crate::event::TaskState> {
+        use crate::event::{RecordState, TaskState};
+        match self.state {
+            RecordState::Open => None,
+            RecordState::Completed => Some(TaskState::Completed),
+            RecordState::NotPlanned => Some(TaskState::Canceled),
+        }
+    }
+}
+
+/// How many records one query of [`record_states`] asks about.
+pub const RECORDS_A_QUERY: usize = 50;
+
+/// Where `repo`'s records (issues or pull requests) stand. One the forge did not answer for is
+/// not in the map, and a read that failed is an `Err`.
+pub async fn record_states(gh: &str, repo: &str, recs: &[u64]) -> Result<BTreeMap<u64, Told>> {
     github::states::record_states(gh, repo, recs).await
 }
 
@@ -215,13 +234,8 @@ pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
     }
 }
 
-/// The OneDev server the settings name for `repo`, if they do. An entry that cannot be read
-/// names none.
-pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
-    sources().onedev(repo).ok().flatten()
-}
-
-/// The server the settings name for `repo`, of either kind, if they do.
+/// The server the settings name for `repo`, of either kind, if they do. An entry that cannot be
+/// read names none.
 pub fn remote_of(repo: &str) -> Option<Remote> {
     sources().remote(repo).ok().flatten()
 }
@@ -231,11 +245,13 @@ pub fn required_jobs(repo: &str) -> Result<Vec<String>> {
     let Some(dir) = sources().config_dir else {
         return Ok(Vec::new());
     };
-    let entries = crate::fleet_config::forge_entries(&dir, "onedev")?;
-    let entry = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo));
-    Ok(entry
-        .and_then(|(_, e)| e.required_jobs.clone())
-        .unwrap_or_default())
+    for kind in ["onedev", "gitlab"] {
+        let entries = crate::fleet_config::forge_entries(&dir, kind)?;
+        if let Some((_, e)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) {
+            return Ok(e.required_jobs.clone().unwrap_or_default());
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// The machine's fleet.toml, as a refusal names it.
@@ -503,14 +519,7 @@ async fn onedev_looked(
         ))
     });
     let mut out = Vec::new();
-    // Said once per repository, here: the list is not compared with the server's.
-    let jobs = match entry.required_jobs.as_deref() {
-        Some(jobs) if !jobs.is_empty() => format!(
-            "A merge wants a green build of {} (required_jobs, a person's word: it is not compared with the server's) and of every other job of the commit",
-            jobs.join(", ")
-        ),
-        _ => "No required_jobs is named, so `agent-fleet merge` merges nothing there".into(),
-    };
+    let jobs = jobs_line(&entry);
     let (broken, what) = match checked {
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
@@ -533,6 +542,17 @@ fn onedev_server(
         bail!("its [forge] entry needs url (server and project) and token_file");
     };
     onedev::Server::new(url, token_file, home)
+}
+
+/// Said once per repository, by `doctor`: the list is not compared with the server's.
+fn jobs_line(entry: &crate::fleet_config::ForgeServer) -> String {
+    match entry.required_jobs.as_deref() {
+        Some(jobs) if !jobs.is_empty() => format!(
+            "A merge wants a green build of {} (required_jobs, a person's word: it is not compared with the server's) and of every other job of the commit",
+            jobs.join(", ")
+        ),
+        _ => "No required_jobs is named, so `agent-fleet merge` merges nothing there".into(),
+    }
 }
 
 /// The warning for a token's file that others on this computer can read.
@@ -598,8 +618,9 @@ async fn gitlab_looked(
         false,
         repo,
         format!(
-            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests. Agents open and review them; `agent-fleet merge` does not merge there yet{cannot}",
-            found.user
+            "GitLab answers and the token signs in as {}; {branch}. `dev prs` lists its merge requests, agents open, review and merge them. {}. A merge takes a branch of this project that holds its base, and a token that may push there{cannot}",
+            found.user,
+            jobs_line(&entry)
         ),
     ));
     out

@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+pub(crate) mod unproved;
+
+/// What a terminal program sets in its panes. A server started from a chat hands the chat's
+/// thread id on to every pane it opens, so who has one of these is in no chat.
+pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+
 /// A shell younger than this, or one that wrote output within it, still works.
 const SHELL_QUIET: Duration = Duration::from_secs(10 * 60);
 /// For a session told to stop to be gone from the records.
@@ -67,7 +73,7 @@ fn marks(var: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
         "TMUX",
         "AGENT_FLEET_AGENT",
     ];
-    crate::seat::PANE_MARKS
+    PANE_MARKS
         .into_iter()
         .chain(more)
         .filter_map(|k| Some((k.to_string(), var(k).filter(|v| !v.is_empty())?)))
@@ -128,6 +134,14 @@ fn var(env: &[u8], key: &str) -> Option<String> {
 /// Keeps what tells the session in `pane` apart. `Ok(None)`: no program there keeps records of
 /// its sessions, and the pane at its shell is the whole proof.
 pub(crate) async fn capture(sock: &Mux, pane: &str) -> Result<Option<Held>> {
+    match shell_of(sock, pane).await? {
+        Some(shell) => held_in(shell),
+        None => Ok(None),
+    }
+}
+
+/// The shell of `pane`, where its multiplexer tells processes.
+pub(crate) async fn shell_of(sock: &Mux, pane: &str) -> Result<Option<u32>> {
     if !sock.has_processes(pane) {
         return Ok(None);
     }
@@ -135,7 +149,12 @@ pub(crate) async fn capture(sock: &Mux, pane: &str) -> Result<Option<Held>> {
     let Some(shell) = got["process_info"]["shell_pid"].as_u64() else {
         bail!("herdr names no shell for {pane}");
     };
-    held_under(shell as u32, &platform::processes())
+    Ok(Some(shell as u32))
+}
+
+/// The session held under `shell`: it reads the process table, so it blocks.
+pub(crate) fn held_in(shell: u32) -> Result<Option<Held>> {
+    held_under(shell, &platform::processes())
 }
 
 /// The session of the process nearest under `shell` that wrote a record of one.

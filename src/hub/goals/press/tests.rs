@@ -643,13 +643,30 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
     why(press(&mut h, "p4", now(), undo));
     let told: Vec<&str> = (h.state.mail.values()).map(|m| m.msg.to.as_str()).collect();
     assert_eq!(told, [LEAD, LEAD]);
-    press(&mut h, "p5", now(), json!({"do": "clear", "note": note})).unwrap();
+    press(&mut h, "p5", now(), json!({"do": "seen", "notes": [note]})).unwrap();
     why(press(
         &mut h,
         "p6",
         now(),
-        json!({"do": "clear", "note": "x"}),
+        json!({"do": "seen", "notes": ["x"]}),
     ));
+    // What is right goes to who wrote it down, and only for a note said to be wrong.
+    let tell = json!({"do": "tell", "note": note, "words": "only for firms"});
+    why(press(&mut h, "p7", now(), tell.clone()));
+    let strike = json!({"do": "strike", "note": note});
+    let struck = press(&mut h, "p8", now(), strike).unwrap();
+    assert!(struck["strike"].is_string(), "{struck}");
+    assert_eq!(struck["told"], json!([LEAD]));
+    for (id, words) in [("p9", " ".to_string()), ("p9b", "a".repeat(501))] {
+        let refused = json!({"do": "tell", "note": note, "words": words});
+        why(press(&mut h, id, now(), refused));
+    }
+    let answer = press(&mut h, "p10", now(), tell).unwrap();
+    assert_eq!(answer["told"], json!([LEAD]));
+    let last = h.state.mail.values().map(|m| &m.msg);
+    let told: Vec<_> = last.filter(|m| m.text.contains("only for firms")).collect();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].to, LEAD);
 }
 
 #[test]
@@ -791,7 +808,7 @@ fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
     let mut h = hub();
     lead_says(&mut h, created(false));
     let shown = |h: &Hub| {
-        let board = serde_json::to_value(h.goals_board(now()).unwrap()).unwrap();
+        let board = serde_json::to_value(h.goals_board(now())).unwrap();
         let page = serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
         [board, page].map(|v| v.get("decisionsFailed").cloned())
     };
@@ -799,4 +816,77 @@ fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
     h.book_failed("no file".into());
     let said = Some(json!("the decisions cannot be read: no file"));
     assert_eq!(shown(&h), [said.clone(), said]);
+}
+
+/// The fleet of the view's tests over a log on disk, the book read; `closed` then holds commits.
+fn held_bed() -> crate::hub::commit::tests::Bed {
+    let bed = crate::hub::commit::tests::bed();
+    let mut h = bed.hub.lock().unwrap();
+    h.state = Log::new().s;
+    let state = h.state.clone();
+    h.take_book(state, Default::default(), None).unwrap();
+    drop(h);
+    bed
+}
+
+/// #2649: the book is a check, so it is fed at the fold: of two strikes, or two marks, that
+/// exclude each other, the second sees the first while it waits for its commit.
+#[tokio::test]
+async fn the_second_of_two_strikes_or_marks_is_refused_while_the_first_waits() {
+    let bed = held_bed();
+    let mut h = bed.hub.lock().unwrap();
+    lead_says(&mut h, created(false));
+    let note = lead_says(
+        &mut h,
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "yes".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        }),
+    );
+    bed.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let strike = json!({"do": "strike", "note": note});
+    press(&mut h, "p1", now(), strike.clone()).unwrap();
+    why(press(&mut h, "p2", now(), strike));
+    assert!(!h.store.waiting().is_empty());
+    drop(h);
+    bed.closed.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// #2649: what the hub remembers beside the state falls with a failed commit: the press is
+/// taken again, not answered as written already.
+#[tokio::test]
+async fn a_press_whose_commit_failed_is_taken_again() {
+    use std::sync::atomic::Ordering;
+    let bed = held_bed();
+    proposed_goal(&mut bed.hub.lock().unwrap());
+    while !bed.hub.lock().unwrap().store.waiting().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    bed.closed.store(true, Ordering::SeqCst);
+    bed.fail.store(true, Ordering::SeqCst);
+    {
+        let mut h = bed.hub.lock().unwrap();
+        press(&mut h, "p1", now(), not_a_goal()).unwrap();
+        assert_eq!(h.goal_presses.taken.len(), 1);
+        // Something for the commit that fails: a held close writes nothing yet.
+        h.clear_notes(&["x".into()]).unwrap();
+    }
+    bed.closed.store(false, Ordering::SeqCst);
+    while bed.hub.lock().unwrap().progress.borrow().failed == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    bed.fail.store(false, Ordering::SeqCst);
+    crate::hub::commit::tests::until_open(&bed).await;
+    let mut h = bed.hub.lock().unwrap();
+    assert!(h.goal_presses.taken.is_empty());
+    // A held close is no event: the person was answered, and it stays.
+    assert_eq!(h.goal_presses.held.len(), 1);
+    // The fleet of this test is in no log, so the rebuilt state may refuse it: not as a
+    // press written already.
+    let again = press(&mut h, "p1", now(), not_a_goal());
+    assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
 }

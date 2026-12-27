@@ -34,7 +34,11 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
+    /// The ones the person has not seen on the goals page.
     noted: Vec<decisions::NotedLine>,
+    /// How many "All notes" lists.
+    #[serde(rename = "notedAll")]
+    noted_all: usize,
     /// Why the decisions cannot be read; absent else, also while they are being read.
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
@@ -125,6 +129,7 @@ struct Project {
     #[serde(rename = "noGoal")]
     no_goal: NoGoalCounts,
     reached: usize,
+    dropped: usize,
 }
 
 #[derive(Serialize, Default)]
@@ -337,22 +342,20 @@ fn pull(reference: &str) -> Option<Pull> {
 }
 
 impl GoalsBoard {
-    /// The Inbox without the notes the operator cleared.
-    pub(super) fn without_noted(&mut self, cleared: &BTreeSet<String>) {
-        self.noted.retain(|n| !cleared.contains(&n.id));
+    /// Without the notes the person saw.
+    pub(super) fn without_noted(&mut self, seen: &BTreeSet<String>) {
+        self.noted
+            .retain(|n| !n.is_struck() && !seen.contains(&n.id));
     }
 }
 
-/// `board.goals`; `None` while there is no goal, so the board is as it was.
+/// `board.goals`, also of a fleet with no goal: a page that gets none talks to an older hub.
 pub(super) fn board(
     state: &State,
     held: &BTreeMap<String, press::HeldClose>,
     book: Option<&Book>,
     now: DateTime<Utc>,
-) -> Option<GoalsBoard> {
-    if state.goals.is_empty() {
-        return None;
-    }
+) -> GoalsBoard {
     let index = Index::new(state);
     let open = || state.goals.iter().filter(|(_, g)| !g.phase().ended());
     let mut rows: Vec<Row> = open().map(|(id, g)| index.row(id, g, now)).collect();
@@ -424,7 +427,8 @@ pub(super) fn board(
         }
     }
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
-    Some(GoalsBoard {
+    let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
+    GoalsBoard {
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
         leads: leads(state, now),
@@ -434,11 +438,12 @@ pub(super) fn board(
         counts,
         waiting,
         fresh,
-        noted: book.map_or_else(Vec::new, |b| decisions::noted(state, b)),
-    })
+        noted_all: noted.len(),
+        noted,
+    }
 }
 
-/// Every project with a goal row, a task with no goal or a goal that was reached, in the order
+/// Every project with a goal row, a task with no goal or a goal that ended, in the order
 /// of its first row; the ones with no row after them, by name.
 fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
     let mut all: BTreeMap<&str, Project> = BTreeMap::new();
@@ -448,11 +453,14 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
             decisions: OpenMade::default(),
             no_goal: NoGoalCounts::default(),
             reached: 0,
+            dropped: 0,
         })
     }
     for g in state.goals.values() {
-        if matches!(g.phase(), GoalPhase::Reached { .. }) {
-            entry(&mut all, &g.project).reached += 1;
+        match g.phase() {
+            GoalPhase::Reached { .. } => entry(&mut all, &g.project).reached += 1,
+            GoalPhase::Dropped { .. } => entry(&mut all, &g.project).dropped += 1,
+            _ => {}
         }
         // A goal that asks to be closed or changed is an open decision.
         let asks =
@@ -480,7 +488,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
         }
     }
     // A project whose only news is an open question has nothing to show under it here.
-    let shown = |p: &Project| p.no_goal.open > 0 || p.reached > 0;
+    let shown = |p: &Project| p.no_goal.open > 0 || p.reached + p.dropped > 0;
     out.extend(all.into_values().filter(shown));
     if let Some(book) = book {
         let made = decisions::made(state, book);
@@ -1087,11 +1095,14 @@ pub(super) async fn get_goal(
 
 impl Hub {
     /// `board.goals`, without what the person cleared from the list.
-    pub(super) fn goals_board(&self, now: DateTime<Utc>) -> Option<GoalsBoard> {
-        let mut goals = board(&self.state, &self.goal_presses.held, self.book.get(), now)?;
+    pub(super) fn goals_board(&self, now: DateTime<Utc>) -> GoalsBoard {
+        let mut goals = board(&self.state, &self.goal_presses.held, self.book.get(), now);
         goals.without_noted(&self.cleared_notes());
-        goals.decisions_failed = self.book.failure();
-        Some(goals)
+        // With no goal there is nothing of the book to show, so nothing to say it failed for.
+        if !self.state.goals.is_empty() {
+            goals.decisions_failed = self.book.failure();
+        }
+        goals
     }
 
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {

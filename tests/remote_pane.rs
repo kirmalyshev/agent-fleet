@@ -115,6 +115,8 @@ impl Fleet {
     }
 
     fn instance(&self, who: &str) -> String {
+        // The host on the hub's folder is of the hub's instance, so of its tmux server.
+        let who = if who == "near" { "hub" } else { who };
         let run = self.dir.path().file_name().unwrap().to_string_lossy();
         format!("{}{}", &who[..1], run.trim_start_matches(".tmp"))
     }
@@ -212,7 +214,7 @@ impl Fleet {
     }
 
     fn logs(&self) -> String {
-        (["hub", "far", "other"].iter())
+        (["hub", "far", "other", "near"].iter())
             .map(|n| {
                 let log = std::fs::read_to_string(self.path(&format!("{n}.log")));
                 format!("\n--- {n}\n{}", log.unwrap_or_default())
@@ -300,7 +302,16 @@ impl Fleet {
             .cloned()
     }
 
-    fn offered(&self, what: &str) {
+    /// How often the hub has said that host `far` offers its panes.
+    fn offers(&self) -> usize {
+        let logs = self.logs();
+        let offers = "hub: host far offers its panes";
+        logs.matches(offers).count() - logs.matches(&format!("{offers} no more")).count()
+    }
+
+    /// An offer beyond the `before` there were, and it stands. Count them before what ends one:
+    /// the hub can take a moment to see it end, and the old offer reads as standing (#2536).
+    fn offered(&self, what: &str, before: usize) {
         // The list alone does not say it: it waits a while for a host that left.
         let offers = "hub: host far offers its panes";
         self.until(what, || {
@@ -308,7 +319,7 @@ impl Fleet {
             let last = &logs[logs.rfind(offers)?..];
             let gone = last[offers.len()..].starts_with(" no more");
             let seat = self.seat(COORD)?;
-            (!gone && seat["reason"].is_null()).then_some(())
+            (self.offers() > before && !gone && seat["reason"].is_null()).then_some(())
         });
     }
 
@@ -371,6 +382,14 @@ impl Fleet {
     }
 }
 
+/// Replaces `file` in one step, as the program writes it: a host that reads it half written takes
+/// its panes as turned off and hangs up.
+fn rewrite(file: &std::path::Path, text: &str) {
+    let new = file.with_extension("new");
+    std::fs::write(&new, text).unwrap();
+    std::fs::rename(&new, file).unwrap();
+}
+
 /// A terminal: the master's end, and the one a program is given.
 fn terminal() -> (std::fs::File, OwnedFd) {
     let (mut master, mut slave) = (-1, -1);
@@ -402,7 +421,11 @@ type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn view(fleet: &Fleet) -> Socket {
-    let url = format!("ws://{}/board/pane?agent={COORD}", fleet.addr);
+    view_of(fleet, COORD).await
+}
+
+async fn view_of(fleet: &Fleet, agent: &str) -> Socket {
+    let url = format!("ws://{}/board/pane?agent={agent}", fleet.addr);
     let mut request = url.into_client_request().unwrap();
     let hex: String = fleet.token().bytes().map(|b| format!("{b:02x}")).collect();
     let headers = request.headers_mut();
@@ -410,6 +433,34 @@ async fn view(fleet: &Fleet) -> Socket {
     let offered = format!("agent-fleet.pane, token.{hex}");
     headers.insert("sec-websocket-protocol", offered.parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
+}
+
+/// A view of the far pane up to the first message `wanted`, and what came until then. Opened
+/// again as the page does while the far host dials in again (#2688): `gone` without `final`.
+async fn view_until(fleet: &Fleet, wanted: impl Fn(&Value) -> bool) -> (Socket, Vec<Value>) {
+    const TRIES: u32 = 120;
+    let mut last = Value::Null;
+    for _ in 0..TRIES {
+        let mut v = view(fleet).await;
+        let mut said = Vec::new();
+        while let Some(message) = next(&mut v).await {
+            if message["type"] == "gone" {
+                assert!(message["final"].is_null(), "{message}");
+                last = message;
+                break;
+            }
+            let is = wanted(&message);
+            said.push(message);
+            if is {
+                return (v, said);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "no view in {TRIES} tries, the last end: {last}{}",
+        fleet.logs()
+    );
 }
 
 /// The next message of the hub's; `None` once it closed.
@@ -576,7 +627,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         "{said}"
     );
     assert_eq!(mode(&fleet.path("far/cfg/pane-token")), 0o600);
-    fleet.offered("the far host connects");
+    fleet.offered("the far host connects", 0);
     // Minting cut nothing off: what the far host sees still arrives.
     let lead = fleet.agent("far", "lead");
     fleet.until("the far host still reports", || {
@@ -669,6 +720,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
 
     // The token is taken away: the open view ends and the host is refused.
     let lines = std::fs::read_to_string(&table).unwrap();
+    let before = fleet.offers();
     std::fs::write(&table, "").unwrap();
     let end = loop {
         let said = next(&mut again).await.expect("closed with no word");
@@ -684,11 +736,12 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
             .map(|_| ())
     });
     std::fs::write(&table, lines).unwrap();
-    fleet.offered("the token is back");
+    fleet.offered("the token is back", before);
 
     // Its owner turns it off: the open view ends for good, at once.
     let mut last = view(&fleet).await;
     message(&mut last, "terminal.frame").await;
+    let before = fleet.offers();
     let asked = Instant::now();
     fleet.run("far", &["panes", "off"]);
     let end = loop {
@@ -706,7 +759,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
 
     // On again: the link is written again, so `doctor` does not say what was.
     fleet.as_person("far", &["panes", "on", token_file.to_str().unwrap()], "");
-    fleet.offered("turned on again");
+    fleet.offered("turned on again", before);
     let link = fleet.path("far/data/panes-link");
     fleet.until("the link is noted", || {
         std::fs::read_to_string(&link)
@@ -784,7 +837,7 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     fleet.run("hub", &["mint-token", "panes:far", "--out", out]);
     let said = fleet.as_person("far", &["panes", "on", out], "");
     assert!(said.contains("exit=0"), "{said}");
-    fleet.offered("the far host connects");
+    fleet.offered("the far host connects", 0);
 
     // Typing is a person's to turn on: not an agent's, not a script's, and not without `yes`.
     let setting = fleet.path("far/cfg/panes.toml");
@@ -815,9 +868,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     };
     // A view that types: the second `machine`, before the first frame.
     let typed_view = async || {
-        let mut v = view(&fleet).await;
-        assert_eq!(message(&mut v, "machine").await["typing"], false);
-        assert_eq!(message(&mut v, "machine").await["typing"], true);
+        let types = |m: &Value| m["type"] == "machine" && m["typing"] == true;
+        let (mut v, said) = view_until(&fleet, types).await;
+        let first = said.iter().find(|m| m["type"] == "machine").unwrap();
+        assert_eq!(first["typing"], false);
         // Any frame: what was typed has written over the pane's first words.
         beaten(&mut v).await;
         v
@@ -882,6 +936,7 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     }
 
     // A cut line: what was typed into it is never typed afterwards.
+    let before = fleet.offers();
     line.cut();
     say(
         &mut page,
@@ -890,12 +945,12 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     .await;
     assert!(ended(&mut page).await["final"].is_null());
     line.mend();
-    fleet.offered("the far host is back");
+    fleet.offered("the far host is back", before);
     let mut page = typed_view().await;
 
     // The word goes while the view is open: nothing more is written, and the view ends for the
     // page to come back to, reading.
-    std::fs::write(&setting, &reads).unwrap();
+    rewrite(&setting, &reads);
     let asked = Instant::now();
     say(
         &mut page,
@@ -907,10 +962,14 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     // The host looks each second; a loaded machine takes its time over the rest.
     eprintln!("the view ended {:?} after the word went", asked.elapsed());
     assert!(asked.elapsed() < Duration::from_secs(20), "{end}");
-    let mut read = view(&fleet).await;
-    message(&mut read, "answers").await;
-    let first = next(&mut read).await.unwrap();
-    assert_eq!(first["type"], "terminal.frame", "{first}");
+    let framed = |m: &Value| m["type"] == "terminal.frame";
+    let (mut read, said) = view_until(&fleet, framed).await;
+    let kinds: Vec<_> = said.iter().map(|m| m["type"].clone()).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["answers", "terminal.frame"],
+        "{kinds:?}"
+    );
     say(
         &mut read,
         json!({"type": "text", "text": "while-reading\r", "n": 7}),
@@ -919,13 +978,13 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     assert_eq!(message(&mut read, "refused").await["n"], 7);
 
     // Off is anybody's, an agent's too.
-    std::fs::write(&setting, &typing).unwrap();
+    rewrite(&setting, &typing);
     let (done, said) = fleet.as_agent("far", &["panes", "typing", "off"]);
     assert!(done, "{said}");
     assert_eq!(std::fs::read_to_string(&setting).unwrap(), reads);
 
     // A shell in the agent's pane gets nothing.
-    std::fs::write(&setting, &typing).unwrap();
+    rewrite(&setting, &typing);
     let mut page = typed_view().await;
     let shell = format!("cat >> {}", fleet.path("got-shell").display());
     fleet.tmux("far", &["respawn-pane", "-k", "-t", &pane, &shell]);
@@ -972,4 +1031,104 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         logs.contains("host: agent:far/s/coordinator is typed into"),
         "{logs}"
     );
+}
+
+/// #2500: a host on the hub's own data folder under a name that is not the machine's. Its pane
+/// is this machine's while it runs, and another computer's while it does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_of_the_hubs_folder_under_another_name_opens_here() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "no tmux"
+        );
+        eprintln!("skipped: no tmux");
+        return;
+    }
+    let (fleet, _line) = Fleet::start();
+    std::fs::create_dir_all(fleet.path("near/cfg")).unwrap();
+    std::fs::write(
+        fleet.path("near/cfg/fleet.toml"),
+        "mux = \"tmux\"\nsession = \"s\"\n",
+    )
+    .unwrap();
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    let server = format!("t/tmux-{uid}/agent-fleet-{}", fleet.instance("near"));
+    fleet.watch.tmux(&fleet.path(&server));
+    let window = ["-x", "100", "-y", "30", "sleep 900"];
+    fleet.tmux(
+        "near",
+        &[&["new-session", "-d", "-s", "s"][..], &window].concat(),
+    );
+    let host = || {
+        let mut host = fleet.command("near");
+        host.env("AGENT_FLEET_HOME", fleet.path("hub/data"))
+            .args(["host", "--session", "s", "--host-name", "near"])
+            .args(["--hub", &format!("http://{}", fleet.addr), "--token-file"])
+            .arg(fleet.path("hub/data/token"))
+            .stdout(Stdio::null())
+            .stderr(fleet.log("near"));
+        let child = host.spawn().unwrap();
+        fleet.watch.process(child.id());
+        child
+    };
+    let started = Instant::now();
+    let mut running = host();
+    let pid = format!("\"pid\":{},", running.id());
+    fleet.until("the host says its name", || {
+        let said = std::fs::read_to_string(fleet.path("hub/data/host-here.json")).ok()?;
+        said.contains(&pid).then_some(())
+    });
+    eprintln!("said its name {:?} after its start", started.elapsed());
+
+    const BOSS: &str = "agent:near/s/boss";
+    fleet.agent("near", "boss");
+    let role = json!({
+        "id": "01ARZ3NDEKTSV4RRFFQ69G5FA2", "v": 1, "ts": "2030-01-01T00:00:00Z",
+        "actor": {"kind": "agent", "id": BOSS}, "project": "p", "type": "agent.role",
+        "data": {"agent": BOSS, "level": "domain-lead", "domain": "here"},
+    });
+    let here = || {
+        let seat = fleet.seat(BOSS)?;
+        (seat["remote"].is_null() && seat["reason"].is_null()).then_some(())
+    };
+    fleet.until("its pane is this machine's", || {
+        let (status, _) = fleet.http("POST", "/events", &fleet.token(), &role.to_string());
+        (status == 200).then(here)?
+    });
+
+    let typed = async |word: &str| {
+        let mut seen = view_of(&fleet, BOSS).await;
+        screen(&mut seen, "ready-to-be-read").await;
+        let said = json!({"type": "text", "text": word, "n": 1}).to_string();
+        seen.send(Message::Text(said.into())).await.unwrap();
+        fleet.until("the pane got it", || {
+            let got = std::fs::read_to_string(fleet.path("got-boss")).ok()?;
+            got.contains(word).then_some(())
+        });
+        seen
+    };
+    let mut open = typed("first").await;
+
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let end = loop {
+        let said = next(&mut open).await.expect("closed with no word");
+        if said["type"] == "gone" {
+            break said;
+        }
+    };
+    let why = end["reason"].as_str().unwrap();
+    assert!(why.contains("another computer"), "{end}");
+    assert!(end["final"].is_null(), "{end}");
+    fleet.until("another computer", || {
+        fleet.seat(BOSS).filter(|s| s["remote"] == true)
+    });
+
+    let mut running = host();
+    fleet.until("it is back", here);
+    typed("second").await;
+    running.kill().unwrap();
+    running.wait().unwrap();
 }

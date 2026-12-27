@@ -38,15 +38,17 @@ use crate::store::{Store, UnknownCursor};
 mod app;
 mod book;
 mod chats;
+mod commit;
 mod files;
 mod fonts;
 mod goals;
 mod link;
 mod panes;
 mod phones;
+mod said;
 mod wait;
 
-/// How many recent `POST /events` timings the hub keeps for its percentiles.
+/// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
 
 pub struct Hub {
@@ -82,6 +84,8 @@ pub struct Hub {
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
+    /// What `look_at_own_host` last found: served beside the state, never stored.
+    runs: Option<crate::state::HubRuns>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
     /// The `/board` requests kept until the board is another one.
@@ -111,6 +115,10 @@ pub struct Hub {
     instance: Option<String>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
+    /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
+    committer: Option<Arc<commit::Committer>>,
+    /// How far it got, for the answers that wait.
+    progress: tokio::sync::watch::Sender<commit::Progress>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -379,7 +387,10 @@ impl Hub {
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
+            runs: None,
             board_cache: [None, None],
+            committer: None,
+            progress: Default::default(),
             waiters: wait::Waiters::default(),
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
@@ -549,6 +560,13 @@ impl Hub {
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
         vitals["events"] = json!(self.events);
+        let failed = self.progress.borrow().failed;
+        if failed > 0 {
+            vitals["commit_failures"] = json!(failed);
+        }
+        if let Some(since) = self.store.closed_since() {
+            vitals["cannot_write_since"] = json!(since);
+        }
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
@@ -636,6 +654,9 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
+        if matches!(e.body, Known::SaidKept(_)) {
+            return self.keep_said(e);
+        }
         if let Some(id) = self.refuses_note(&e)? {
             return Ok(Accepted {
                 id,
@@ -953,9 +974,12 @@ impl Hub {
         if let Some(book) = self.book.get_mut() {
             book.apply(&self.state, &e);
         }
-        let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
-        let _ = self.tx.send((e.id.clone(), json));
-        self.waiters.changed();
+        // A write that waits for its commit is sent after it (`commit`).
+        if !self.store.is_deferred() {
+            let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
+            let _ = self.tx.send((e.id.clone(), json));
+            self.waiters.changed();
+        }
         Ok(Accepted {
             id: e.id,
             duplicate: false,
@@ -1386,9 +1410,11 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+    fn clear_notes(&mut self, ids: &[String]) -> Result<(), Reject> {
         let mut cleared = self.cleared_notes();
-        if !cleared.insert(id.to_string()) {
+        let before = cleared.len();
+        cleared.extend(ids.iter().cloned());
+        if cleared.len() == before {
             return Ok(());
         }
         let internal = |e: String| Reject::Internal(e);
@@ -1859,7 +1885,7 @@ impl Hub {
                 )
                 .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
-                eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
+                self.complain(format_args!("the held answer to {ask} was not sent: {e:?}"));
                 all = false;
             }
         }
@@ -1915,7 +1941,7 @@ impl Hub {
             .collect();
         for e in due {
             if let Err(err) = self.append(e) {
-                eprintln!("agent-fleet hub: an answer was not handed on: {err:?}");
+                self.complain(format_args!("an answer was not handed on: {err:?}"));
             }
         }
     }
@@ -1995,6 +2021,61 @@ const CLEARED: &str = "board.notes.cleared";
 /// while the machine does.
 const SEND_POLL: Duration = Duration::from_millis(250);
 const SEND_RETRY: Duration = Duration::from_secs(5);
+
+/// Compares this hub's commit with the one the host of its machine reports (#2507). `name` is the
+/// node name, as `panes` takes it: a host under another name is not found, and nothing is said.
+async fn look_at_own_host(
+    hub: &Shared,
+    name: &str,
+    commit: Option<&str>,
+    clone: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    proved: &mut Option<String>,
+) {
+    let (theirs, last) = {
+        let hub = hub.lock().unwrap();
+        let host = hub.state.hosts.get(name);
+        (host.and_then(|h| h.commit.clone()), hub.runs.clone())
+    };
+    let differs = commit.zip(theirs).filter(|(ours, theirs)| ours != theirs);
+    let runs = match differs {
+        None => None,
+        // Git answered for this commit of the host, whichever way: it is not asked again.
+        Some((_, theirs)) if proved.as_ref() == Some(&theirs) => return,
+        Some((ours, theirs)) => {
+            let says = format!("agent-fleet - {theirs}");
+            let older = match crate::update::can_follow(clone, Some(ours), &says).await {
+                Ok(()) => Some(true),
+                // Proved not older: a restart of the hub would bring it nothing.
+                Err(Refusal::Definite(_)) => None,
+                Err(Refusal::Retry(_)) => Some(false),
+            };
+            // "Cannot tell" is no proof: asked again at the next look.
+            *proved = (older != Some(false)).then(|| theirs.clone());
+            older.map(|older| crate::state::HubRuns {
+                host: name.into(),
+                commit: ours.into(),
+                since: last.map_or(now, |l| l.since),
+                host_commit: theirs,
+                older,
+            })
+        }
+    };
+    hub.lock().unwrap().runs = runs;
+}
+
+/// Apart from the sending loop, which must not wait for git.
+async fn look_at_own_host_forever(hub: Shared) {
+    let name = panes::Local::default().host;
+    let mut proved = None;
+    loop {
+        let clone = crate::update::clone_dir();
+        let commit = crate::cmdline::COMMIT;
+        let now = chrono::Utc::now();
+        look_at_own_host(&hub, &name, commit, &clone, now, &mut proved).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
 
 async fn send_due_forever(hub: Shared) {
     loop {
@@ -2490,6 +2571,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.local.data = db.parent().map(Path::to_owned);
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
     let own_prices = crate::fleet_config::machine_dir(&instance)
@@ -2535,6 +2617,7 @@ pub async fn serve(
         std::fs::write(f, format!("http://{}\n", hub_file_addr(&bound)?))?;
     }
     let shared: Shared = Arc::new(Mutex::new(hub));
+    commit::start(&shared, db, Box::new(|_| Ok(())))?;
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
@@ -2542,6 +2625,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    tokio::spawn(look_at_own_host_forever(shared.clone()));
     book::start(&shared, db);
     tokio::spawn(read_tallies(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
@@ -2575,7 +2659,8 @@ pub async fn serve(
                         .release();
                     tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(200)));
                     // Between requests: one that writes twice (an answer) is not cut in half.
-                    let _held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    held.drain();
                     eprintln!("agent-fleet hub: binary replaced; starting the new one");
                     restart_in_place(&at)
                 },
@@ -2715,9 +2800,12 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     let links = Arc::new(link::Links::default());
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
+        .route("/events/batch", post(post_batch))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/decisions", get(get_decisions))
+        .route("/said", get(said::get_said))
+        .route("/said/forget", post(said::post_forget))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/assess", get(get_assess))
@@ -2737,6 +2825,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
             get(goals::decisions::get_decisions),
@@ -2757,6 +2846,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .merge(phones::operator_routes())
         .route("/ui/code", post(link::make).layer(Extension(links.clone())))
+        .layer(middleware::from_fn_with_state(
+            hub.clone(),
+            commit::committed,
+        ))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -3179,18 +3272,18 @@ fn board_json(
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
-    put(
-        &mut body,
-        b"{\"findings\":",
-        &crate::doctor::findings(s, now),
-    )?;
+    let mut findings = crate::doctor::findings(s, now);
+    findings.extend(
+        hub.runs
+            .as_ref()
+            .and_then(|h| crate::doctor::hub_finding(h, now)),
+    );
+    put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = hub.goals_board(now) {
-        put(&mut body, b",\"goals\":", &goals)?;
-    }
+    put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
@@ -3504,6 +3597,7 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
+    said::prepare(&mut raw);
     let stamped = stamp_at_head(gh, &mut raw).await;
     let search = hub.lock().unwrap().to_search(&raw);
     let seen = match search {
@@ -3554,24 +3648,79 @@ async fn post_event(
     let started = Instant::now();
     let gh = crate::forge::program();
     let result = take(&hub, &gh, raw, &scope).await;
-    let mut h = hub.lock().unwrap();
-    let outcome = match &result {
-        Ok(a) if a.duplicate => "duplicate",
-        Ok(_) => "accepted",
-        Err(Reject::BadRequest(_)) => "400",
-        Err(Reject::Forbidden(_)) => "403",
-        Err(Reject::Conflict(_)) => "409",
-        Err(Reject::Internal(_)) => "500",
+    let (status, outcome, body) = verdict(result);
+    hub.lock().unwrap().record(outcome, started);
+    (status, Json(body)).into_response()
+}
+
+/// What the hub says of one event it was sent: the status, its name in the counters, the body.
+fn verdict(result: Result<Accepted, Reject>) -> (StatusCode, &'static str, Value) {
+    let (status, outcome, why) = match result {
+        Ok(a) => {
+            let outcome = if a.duplicate { "duplicate" } else { "accepted" };
+            let body = json!({ "id": a.id, "duplicate": a.duplicate });
+            return (StatusCode::OK, outcome, body);
+        }
+        Err(Reject::BadRequest(m)) => (StatusCode::BAD_REQUEST, "400", m),
+        Err(Reject::Forbidden(m)) => (StatusCode::FORBIDDEN, "403", m),
+        Err(Reject::Conflict(m)) => (StatusCode::CONFLICT, "409", m),
+        Err(Reject::Internal(m)) => (StatusCode::INTERNAL_SERVER_ERROR, "500", m),
     };
-    h.record(outcome, started);
-    drop(h);
-    match result {
-        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate })).into_response(),
-        Err(Reject::BadRequest(m)) => error(StatusCode::BAD_REQUEST, &m),
-        Err(Reject::Forbidden(m)) => error(StatusCode::FORBIDDEN, &m),
-        Err(Reject::Conflict(m)) => error(StatusCode::CONFLICT, &m),
-        Err(Reject::Internal(m)) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+    (status, outcome, json!({ "error": why }))
+}
+
+/// The most lines of one `POST /events/batch` the hub takes.
+const BATCH_LINES: usize = 100;
+
+/// After this long a batch begins no further line: its sender waits `client::post_timeout`.
+const BATCH_BEGINS: Duration = Duration::from_secs(3);
+
+/// `POST /events/batch` (#2676): many events in one request, so that a replayed spool waits for
+/// one commit and not for one per line.
+async fn post_batch(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    EventJson(mut body): EventJson,
+) -> Response {
+    let Some(Value::Array(lines)) = body.get_mut("events").map(Value::take) else {
+        return error(StatusCode::BAD_REQUEST, "no `events` list");
+    };
+    let gh = crate::forge::program();
+    let results = take_batch(&hub, &gh, lines, &scope, BATCH_BEGINS).await;
+    Json(json!({ "results": results })).into_response()
+}
+
+/// Takes `lines` in order, each as `take` takes a single post, and answers them from the first:
+/// `status`, and what `POST /events` would have said, with the id that was sent on a refusal
+/// too. The answer is shorter than the request where the hub stopped: before a line that would
+/// answer 500, after `BATCH_LINES`, or once `begins` has passed. The first line is always begun.
+async fn take_batch(
+    hub: &Shared,
+    gh: &str,
+    lines: Vec<Value>,
+    scope: &Scope,
+    begins: Duration,
+) -> Vec<Value> {
+    let began = Instant::now();
+    let mut results = Vec::new();
+    for raw in lines.into_iter().take(BATCH_LINES) {
+        if !results.is_empty() && began.elapsed() >= begins {
+            break;
+        }
+        let started = Instant::now();
+        let id = raw["id"].clone();
+        let (status, outcome, mut body) = verdict(take(hub, gh, raw, scope).await);
+        hub.lock().unwrap().record(outcome, started);
+        if status.is_server_error() {
+            break;
+        }
+        body["status"] = status.as_u16().into();
+        if !status.is_success() {
+            body["id"] = id;
+        }
+        results.push(body);
     }
+    results
 }
 
 #[derive(Deserialize)]
@@ -3604,7 +3753,12 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
 
 /// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
 async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
-    let state = hub.lock().unwrap().state.clone();
+    let state = {
+        let hub = hub.lock().unwrap();
+        let mut state = hub.state.clone();
+        state.hub = hub.runs.clone();
+        state
+    };
     // For a caller that must run the same build as the hub (#2227).
     let build = [("x-agent-fleet-build", crate::cmdline::build())];
     (build, zipped_json(&headers, &state)).into_response()
@@ -3964,7 +4118,12 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         let hub = hub.lock().unwrap();
         let rx = hub.tx.subscribe();
         match hub.store.after(q.after.as_deref(), usize::MAX >> 1) {
-            Ok(backlog) => (backlog, rx),
+            Ok(mut backlog) => {
+                // Committed and not yet sent: it comes live, and must not come twice.
+                let unsent = hub.store.waiting_ids();
+                backlog.retain(|e| !unsent.contains(&e.id));
+                (backlog, rx)
+            }
             Err(e) => return read_error(e),
         }
     };
@@ -4517,6 +4676,87 @@ mod tests {
 
     fn hub() -> Hub {
         Hub::new(Store::memory().unwrap()).unwrap()
+    }
+
+    /// #2507: the hub of a machine whose host runs a newer program says so after an hour.
+    #[tokio::test]
+    async fn a_hub_older_than_the_host_of_its_machine_is_a_finding_after_an_hour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        let commit = |m| {
+            git(&["commit", "-q", "--allow-empty", "-m", m]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let old = commit("one");
+        // A clone that has not fetched what the host runs yet.
+        let behind = tempfile::tempdir().unwrap();
+        let behind = behind.path().to_str().unwrap();
+        git(&["clone", "-q", ".", behind]);
+        let new = commit("two");
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "a", "disk_free": 1, "disk_total": 1, "agents": 1, "commit": new }))
+        .unwrap();
+        let health = Envelope::new(host, "p", Known::HostHealth(health));
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let now = chrono::Utc::now();
+        let found = |at| {
+            let runs = shared.lock().unwrap().runs.clone();
+            runs.and_then(|r| crate::doctor::hub_finding(&r, at))
+        };
+        let hour = chrono::Duration::hours(1);
+
+        let mut proved = None;
+        let look = async |name, ours: &str, clone, proved: &mut Option<String>| {
+            look_at_own_host(&shared, name, Some(ours), clone, now, proved).await
+        };
+
+        // Another name and the same commit say nothing, and ask git nothing.
+        look("b", &old, tmp.path(), &mut proved).await;
+        look("a", &new, tmp.path(), &mut proved).await;
+        assert!(found(now + hour).is_none() && proved.is_none());
+
+        // A hub newer than its host says nothing, and that proof is kept: with no clone to ask,
+        // a second look would otherwise say "another".
+        let newest = commit("three");
+        look("a", &newest, tmp.path(), &mut proved).await;
+        look("a", &newest, Path::new("/nonexistent"), &mut proved).await;
+        assert!(found(now + hour).is_none());
+
+        proved = None;
+        look("a", &old, tmp.path(), &mut proved).await;
+        assert!(found(now).is_none(), "not yet an hour");
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("an older program"), "{said}");
+
+        // A commit the clone does not have proves nothing, and is asked about again.
+        proved = None;
+        shared.lock().unwrap().runs = None;
+        look("a", &old, Path::new(behind), &mut proved).await;
+        assert!(proved.is_none());
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("another program"), "{said}");
+        git(&["-C", behind, "fetch", "-q"]);
+        look("a", &old, Path::new(behind), &mut proved).await;
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("an older program"), "{said}");
     }
 
     impl Hub {
@@ -6716,6 +6956,16 @@ mod tests {
         }
     }
 
+    /// #2655: a page that gets no `goals` says the hub is older than goals.
+    #[tokio::test]
+    async fn the_board_of_a_fleet_with_no_goal_still_sends_goals() {
+        let (base, http) = board_server(hub()).await;
+        let board = http.get(format!("{base}/board")).bearer_auth("tok");
+        let body: Value = board.send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["goals"]["rows"], json!([]));
+        assert_eq!(body["goals"]["counts"]["goals"], 0);
+    }
+
     #[tokio::test]
     async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
         let mut h = hub();
@@ -7195,6 +7445,7 @@ console.log("ok");
                 repos: vec!["o/r".into()],
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
@@ -7202,6 +7453,7 @@ console.log("ok");
                 succeeds: true,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: Some(now),

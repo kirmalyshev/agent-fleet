@@ -26,6 +26,7 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: None,
     maxrss_unit: 1024,
     oom_score: None,
     lower_shell: None,
@@ -51,6 +52,10 @@ pub fn started(_: u32) -> Option<DateTime<Utc>> {
 }
 
 pub fn started_exact(_: u32) -> Option<DateTime<Utc>> {
+    None
+}
+
+pub fn started_beside_files(_: u32) -> Option<DateTime<Utc>> {
     None
 }
 
@@ -214,5 +219,9 @@ pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()>
 }
 
 pub fn listener(_: u16) -> Option<u32> {
+    None
+}
+
+pub fn power() -> Option<super::Power> {
     None
 }

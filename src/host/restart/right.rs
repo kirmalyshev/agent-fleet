@@ -276,7 +276,7 @@ impl Host {
             Source::Coordinator => match may_start_coordinator(&self.cfg.data_dir) {
                 MayStart::Yes => start.coordinator = true,
                 MayStart::No => return Ok(None),
-                MayStart::Unreadable(why) => return Err(why),
+                MayStart::Unreadable(why) | MayStart::Unproved(why) => return Err(why),
             },
             Source::Profile { profile, repo } => {
                 let prof = self.profile_checked(&record.kind, profile, repo)?;
@@ -651,10 +651,19 @@ impl Host {
             }
             tokio::time::sleep(WAITS.poll).await;
         }
-        if start.coordinator && may_start_coordinator(&self.cfg.data_dir) != MayStart::Yes {
-            return Err(Stop::Fail(
-                "the coordinator's seat moved: not started".into(),
-            ));
+        if start.coordinator {
+            // The old one has left its pane: the reason is what somebody acts on.
+            match may_start_coordinator(&self.cfg.data_dir) {
+                MayStart::Yes => {}
+                MayStart::No => {
+                    return Err(Stop::Fail(
+                        "the coordinator's seat moved: not started".into(),
+                    ));
+                }
+                MayStart::Unreadable(why) | MayStart::Unproved(why) => {
+                    return Err(Stop::Fail(why));
+                }
+            }
         }
         self.restart_move(id, Move::Start);
         self.right_shell(agent, pane, &start).await?;
