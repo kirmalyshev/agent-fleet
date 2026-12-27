@@ -1349,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rotation_threshold_defaults_to_400k_unless_the_machine_sets_it() {
+    fn the_rotation_threshold_defaults_unless_the_machine_sets_it() {
         let dir = tempfile::tempdir().unwrap();
         let default = Some(DEFAULT_ROTATE_AT_TOKENS);
         assert_eq!(coordinator_rotate_at_tokens(dir.path()).unwrap(), default);
