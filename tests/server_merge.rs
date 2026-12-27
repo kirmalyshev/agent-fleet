@@ -65,7 +65,7 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             } else if at.starts_with("/api/v4/") && t.join("echo").exists() {
                 // A server that says back what it was sent.
                 (
-                    "401 Unauthorized",
+                    "403 Forbidden",
                     format!(r#"{{"message":"bad {}"}}"#, headers.join(" ")),
                 )
             } else if at.starts_with("/api/v4/") {
@@ -650,7 +650,11 @@ fn repo_add_connects_a_gitlab_project_and_says_what_is_still_to_do() {
 
     std::fs::write(fleet.at().join("echo"), "").unwrap();
     let (ok, said) = add(&url);
-    assert!(!ok && said.contains("401"), "{said}");
+    // The server's words are shown, and the token in them is not.
+    assert!(
+        !ok && said.contains("403") && said.contains("bad "),
+        "{said}"
+    );
     assert!(!said.contains("glpat-s3cret"), "{said}");
 
     // Another address is not written over the entry, and the token's file is left as it is.
