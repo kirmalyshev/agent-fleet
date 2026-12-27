@@ -177,6 +177,8 @@ fn a_spare_worker_is_no_session() {
     f.roster(&[(B, 1004, "spare", String::new())]);
     assert_eq!(f.records().unwrap().live, Vec::new());
     f.job(B, None, "none");
+    // An entry that is gone by the time it is looked at, as after `claude rm`.
+    std::os::unix::fs::symlink("gone", f.0.path().join("jobs/removed")).unwrap();
     let live = f.records().unwrap().live;
     assert_eq!(live.len(), 1, "a session born in the list: {live:?}");
     assert_eq!(live[0].job.as_deref(), Some("a01fda05"));

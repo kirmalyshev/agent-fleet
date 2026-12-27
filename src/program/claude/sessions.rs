@@ -156,12 +156,12 @@ fn records(folder: &Path) -> Result<Records> {
     }
     for job in entries(&folder.join("jobs"))? {
         // Beside the jobs' folders there are files of its own (`pins.json`).
-        let meta = std::fs::metadata(&job);
-        if !meta
-            .with_context(|| format!("read {}", job.display()))?
-            .is_dir()
-        {
-            continue;
+        match std::fs::metadata(&job) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            // Removed since the listing (`claude rm`): gone is gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", job.display())),
         }
         let Some(state) = read(&job.join("state.json"))? else {
             continue;
