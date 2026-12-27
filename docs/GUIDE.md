@@ -2280,8 +2280,10 @@ branch, so a PR cannot change the rules that route it).
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
-6. **Retire.** `agent-fleet retire` closes the pane and removes the worktree. Uncommitted work
-   is shown to the lead and kept until someone decides; it is never deleted silently.
+6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
+   By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
+   yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
+   person deletes it.
 
 ## When an agent stops
 

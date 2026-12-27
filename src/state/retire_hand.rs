@@ -63,6 +63,39 @@ impl State {
             .is_some_and(|a| card <= a.life.as_str())
     }
 
+    /// What a lead is told closes this agent (#2674): the cleanup, where it will come for it and
+    /// with what is still owed; else the card. Never a bare `retire`, which would be refused.
+    /// `on` is its repository's `auto_retire`, `None` where the caller cannot read it.
+    pub fn how_it_closes(&self, agent: &str, on: Option<bool>) -> String {
+        let name = crate::agent_id::short(agent);
+        let card = format!("by hand, the person's yes: agent-fleet ask retire {name} '<why>'");
+        if on == Some(false) || !self.spawn_of(agent).is_some_and(|sp| !sp.adopted) {
+            return format!("the cleanup does not take it; {card}");
+        }
+        let mut owed = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.owner() == Some(agent) && !t.state().is_terminal());
+        let had = self
+            .tasks
+            .values()
+            .any(|t| t.owner_or_finisher() == Some(agent));
+        let done = match owed.next() {
+            Some((id, _)) => match owed.count() {
+                0 => format!("still owed: {id}"),
+                n => format!("still owed: {id} and {n} more"),
+            },
+            None if had => "task done".into(),
+            None => return format!("it has no task: give it one, or close it {card}"),
+        };
+        // Its PR, an unread word or a kept program hold it too: no promise of when.
+        let text = format!("{done}; the cleanup takes it once nothing keeps it");
+        match on {
+            Some(_) => text,
+            None => format!("{text} (where auto_retire is off for its repository, {card})"),
+        }
+    }
+
     /// Whether `card` lets an agent retire `agent`: the card `ask retire` raised about it, since
     /// its present life began, answered `yes` by a press, and not used yet. `Err` says which.
     pub fn card_to_retire(&self, card: &str, agent: &str) -> Result<(), String> {
@@ -142,6 +175,43 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    /// #2674: what closes an agent, by what the cleanup will do with it; never a bare `retire`.
+    #[test]
+    fn what_closes_an_agent_is_never_a_bare_retire() {
+        use crate::event::TaskState::{Completed, Working};
+        const A: &str = "agent:h/s/a";
+        let mut s = crate::state::State::default();
+        let says = |s: &crate::state::State, on, want: &str| {
+            let got = s.how_it_closes(A, on);
+            assert!(got.contains(want), "{got}");
+            assert!(!got.contains("agent-fleet retire"), "{got}");
+        };
+        says(&s, Some(true), "agent-fleet ask retire a");
+        let req = serde_json::from_value(serde_json::json!({
+            "agent": A, "name": "a", "host": "h", "session": "s", "profile": "p",
+            "program": "x", "repo": "o/r"
+        }))
+        .unwrap();
+        let sp = crate::state::Spawn::requested(req, A.into(), "p".into(), chrono::Utc::now());
+        s.spawns.insert("sp".into(), sp);
+        says(&s, Some(true), "it has no task");
+        let at = chrono::Utc::now();
+        let owned = |state| crate::state::task_for_test("p", "t", state, Some(A.into()), at);
+        s.tasks.insert("task:p/t".into(), owned(Working));
+        says(&s, Some(true), "still owed: task:p/t;");
+        s.tasks.insert("task:p/u".into(), owned(Working));
+        says(&s, Some(true), "still owed: task:p/t and 1 more;");
+        s.tasks.remove("task:p/u");
+        s.tasks.insert("task:p/t".into(), owned(Completed));
+        says(
+            &s,
+            Some(true),
+            "task done; the cleanup takes it once nothing keeps it",
+        );
+        says(&s, None, "where auto_retire is off");
+        says(&s, Some(false), "the cleanup does not take it");
+    }
+
     use super::*;
     use crate::event::{Actor, ActorKind, Envelope};
     use crate::event::{AgentUp, AskAnswered, AskRaised, Known, RetireRequested};

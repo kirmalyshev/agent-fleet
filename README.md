@@ -90,7 +90,7 @@ export AGENT_FLEET_AGENT=agent:laptop/main/me   # who you are
 cd <checkout of owner/repo>
 agent-fleet spawn owner/repo#123       # an agent on issue 123
 agent-fleet ps                         # what every agent is doing
-agent-fleet retire <agent>             # close it and clean up
+agent-fleet retire <agent>             # close it and clean up (yours; an agent asks you first)
 ```
 
 ### The hub on your own server

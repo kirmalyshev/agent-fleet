@@ -1838,7 +1838,7 @@ how many worktrees may hold any of a set of resources at once.
 
 | Finding | When |
 |---|---|
-| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and proposes `agent-fleet retire` only when nothing keeps it (`recommend::keeps`) and no hold is on it. The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
+| `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and, only when nothing keeps it (`recommend::keeps`) and no hold is on it, says to close its task so that the cleanup takes it, or by hand to ask the person (`ask retire`). The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `skipped` | `doctor` ran past its 60 s budget: names the checks of this machine's disks and programs it did not do (temp dirs and folders, scratchpads, connected repos, build folders, browser tabs, caches; `--apply`'s cache cleanup always runs) |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `stale` | an agent idle, done or blocked for 2 h |

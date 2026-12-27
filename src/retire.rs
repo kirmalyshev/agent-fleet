@@ -874,7 +874,15 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
     {
         s += &format!("  {l}\n");
     }
-    s += &format!("decide: {decide_cmd} --decide=delete|keep|stash");
+    // By name, an agent's retire needs the person's card too (#2674).
+    let card = match decide_cmd.contains("--worktree") {
+        true => "",
+        false => "; an agent adds --card <id>",
+    };
+    s += &format!(
+        "decide: {decide_cmd} --decide=stash|keep (stash loses nothing{card})\n\
+         deleting it is a person's own command, outside every agent: {decide_cmd} --decide=delete"
+    );
     s
 }
 
@@ -8096,7 +8104,9 @@ profile = "p"
             "a.txt — work",
             "new.txt — work",
             "1 file changed",
-            "decide: agent-fleet retire dv-1 --decide=delete|keep|stash",
+            "decide: agent-fleet retire dv-1 --decide=stash|keep",
+            "an agent adds --card <id>",
+            "a person's own command, outside every agent: agent-fleet retire dv-1 --decide=delete",
         ] {
             assert!(why.contains(want), "missing {want:?} in:\n{why}");
         }

@@ -415,15 +415,11 @@ pub fn due(
                     "IDLE",
                     if is_lead {
                         format!("{name} {}: {what}", ago(now, a.since))
-                    } else if c.auto_retire && sp.is_some_and(|sp| !sp.adopted) {
-                        format!(
-                            "{name} {}: {what} — nothing to do; the cleanup takes it once its task is closed",
-                            ago(now, a.since)
-                        )
                     } else {
                         format!(
-                            "{name} {}: {what} — to close it by hand, the person's yes: agent-fleet ask retire {name} '<why>'",
-                            ago(now, a.since)
+                            "{name} {}: {what} — {}",
+                            ago(now, a.since),
+                            s.how_it_closes(id, Some(c.auto_retire))
                         )
                     },
                 )
@@ -2068,9 +2064,10 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(
-            text.contains("the cleanup takes it") && text.starts_with("a "),
+            text.contains("the cleanup takes it once") && text.starts_with("a "),
             "{text}"
         );
+        assert!(!text.contains("agent-fleet retire"), "{text}");
         // #803: rung at +20, the same idle stretch is not rung again; after it works, it is.
         rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 60, Config::default()).is_empty());
