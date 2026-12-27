@@ -2351,9 +2351,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         .any(|p| kept.contains(&p.role) || p.program.is_some_and(Proven::alive));
     if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && ended)
         && let Some(server) = made.tmux
-        // A server the unit runs ends with the unit's stop. One from the panes does not,
-        // whether or not a unit is on record.
-        && units::main_pid(&crate::service_unit::name(&ctx.cli.instance, "tmux")) != Some(server.pid)
+        // A server the unit's stop ends is left to it; any other one is not ended by that.
+        && !units::stop_ends(&ctx.paths.dir, &ctx.cli.instance, server.pid)?
         && tmux_server(mux).await == made.tmux
     {
         herdr_call(mux, "server.end_when_empty", json!({})).await?;

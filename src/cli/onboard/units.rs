@@ -293,26 +293,34 @@ fn loginctl(args: &[&str]) -> Option<std::process::Output> {
     kill::limited_sync(c, LIMIT).ok()
 }
 
-/// Whether this user's services start with the computer now, as the computer says.
-pub(super) fn lingers() -> bool {
+/// Whether this user's services start with the computer now; `None` when the computer gives no
+/// answer, which is neither.
+pub(super) fn lingers() -> Option<bool> {
     loginctl(&["show-user", &user(), "-p", "Linger", "--value"])
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
 }
 
 /// Has this user's services start with the computer. `false`: the computer refused, and the line
 /// says what a person types.
 pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
-    if lingers() {
+    let was = lingers();
+    if was == Some(true) {
         return Ok(true);
     }
     let user = user();
-    // On record before it is done, so that the way back knows whose it is.
-    run::change_services(data_dir, |s| s.linger = true)?;
+    // On record before it is done, so that the way back knows whose it is. Only when the
+    // computer said it was off: what may have been on already is never turned off.
+    if was == Some(false) {
+        run::change_services(data_dir, |s| s.linger = true)?;
+    }
     if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
         say(good("your services start with the computer"));
         return Ok(true);
     }
-    run::change_services(data_dir, |s| s.linger = false)?;
+    if was == Some(false) {
+        run::change_services(data_dir, |s| s.linger = false)?;
+    }
     say(note(format!(
         "the services start only when you sign in: run `sudo loginctl enable-linger {user}` to \
          have them start with the computer"
@@ -342,23 +350,55 @@ pub(super) fn unlinger(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> R
     Ok(())
 }
 
+/// Whether taking tmux's service away ends the server `pid`: its unit is on record and runs it.
+/// systemd still names the server of a unit whose file is gone, and nothing stops that one.
+pub(super) fn stop_ends(data_dir: &Path, instance: &str, pid: u32) -> Result<bool> {
+    let name = service_unit::name(instance, "tmux");
+    let made = run::services(data_dir)?;
+    let on_record = |w: &Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
+    Ok(made.units.iter().any(on_record) && main_pid(&name)? == Some(pid))
+}
+
 /// Why lingering has to stay, if it does. systemd keeps a running unit whose file is gone.
 pub(super) fn holds_lingering(instance: &str) -> Option<String> {
-    main_pid(&service_unit::name(instance, "tmux"))?;
+    let server = main_pid(&service_unit::name(instance, "tmux"));
+    lingering_stays(server, &user())
+}
+
+/// Only systemd saying that no server runs lets lingering be turned off.
+fn lingering_stays(server: Result<Option<u32>>, user: &str) -> Option<String> {
+    let why = match server {
+        Ok(None) => return None,
+        Ok(Some(_)) => "tmux's server, with your agents, runs in your service manager".to_string(),
+        Err(e) => format!("whether tmux's server runs in your service manager is not known ({e})"),
+    };
     Some(format!(
-        "lingering stays on: tmux's server, with your agents, runs in your service manager, which \
-         would end with your last sign-out. Once they have ended: `loginctl disable-linger {}`",
-        user()
+        "lingering stays on: {why}, which would end with your last sign-out. Once your agents have \
+         ended: `loginctl disable-linger {user}`"
     ))
 }
 
-/// The process systemd runs for `name` now.
-pub(super) fn main_pid(name: &str) -> Option<u32> {
+/// The process systemd runs for `name` now; `None` when it says that none runs. No answer is an
+/// error, never that.
+pub(super) fn main_pid(name: &str) -> Result<Option<u32>> {
     let mut c = Command::new("systemctl");
     c.args(["--user", "show", "-p", "MainPID", "--value", name]);
-    let out = kill::limited_sync(c, LIMIT).ok()?;
-    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-    (pid != 0).then_some(pid)
+    let out = kill::limited_sync(c, LIMIT).ok();
+    let out = out
+        .as_ref()
+        .map(|o| (o.status.success(), o.stdout.as_slice()));
+    pid_in(name, out)
+}
+
+/// [`main_pid`] of what `systemctl` answered: whether it succeeded, and what it printed.
+fn pid_in(name: &str, answer: Option<(bool, &[u8])>) -> Result<Option<u32>> {
+    let pid = answer
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| String::from_utf8_lossy(out).trim().parse::<u32>().ok());
+    let Some(pid) = pid else {
+        bail!("systemctl did not say which process {name} runs");
+    };
+    Ok((pid != 0).then_some(pid))
 }
 
 /// What the service manager gives every service, beside what its unit names.
@@ -527,6 +567,18 @@ pub(super) fn here() -> platform::UserServices {
 mod tests {
     use super::*;
     use crate::client::DEFAULT_INSTANCE;
+
+    #[test]
+    fn no_answer_of_systemctl_is_not_that_nothing_runs() {
+        assert_eq!(pid_in("u", Some((true, b"0\n"))).unwrap(), None);
+        assert_eq!(pid_in("u", Some((true, b"41\n"))).unwrap(), Some(41));
+        for answer in [None, Some((false, b"0\n".as_slice())), Some((true, b""))] {
+            assert!(pid_in("u", answer).is_err(), "{answer:?}");
+        }
+        assert!(lingering_stays(pid_in("u", None), "a").is_some());
+        assert!(lingering_stays(Ok(Some(41)), "a").is_some());
+        assert!(lingering_stays(Ok(None), "a").is_none());
+    }
 
     fn of(role: &'static str, command: &[&str]) -> String {
         let u = Unit {

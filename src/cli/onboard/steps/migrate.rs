@@ -251,7 +251,7 @@ impl<'a> Move<'a> {
         for (role, unit) in [(Role::Hub, &self.hub), (Role::Host, &self.host)] {
             let process = match back {
                 true => {
-                    units::main_pid(&service_unit::name(instance, unit.role)).and_then(Proven::of)
+                    units::main_pid(&service_unit::name(instance, unit.role))?.and_then(Proven::of)
                 }
                 false => self.in_pane(role).await?,
             };
@@ -298,7 +298,7 @@ impl<'a> Move<'a> {
             false => Ask {
                 consent: &consent,
                 panes: &panes,
-                linger: !units::lingers(),
+                linger: units::lingers() != Some(true),
                 differs: &differs,
                 terminal: &terminal,
                 unreadable: &unreadable,
@@ -377,7 +377,7 @@ impl<'a> Move<'a> {
                 units::start(&data, &instance, tmux)?;
                 say(good("tmux's server is a service"));
             }
-            if !units::lingers() {
+            if units::lingers() == Some(false) {
                 run::note_lingered(&data)?;
             }
             units::linger(&data, say)?;
@@ -454,7 +454,7 @@ impl<'a> Move<'a> {
         self.end_in_pane(Role::Hub).await?;
         let name = service_unit::name(&self.ctx.cli.instance, "hub");
         // A service of an earlier try may hold the port already.
-        if units::main_pid(&name).is_none() && !self.port_frees().await {
+        if units::main_pid(&name)?.is_none() && !self.port_frees().await {
             bail!("something else holds {}", self.listen);
         }
         units::start(&self.ctx.paths.dir, &self.ctx.cli.instance, &self.hub)?;
@@ -474,11 +474,11 @@ impl<'a> Move<'a> {
     /// The service's process is the same after [`proof`] as before it.
     async fn stays(&self, role: &str) -> Result<()> {
         let name = service_unit::name(&self.ctx.cli.instance, role);
-        let Some(pid) = units::main_pid(&name) else {
+        let Some(pid) = units::main_pid(&name)? else {
             bail!("{name} does not run");
         };
         tokio::time::sleep(proof()).await;
-        if units::main_pid(&name) != Some(pid) {
+        if units::main_pid(&name)? != Some(pid) {
             bail!("{name} did not stay up: `journalctl --user -u {name}` says why");
         }
         Ok(())
@@ -568,7 +568,7 @@ impl<'a> Move<'a> {
         let name = service_unit::name(&self.ctx.cli.instance, "host");
         let data = &self.ctx.paths.dir;
         // A held lock proves a host: one that is not the service's is someone's, and stays.
-        if units::main_pid(&name).is_none() && host_runs(data)? {
+        if units::main_pid(&name)?.is_none() && host_runs(data)? {
             bail!("a host of this fleet still runs, and setup did not start it");
         }
         let since = Utc::now();
@@ -647,7 +647,8 @@ impl<'a> Move<'a> {
         let mut unheard = None;
         for role in [Role::Host, Role::Hub] {
             let name = service_unit::name(&instance, role.name());
-            let process = units::main_pid(&name).and_then(Proven::of);
+            // Asked before the service goes: without an answer nothing is taken away.
+            let process = units::main_pid(&name)?.and_then(Proven::of);
             units::retire(&data, &instance, role.name())?;
             if let Some(process) = process
                 && until(END_WAIT, async || (!process.alive()).then_some(()))
@@ -706,7 +707,7 @@ impl<'a> Move<'a> {
             units::unlinger(&data, &instance, say)?;
         }
         self.enter(At::Panes)?;
-        if why == Back::Asked && units::lingers() {
+        if why == Back::Asked && units::lingers() != Some(false) {
             match units::holds_lingering(&instance) {
                 Some(line) => say(note(line)),
                 None => println!(
@@ -914,13 +915,20 @@ impl Ask<'_> {
             }
         }
         if !self.differs.is_empty() || !self.terminal.is_empty() {
-            lines.push(
-                "  nothing is needed unless the fleet relies on one; to give it to a service, \
-                 after the move: `systemctl --user edit <its unit>`, `[Service]`, \
-                 `Environment=NAME=value`, then `systemctl --user restart <its unit>` (no agent \
-                 ends with it)"
-                    .to_string(),
-            );
+            // Never tmux's: a restart of that one ends every agent.
+            let units: Vec<&str> = self
+                .consent
+                .units
+                .keys()
+                .filter(|u| u.ends_with("-hub.service") || u.ends_with("-host.service"))
+                .map(String::as_str)
+                .collect();
+            lines.push(format!(
+                "  nothing is needed unless the fleet relies on one; to give it to the hub or the \
+                 host, after the move: `systemctl --user edit` their unit ({}), `[Service]`, \
+                 `Environment=NAME=value`, then `systemctl --user restart` it (no agent ends with it)",
+                units.join(", ")
+            ));
         }
         for repo in self.unreadable {
             lines.push(format!(

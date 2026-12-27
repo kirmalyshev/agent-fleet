@@ -592,5 +592,7 @@ was=$(server)
 sleep 30
 [ "$(server)" = "$was" ] || fail "the server did not stay: $(server)"
 windows | grep -qi coordinator || fail "the coordinator is gone: $(windows)"
+# The unit is gone and its server still runs: `--remove` ends that one itself.
+remove_with_yes
 fi
 echo "setup-service-e2e $group: ok"
