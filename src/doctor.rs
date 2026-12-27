@@ -2384,8 +2384,32 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
 
+/// A hub restarts itself onto a replaced program; one that still differs from its machine's host
+/// after an hour did not, and serves nothing newer until a person restarts it (#2507).
+pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Finding> {
+    if now - h.since < Duration::hours(1) {
+        return None;
+    }
+    let which = if h.older {
+        "an older program"
+    } else {
+        "another program"
+    };
+    Some(finding(
+        "behind",
+        &h.host,
+        format!(
+            "the hub on {} runs {which}, {}; its host runs {}: restart the hub",
+            h.host,
+            short(Some(&h.commit)),
+            short(Some(&h.host_commit))
+        ),
+    ))
+}
+
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
+    out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;

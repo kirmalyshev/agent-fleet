@@ -885,6 +885,11 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 
 ## State
 
+`GET /state` carries `hub` (`host`, `commit`, `host_commit`, `older`, `since`) while the hub runs
+another commit than the host that has its own node name, unless the hub's clone shows the hub is the
+newer one; `doctor` and the board say it after an hour. The hub puts it there as it answers: no
+event carries it. A host under another name than the node's is not compared (#2500, part 1).
+
 `GET /state` returns `goals` ([Goals](#goals); absent with none), `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
 keyed by agent id, `spawns` (the request, who asked, the result and answer time, and that
 incarnation's replacement state when it is not `none`) keyed by
