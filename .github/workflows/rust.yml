@@ -344,7 +344,9 @@ jobs:
   # success.
   web:
     needs: [web-shard, host-install, setup-e2e]
-    if: always()
+    # Not `always()`: in a run a newer push ended, this waited for a machine all the same, and the
+    # new run stood pending without a job until then. A part that failed or was skipped still runs it.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

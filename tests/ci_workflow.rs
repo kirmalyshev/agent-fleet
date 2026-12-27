@@ -653,7 +653,7 @@ fn web_passes_only_when_every_part_succeeded() {
     let web = job(&text, "web");
     for line in [
         "    needs: [web-shard, host-install, setup-e2e]\n",
-        "    if: always()\n",
+        "    if: ${{ !cancelled() }}\n",
         "        RESULTS: ${{ join(needs.*.result, ' ') }}\n",
         "        [ \"$RESULTS\" = \"success success success\" ]\n",
     ] {
