@@ -88,10 +88,25 @@ pub use tokens::TokenEntry;
 pub use tokens::{Above, Billing, OffList};
 pub use tokens::{TOKEN_DAYS, TokenCount};
 
+/// The hub runs another program than the host of its own machine (#2507).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HubRuns {
+    /// The host that has the hub's node name.
+    pub host: String,
+    pub commit: String,
+    pub host_commit: String,
+    /// The hub's clone shows `host_commit` built on `commit`; else only that they differ.
+    pub older: bool,
+    pub since: DateTime<Utc>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
+    /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubRuns>,
     pub hosts: BTreeMap<String, Host>,
     /// The repositories, in lower case, whose issues and pull requests are numbered apart
     /// ([`State::numbers_apart`]).
