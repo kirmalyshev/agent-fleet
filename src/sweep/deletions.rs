@@ -395,8 +395,7 @@ pub(crate) fn prove_landed(
     if stopped || ahead != "0" {
         return Err(holds_work(tree));
     }
-    let landed: Vec<String> = landed.iter().cloned().collect();
-    let landed = here(tree, landed)?;
+    let landed = here(tree, landed.to_vec())?;
     let Listing {
         deleted,
         built,
