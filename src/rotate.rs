@@ -1964,6 +1964,9 @@ pub fn context_sizes(
 /// A lead that has just been handed over is not asked again this soon (#2506).
 pub const LEAD_PAUSE: chrono::Duration = chrono::Duration::hours(3);
 
+/// How long an ask holds every other lead back: one that ignores it does not stop the rest.
+pub const LEAD_HOLD: chrono::Duration = chrono::Duration::hours(1);
+
 /// A domain-lead the host asks to write its handover and hand itself to a fresh session.
 #[derive(Debug, PartialEq)]
 pub struct LeadAsk {
@@ -2007,13 +2010,13 @@ fn compacted_out(state: &State, id: &str) -> Option<String> {
         .map(|c| format!("your context was compacted {} times this session", c.count))
 }
 
-/// When `id` was last asked to hand itself over.
-fn last_ask(events: &[crate::event::Event], id: &str) -> Option<DateTime<Utc>> {
+/// The latest ask of `id` to hand itself over: when, and its `ref`.
+fn last_ask<'a>(events: &'a [crate::event::Event], id: &str) -> Option<(DateTime<Utc>, &'a str)> {
     events.iter().rev().find_map(|e| match &e.body {
         crate::event::Body::Known(crate::event::Known::MsgSent(m))
             if m.to == id && m.kind == "ROTATE" && m.reference.starts_with("rotate:") =>
         {
-            Some(e.ts)
+            Some((e.ts, m.reference.as_str()))
         }
         _ => None,
     })
@@ -2026,38 +2029,38 @@ fn is_lead(state: &State, id: &str) -> bool {
         .is_some_and(|r| r.level == crate::event::Level::DomainLead)
 }
 
-/// The lead whose handover is under way, over the whole hub: a replacement is open, or it was
-/// asked within `RENUDGE` and has been neither handed over nor refused since.
-pub fn lead_handover<'a>(
-    state: &'a State,
-    events: &[crate::event::Event],
-    now: DateTime<Utc>,
-) -> Option<&'a str> {
+/// Whether a lead's handover is open anywhere on the hub: its replacement is asked for and has
+/// not come or failed. The coordinator is not asked meanwhile.
+pub fn lead_handover_open(state: &State) -> bool {
+    state.agents.iter().any(|(id, _)| {
+        is_lead(state, id)
+            && state
+                .spawn_of(id)
+                .is_some_and(|sp| matches!(sp.handoff, crate::handoff::Handoff::Requested { .. }))
+    })
+}
+
+/// Whether another lead must wait, over the whole hub: a handover is open, or a lead was asked
+/// within `LEAD_HOLD` and has been neither handed over nor refused since.
+fn lead_asked(state: &State, events: &[crate::event::Event], now: DateTime<Utc>) -> bool {
     use crate::handoff::Handoff;
-    let under_way = |id: &str| {
-        let Some(sp) = state.spawn_of(id) else {
-            return false;
-        };
-        match sp.handoff {
-            Handoff::Requested { .. } => true,
-            Handoff::Replaced { .. } => false,
-            _ => last_ask(events, id).is_some_and(|at| {
+    lead_handover_open(state)
+        || state.agents.iter().any(|(id, _)| {
+            let Some(sp) = state.spawn_of(id).filter(|_| is_lead(state, id)) else {
+                return false;
+            };
+            last_ask(events, id).is_some_and(|(at, _)| {
                 let refused = matches!(sp.handoff, Handoff::Failed { at: f, .. } if f > at);
-                now - at < RENUDGE && sp.since <= at && !refused
-            }),
-        }
-    };
-    state
-        .agents
-        .iter()
-        .find(|(id, _)| is_lead(state, id) && under_way(id))
-        .map(|(id, _)| id.as_str())
+                let handed = matches!(sp.handoff, Handoff::Replaced { .. }) || sp.since > at;
+                now - at < LEAD_HOLD && !handed && !refused
+            })
+        })
 }
 
 /// #458, #2506: the domain-lead on `host` (agent ids under `prefix`) to ask now, if any: at its
 /// `limit` in context tokens, or worn out by compactions. It is asked, never handed over by the
-/// host. One lead at a time over the whole hub (`lead_handover`), the one asked longest ago
-/// first. A lead whose handoff is open, replaced or failed within `RENUDGE`, that was handed over
+/// host. One lead at a time over the whole hub (`lead_asked`), the one asked longest ago first;
+/// the same session is asked again after `RENUDGE`. A lead whose handoff is open, replaced or failed within `RENUDGE`, that was handed over
 /// within `LEAD_PAUSE`, or that a rate limit holds is left alone.
 pub fn lead_rotations(
     state: &State,
@@ -2069,7 +2072,7 @@ pub fn lead_rotations(
     now: DateTime<Utc>,
 ) -> Option<LeadAsk> {
     use crate::handoff::{Handoff, Why};
-    if lead_handover(state, events, now).is_some() {
+    if lead_asked(state, events, now) {
         return None;
     }
     let due = |id: &str, a: &crate::state::Agent| {
@@ -2103,6 +2106,11 @@ pub fn lead_rotations(
             .and_then(|c| c.session.clone())
             .or_else(|| state.session_of(id))
             .unwrap_or_default();
+        let asked = last_ask(events, id)
+            .is_some_and(|(at, r)| now - at < RENUDGE && r == lead_rotate_ref(&session));
+        if asked {
+            return None;
+        }
         Some(LeadAsk {
             agent: id.to_string(),
             why,
@@ -2113,7 +2121,12 @@ pub fn lead_rotations(
         .agents
         .iter()
         .filter_map(|(id, a)| due(id, a))
-        .min_by_key(|ask| (last_ask(events, &ask.agent), ask.agent.clone()))
+        .min_by_key(|ask| {
+            (
+                last_ask(events, &ask.agent).map(|(at, _)| at),
+                ask.agent.clone(),
+            )
+        })
 }
 
 /// A rotation the host should nudge: which coordinator, and why.
@@ -4499,9 +4512,38 @@ mod tests {
         sp.request.agent = other.into();
         sp.request.name = "other".into();
         two.spawns.insert("sp9".into(), sp);
+        assert_eq!(run(&two, &log, 250_000, 2), None, "one was just asked");
+        two.context
+            .insert(other.into(), sizes(250_000)[lead].clone());
+        let both = |mins: i64| {
+            let mut all = sizes(250_000);
+            all.insert(other.into(), sizes(250_000)[lead].clone());
+            lead_rotations(
+                &two,
+                &log,
+                &all,
+                "h",
+                "agent:h/s/",
+                &|_| 250_000,
+                t0 + chrono::Duration::minutes(mins),
+            )
+        };
+        assert_eq!(both(30), None, "held for an hour");
         assert_eq!(
-            lead_handover(&two, &log, t0 + chrono::Duration::minutes(2)),
-            Some(lead)
+            both(62).unwrap().agent,
+            other,
+            "then the next, not the same"
+        );
+        assert!(!lead_handover_open(&two), "an ask opens nothing");
+        two.spawns.get_mut("sp9").unwrap().handoff = crate::handoff::Handoff::Requested {
+            spawn: "sp2".into(),
+            to: "p".into(),
+            why: crate::handoff::Why::Worn,
+            at: t0,
+        };
+        assert!(
+            lead_handover_open(&two),
+            "an open handover holds the coordinator"
         );
 
         let mut fresh = idle.clone();

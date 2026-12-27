@@ -402,8 +402,8 @@ impl Host {
             }
         }
         let Ok(view) = self.view() else { return };
-        // The coordinator waits while a lead's handover is under way (#2506).
-        if crate::rotate::lead_handover(&view.state, &view.events, Utc::now()).is_some() {
+        // The coordinator waits while a lead's handover is open (#2506).
+        if crate::rotate::lead_handover_open(&view.state) {
             return;
         }
         let Some(due) = crate::rotate::due(

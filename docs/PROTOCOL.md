@@ -3038,13 +3038,14 @@ or over its threshold, or it was compacted automatically 3 times in this session
 over (the coordinator's rule). The threshold is `[coordinator] rotate_at_tokens` of its
 repository's `.agent-fleet/fleet.toml`, else of the machine's, else 250000. A lead's size is its
 `agent.usage` `context_tokens`, else its host's fresh statusline snapshot. It gets one `ROTATE`
-tell (`ref` `rotate:<session>`, again after 6 h) saying why, what to write in its handover (open
+tell (`ref` `rotate:<session>`, the same session again after 6 h) saying why, what to write in its handover (open
 work and who waits on it, what it promised in words, what it decided and why, what it was about
 to do) and to run `agent-fleet handoff <name> --note '<handover>'`. It is only asked: no host
 hands a lead over by its size. One lead is asked at a time over the whole hub: the next once that
-one was handed over or refused, or after 6 h, the one asked longest ago first (two hosts that
+one was handed over or refused, or after 1 h, the one asked longest ago first (two hosts that
 look in the same moment may each ask one). The coordinator is not asked while a lead's handover is
-under way. A lead handed over less than 3 h ago, one whose handoff is open or replaced or failed
+open (`spawn.requested` with no result yet). Of a repository's `[coordinator]` table only
+`rotate_at_tokens` is read; another key in it says nothing and does nothing. A lead handed over less than 3 h ago, one whose handoff is open or replaced or failed
 less than 6 h ago, and one a rate limit holds are left alone. The replacement keeps the replaced
 agent's domain, and when its `agent.down` does not fold in time the lead is told that work
 released by it was not checked (#1223). A lead's sub-agents are repointed by the handoff; one
