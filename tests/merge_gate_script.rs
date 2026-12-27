@@ -1161,6 +1161,30 @@ fn a_change_of_the_gates_own_script_runs_the_whole_suite() {
     assert!(args.contains("test --no-fail-fast --bins "), "{args}");
 }
 
+/// A file of src/platform/ for another system has tests no suite here compiles: no whole suite
+/// for it. Any other file with tests and none named still gets one.
+#[test]
+fn a_file_of_another_system_asks_for_no_test_of_its_own() {
+    let platform = "#[cfg(target_os = \"linux\")]\nmod linux;\n\
+                    #[cfg(target_os = \"macos\")]\nmod macos;\n\
+                    pub(crate) mod tools;\n";
+    let base = [("src/platform.rs", platform)];
+    let other = match std::env::consts::OS {
+        "macos" => "src/platform/linux.rs",
+        _ => "src/platform/macos.rs",
+    };
+    let (ok, out, err, args) = short_gate(&base, &[(other, A_TEST)], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("is of another system"), "{out}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(!args.contains("--bins"), "{args}");
+    let tools = [("src/platform/tools.rs", A_TEST)];
+    let (ok, out, err, _) = short_gate(&base, &tools, &[], &[]);
+    assert!(ok, "{out}{err}");
+    let said = "whole suite: src/platform/tools.rs has tests and none is named platform::tools::";
+    assert!(out.contains(said), "{out}");
+}
+
 #[test]
 fn a_short_check_that_fails_or_runs_nothing_is_red() {
     let change = [("src/a.rs", "")];

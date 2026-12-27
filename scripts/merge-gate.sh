@@ -479,6 +479,20 @@ pick() {
         esac
     done
 }
+# Whether $1 is a file of src/platform/ that src/platform.rs compiles only on another system than
+# this one: its tests are not there to run, in no suite here.
+other_system() {
+    case $1 in src/platform/*.rs) ;; *) return 1 ;; esac
+    file_of=${1#src/platform/}
+    case $(uname -s) in Linux) here_os=linux ;; Darwin) here_os=macos ;; *) here_os=other ;; esac
+    # The line above `mod <name>;` says for which system it is.
+    over=$(grep -B1 -xF "mod ${file_of%.rs};" src/platform.rs 2>/dev/null | grep 'cfg(.*target_os')
+    case $over in
+    '') return 1 ;;
+    *"not("*) case $over in *"\"$here_os\""*) return 0 ;; *) return 1 ;; esac ;;
+    *) case $over in *"\"$here_os\""*) return 1 ;; *) return 0 ;; esac ;;
+    esac
+}
 # The short check: the guards, the unit tests of `sources` and the programs `targets`. A source
 # with tests that the names do not show runs the whole suite instead.
 short_tests() {
@@ -502,6 +516,8 @@ short_tests() {
         if [ -n "$own" ]; then
             step "tests of $f: $(($(echo "$own" | wc -l))) under $m"
             names="$names $(echo "$own" | tr '\n' ' ')"
+        elif other_system "$f"; then
+            step "$f is of another system: its tests run only on main's run there"
         elif [ -f "$f" ] && grep -Eq '^[[:space:]]*#\[(tokio::)?test[](]' "$f"; then
             step "whole suite: $f has tests and none is named $m"
             run_tests
