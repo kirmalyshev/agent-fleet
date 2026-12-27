@@ -131,6 +131,20 @@ pub fn git(dir: &Path, args: &[&str]) {
     assert!(ok.unwrap().success(), "git {args:?}");
 }
 
+/// A port for the hub that the system gives to nobody by itself (it hands out 32768 and up): one
+/// it gave and took back could be another test's, or an outgoing connection's, before the hub
+/// listens there. Random, so two tests rarely try the same.
+fn free_port() -> u16 {
+    std::iter::repeat_with(|| {
+        let mut b = [0; 2];
+        getrandom::fill(&mut b).unwrap();
+        20000 + u16::from_le_bytes(b) % 12000
+    })
+    .take(100)
+    .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+    .expect("no free port from 20000 to 32000")
+}
+
 /// A HOME with the stand-ins, a repository and the machine file of a tmux machine; `None` with
 /// no tmux here.
 pub fn tmux_machine() -> Option<Home> {
@@ -144,10 +158,7 @@ pub fn tmux_machine() -> Option<Home> {
     }
     // A short folder: tmux's socket path has a limit.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
+    let port = free_port();
     let watch = Watch::new();
     watch.folder(dir.path());
     let env = Vec::new();
