@@ -53,7 +53,7 @@ struct Pr {
     /// The first sign that it was reviewed: a `CHANGES`, a posted review or a merge by the fleet.
     reviewed: Option<DateTime<Utc>>,
     sent_back: bool,
-    /// The agent that told that `READY`, and the task it held then.
+    /// The agent that told that `READY`, and the task it held then if it held exactly one.
     worker: Option<String>,
     task: Option<String>,
 }
@@ -90,9 +90,9 @@ pub struct Tally {
     prs: BTreeMap<(String, u64), Pr>,
     asked: Vec<Asked>,
     cards: Vec<Card>,
-    /// When each task was made, and the task each agent holds.
+    /// When each task was made, and the open tasks each agent holds.
     created: BTreeMap<String, DateTime<Utc>>,
-    holding: BTreeMap<String, String>,
+    holding: BTreeMap<String, BTreeSet<String>>,
     /// The operator's questions not closed yet, by their `ask.raised` ids.
     open: BTreeSet<String>,
     /// The operator's closed ones, by the day they closed: answered, and taken back unanswered.
@@ -149,7 +149,11 @@ impl Tally {
                 let at = e.ts;
                 if is("READY") {
                     if e.actor.kind == ActorKind::Agent {
-                        let task = self.holding.get(&e.actor.id).cloned();
+                        let task = self
+                            .holding
+                            .get(&e.actor.id)
+                            .filter(|held| held.len() == 1)
+                            .and_then(|held| held.first().cloned());
                         let pr = self.pr(&repo, n);
                         if pr.ready.is_none() {
                             pr.ready = Some(at);
@@ -211,13 +215,15 @@ impl Tally {
             Known::TaskAssigned(a) => {
                 if let Some(task) = &e.task {
                     self.waiting.task(task, Some(&a.agent), e.ts);
-                    self.holding.insert(a.agent.clone(), task.clone());
+                    self.give_back(task);
+                    let held = self.holding.entry(a.agent.clone()).or_default();
+                    held.insert(task.clone());
                 }
             }
             Known::TaskUnassigned(_) => {
                 if let Some(task) = &e.task {
                     self.waiting.task(task, None, e.ts);
-                    self.holding.retain(|_, held| held != task);
+                    self.give_back(task);
                 }
             }
             Known::TaskCreated(_) => {
@@ -228,6 +234,7 @@ impl Tally {
             Known::TaskState(t) if t.state.is_terminal() => {
                 if let Some(task) = &e.task {
                     self.waiting.task(task, None, e.ts);
+                    self.give_back(task);
                 }
             }
             Known::TaskRenamed(t) => {
@@ -269,13 +276,24 @@ impl Tally {
         }
     }
 
+    /// No agent holds `task` any more.
+    fn give_back(&mut self, task: &str) {
+        for held in self.holding.values_mut() {
+            held.remove(task);
+        }
+    }
+
     fn renamed_task(&mut self, from: &str, to: &str) {
         if let Some(at) = self.created.remove(from) {
             self.created.insert(to.to_string(), at);
         }
-        let held = self.holding.values_mut();
+        for held in self.holding.values_mut() {
+            if held.remove(from) {
+                held.insert(to.to_string());
+            }
+        }
         let done = self.prs.values_mut().filter_map(|p| p.task.as_mut());
-        for task in held.chain(done).filter(|t| *t == from) {
+        for task in done.filter(|t| *t == from) {
             *task = to.to_string();
         }
     }
@@ -351,8 +369,8 @@ impl Tally {
         for agent in workers.chain(askers).filter(|a| *a == from) {
             *agent = to.to_string();
         }
-        if let Some(task) = self.holding.remove(from) {
-            self.holding.insert(to.to_string(), task);
+        if let Some(tasks) = self.holding.remove(from) {
+            self.holding.entry(to.to_string()).or_default().extend(tasks);
         }
         for lead in self.asked.iter_mut().filter_map(|a| a.lead.as_mut()) {
             if lead == from {

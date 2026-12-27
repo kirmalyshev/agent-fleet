@@ -51,9 +51,10 @@ pub struct Change {
     pub pr: u64,
     /// When it went in.
     pub at: DateTime<Utc>,
-    /// Its task's title; absent where no task is known or the task has no title.
+    /// Its task's title, not the change's; absent unless the `READY` sender held exactly one
+    /// task then, and that task has a title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
+    pub task_title: Option<String>,
     /// The lead of the agent that told `READY`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<String>,
@@ -102,6 +103,9 @@ pub struct Tokens {
     /// Largest output first, as `projects`.
     pub teams: Vec<Split>,
     pub projects: Vec<Split>,
+    /// The list price of a million output tokens of each model above that the table has.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rates: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,7 +224,7 @@ impl Tally {
                     repo: repo.clone(),
                     pr: *pr,
                     at,
-                    title: p.task.as_deref().and_then(title),
+                    task_title: p.task.as_deref().and_then(title),
                     team: p.worker.as_deref().and_then(|a| self.team(a)),
                     sent_back: p.sent_back,
                 })
@@ -348,7 +352,13 @@ impl Tally {
                 }
             }
         }
+        let rates = teams
+            .values()
+            .flat_map(|models| models.keys())
+            .filter_map(|m| Some((m.clone(), prices.output_rate(m)?)))
+            .collect();
         Tokens {
+            rates,
             total: total.spent(priced),
             cells: cells
                 .into_iter()
@@ -476,7 +486,7 @@ mod tests {
         let rows: Vec<_> = got
             .changes
             .iter()
-            .map(|c| (c.pr, c.title.as_deref(), c.team.as_deref()))
+            .map(|c| (c.pr, c.task_title.as_deref(), c.team.as_deref()))
             .collect();
         assert_eq!(rows, [(1, Some("one"), Some("lead")), (2, None, None)]);
         let q = &got.questions[0];
@@ -488,6 +498,40 @@ mod tests {
         assert_eq!((first.title.as_str(), first.minutes), ("one", 24 * 60 + 3));
         assert_eq!(got.firsts.len(), 1);
         assert!(got.left_out.is_empty());
+    }
+
+    /// The task is named only where its worker held exactly one at the `READY`.
+    #[test]
+    fn a_change_of_an_agent_with_two_tasks_has_no_title() {
+        let task = |n, id: &str| {
+            event(n, 3, LEAD, "task.assigned", Some(id), json!({"agent": WORKER}))
+        };
+        let made = |n, id: &str, title: &str| {
+            event(n, 3, LEAD, "task.created", Some(id), json!({"title": title}))
+        };
+        let ready = |n, pr: u32| {
+            event(n, 4, WORKER, "msg.sent", None,
+                json!({"to": LEAD, "kind": "READY", "ref": format!("o/r#{pr}"), "text": "ready"}))
+        };
+        let merged = |n, pr: u32| {
+            event(n, 5, "host:h", "pr.state", None,
+                json!({"repo": "o/r", "pr": pr, "state": "merged"}))
+        };
+        let got = field(&[
+            made(1, "task:p/1", "one"),
+            made(2, "task:p/2", "two"),
+            task(3, "task:p/1"),
+            task(4, "task:p/2"),
+            ready(5, 1),
+            event(6, 4, WORKER, "task.state", Some("task:p/1"), json!({"state": "completed"})),
+            ready(7, 2),
+            merged(8, 1),
+            merged(9, 2),
+        ]);
+        let titles: Vec<_> = got.changes.iter().map(|c| c.task_title.as_deref()).collect();
+        assert_eq!(titles, [None, Some("two")]);
+        assert_eq!(got.firsts.len(), 1);
+        assert_eq!(got.firsts[0].title, "two");
     }
 
     #[test]
