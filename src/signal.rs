@@ -272,6 +272,64 @@ fn cli_token(paths: &Paths, token_file: Option<&Path>) -> Option<String> {
     crate::client::read_token(&token_file.map_or_else(|| paths.token(), |p| p.to_path_buf())).ok()
 }
 
+/// What a prompt a person typed adds to the turn (#2509): the agent's cards that are open for
+/// the operator, and how to withdraw one the message answers. `None` with none, for a doorbell,
+/// outside Claude Code, in a subagent, or with no hub inside [`HOOK_BUDGET`]. The prompt's text
+/// is not kept.
+pub async fn card_reminder(
+    paths: &Paths,
+    hub: Option<&str>,
+    token_file: Option<&Path>,
+    host: &str,
+    input: &str,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if var("CLAUDECODE").is_none_or(|v| v.is_empty()) {
+        return None;
+    }
+    let input: Value = serde_json::from_str(input).ok()?;
+    if input["hook_event_name"] != "UserPromptSubmit" || input.get("agent_id").is_some() {
+        return None;
+    }
+    if !doorbell_id(input["prompt"].as_str().unwrap_or_default()).is_empty() {
+        return None;
+    }
+    let token = cli_token(paths, token_file)?;
+    let url = hub.map(str::to_string).unwrap_or_else(|| paths.hub_url());
+    let state = tokio::time::timeout(HOOK_BUDGET, async {
+        let (agent, _) = who_with(host, var).await?;
+        let client = crate::client::Client::new(&url, token, paths.spool());
+        Some((agent, client.state().await.ok()?))
+    });
+    let (agent, state) = state.await.ok()??;
+    let text = open_cards(&state, &agent)?;
+    let out = json!({ "hookSpecificOutput": {
+        "hookEventName": "UserPromptSubmit", "additionalContext": text } });
+    Some(out.to_string())
+}
+
+/// The reminder of `me`'s open cards to the operator; `None` with none.
+fn open_cards(s: &State, me: &str) -> Option<String> {
+    let cards: Vec<String> = s
+        .asks
+        .iter()
+        .filter_map(|(id, a)| match a {
+            crate::state::AskState::Open(a)
+                if a.addressee.is_none() && s.current(&a.by) == s.current(me) =>
+            {
+                Some(format!("{id} \"{}\"", a.question))
+            }
+            _ => None,
+        })
+        .collect();
+    (!cards.is_empty()).then(|| {
+        format!(
+            "agent-fleet: your card is open for the operator: {}. If this message answers one, withdraw it now: `agent-fleet ask withdraw <id> --reason '<the decision>' --answer '<what was said>'`.",
+            cards.join("; ")
+        )
+    })
+}
+
 /// The hook entry: stdin's JSON mapped and written as `agent.signal`. Never fails.
 pub async fn hook(
     paths: &Paths,
@@ -345,7 +403,7 @@ pub fn unread_output(
             h.acks.push(crate::read_ack(me, project, id));
             taken.push(id);
         } else if !hold.contains(id) {
-            let line = crate::tell::mail_line(id, m);
+            let line = crate::tell::mail_line(id, &s.sender(&m.from, now), m);
             size += line.len();
             // The first one always goes, however long: held back, it would never come.
             if size <= MAX_TEXT || h.printed.is_empty() {
@@ -978,6 +1036,26 @@ mod tests {
         )
         .await;
         assert!(!spooled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_typed_prompt_is_reminded_of_the_open_cards_of_its_agent_only() {
+        let mut s = State::default();
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let card = json!({ "question": "may I send it?" });
+        let raised = Known::AskRaised(serde_json::from_value(card).unwrap());
+        let e = Envelope::new(actor, "p", raised);
+        let id = e.id.clone();
+        s.apply(&e.into_event());
+        let text = open_cards(&s, "agent:h/s/lead").unwrap();
+        assert!(
+            text.contains(&id) && text.contains("ask withdraw"),
+            "{text}"
+        );
+        assert_eq!(open_cards(&s, "agent:h/s/other"), None);
     }
 
     // ---- hook unread ----

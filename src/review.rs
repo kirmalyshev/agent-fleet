@@ -1115,8 +1115,8 @@ fn want(
     } else {
         brief
     };
-    let brief = match crate::forge::onedev_of(slug) {
-        Some(_) => format!("{brief}\n\n{}", crate::brief::onedev(slug)),
+    let brief = match crate::forge::remote_of(slug) {
+        Some(server) => format!("{brief}\n\n{}", crate::brief::server(slug, &server)),
         None => brief,
     };
     // The evidence command is protocol, not house style: even a repository's custom
@@ -2196,6 +2196,20 @@ mod tests {
             [("spawn", ""), ("tell", "INFO")],
             "{wrote:?}"
         );
+    }
+
+    /// #2437: the next head is rung only to a reviewer whose spawn has its ok answer, which an
+    /// adoption gives a request no run recorded a start of.
+    #[test]
+    fn a_reviewer_is_rung_for_the_next_head_once_its_spawn_is_answered() {
+        let (mut s, _, spawn_id) = standing();
+        tell(&mut s, "READY", "o/r#12", &"f".repeat(40));
+        let answered = handoffs(&s, "h", "s");
+        assert_eq!(answered.len(), 1);
+        assert!(s.spawns[&spawn_id].start().is_none());
+        let sp = s.spawns.get_mut(&spawn_id).unwrap();
+        sp.set_result_for_test(None);
+        assert!(handoffs(&s, "h", "s").is_empty());
     }
 
     /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a

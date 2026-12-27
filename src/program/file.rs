@@ -110,6 +110,7 @@ const CAREFUL: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,
@@ -421,6 +422,7 @@ mod tests {
             start,
             account,
             version_of,
+            detaching,
             commands,
             sign_in,
             skills,
@@ -432,7 +434,7 @@ mod tests {
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
-        assert!(version_of.is_none() && skills.is_none());
+        assert!(version_of.is_none() && detaching.is_none() && skills.is_none());
 
         let ProgramScreen {
             blocking,

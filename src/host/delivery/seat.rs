@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct Due {
     pub id: String,
     pub msg: Msg,
+    /// Its sender as the line names it.
+    pub from: String,
     /// Its text with its files here.
     pub text: String,
     pub cycle: Option<u32>,
@@ -22,7 +24,7 @@ fn line(due: &[Due], program: &str, hooked: bool) -> String {
     if let [one] = due {
         let m = &one.msg;
         let bell = doorbell(
-            &m.from,
+            &one.from,
             &m.to,
             &m.kind,
             &m.reference,
@@ -73,7 +75,9 @@ impl Host {
                     ring.apply(&d.id, Move::Block);
                     ring.skip(&d.id, &d.key.to, why);
                     if !seat {
-                        self.held_alert(ring, state, &d.key.to, &d.msg, why).await;
+                        let (held, alerted) = (&mut ring.held, &mut ring.alerted);
+                        self.held_alert(held, alerted, state, &d.key.to, &d.msg, why)
+                            .await;
                     }
                 }
             }

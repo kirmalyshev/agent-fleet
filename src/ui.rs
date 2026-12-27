@@ -1,10 +1,13 @@
 //! Text views. Each is a pure function of the state and the current time.
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
+use crate::broadcast::agent_at;
+use crate::event::AgentState;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
 
@@ -70,6 +73,94 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
+/// The best place (1 first) a job of `agent`'s has in its machine's heavy queue, and how many
+/// wait there (#2598). A job is an agent's by the folder it was started in.
+pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
+    let queues = s.resources.values();
+    queues
+        .filter(|r| r.resource == crate::heavy::HEAVY)
+        .find_map(|r| {
+            let at = r.waiting.iter().position(|w| {
+                let cwd = w.cwd.as_deref();
+                cwd.and_then(|c| agent_at(s, &r.host, c))
+                    .is_some_and(|a| a == agent)
+            })?;
+            Some((at + 1, r.waiting.len()))
+        })
+}
+
+/// Each machine's heavy queue (#2598): how many run and wait, each by its agent, and what holds
+/// the next one. Empty when nothing runs or waits.
+pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
+    let mut out = String::new();
+    let hosts: BTreeSet<&str> = (s.hosts.keys().map(String::as_str))
+        .chain(s.resources.values().map(|r| r.host.as_str()))
+        .collect();
+    for host in hosts {
+        let said = s.hosts.get(host);
+        let queue =
+            (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
+        let jobs = said.and_then(|h| h.heavy.as_ref());
+        let oldest = queue.and_then(|r| r.holder.as_ref());
+        let waiting = queue.map_or(&[][..], |r| &r.waiting);
+        let running = match jobs {
+            Some(q) => q.running.len(),
+            // An older host counts them and names only the oldest.
+            None => said
+                .and_then(|h| h.heavy_running)
+                .map_or(usize::from(oldest.is_some()), |n| n as usize),
+        };
+        if running == 0 && waiting.is_empty() {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "\nHEAVY {host}: {running} run, {} wait for the machine",
+            waiting.len()
+        );
+        let mut line = |what: &str, since, pid: u32, cwd: Option<&str>, scope: Option<&str>| {
+            let who = cwd
+                .and_then(|c| agent_at(s, host, c))
+                .map_or_else(|| format!("pid {pid}"), |a| short(a).to_string());
+            let _ = writeln!(
+                out,
+                "  {what:<14} {:>7}  {who:<20} {}",
+                ago(now, since),
+                scope.unwrap_or("?")
+            );
+        };
+        match jobs {
+            Some(q) => {
+                for j in &q.running {
+                    line("runs", j.since, j.pid, j.cwd.as_deref(), j.scope.as_deref());
+                }
+            }
+            None => {
+                if let Some(h) = oldest {
+                    line(
+                        "runs (oldest)",
+                        h.since,
+                        h.pid,
+                        h.cwd.as_deref(),
+                        h.scope.as_deref(),
+                    );
+                }
+            }
+        }
+        for (i, w) in waiting.iter().enumerate() {
+            let place = format!("waits {}/{}", i + 1, waiting.len());
+            line(&place, w.since, w.pid, w.cwd.as_deref(), w.scope.as_deref());
+        }
+        if jobs.is_none() && running > usize::from(oldest.is_some()) {
+            let _ = writeln!(out, "  this host names only the oldest running job");
+        }
+        if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
+            let _ = writeln!(out, "  next: {next}");
+        }
+    }
+    out
+}
+
 /// One tell across hubs (#2570), as `sent`, `read` and `ps` show it.
 pub fn peer_line(id: &str, p: &crate::state::PeerTell, now: DateTime<Utc>) -> String {
     let reminded = if p.reminded { "  no answer" } else { "" };
@@ -114,7 +205,9 @@ pub fn across(s: &State, now: DateTime<Utc>) -> String {
 /// Each held or queued-for resource, then the capacity rules.
 pub fn resources(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    for (key, r) in &s.resources {
+    // The heavy queue has a part of its own (`heavy`).
+    let others = s.resources.iter();
+    for (key, r) in others.filter(|(_, r)| r.resource != crate::heavy::HEAVY) {
         let holder = r
             .holder
             .as_ref()
@@ -294,10 +387,13 @@ pub fn ps_in(
         let _ = writeln!(
             out,
             "{id:<44} {:<13} {:<13} {:>7} {:>6} {:>5}  {:<14} {:<9} {:<12} {:<10} {:<22} {:<10} {}",
-            if a.state == crate::event::AgentState::Done && a.bg_job {
-                "done (bg job)".to_string()
-            } else {
-                state_name(a.state)
+            match (a.state, heavy_place(s, id)) {
+                (AgentState::Done | AgentState::Idle, Some((n, of))) => {
+                    // Short, for the column; the HEAVY part says what it waits for.
+                    format!("waits {n}/{of}")
+                }
+                (AgentState::Done, None) if a.bg_job => "done (bg job)".to_string(),
+                _ => state_name(a.state),
             },
             s.episodes
                 .get(id)
@@ -409,6 +505,7 @@ HOSTS
             );
         }
     }
+    out.push_str(&heavy(s, now));
     let res = resources(s, now);
     if !res.is_empty() {
         let _ = write!(out, "\n{:<24} HOLDER / QUEUE\n{res}", "RESOURCE");
@@ -611,6 +708,25 @@ pub fn asks(s: &State, now: DateTime<Utc>) -> String {
         );
     }
     out
+}
+
+/// One decision as `decisions` and `ask` print it: when, where, whose, and the words.
+pub fn found(f: &crate::state::decisions::search::Found, now: DateTime<Utc>) -> String {
+    let who = match f.whose.as_str() {
+        "operator" => "the operator".to_string(),
+        "chat" => format!("the operator, as {} wrote it down", short(&f.by)),
+        _ => format!("{} (an agent)", short(&f.by)),
+    };
+    let asked = f.question.as_deref().map_or_else(String::new, |q| {
+        format!("    asked: {}\n", visible(q).replace('\n', " "))
+    });
+    format!(
+        "  {} {} ago, {}, by {who}\n{asked}    said:  {}\n",
+        f.ask.as_deref().unwrap_or(&f.id),
+        ago(now, f.at),
+        f.task.as_deref().unwrap_or(&f.project),
+        visible(&f.words).replace('\n', " "),
+    )
 }
 
 /// Another agent's text as a terminal may show it: each character a reader does not see, or
@@ -1251,7 +1367,7 @@ mod tests {
             since: now - chrono::Duration::hours(h),
         };
         assert_eq!(
-            crate::tell::mail_line("01A", &m("agent:h/s/a", 3)),
+            crate::tell::mail_line("01A", "lead", &m("agent:h/s/a", 3)),
             "2026-11-19 19:00:00Z  [fleet lead→a] ASK x#1: which? (ack 01A)"
         );
         let mut s = State::default();
@@ -1488,6 +1604,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -1915,6 +2032,100 @@ mod tests {
         }
         let old = out.lines().find(|l| l.contains("h:old")).unwrap();
         assert!(!old.contains("until"), "{old}");
+    }
+
+    /// #2598: the heavy queue as an older host says it, then as a host that writes all of it,
+    /// and a waiting agent's place in `ps`.
+    #[test]
+    fn the_heavy_queue_names_its_jobs_and_a_waiting_agents_place() {
+        use serde_json::{Value, json};
+        let now = Utc::now();
+        let mut s = State::default();
+        let mut n = 0;
+        let mut say = |s: &mut State, actor: (&str, &str), ty: &str, data: Value| {
+            n += 1;
+            let e = json!({
+                // A host's report counts only when newer than the one before.
+                "id": format!("01J{n:023}"), "v": 1, "ts": now + chrono::Duration::seconds(n),
+                "actor": {"kind": actor.0, "id": actor.1}, "project": "p",
+                "type": ty, "data": data
+            });
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        let host = ("host", "host:h");
+        let (waits, works) = ("agent:h/s/a", "agent:h/s/b");
+        for (agent, state, tree) in [(waits, "done", "/w/a"), (works, "working", "/w/b")] {
+            let up = json!({"agent": agent, "host": "h", "state": state});
+            say(&mut s, ("agent", agent), "agent.up", up);
+            s.first_cwd.insert(agent.into(), tree.into());
+        }
+        let hold = |pid: u32, cwd: &str| {
+            json!({"host": "h", "resource": "heavy", "pid": pid, "since": now,
+                   "cwd": cwd, "scope": "cargo test"})
+        };
+        say(&mut s, host, "resource.taken", hold(1, "/w/b"));
+        // Twelve wait: the third is `a`'s, the fourth `b`'s.
+        for pid in 2..14 {
+            let cwd = match pid {
+                4 => "/w/a/web",
+                5 => "/w/b",
+                _ => "/w/none",
+            };
+            say(&mut s, host, "resource.waiting", hold(pid, cwd));
+        }
+        let health = json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 2,
+                            "heavy_running": 7});
+        say(&mut s, host, "host.health", health.clone());
+
+        let out = heavy(&s, now);
+        assert!(
+            out.contains("HEAVY h: 7 run, 12 wait for the machine"),
+            "{out}"
+        );
+        let oldest = out.lines().find(|l| l.contains("runs (oldest)")).unwrap();
+        assert!(
+            oldest.contains(" b ") && oldest.contains("cargo test"),
+            "{out}"
+        );
+        assert!(
+            out.contains("this host names only the oldest running job"),
+            "{out}"
+        );
+
+        assert_eq!(heavy_place(&s, waits), Some((3, 12)));
+        let out = ps(&s, now, &Default::default());
+        let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(row(waits).contains(" waits 3/12 "), "{out}");
+        assert!(row(works).contains(" working "), "{out}");
+        assert!(
+            out.contains("HEAVY h:") && !out.contains("RESOURCE "),
+            "{out}"
+        );
+
+        let mut whole = health.clone();
+        whole["heavy"] = json!({"running": [
+            {"pid": 1, "since": now, "cwd": "/w/b", "scope": "cargo test"},
+            {"pid": 90, "since": now, "cwd": "/w/a", "scope": "bun test"},
+            {"pid": 91, "since": now, "scope": "cargo build"}
+        ], "next": "next is held by memory"});
+        say(&mut s, host, "host.health", whole);
+        let out = heavy(&s, now);
+        assert!(out.contains("3 run, 12 wait"), "{out}");
+        for (who, scope) in [
+            (" b ", "cargo test"),
+            (" a ", "bun test"),
+            ("pid 91", "cargo build"),
+        ] {
+            let found = |l: &str| l.contains("runs ") && l.contains(who) && l.contains(scope);
+            assert!(out.lines().any(found), "{who}: {out}");
+        }
+        assert!(out.contains("next: next is held by memory"), "{out}");
+        assert!(!out.contains("names only the oldest"), "{out}");
+
+        // A later report without it clears it.
+        say(&mut s, host, "host.health", health);
+        assert_eq!(s.hosts["h"].heavy, None);
+        assert!(heavy(&s, now).contains("7 run"), "{}", heavy(&s, now));
     }
 
     #[test]

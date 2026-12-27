@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::agent_id::{agent_prefix, short};
-use crate::doctor::{escalate, held};
+use crate::doctor::{escalate, holds_of};
 use crate::event::{AgentState, Envelope, Known, Level, MsgSent, TaskState, TellKind};
 use crate::fleet_config::IdleConfig as Config;
 use crate::fleet_config::load_in;
@@ -342,7 +342,12 @@ pub fn due(
             continue;
         }
         let name = short(id);
-        let held = held(s, id);
+        // With the moment the hold was set, never an age: the text must not change by itself,
+        // or each pass would ring it again (#2446).
+        let held = holds_of(s, id).next().map(|h| match h.since() {
+            Some(t) => format!("{} · since {}", h.text(), t.format("%-d %b %H:%MZ")),
+            None => h.text(),
+        });
         if held.is_none() && just_unblocked(s, id, now, stale) {
             continue;
         }
@@ -1232,6 +1237,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             }),
         );
         done.ts = Utc::now() + Duration::seconds(1);
@@ -2292,7 +2298,7 @@ mod tests {
         };
         s.blockers
             .insert("b1".into(), blocker("waits the operator"));
-        let held_text = "a: held: waits the operator";
+        let held_text = "a: held: waits the operator · since 22 Nov 10:00Z";
         held_rung(
             &mut s,
             "agent:h/s/a",
@@ -2312,6 +2318,43 @@ mod tests {
         let rings = acts(&s, 10_000, Config::default());
         assert_eq!(rings.len(), 1, "new text is news");
         assert!(matches!(rings[0].1, Act::Ring { kind: "HELD", .. }));
+    }
+
+    /// #2446: the text names when the hold was set, never how long ago: the same hold on two
+    /// passes an hour apart rings once.
+    #[test]
+    fn a_held_ring_names_when_the_hold_was_set_and_rings_once() {
+        let mut s = state();
+        spawned(&mut s, "agent:h/s/a");
+        s.blockers.insert(
+            "w1".into(),
+            crate::state::Blocker {
+                task: None,
+                what: "the tag".into(),
+                owner: None,
+                unblocks_when: None,
+                wake_at: None,
+                pid: None,
+                started: None,
+                by: "agent:h/s/a".into(),
+                since: t0(),
+            },
+        );
+        let first = acts(&s, 20, Config::default());
+        let [
+            (
+                _,
+                Act::Ring {
+                    kind: "HELD", text, ..
+                },
+            ),
+        ] = &first[..]
+        else {
+            panic!("{first:?}")
+        };
+        assert_eq!(text, "a: held: the tag · since 22 Nov 10:00Z");
+        held_rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20), text, 1);
+        assert!(acts(&s, 80, Config::default()).is_empty());
     }
 
     /// #1069: a BLOCKED question the lead has answered (it told the agent since) is no hold:
@@ -2416,7 +2459,7 @@ mod tests {
             &mut s,
             "agent:h/s/a",
             t0() + Duration::minutes(400),
-            "a: held: verify the posts",
+            "a: held: verify the posts · since 22 Nov 10:00Z",
             1,
         );
         for at in [401, 600, 10_000] {

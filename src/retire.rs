@@ -1405,9 +1405,11 @@ pub async fn sweep(
     for x in &found.take {
         match take_extra(&plan, x, None).await {
             Ok((size, repo, _)) => {
-                clean.extra_freed += size.disk;
-                clean.extra_measured += size.measured();
-                clean.cleared.tree_freed(repo.as_deref(), &size);
+                if clean.on_disk(x, size.disk) {
+                    clean.extra_freed += size.disk;
+                    clean.extra_measured += size.measured();
+                    clean.cleared.tree_freed(repo.as_deref(), &size);
+                }
                 clean.extra_taken.push(x.display().to_string());
             }
             Err(why) => clean.extra_left.push(format!("{} ({why})", x.display())),
@@ -2218,6 +2220,9 @@ pub struct Clean {
     pub transcripts_freed: u64,
     /// The bytes of the trees and caches above by repository and kind.
     pub cleared: Cleared,
+    /// What went from folders that lie in memory (#2631): no disk came free with it, so none
+    /// of it is in the freed sizes above, their measured ones or `cleared`.
+    pub memory: u64,
 }
 
 /// One size of a retire's answer, as `freed` reads it back.
@@ -2227,6 +2232,15 @@ fn freed_said(bytes: u64, measured: u64) -> String {
 }
 
 impl Clean {
+    /// Whether removing `bytes` at `path` freed disk; else they are counted as memory.
+    fn on_disk(&mut self, path: &Path, bytes: u64) -> bool {
+        let disk = !crate::sweep::lies_in_memory(path);
+        if !disk {
+            self.memory += bytes;
+        }
+        disk
+    }
+
     /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
     pub fn text(&self) -> String {
         let mut out = self.stopped.clone();
@@ -2287,6 +2301,12 @@ impl Clean {
             out += "transcripts ";
             out += &freed_said(self.transcripts_freed, self.transcripts_measured);
         }
+        if self.memory > 0 {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!("took {} of memory", crate::scan::bytes(self.memory));
+        }
         out
     }
     /// Everything `text` says was freed, by repository and kind.
@@ -2306,6 +2326,7 @@ impl Clean {
             && self.extra_taken.is_empty()
             && self.extra_left.is_empty()
             && self.transcripts_freed == 0
+            && self.memory == 0
     }
 }
 
@@ -2508,8 +2529,9 @@ async fn finish_leaving(
     // freed anything.
     match tree.try_exists() {
         Ok(false) => {
-            clean.freed = before.map(|s| s.disk);
-            clean.measured = before.map_or(0, |s| s.measured());
+            let disk = before.filter(|s| clean.on_disk(tree, s.disk));
+            clean.freed = disk.map(|s| s.disk);
+            clean.measured = disk.map_or(0, |s| s.measured());
             // A script's tree: what it left running is stopped once the tree is gone.
             let after = own_services(plan.protect.as_deref(), &real);
             stop_services(&real, &after, &mut clean).await;
@@ -2519,7 +2541,7 @@ async fn finish_leaving(
                 // The host's sweep prunes it later.
                 Err(e) => clean.slot = Some(format!("dev slot not freed yet: {e:#}")),
             }
-            if let Some(s) = before {
+            if let Some(s) = disk {
                 clean.cleared.tree_freed(repo.as_deref(), &s);
             }
         }
@@ -2534,9 +2556,11 @@ async fn finish_leaving(
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
             Ok((size, repo, stashed)) => {
-                clean.extra_freed += size.disk;
-                clean.extra_measured += size.measured();
-                clean.cleared.tree_freed(repo.as_deref(), &size);
+                if clean.on_disk(x, size.disk) {
+                    clean.extra_freed += size.disk;
+                    clean.extra_measured += size.measured();
+                    clean.cleared.tree_freed(repo.as_deref(), &size);
+                }
                 clean.extra_taken.push(match stashed {
                     Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
                     None => x.display().to_string(),
@@ -2554,11 +2578,13 @@ async fn finish_leaving(
     {
         match crate::cache::remove_unused(dir).await {
             Ok(Some(f)) => {
-                clean.cache_freed += f.bytes;
-                clean.cache_measured += f.measured;
-                clean
-                    .cleared
-                    .add(None, crate::sweep::cache_kind(dir), f.bytes);
+                if clean.on_disk(dir, f.bytes) {
+                    clean.cache_freed += f.bytes;
+                    clean.cache_measured += f.measured;
+                    clean
+                        .cleared
+                        .add(None, crate::sweep::cache_kind(dir), f.bytes);
+                }
                 clean.cache_notes.extend(f.note(dir));
             }
             Ok(None) => clean.cache_notes.push(format!("{} in use", dir.display())),
@@ -2569,7 +2595,9 @@ async fn finish_leaving(
     // Last, the claude leftovers named by the plan: the tree is gone, and a folder whose name
     // also encodes a live path stays (`remove_dead` proves the negative itself).
     for dir in plan.transcripts {
-        if let Some(b) = crate::transcripts::remove_dead(dir) {
+        if let Some(b) = crate::transcripts::remove_dead(dir)
+            && clean.on_disk(dir, b.disk)
+        {
             clean.transcripts_freed += b.disk;
             clean.transcripts_measured += b.measured();
         }
@@ -3386,6 +3414,32 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 .and_then(|a| a.pane.clone())
                 .or_else(|| sp.result().and_then(|r| r.pane.clone())),
             None => sp.result().and_then(|r| r.pane.clone()),
+        };
+        // A borrowed reviewer answered failed that is up all the same names no pane: close
+        // only the one proved to be this request's (#2437). The tree is its author's.
+        let pane = match pane {
+            None if borrowed && up && replaced.is_none() => {
+                let since = sp.start().map_or(sp.since, |s| s.at);
+                let up = h.state.agents.get(&sp.request.agent);
+                let up = up.map(|a| (a.life.as_str(), a.pane.as_deref()));
+                let (name, tree) = (&sp.request.name, sp.request.worktree.as_deref());
+                let proof = match h.sock.as_ref() {
+                    Some(s) => crate::mux::proven_pane(s, name, tree, since, up).await,
+                    None => Err("there is no multiplexer here"),
+                };
+                match proof {
+                    Ok(p) => Some(p),
+                    Err(missing) => {
+                        return Ok(done(
+                            RetireOutcome::Refused,
+                            format!(
+                                "{agent}: its spawn has no pane on record, and {missing}; nothing closed"
+                            ),
+                        ));
+                    }
+                }
+            }
+            pane => pane,
         };
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
@@ -5215,6 +5269,30 @@ mod tests {
         assert!(why.contains("commits on no branch"), "{why}");
     }
 
+    /// #2631: what a retire takes from memory is no freed disk, to this hub or an older one,
+    /// which both add up every `freed <size>` of the answer.
+    #[test]
+    fn what_a_retire_takes_from_memory_is_no_freed_disk() {
+        crate::sweep::MEMORY.set(Some("/mem".into()));
+        let mut clean = Clean::default();
+        assert!(!clean.on_disk(Path::new("/mem/tree"), 3_600_000_000));
+        assert!(!clean.empty());
+        let said = clean.text();
+        assert!(
+            said.starts_with("took ") && said.ends_with(" of memory"),
+            "{said}"
+        );
+        assert_eq!(crate::freed::said_by_answer(&said), None);
+        // Beside a tree on disk, the reader takes that one alone.
+        assert!(clean.on_disk(Path::new("/disk/tree"), 1_000_000_000));
+        clean.freed = Some(1_000_000_000);
+        assert_eq!(
+            crate::freed::said_by_answer(&clean.text()),
+            crate::freed::said_by_answer(&freed_said(1_000_000_000, 0))
+        );
+        crate::sweep::MEMORY.set(None);
+    }
+
     #[test]
     fn an_agent_or_a_shell_stands_in_a_tree_and_its_own_services_do_not() {
         let proc = |name: &str, args: &str, cwd: &str| crate::platform::Proc {
@@ -5788,6 +5866,64 @@ mod tests {
         );
         assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(f.wt.exists(), "the tree is the author's");
+    }
+
+    /// #2437: a borrowed reviewer answered failed that is up names no pane. Its pane is closed
+    /// only when proved to be that request's; the tree is the author's.
+    #[tokio::test]
+    async fn a_borrowed_reviewer_answered_failed_and_up_is_closed_only_when_proved() {
+        for proved in [true, false] {
+            let f = fx();
+            let id = "agent:h/s/t-1";
+            f.mark(id);
+            let (mut s, _) = spawned_in(&f, id);
+            let name = "agent:h/s/s-rv1-01234567";
+            let mut request = s.spawns["e1"].request.clone();
+            request.agent = name.into();
+            request.name = "s-rv1-01234567".into();
+            request.worktree = Some(f.wt().into());
+            request.why =
+                format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+            let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+            let rv = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(crate::event::SpawnResult {
+                        branch: None,
+                        agent: name.into(),
+                        ok: false,
+                        pane: None,
+                        worktree: None,
+                        error: Some("host restarted".into()),
+                    }),
+                    Some(since),
+                );
+            assert!(rv.result().is_some_and(|r| !r.ok && r.pane.is_none()));
+            assert!(crate::state::borrowed(&s, &rv));
+            s.spawns.insert("rv".into(), rv.clone());
+            let mut up = crate::spawn::tests::live_agent();
+            up.life = ulid::Ulid::new().to_string();
+            up.pane = Some("p1".into());
+            s.agents.insert(name.into(), up);
+            let cwd = if proved { f.wt() } else { "/" };
+            let reply = format!(
+                r#"{{"id":"fleet","result":{{"agent":{{"agent":"x","name":"s-rv1-01234567","pane_id":"p1","cwd":"{cwd}"}}}}}}"#
+            );
+            let (sock, calls) = herdr_replying(f.co.parent().unwrap(), reply.leak());
+            assert!(s.retire_target(id, "h").is_none(), "the reviewer holds it");
+            let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+            if proved {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+                assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+                s.agents.remove(name);
+                s.agents.insert_away(name.into(), chrono::Utc::now());
+                assert!(s.retire_target(id, "h").is_some(), "the author retires now");
+            } else {
+                assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+                assert!(d.text.contains("not in the tree"), "{}", d.text);
+                assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
+            }
+            assert!(f.wt.exists(), "the tree is the author's");
+        }
     }
 
     /// `e1` of `spawned_in(f, id)` marked `Replaced` by `by` — a handoff-replaced spawn.

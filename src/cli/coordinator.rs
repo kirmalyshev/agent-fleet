@@ -461,14 +461,7 @@ async fn report_recovered_rotation(
     {
         eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
     }
-    let how = if recovered.at_shell {
-        format!(
-            "start it with: agent-fleet coordinator claude --pane {}",
-            recovered.pane
-        )
-    } else {
-        "inspect the rotation and start it again".into()
-    };
+    let how = rotate::after_recovery(recovered);
     let text = format!(
         "coordinator rotation of {agent} attempt {} failed: {}; {how}",
         recovered.attempt, recovered.reason
@@ -800,7 +793,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
         for (slug, read) in reds {
             match read {
-                Ok(Some((branch, ci))) => {
+                Ok(Some((branch, mut ci))) => {
+                    red_main::gone::dismiss(&state, slug, &mut ci);
                     for note in &ci.unread {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }
@@ -1216,6 +1210,12 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             }
         });
+        // What a doorbell left unsent in the old session's box may name; unread: none is ours.
+        let tells: std::collections::BTreeSet<String> = ctx
+            .state()
+            .await
+            .map(|s| s.mail.into_keys().collect())
+            .unwrap_or_default();
         // Where the fresh session starts, for its start record.
         let at = match &folder {
             Some((path, _)) => path.clone(),
@@ -1233,6 +1233,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 rotate::FinishWatch {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
+                    tells: Some(&tells),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),
