@@ -4395,19 +4395,17 @@
           "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
           "properties": {
             "at": {
-              "description": "When the forge says the record came to this state, where it says.",
+              "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "state": {
               "$ref": "#/$defs/RecordState"
             }
           },
           "required": [
-            "state"
+            "state",
+            "at"
           ],
           "type": "object"
         },
@@ -14357,19 +14355,17 @@
           "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
           "properties": {
             "at": {
-              "description": "When the forge says the record came to this state, where it says.",
+              "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "state": {
               "$ref": "#/$defs/RecordState"
             }
           },
           "required": [
-            "state"
+            "state",
+            "at"
           ],
           "type": "object"
         },

@@ -1790,9 +1790,9 @@ pub struct TaskStateChanged {
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
     pub state: RecordState,
-    /// When the forge says the record came to this state, where it says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<DateTime<Utc>>,
+    /// When the forge says the record came to this state; where it gives none (a reopening),
+    /// when the writer asked. Required: an undated word would let an older one in behind it.
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1807,15 +1807,11 @@ pub enum RecordState {
 }
 
 impl TaskRecord {
-    /// The move table: a record moves between any two states that differ, the forge allows each;
-    /// a repeat is no move, and neither is a word dated before the one that stands. A task no
-    /// `task.record` spoke of is `open`.
+    /// The move table: any state may follow any, the forge allows each, by date. A later word
+    /// stands, a repeat of the state included, so its date moves; an older one changes nothing,
+    /// whatever its state. Of one date, the one read last stands.
     pub fn may_follow(&self, stands: Option<&TaskRecord>) -> bool {
-        let older = matches!(
-            (stands.and_then(|s| s.at), self.at),
-            (Some(stands), Some(new)) if new < stands
-        );
-        self.state != stands.map_or(RecordState::Open, |s| s.state) && !older
+        stands.is_none_or(|s| self.at >= s.at)
     }
 }
 

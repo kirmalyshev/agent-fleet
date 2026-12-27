@@ -2472,6 +2472,7 @@ impl State {
                         t.title = title.clone();
                     }
                     if let Some(to) = d.to.as_deref().filter(|to| to != id) {
+                        self.forget_record_by_id(id);
                         self.rename(id, to);
                     }
                 }
