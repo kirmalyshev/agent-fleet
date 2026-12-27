@@ -30,6 +30,12 @@ Three rules carry the design:
   single sequencer for the task-ownership writes (`task.assigned`, `task.unassigned` and
   `task.state`). It binds a specific
   address (default `127.0.0.1:7710`) and refuses `0.0.0.0` / `::`.
+  Writes that arrive while it commits go into the next commit together, outside its lock (#2649):
+  each is checked against those still waiting, but sent to the stream and answered only once it is
+  on the disk. `/state` and the board may show one a commit early. A commit that fails refuses
+  every write in it and behind it (500, send again), and the hub reads its state from the log anew.
+  It then takes no new write (500; an event already in the log is still a duplicate) until a commit
+  of its own goes through, tried after 1 s and, if that keeps flapping, up to 60 s apart.
 - **Host agent** (`agent-fleet host`): one per machine and herdr session. It publishes presence from
   herdr's push events, reports machine load, memory and disk health, keeps a full local replica
   of the log, and delivers doorbells to its agents.
