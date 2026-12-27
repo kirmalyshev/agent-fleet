@@ -192,9 +192,8 @@ pub fn shared_files(s: &State) -> Vec<(String, usize)> {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `free-lead`, `old-tasks`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `ownerless`, `free-lead` and `old-tasks` are added by `main`; `bug` by `self_check`.
+    /// The kinds, and who handles each, are in `web/src/findings.ts`, held by the test
+    /// `every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -722,7 +721,7 @@ impl SeatIdle {
         );
         if self.retirable {
             t += &format!(
-                "; nothing is left in it: `agent-fleet retire {}` frees the seat",
+                "; nothing is left in it: close its task and the cleanup frees the seat; by hand, the person's yes: `agent-fleet ask retire {} '<why>'`",
                 self.agent
             );
         }
@@ -2386,8 +2385,32 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
 
+/// A hub restarts itself onto a replaced program; one that still differs from its machine's host
+/// after an hour did not, and serves nothing newer until a person restarts it (#2507).
+pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Finding> {
+    if now - h.since < Duration::hours(1) {
+        return None;
+    }
+    let which = if h.older {
+        "an older program"
+    } else {
+        "another program"
+    };
+    Some(finding(
+        "behind",
+        &h.host,
+        format!(
+            "the hub on {} runs {which}, {}; its host runs {}: restart the hub",
+            h.host,
+            short(Some(&h.commit)),
+            short(Some(&h.host_commit))
+        ),
+    ))
+}
+
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
+    out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;
@@ -2822,6 +2845,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     r.error().is_some_and(|e| {
                         e.starts_with(crate::update::NO_SEAT)
                             || e.starts_with(crate::update::NOT_FETCHED)
+                            || e.starts_with(crate::update::HELD)
                     })
                 })
             };
@@ -4509,6 +4533,17 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
         assert!(f[0].detail.contains("permission denied"), "{f:#?}");
+        // So does a host with nothing proved to take.
+        let held = format!(
+            "{} abc has passed the Linux checks yet",
+            crate::update::HELD
+        );
+        let waits = |mins| up(mins, Some("mac"), vec![ans(false, Some(&held))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), waits(5));
+        assert!(findings(&s, now).is_empty(), "once");
+        s.updates.insert("old".into(), waits(65));
+        assert_eq!(kinds(&findings(&s, now)), vec![("update", "host:mac")]);
         // Behind every job by design: said only after half a day without a quiet moment.
         let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
         let waited = |mins| up(mins, Some("mac"), vec![ans(false, Some(&quiet))]);
@@ -7689,7 +7724,7 @@ profile = "devin"
             "devin",
             "waits on nothing",
             "task:r/9",
-            "agent-fleet retire",
+            "agent-fleet ask retire",
         ] {
             assert!(f[0].detail.contains(want), "{want}: {}", f[0].detail);
         }

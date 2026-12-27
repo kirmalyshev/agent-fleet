@@ -30,7 +30,7 @@ export type Wire = Pick<WebSocket, 'close' | 'onmessage' | 'onclose'> & {send: (
 type Env = {
   open: () => Wire;
   answerMs: number;
-  /** The pane is on another computer: typing needs its beat. */
+  /** The pane is on another computer: nothing is typed there before its first beat. */
   isFar?: boolean;
   isHidden: () => boolean;
   onLink: (link: Link) => void;
@@ -207,7 +207,8 @@ export function paneSocket({open, answerMs, isFar, isHidden, onLink, onHeard, on
         return false;
       }
       // As it was at the press: what waits is not stamped again.
-      const said = isFar && isTyping(input) ? {...input, beat} : input;
+      // The hub's own pane takes what is typed before its first beat; another computer's does not.
+      const said = beat !== null && isTyping(input) ? {...input, beat} : input;
       if (!answers || !isTyping(input)) {
         socket!.send(JSON.stringify(said));
         return true;

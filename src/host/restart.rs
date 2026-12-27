@@ -1767,6 +1767,7 @@ mod tests {
             swap_total: 0,
             swap_counts: false,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1814,6 +1815,15 @@ mod tests {
         step(&f).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
         assert!(on_list(&f)["waiting"].is_null());
+
+        // A low battery holds no return (#2472): only the heavy queue waits for power.
+        let (f, _repo, _) = listed(|_| {}, json!({})).await;
+        let low = || crate::heavy::Measure {
+            on_battery: Some(5),
+            ..roomy()
+        };
+        f.host.comeback_step(low, chrono::Utc::now()).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
     }
 
     #[tokio::test]

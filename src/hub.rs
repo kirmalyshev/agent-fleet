@@ -83,6 +83,8 @@ pub struct Hub {
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
+    /// What `look_at_own_host` last found: served beside the state, never stored.
+    runs: Option<crate::state::HubRuns>,
     /// The newest `/board` body of each mode: without all tasks, and with.
     board_cache: [Option<Built>; 2],
     /// The `/board` requests kept until the board is another one.
@@ -384,6 +386,7 @@ impl Hub {
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
+            runs: None,
             board_cache: [None, None],
             committer: None,
             progress: Default::default(),
@@ -1403,9 +1406,11 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+    fn clear_notes(&mut self, ids: &[String]) -> Result<(), Reject> {
         let mut cleared = self.cleared_notes();
-        if !cleared.insert(id.to_string()) {
+        let before = cleared.len();
+        cleared.extend(ids.iter().cloned());
+        if cleared.len() == before {
             return Ok(());
         }
         let internal = |e: String| Reject::Internal(e);
@@ -2013,6 +2018,61 @@ const CLEARED: &str = "board.notes.cleared";
 const SEND_POLL: Duration = Duration::from_millis(250);
 const SEND_RETRY: Duration = Duration::from_secs(5);
 
+/// Compares this hub's commit with the one the host of its machine reports (#2507). `name` is the
+/// node name, as `panes` takes it: a host under another name is not found, and nothing is said.
+async fn look_at_own_host(
+    hub: &Shared,
+    name: &str,
+    commit: Option<&str>,
+    clone: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    proved: &mut Option<String>,
+) {
+    let (theirs, last) = {
+        let hub = hub.lock().unwrap();
+        let host = hub.state.hosts.get(name);
+        (host.and_then(|h| h.commit.clone()), hub.runs.clone())
+    };
+    let differs = commit.zip(theirs).filter(|(ours, theirs)| ours != theirs);
+    let runs = match differs {
+        None => None,
+        // Git answered for this commit of the host, whichever way: it is not asked again.
+        Some((_, theirs)) if proved.as_ref() == Some(&theirs) => return,
+        Some((ours, theirs)) => {
+            let says = format!("agent-fleet - {theirs}");
+            let older = match crate::update::can_follow(clone, Some(ours), &says).await {
+                Ok(()) => Some(true),
+                // Proved not older: a restart of the hub would bring it nothing.
+                Err(Refusal::Definite(_)) => None,
+                Err(Refusal::Retry(_)) => Some(false),
+            };
+            // "Cannot tell" is no proof: asked again at the next look.
+            *proved = (older != Some(false)).then(|| theirs.clone());
+            older.map(|older| crate::state::HubRuns {
+                host: name.into(),
+                commit: ours.into(),
+                since: last.map_or(now, |l| l.since),
+                host_commit: theirs,
+                older,
+            })
+        }
+    };
+    hub.lock().unwrap().runs = runs;
+}
+
+/// Apart from the sending loop, which must not wait for git.
+async fn look_at_own_host_forever(hub: Shared) {
+    let name = panes::Local::default().host;
+    let mut proved = None;
+    loop {
+        let clone = crate::update::clone_dir();
+        let commit = crate::cmdline::COMMIT;
+        let now = chrono::Utc::now();
+        look_at_own_host(&hub, &name, commit, &clone, now, &mut proved).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
 async fn send_due_forever(hub: Shared) {
     loop {
         let all = {
@@ -2507,6 +2567,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.local.data = db.parent().map(Path::to_owned);
     hub.pane_message_field = switches.pane_message_field;
     // A broken fleet.toml never keeps the hub down: the repository's own prices then.
     let own_prices = crate::fleet_config::machine_dir(&instance)
@@ -2560,6 +2621,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    tokio::spawn(look_at_own_host_forever(shared.clone()));
     book::start(&shared, db);
     tokio::spawn(read_tallies(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
@@ -2757,6 +2819,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
             get(goals::decisions::get_decisions),
@@ -3203,11 +3266,13 @@ fn board_json(
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
-    put(
-        &mut body,
-        b"{\"findings\":",
-        &crate::doctor::findings(s, now),
-    )?;
+    let mut findings = crate::doctor::findings(s, now);
+    findings.extend(
+        hub.runs
+            .as_ref()
+            .and_then(|h| crate::doctor::hub_finding(h, now)),
+    );
+    put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
@@ -3681,7 +3746,12 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
 
 /// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
 async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
-    let state = hub.lock().unwrap().state.clone();
+    let state = {
+        let hub = hub.lock().unwrap();
+        let mut state = hub.state.clone();
+        state.hub = hub.runs.clone();
+        state
+    };
     zipped_json(&headers, &state)
 }
 
@@ -4597,6 +4667,87 @@ mod tests {
 
     fn hub() -> Hub {
         Hub::new(Store::memory().unwrap()).unwrap()
+    }
+
+    /// #2507: the hub of a machine whose host runs a newer program says so after an hour.
+    #[tokio::test]
+    async fn a_hub_older_than_the_host_of_its_machine_is_a_finding_after_an_hour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "user.name=t"])
+                .args(["-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        let commit = |m| {
+            git(&["commit", "-q", "--allow-empty", "-m", m]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let old = commit("one");
+        // A clone that has not fetched what the host runs yet.
+        let behind = tempfile::tempdir().unwrap();
+        let behind = behind.path().to_str().unwrap();
+        git(&["clone", "-q", ".", behind]);
+        let new = commit("two");
+        let mut h = hub();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "a", "disk_free": 1, "disk_total": 1, "agents": 1, "commit": new }))
+        .unwrap();
+        let health = Envelope::new(host, "p", Known::HostHealth(health));
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let now = chrono::Utc::now();
+        let found = |at| {
+            let runs = shared.lock().unwrap().runs.clone();
+            runs.and_then(|r| crate::doctor::hub_finding(&r, at))
+        };
+        let hour = chrono::Duration::hours(1);
+
+        let mut proved = None;
+        let look = async |name, ours: &str, clone, proved: &mut Option<String>| {
+            look_at_own_host(&shared, name, Some(ours), clone, now, proved).await
+        };
+
+        // Another name and the same commit say nothing, and ask git nothing.
+        look("b", &old, tmp.path(), &mut proved).await;
+        look("a", &new, tmp.path(), &mut proved).await;
+        assert!(found(now + hour).is_none() && proved.is_none());
+
+        // A hub newer than its host says nothing, and that proof is kept: with no clone to ask,
+        // a second look would otherwise say "another".
+        let newest = commit("three");
+        look("a", &newest, tmp.path(), &mut proved).await;
+        look("a", &newest, Path::new("/nonexistent"), &mut proved).await;
+        assert!(found(now + hour).is_none());
+
+        proved = None;
+        look("a", &old, tmp.path(), &mut proved).await;
+        assert!(found(now).is_none(), "not yet an hour");
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("an older program"), "{said}");
+
+        // A commit the clone does not have proves nothing, and is asked about again.
+        proved = None;
+        shared.lock().unwrap().runs = None;
+        look("a", &old, Path::new(behind), &mut proved).await;
+        assert!(proved.is_none());
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("another program"), "{said}");
+        git(&["-C", behind, "fetch", "-q"]);
+        look("a", &old, Path::new(behind), &mut proved).await;
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("an older program"), "{said}");
     }
 
     impl Hub {

@@ -42,6 +42,7 @@ pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
+pub(crate) use retire_hand::{YES, retire_question};
 
 mod asks;
 mod batches;
@@ -66,6 +67,7 @@ mod proofs;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
+mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
@@ -88,10 +90,25 @@ pub use tokens::TokenEntry;
 pub use tokens::{Above, Billing, OffList};
 pub use tokens::{TOKEN_DAYS, TokenCount};
 
+/// The hub runs another program than the host of its own machine (#2507).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HubRuns {
+    /// The host that has the hub's node name.
+    pub host: String,
+    pub commit: String,
+    pub host_commit: String,
+    /// The hub's clone shows `host_commit` built on `commit`; else only that they differ.
+    pub older: bool,
+    pub since: DateTime<Utc>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
+    /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubRuns>,
     pub hosts: BTreeMap<String, Host>,
     /// The repositories, in lower case, whose issues and pull requests are numbered apart
     /// ([`State::numbers_apart`]).
@@ -451,7 +468,8 @@ pub struct Host {
     /// (#2227): a sentence for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away: Option<String>,
-    /// No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.
+    /// What stands in that host's update, as it says it: nothing proved to take (#2696), or it
+    /// builds where it would download (#2374).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_check: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
@@ -509,7 +527,7 @@ pub struct KnownProgram {
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
 pub const MUX_SUBJECT: &str = "presence";
-/// The kind of a `HostStats.recent` entry saying no `gh` there can check a downloaded program.
+/// The kind of the `HostStats.recent` entry saying what stands in that host's update.
 pub const NO_CHECK: &str = "download";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
@@ -3125,10 +3143,11 @@ impl State {
                     break 'ask;
                 }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());
-                self.retires.insert(
-                    e.id.clone(),
-                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life),
-                );
+                let mut asked =
+                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life);
+                // `re` also carries other things; a card only when it is a retire's (#2674).
+                asked.card = e.re.clone().filter(|re| self.is_retire_card(re, &d.agent));
+                self.retires.insert(e.id.clone(), asked);
             }
             Known::RetireResult(d) => {
                 let release =
