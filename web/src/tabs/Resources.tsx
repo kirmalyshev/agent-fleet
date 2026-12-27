@@ -42,11 +42,12 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
       : <Dim>–</Dim>)},
     {key: 'findings', header: 'Findings', width: 120, cell: r => flags(r.key)},
   ];
+  // A filter looks through every waiter; a machine's own name keeps its whole queue. A place is
+  // the job's place in the queue, whatever the filter leaves out.
   const jobsOf = (q: HeavyQueue) => [
     ...q.running.map(j => ({...j, key: `${q.host} ${j.pid}`, what: q.oldest_only ? 'runs (oldest)' : 'runs'})),
     ...q.waiting.map((j, i) => ({...j, key: `${q.host} ${j.pid}`, what: `waits, place ${i + 1} of ${q.waiting.length}`})).slice(0, filter ? undefined : SHOWN),
-  ];
-  // A filter looks through every waiter.
+  ].filter(j => matches(filter, q.host) || matches(filter, j.agent ?? '', j.scope ?? ''));
   const moreOf = (q: HeavyQueue) => (filter ? 0 : q.waiting.length - SHOWN);
   const jobs: Column<ReturnType<typeof jobsOf>[number]>[] = [
     {key: 'who', header: 'Agent', width: 180, phoneWidth: 125, isFirstOnPhone: true, cell: j => <Words>{j.agent ? shortId(j.agent) : `no agent (process ${j.pid})`}</Words>},

@@ -167,6 +167,16 @@ test('the heavy queue names each job, and a waiting agent shows its place (#2598
     assert.equal(await tab.getByText('waits, place 6 of 12').count(), 0);
     await tab.getByText('no agent (process 10)').waitFor();
     await tab.getByText('waits, place 3 of 12').waitFor();
+    // A filter keeps the jobs that match, with their places; the machine's name keeps them all.
+    const filter = tab.getByPlaceholder('Filter');
+    await filter.fill('payments-reviewer');
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    assert.equal(await tab.getByText(/^waits, place/).count(), 1);
+    assert.equal(await tab.getByText('bun run build').count(), 0);
+    await filter.fill('studio');
+    await tab.getByText('waits, place 12 of 12').waitFor();
+    await tab.getByText('bun run build').waitFor();
+    await filter.fill('');
     await tab.getByRole('link', {name: /^Agents\b/}).click();
     await tab.getByText('waits for the machine, place 3 of 12').waitFor();
     await tab.getByRole('link', {name: /^Tree\b/}).click();
