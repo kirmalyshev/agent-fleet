@@ -70,6 +70,10 @@ You need the repository, written `OWNER/NAME`, and the folder on this computer t
 it. Find them yourself where you can. No copy yet: ask which folder to put it in, then
 `gh repo clone OWNER/NAME <folder>`.
 
+On Linux, and only for a new fleet, read
+[To have it start with the computer](#to-have-it-start-with-the-computer) before you go on: that
+question goes with this yes, and the services cannot be added to a running fleet later.
+
 Then ask the person for a yes. Tell them, in your own plain words:
 
 - setup starts programs on this computer that keep running after you are done;
@@ -220,7 +224,8 @@ Then tell the person:
 3. Questions for them wait on the board, in **Inbox**, and they answer them there.
 4. What still waits for them, if anything, such as a sign-in or the question about the folder.
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
-   `coordinator`. Settings are in the folder that setup named; `fleet.toml` there
+   `coordinator`. With services, the hub and the host have no workspace: only `coordinator` is
+   there. Settings are in the folder that setup named; `fleet.toml` there
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again. With services, the hub and the host do come back, the coordinator does
