@@ -651,6 +651,10 @@ impl Hub {
             .or_else(|| self.state.refuses_task_rename(&raw_event))
             .or_else(|| self.state.refuses_adoption(&raw_event))
             .or_else(|| self.state.refuses_old_name(&raw_event))
+            .or_else(|| {
+                self.state
+                    .refuses_second_root(&raw_event, self.instance.as_deref())
+            })
         {
             return Err(Reject::Conflict(why));
         }
@@ -4505,13 +4509,72 @@ mod tests {
         h.submit(&serde_json::to_value(e).unwrap())
     }
 
-    /// #2494: a second root coordinator on another host is not started.
+    /// #2494: a second root coordinator on another host is not started, asked for or said.
     #[test]
-    fn a_second_root_on_another_host_is_accepted() {
+    fn a_second_root_on_another_host_is_refused() {
+        let mut h = hub();
+        h.instance = Some("work".into());
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        for got in [
+            root_asked(&mut h, "b", "coordinator"),
+            root_said(&mut h, "b", "coordinator"),
+        ] {
+            let Err(Reject::Conflict(why)) = got else {
+                panic!("not refused");
+            };
+            for part in [
+                "stop here and do nothing",
+                "agent:a/s/coordinator, on the computer a",
+                "`agent-fleet --instance work role agent:a/s/coordinator --clear --as agent:a/s/coordinator`",
+                "3 minutes after its last report",
+            ] {
+                assert!(why.contains(part), "no {part:?} in: {why}");
+            }
+        }
+    }
+
+    /// The rotation, the return after a restart and the move into a chat stay on one host.
+    #[test]
+    fn a_root_on_the_same_host_is_left_to_that_host() {
         let mut h = hub();
         root_on_host_a(&mut h, chrono::Duration::zero());
+        // The same agent again, then another id on its host while the old one is still listed.
+        assert!(root_said(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "a", "coordinator-2").is_ok());
+        assert!(root_said(&mut h, "a", "chat-coordinator").is_ok());
+    }
+
+    /// The old root's host is silent: a root elsewhere starts. The old one comes back: it still
+    /// holds its role and says so, but a new start on its host is refused.
+    #[test]
+    fn a_root_whose_host_is_silent_does_not_block_and_is_not_ended() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::minutes(4));
         assert!(root_asked(&mut h, "b", "coordinator").is_ok());
+        presence(&mut h, "agent:b/s/coordinator", Some(AgentState::Idle));
         assert!(root_said(&mut h, "b", "coordinator").is_ok());
+        assert!(root_said(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "a", "coordinator").is_err());
+        assert!(h.state.agents.contains_key("agent:b/s/coordinator"));
+    }
+
+    /// One asked for and not yet up counts too.
+    #[test]
+    fn two_roots_asked_for_at_once_on_two_hosts_are_one_too_many() {
+        let mut h = hub();
+        assert!(root_asked(&mut h, "a", "coordinator").is_ok());
+        assert!(root_asked(&mut h, "b", "coordinator").is_err());
+    }
+
+    /// A write kept while the hub was away arrives late and is refused: it is that one write,
+    /// and what comes after it is taken.
+    #[test]
+    fn a_refused_late_root_does_not_block_what_follows() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        assert!(root_said(&mut h, "b", "coordinator").is_err());
+        let e = declares("agent:b/s/coordinator", Level::Implementer, None);
+        assert!(h.submit(&serde_json::to_value(e).unwrap()).is_ok());
     }
 
     #[test]

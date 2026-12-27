@@ -504,6 +504,77 @@ impl State {
             .map(|(id, _)| id.as_str())
     }
 
+    /// Why no root coordinator is started on `host`: one is up, or asked for, on another host
+    /// that was heard of less than `HOST_DOWN_AFTER` before `now`, or never (#2494). One on
+    /// `host` itself is left to what sees its panes: there a rotation, a return after a restart
+    /// and a move between a pane and a chat go on.
+    pub fn second_root(
+        &self,
+        host: &str,
+        now: DateTime<Utc>,
+        instance: Option<&str>,
+    ) -> Option<String> {
+        let elsewhere = |other: &str| {
+            other != host
+                && self
+                    .hosts
+                    .get(other)
+                    .is_none_or(|h| now - h.ts <= crate::state::HOST_DOWN_AFTER)
+        };
+        let host_of = |id: &str| crate::agent_id::agent_place(id).map(|(h, _)| h.to_string());
+        let up = self.roles.iter().find_map(|(id, r)| {
+            (r.level == Level::RootCoordinator && self.agents.contains_key(id))
+                .then(|| host_of(id))
+                .flatten()
+                .filter(|h| elsewhere(h))
+                .map(|h| (id.as_str(), h, "is up"))
+        });
+        let (id, other, how) = up.or_else(|| {
+            self.spawns.values().find_map(|s| {
+                let r = &s.request;
+                (r.level == Some(Level::RootCoordinator)
+                    && elsewhere(&r.host)
+                    && self.spawn_pending(s, now))
+                .then(|| (r.agent.as_str(), r.host.clone(), "is being started"))
+            })
+        })?;
+        let inst = instance
+            .filter(|i| *i != "default")
+            .map(|i| format!(" --instance {i}"))
+            .unwrap_or_default();
+        Some(format!(
+            "another coordinator {how}: {id}, on the computer {other}. If you were just started \
+             as the coordinator: stop here and do nothing. To have the new one instead: on \
+             {other}, run `agent-fleet{inst} role {id} --clear --as {id}`, then start the new one \
+             again. If {other} is gone for good: start the new one again {} minutes after its \
+             last report",
+            crate::state::HOST_DOWN_AFTER.num_minutes()
+        ))
+    }
+
+    /// [`Self::second_root`] for a write that would start one: a root spawn, or the root role
+    /// for an agent that does not hold it.
+    pub fn refuses_second_root(&self, e: &Event, instance: Option<&str>) -> Option<String> {
+        let host = match &e.body {
+            Body::Known(Known::SpawnRequested(r)) if r.level == Some(Level::RootCoordinator) => {
+                r.host.clone()
+            }
+            Body::Known(Known::AgentRole(d)) if d.level == Some(Level::RootCoordinator) => {
+                let holds = self.agents.contains_key(&d.agent)
+                    && self
+                        .roles
+                        .get(&d.agent)
+                        .is_some_and(|r| r.level == Level::RootCoordinator);
+                if holds {
+                    return None;
+                }
+                crate::agent_id::agent_place(&d.agent)?.0.to_string()
+            }
+            _ => return None,
+        };
+        self.second_root(&host, e.ts, instance)
+    }
+
     /// The agents the board names by themselves (#1718): the coordinator, then the domain leads
     /// that are up. Panes offers these; every other tab folds the rest under them.
     pub fn board_seats(&self) -> Vec<&str> {
