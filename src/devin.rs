@@ -1,6 +1,7 @@
 //! What Devin leaves on a host (#1452): a session per agent in the CLI's one database, and
 //! every installed version beside the current one. A retire deletes the agent's sessions with
-//! `devin rm`; the sweep removes the versions nothing uses. The database is only read.
+//! `devin rm --force`; the sweep retries one that failed (#2439) and removes the versions
+//! nothing uses. The database is only read.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -9,22 +10,28 @@ use chrono::{DateTime, Utc};
 
 use crate::program::account::{Sessions, sessions_of as sessions_kept};
 pub(crate) use crate::program::devin::cli_dir;
+use crate::sweep::Keep;
 
 /// How long one `devin rm` may run.
 const RM_LIMIT: Duration = Duration::from_secs(30);
+
+/// The dir under `cli_dir` of the sessions still to delete, one empty file named by each id.
+/// A retire notes them before it asks Devin, so a failure or a restart loses none.
+const QUEUE: &str = "agent-fleet-rm";
 
 /// A version younger than this may be an update that `current` does not point to yet.
 const SETTLED: Duration = Duration::from_secs(3600);
 
 /// The Devin sessions a retire of `wt` deletes: those the agent of `spawn` ran there since it
 /// was asked for, when its profile is `devin`'s and the tree was its own. None for an in-place
-/// spawn, whose directory is shared, or with no spawn: a session there may be a person's.
+/// spawn, whose directory is shared, an adopted agent, whose tree the fleet did not make, or
+/// with no spawn: a session there may be a person's.
 pub fn sessions_of(
     cfg: &crate::fleet_config::FleetConfig,
     spawn: Option<&crate::state::Spawn>,
     wt: &str,
 ) -> Vec<String> {
-    let Some(sp) = spawn.filter(|s| !s.request.in_place) else {
+    let Some(sp) = spawn.filter(|s| !s.request.in_place && !s.adopted) else {
         return Vec::new();
     };
     let devin = cfg
@@ -53,38 +60,105 @@ fn sessions_in(db: &Path, wt: &str, since: DateTime<Utc>) -> anyhow::Result<Vec<
     Ok(ids.collect::<Result<_, _>>()?)
 }
 
-/// `devin rm` of each session, on a blocking thread nobody waits for: the retire is done
-/// whatever it says, and how each ended is logged.
+/// Note each session in the queue, then delete them on a blocking thread nobody waits for:
+/// the retire is done whatever Devin says. What stays queued, the sweep retries and reports.
 pub fn remove_sessions(ids: &[String]) {
-    if ids.is_empty() {
+    let Some(cli) = cli_dir().filter(|_| !ids.is_empty()) else {
         return;
+    };
+    let queue = cli.join(QUEUE);
+    for id in ids {
+        let noted =
+            std::fs::create_dir_all(&queue).and_then(|()| std::fs::write(queue.join(id), ""));
+        if let Err(e) = noted {
+            eprintln!("agent-fleet: devin session {id} not noted for a retry: {e}");
+        }
     }
-    // The installed CLI first: a service's PATH may not have it.
-    let installed = cli_dir().map(|c| c.join("_versions/current/bin/devin"));
-    let bin = installed
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| "devin".into());
     let ids = ids.to_vec();
     tokio::task::spawn_blocking(move || {
         for id in ids {
-            eprintln!("agent-fleet: devin rm {id}: {}", rm(&bin, &id, RM_LIMIT));
+            match delete(&cli, &id) {
+                Ok(()) => eprintln!("agent-fleet: devin session {id} deleted"),
+                Err(why) => eprintln!("agent-fleet: devin rm {id}: {why}"),
+            }
         }
     });
 }
 
-/// How one `devin rm` ended. Its stdin is `/dev/null`; past `limit` its process group is
-/// killed, so a CLI that waits for a confirmation is cut off.
-fn rm(bin: &Path, id: &str, limit: Duration) -> String {
+/// Delete one queued session. It leaves the queue once Devin deleted it, or once the database
+/// no longer holds it.
+fn delete(cli: &Path, id: &str) -> Result<(), String> {
+    // The installed CLI first: a service's PATH may not have it.
+    let installed = cli.join("_versions/current/bin/devin");
+    let bin = Some(installed)
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "devin".into());
+    let ran = rm(&bin, id, RM_LIMIT);
+    if let Err(why) = ran
+        && !gone(&cli.join("sessions.db"), id)
+    {
+        return Err(why);
+    }
+    let _ = std::fs::remove_file(cli.join(QUEUE).join(id));
+    Ok(())
+}
+
+/// Whether there is no database, or it was read and holds no session `id`.
+fn gone(db: &Path, id: &str) -> bool {
+    if matches!(db.try_exists(), Ok(false)) {
+        return true;
+    }
+    let held = || -> rusqlite::Result<bool> {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.prepare("select 1 from sessions where id = ?1")?
+            .exists([id])
+    };
+    matches!(held(), Ok(false))
+}
+
+/// How one `devin rm --force` ended: without `--force` it asks for a confirmation. Its stdin is
+/// `/dev/null`; past `limit` its process group is killed.
+fn rm(bin: &Path, id: &str, limit: Duration) -> Result<(), String> {
     let mut c = std::process::Command::new(bin);
-    c.args(["rm", id]);
+    c.args(["rm", "--force", id]);
     match crate::kill::limited_sync(c, limit) {
-        Ok(out) if out.status.success() => "exit 0".into(),
-        Ok(out) => format!(
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
             "{}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => format!("{e:#}"),
+        )),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Delete what is still queued, naming each failure in the report.
+pub async fn sweep_sessions(cli: &Path, rep: &mut crate::sweep::Report) {
+    let dir = cli.to_path_buf();
+    let done = tokio::task::spawn_blocking(move || {
+        let mut rep = crate::sweep::Report::default();
+        for e in std::fs::read_dir(dir.join(QUEUE))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let id = e.file_name().to_string_lossy().into_owned();
+            match delete(&dir, &id) {
+                Ok(()) => rep.removed.push(format!("devin session {id}")),
+                Err(why) => rep.keep(
+                    format!("devin session {id}"),
+                    0,
+                    Keep::problem(format!("devin rm failed: {why}")),
+                ),
+            }
+        }
+        rep
+    })
+    .await;
+    match done {
+        Ok(done) => rep.absorb(done),
+        Err(e) => eprintln!("agent-fleet host: devin sessions not swept: {e}"),
     }
 }
 
@@ -190,6 +264,9 @@ mod tests {
         assert!(sessions_of(&cfg, Some(&spawn("c", false)), &wt).is_empty());
         assert!(sessions_of(&cfg, Some(&spawn("d", true)), &wt).is_empty());
         assert!(sessions_of(&cfg, None, &wt).is_empty());
+        let mut adopted = spawn("d", false);
+        adopted.adopted = true;
+        assert!(sessions_of(&cfg, Some(&adopted), &wt).is_empty());
     }
 
     #[test]
@@ -225,12 +302,52 @@ mod tests {
         // `cat` ends at once on `/dev/null`; the sleep is a prompt that never comes back.
         let asks = script("asks", "cat\nsleep 600");
         let t = std::time::Instant::now();
-        let ended = rm(&asks, "s", Duration::from_millis(500));
+        let ended = rm(&asks, "s", Duration::from_millis(500)).unwrap_err();
         assert!(ended.contains("timed out"), "{ended}");
         assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
         let fails = script("fails", "echo no such session >&2; exit 3");
         let ended = rm(&fails, "s", RM_LIMIT);
-        assert_eq!(ended, "exit status: 3: no such session");
+        assert_eq!(ended, Err("exit status: 3: no such session".into()));
+    }
+
+    /// #2439: a queued session is deleted with `--force`; a failed one stays queued and is
+    /// named; one the database no longer holds leaves the queue.
+    #[tokio::test]
+    async fn the_sweep_retries_a_queued_session_and_names_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path();
+        let bin = cli.join("_versions/current/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // Like Devin 3000.11: no deletion without `--force`.
+        crate::write_script(
+            &bin.join("devin"),
+            "#!/bin/sh\n[ \"$2\" = --force ] || exit 2\n[ \"$3\" = ok ] || { echo locked >&2; exit 1; }\n",
+        );
+        let db = rusqlite::Connection::open(cli.join("sessions.db")).unwrap();
+        db.execute_batch(
+            "create table sessions (id text primary key);
+             insert into sessions values ('ok'), ('stuck');",
+        )
+        .unwrap();
+        std::fs::create_dir(cli.join(QUEUE)).unwrap();
+        for id in ["ok", "stuck", "deleted-by-hand"] {
+            std::fs::write(cli.join(QUEUE).join(id), "").unwrap();
+        }
+        let mut rep = crate::sweep::Report::default();
+        sweep_sessions(cli, &mut rep).await;
+        rep.removed.sort();
+        assert_eq!(
+            rep.removed,
+            ["devin session deleted-by-hand", "devin session ok"]
+        );
+        assert_eq!(rep.kept.len(), 1, "{:?}", rep.kept);
+        assert_eq!(rep.kept[0].0, "devin session stuck");
+        assert!(rep.kept[0].2.to_string().contains("locked"));
+        let queued: Vec<_> = std::fs::read_dir(cli.join(QUEUE))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(queued, ["stuck"]);
     }
 
     #[tokio::test]

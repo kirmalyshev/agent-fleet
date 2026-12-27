@@ -3492,12 +3492,13 @@ mod tests {
         }
         assert!(!wt.exists(), "{by_lead:?}");
         for _ in 0..1000 {
-            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.contains("cord-bistro\n")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm cord-bistro\n");
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.contains("rm --force cord-bistro\n"), "{asked}");
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
