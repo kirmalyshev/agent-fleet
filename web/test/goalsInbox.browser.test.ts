@@ -33,7 +33,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
-test('a phone’s bar has Goals and the coordinator where the hub sends goals, and Agents is in More', () =>
+test('a phone’s bar has Goals and the coordinator, and Agents is in More', () =>
   at('goals', PHONE, async tab => {
     const bar = tab.getByRole('navigation', {name: 'Views'});
     for (const name of [/^Inbox/, 'Goals', 'Coordinator', 'Panes', 'More']) await bar.getByRole('link', {name}).waitFor();
@@ -162,7 +162,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await until(tab, () => sent.length === 1);
       assert.deepEqual(without(sent[0]), {do: 'seen', notes: ['n-one', 'n-two', 'n-three']});
       await tab.getByRole('button', {name: 'That is wrong'}).first().click();
-      await tab.getByText('Withdrawn. Checkout-lead and goal-lead are told.').waitFor();
+      await tab.getByText('Withdrawn. checkout-lead and goal-lead are told.').waitFor();
       assert.equal(await tab.getByText(/was told/).count(), 0);
       await tab.getByLabel('Tell checkout-lead what is right (if you like)').fill('only for firms');
       await tab.getByRole('button', {name: 'Tell', exact: true}).click();

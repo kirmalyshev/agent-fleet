@@ -59,7 +59,8 @@ function useSeen(ids: string[], token: string) {
 
 /** Who was told, as the hub named them. */
 const names = (told: string[]) => [...new Set(told.map(a => (a === 'coordinator' ? 'the coordinator' : short(a))))].join(' and ');
-const sentence = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+/** An agent's name is an id and stays as written; only "the coordinator" takes a capital. */
+const sentence = (s: string) => (s.startsWith('the ') ? `T${s.slice(1)}` : s);
 const toldSays = (told: string[] | undefined, one: string, more: string) => (told?.length ? sentence(`${names(told)} ${new Set(told).size > 1 ? more : one}.`) : '');
 
 function Wrong({note, token, onStruck}: {note: Note; token: string; onStruck: (strike: string, told: string[]) => void}) {

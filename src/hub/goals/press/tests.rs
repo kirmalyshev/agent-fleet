@@ -808,7 +808,7 @@ fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
     let mut h = hub();
     lead_says(&mut h, created(false));
     let shown = |h: &Hub| {
-        let board = serde_json::to_value(h.goals_board(now()).unwrap()).unwrap();
+        let board = serde_json::to_value(h.goals_board(now())).unwrap();
         let page = serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
         [board, page].map(|v| v.get("decisionsFailed").cloned())
     };

@@ -14,12 +14,15 @@ use serde_json::Value;
 use crate::event::{Level, MsgSent};
 
 mod filters;
+pub mod gone;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Red {
     pub workflow: String,
+    /// GitHub's id of the workflow of `run`; 0 when the list did not say.
+    pub workflow_id: u64,
     /// The newest green run's commit; `None` when none of the runs read is green.
     pub green: Option<String>,
     /// The commits whose failure still stands, newest first; never empty.
@@ -139,6 +142,8 @@ pub struct Ci {
     pub unread: Vec<String>,
     /// Scheduled runs with something to say; only [`read_gated`] reads them.
     pub nights: Vec<night::Night>,
+    /// Notices whose workflow cannot turn green; only [`read_gated`] looks.
+    pub gone: Vec<gone::Finding>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -436,6 +441,7 @@ fn judge_with(
         let mut unknown = false;
         let mut stands = Vec::new();
         let mut run = 0;
+        let mut workflow_id = 0;
         let mut waiting = None;
         for r in newer {
             let found = jobs.get(&id_of(r));
@@ -457,6 +463,7 @@ fn judge_with(
             if dark || !still.is_empty() {
                 if stands.is_empty() {
                     run = id_of(r);
+                    workflow_id = r["workflowDatabaseId"].as_u64().unwrap_or_default();
                 }
                 stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
             } else if stands.is_empty() && waiting.is_none() && r["conclusion"] == "" {
@@ -476,6 +483,7 @@ fn judge_with(
             out.push(Red {
                 unsure: None,
                 workflow,
+                workflow_id,
                 green,
                 failed: stands,
                 run,
@@ -567,7 +575,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             "--event",
             "push",
             "--json",
-            "workflowName,conclusion,status,attempt,headSha,databaseId,createdAt,startedAt",
+            "workflowName,workflowDatabaseId,conclusion,status,attempt,headSha,databaseId,createdAt,startedAt",
         ],
         vec!["--branch".into(), branch.into()],
     )
@@ -662,6 +670,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         dropped,
         unread,
         nights: Vec::new(),
+        gone: Vec::new(),
     })
 }
 
@@ -692,6 +701,7 @@ pub async fn read_gated(
     {
         return Ok(None);
     }
+    gone::look(bin, repo, &branch, &mut ci, cache).await;
     Ok(Some((branch, ci)))
 }
 
@@ -723,23 +733,52 @@ pub async fn holding(
     head: &str,
     reds: &[Red],
 ) -> (Vec<Red>, Vec<String>) {
-    match gone_past(bin, repo, base, head, reds).await {
-        Ok(past) => {
-            let holds = reds
-                .iter()
-                .filter(|r| !past.iter().any(|(w, _)| *w == r.workflow));
-            (
-                holds.cloned().collect(),
-                past.into_iter().map(|(_, line)| line).collect(),
-            )
+    // Those whose workflow is gone for good first (#2628): no file of the change matters there.
+    let mut left = Vec::new();
+    let mut said = Vec::new();
+    for red in reds {
+        match gone::removed_after(bin, repo, base, red).await {
+            Ok(Some(by)) => said.push(format!(
+                "goes past the red {} (run {}): {} removed its workflow file, after the failed {}, and no workflow of that name is on {base}",
+                red.workflow,
+                red.run,
+                short(&by),
+                short(&red.failed[0])
+            )),
+            Ok(None) => left.push(red.clone()),
+            Err(e) => {
+                said.push(format!(
+                    "cannot tell whether the workflow of the red {} was removed, so it holds: {e:#}",
+                    red.workflow
+                ));
+                left.push(red.clone());
+            }
         }
-        Err(e) => (
-            reds.to_vec(),
-            vec![format!(
-                "cannot tell what a red {base} concerns, so it holds: {e:#}"
-            )],
-        ),
     }
+    if left.is_empty() {
+        return (left, said);
+    }
+    match gone_past(bin, repo, base, head, &left).await {
+        Ok(past) => {
+            left.retain(|r| !past.iter().any(|(w, _)| *w == r.workflow));
+            said.extend(past.into_iter().map(|(_, line)| line));
+        }
+        Err(e) => said.push(format!(
+            "cannot tell what a red {base} concerns, so it holds: {e:#}"
+        )),
+    }
+    (left, said)
+}
+
+/// The text of the workflow file `name` on `base`.
+async fn workflow_file(bin: &str, repo: &str, base: &str, name: &str) -> Result<String> {
+    let file = format!(
+        "repos/{repo}/contents/.github/workflows/{}?ref={}",
+        crate::merge::enc(name),
+        crate::merge::enc(base)
+    );
+    let accept = "Accept: application/vnd.github.raw+json";
+    crate::forge::github::text(bin, &["api", "-H", accept, &file]).await
 }
 
 /// `(workflow, why)` for each red the changes `base...head` cannot reach.
@@ -775,9 +814,7 @@ async fn gone_past(
         .lines()
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
     {
-        let file = format!("{folder}/{}?ref={base_ref}", crate::merge::enc(name));
-        let accept = "Accept: application/vnd.github.raw+json";
-        texts.push(crate::forge::github::text(bin, &["api", "-H", accept, &file]).await?);
+        texts.push(workflow_file(bin, repo, base, name).await?);
     }
     let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds
@@ -965,6 +1002,7 @@ mod tests {
         assert_eq!(
             red(push),
             [Red {
+                workflow_id: 0,
                 workflow: "ci".into(),
                 green: Some("aaaaaaaaaa".into()),
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
@@ -994,6 +1032,7 @@ mod tests {
 
     fn reds() -> Vec<Red> {
         vec![Red {
+            workflow_id: 0,
             workflow: "ci".into(),
             green: Some("aaaaaaaaaa".into()),
             failed: vec!["cccccccccc".into()],
@@ -1086,6 +1125,7 @@ mod tests {
             ),
         );
         let red = |workflow: &str| Red {
+            workflow_id: 0,
             workflow: workflow.into(),
             ..reds().remove(0)
         };
@@ -1816,6 +1856,7 @@ esac
         }];
         assert!(lifted_rings(&s, "o/r", "main", &lifted, &[]).is_empty());
         let red = Red {
+            workflow_id: 0,
             workflow: "ci".into(),
             green: None,
             failed: vec!["abcdef0123".into()],

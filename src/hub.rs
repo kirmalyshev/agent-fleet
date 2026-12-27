@@ -684,6 +684,15 @@ impl Hub {
                 "no agent {to:?}: it never came up or was asked for here"
             )));
         }
+        // No link carries it yet: logged, it would wait for ever with nobody told (#2570).
+        if let Known::MsgSent(m) = &e.body
+            && crate::agent_id::peer_of(&m.to).is_some()
+        {
+            return Err(Reject::BadRequest(format!(
+                "this hub cannot send across hubs yet: {:?} is not reached",
+                m.to
+            )));
+        }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
         // writes it.
         if let Known::MsgSent(m) = &e.body
@@ -1602,12 +1611,35 @@ impl Hub {
             }
             None => open.by.as_str(),
         };
+        // "Already decided" never goes back to the operator (#2509): the one above the asker
+        // finds the decision and answers it.
+        let finder = (!approve
+            && host_of(open).is_none()
+            && crate::state::repeats::only_says_decided(answer))
+        .then(|| self.state.next_up(&open.by, |_| false))
+        .flatten();
+        if let Some(finder) = &finder {
+            text = format!(
+                "{text} [this says only that it was decided: {finder} finds what and tells you; do not put it to the operator again]"
+            );
+        }
         let msg = tell(to, if approve { "APPROVED" } else { "ANSWER" }, text);
+        let find_msg = finder.as_ref().map(|finder| {
+            tell(
+                finder,
+                "FYI",
+                format!(
+                    "{} asked \"{}\" and the operator answered only \"{answer}\": find the decision (`agent-fleet decisions <words>`, the repository, the log) and answer {} with it; do not put it back to the operator",
+                    open.by, open.question, open.by
+                ),
+            )
+        });
         // The implementer's lead hears what the operator told it.
         let lead_msg = self
             .is_implementer(&open.by)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
+            .filter(|lead| finder.as_ref() != Some(lead))
             .map(|lead| {
                 tell(
                     &lead,
@@ -1631,7 +1663,7 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        let mut events: Vec<_> = [Some(msg), lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, Some(answered)]
             .into_iter()
             .flatten()
             .collect();
@@ -2356,10 +2388,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// binary that cannot start would leave no hub.
 async fn followable(exe: &Path) -> Result<(), Refusal> {
     // A Homebrew install has no clone: the version orders two builds.
-    let clone = Path::new(crate::update::CLONE);
+    let clone = crate::update::clone_dir();
     followable_with(
         exe,
-        crate::cmdline::homebrew().is_none().then_some(clone),
+        crate::cmdline::homebrew()
+            .is_none()
+            .then_some(clone.as_path()),
         crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )
@@ -2685,11 +2719,13 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
+        .route("/decisions", get(get_decisions))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/assess", get(get_assess))
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
+        .route("/did/field", get(get_field))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -3155,9 +3191,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = hub.goals_board(now) {
-        put(&mut body, b",\"goals\":", &goals)?;
-    }
+    put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
@@ -3593,6 +3627,33 @@ fn zipped_json<T: Serialize>(headers: &HeaderMap, value: &T) -> Response {
 }
 
 #[derive(Deserialize)]
+struct Sought {
+    #[serde(default)]
+    q: String,
+    task: Option<String>,
+    asker: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// `GET /decisions` (#2509): the decisions that hold and match, off the decision book; a conflict
+/// while the book is being read.
+async fn get_decisions(AxState(hub): AxState<Shared>, Query(q): Query<Sought>) -> Response {
+    let hub = hub.lock().unwrap();
+    let book = match hub.book.read_or_retry() {
+        Ok(book) => book,
+        Err(why) => return reject(Reject::Conflict(why)),
+    };
+    let sought = crate::state::decisions::search::Sought {
+        words: &q.q,
+        task: q.task.as_deref(),
+        asker: q.asker.as_deref(),
+        all: q.all,
+    };
+    Json(book.search(&hub.state, &sought)).into_response()
+}
+
+#[derive(Deserialize)]
 struct Window {
     /// Seconds back from now; a day by default.
     since: Option<i64>,
@@ -3715,6 +3776,33 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
+    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+}
+
+/// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
+/// `/did` and the state. It carries what only the Inbox shows, so it is open to who reads that,
+/// and the page stores none of it.
+async fn get_field(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfDays>,
+) -> Response {
+    let days = q.days.unwrap_or(crate::did::field::DAYS);
+    let answer = read_tally(hub, move |tally, hub| {
+        let hub = hub.lock().unwrap();
+        tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
+    });
+    match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Reads what the log got since the last reader into the tally, and answers `of` it.
+async fn read_tally<T: Send + 'static>(
+    hub: Shared,
+    of: impl FnOnce(&crate::did::Tally, &Shared) -> T + Send + 'static,
+) -> anyhow::Result<T> {
     let kept = hub.lock().unwrap().did.clone();
     let mut kept = kept.lock_owned().await;
     tokio::task::spawn_blocking(move || {
@@ -3738,7 +3826,7 @@ async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
                 break;
             }
         }
-        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+        Ok::<_, anyhow::Error>(of(tally, &hub))
     })
     .await?
 }
@@ -4435,6 +4523,34 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn nothing_is_posted_to_or_as_another_hub_yet() {
+        let mut h = hub();
+        let tell = |kind, id: &str, to: &str| {
+            let actor = Actor {
+                kind,
+                id: id.into(),
+            };
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            serde_json::to_value(Envelope::new(actor, "p", body)).unwrap()
+        };
+        let refused = h.submit(&tell(ActorKind::Agent, "agent:h/s/a", "peer:b/lead"));
+        assert!(matches!(refused, Err(Reject::BadRequest(_))), "{refused:?}");
+        for kind in [ActorKind::Hub, ActorKind::Agent, ActorKind::Human] {
+            let forged = h.submit(&tell(kind, "peer:b/lead", "coordinator"));
+            // Its id matches no kind a token posts, and `hub` writes no `msg.sent`.
+            assert!(forged.is_err(), "{kind:?}: {forged:?}");
+        }
+        assert!(h.state.peer_tells.is_empty());
     }
 
     #[test]
@@ -5284,6 +5400,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 Some(task),
             )
@@ -5436,6 +5553,7 @@ mod tests {
             "agent:h/s/b",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         );
         let release = write(
@@ -5493,6 +5611,7 @@ mod tests {
             (
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
                 "state",
             ),
@@ -5521,6 +5640,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Some(&first_id),
         );
@@ -5539,6 +5659,7 @@ mod tests {
         for body in [
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
             Known::DepAdded(Dep {
@@ -5718,6 +5839,7 @@ mod tests {
             "p",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1");
@@ -5782,6 +5904,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -6005,6 +6128,7 @@ mod tests {
             };
             let done = TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             };
             for body in [
                 Known::TaskCreated(created),
@@ -6344,7 +6468,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for path in ["/did", "/disk", "/tokens"] {
+        for path in ["/did", "/did/field", "/disk", "/tokens"] {
             let got = reqwest::Client::new()
                 .get(format!("{base}{path}"))
                 .bearer_auth("tok")
@@ -6517,6 +6641,7 @@ mod tests {
                 "p",
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(task);
@@ -6587,6 +6712,16 @@ mod tests {
             let body: Value = board.send().await.unwrap().json().await.unwrap();
             assert_eq!(body.get("pane_message_field"), set.then_some(&json!(true)));
         }
+    }
+
+    /// #2655: a page that gets no `goals` says the hub is older than goals.
+    #[tokio::test]
+    async fn the_board_of_a_fleet_with_no_goal_still_sends_goals() {
+        let (base, http) = board_server(hub()).await;
+        let board = http.get(format!("{base}/board")).bearer_auth("tok");
+        let body: Value = board.send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["goals"]["rows"], json!([]));
+        assert_eq!(body["goals"]["counts"]["goals"], 0);
     }
 
     #[tokio::test]
