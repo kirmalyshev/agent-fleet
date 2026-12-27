@@ -461,7 +461,7 @@ pub enum Known {
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
     DecisionNoted(DecisionNoted),
-    /// One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.
+    /// One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.
     #[serde(rename = "red.dismissed")]
     RedDismissed(RedDismissed),
     #[serde(rename = "decision.struck")]
