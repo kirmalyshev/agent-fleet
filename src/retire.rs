@@ -1111,7 +1111,7 @@ pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
 /// The `hook` of a checkout as `caller_script` runs it, when there is no retire script.
 const CALLER_HOOK: &str = ".agent-fleet/hook retire";
 
-/// How long a repository's script may run before its group is ended.
+/// How long a repository's script may run before it, and what it started, are ended.
 const SCRIPT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(test)]

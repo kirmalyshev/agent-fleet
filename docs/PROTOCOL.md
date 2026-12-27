@@ -5030,8 +5030,9 @@ simulators a worktree holds, and how its stack stops. The TUI's `x`, `dev clean`
 sweep remove a worktree by the script `agent-fleet retire` would run (the `retire` key, else
 `.agent-fleet/retire.sh`); with neither, by an executable `.agent-fleet/hook` of the main
 checkout, as `hook retire <path>`; with none, by `git worktree remove` (#2034). A script runs as
-in a retire: from the checkout, for at most 5 minutes in a process group of its own, and only the
-script removes the tree. One that exits non-zero, runs too long, may not run or leaves the tree
+in a retire: from the checkout, in the caller's process group (it holds the lock's file
+descriptor), for at most 5 minutes; a time-out ends the script and what it started, found by
+the process tree (#2433). Only the script removes the tree. One that exits non-zero, runs too long, may not run or leaves the tree
 keeps it and its branch; after one that ran too long the repository's other trees wait for
 the next pass. No `--decide` is ever passed. Before any of them the removal takes the
 retire locks and refuses a tree with real uncommitted changes, as `agent-fleet retire` does; the
