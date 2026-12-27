@@ -10,10 +10,10 @@ export type Pressing =
   | {at: 'idle'}
   | {at: 'sending'; press: string; body: PressBody}
   | {at: 'failed'; press: string; body: PressBody; error: string; /** The words as they are now. */ newest?: Words}
-  | {at: 'done'; said?: 'coordinator'};
+  | {at: 'done'; said?: 'coordinator'; told?: string[]};
 
 export type Answered =
-  | {ok: true; said?: 'coordinator'; held?: string; until?: string}
+  | {ok: true; said?: 'coordinator'; held?: string; until?: string; strike?: string; told?: string[]}
   /** `conflict`: the hub says no, as things stand now. */
   | {ok: false; error: string; newest?: Words; conflict?: boolean};
 
@@ -27,7 +27,7 @@ export function pressed(was: Pressing, body: PressBody, id: () => string): Extra
 /** A word on another press than the one on its way changes nothing. */
 export function answered(was: Pressing, press: string, reply: Answered): Pressing {
   if (was.at !== 'sending' || was.press !== press) return was;
-  if (reply.ok) return {at: 'done', said: reply.said};
+  if (reply.ok) return {at: 'done', said: reply.said, ...(reply.told && {told: reply.told})};
   return {at: 'failed', press, body: was.body, error: reply.error, newest: reply.newest};
 }
 
@@ -46,6 +46,6 @@ export async function postPress(token: string, body: GoalPress): Promise<Answere
     return {ok: false, error: 'The hub did not answer.'};
   }
   const said = (await reply.json().catch(() => null)) as (Partial<GoalDone> & Partial<GoalRefusal>) | null;
-  if (reply.ok) return {ok: true, said: said?.said, held: said?.held, until: said?.until};
+  if (reply.ok) return {ok: true, said: said?.said, held: said?.held, until: said?.until, strike: said?.strike, told: said?.told};
   return {ok: false, error: said?.error ?? `The hub did not save it (${reply.status}).`, newest: said?.newest, conflict: reply.status === 409};
 }

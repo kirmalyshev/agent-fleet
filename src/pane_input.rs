@@ -59,7 +59,8 @@ pub(crate) enum Input {
 pub(crate) struct Sent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) n: Option<u64>,
-    /// The newest beat of the far computer that the page had when this was typed (#2500).
+    /// The newest beat the page had when this was typed: of the clock of the machine the pane is
+    /// on (#2500, #2632).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) beat: Option<u64>,
     #[serde(flatten)]
@@ -123,6 +124,11 @@ pub(crate) trait Typist: Sync {
 /// How old a beat may be when its input is written.
 pub(crate) const LATE_MS: u64 = 5_000;
 
+/// What a view that types is told each second, and every input comes back with.
+pub(crate) fn beat() -> String {
+    json!({ "type": "beat", "at": wall_ms() }).to_string()
+}
+
 /// The wall clock, in ms: it goes on while a machine sleeps, a monotonic one does not.
 pub(crate) fn wall_ms() -> u64 {
     std::time::SystemTime::now()
@@ -136,6 +142,8 @@ pub(crate) struct Timely<'a, G, C> {
     pub(crate) gate: &'a G,
     /// The beat the input came with, made by this same clock.
     pub(crate) beat: Option<u64>,
+    /// Whether an input without one is written all the same.
+    pub(crate) may_lack: bool,
     pub(crate) clock: C,
 }
 
@@ -143,8 +151,11 @@ impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
     async fn may(&self) -> Result<(), String> {
         self.gate.may().await?;
         // Last, right before the write. One from the future is not one of this clock's.
-        let age = (self.beat).and_then(|beat| (self.clock)().checked_sub(beat));
-        if age.is_none_or(|ms| ms > LATE_MS) {
+        let in_time = match self.beat {
+            Some(beat) => ((self.clock)().checked_sub(beat)).is_some_and(|ms| ms <= LATE_MS),
+            None => self.may_lack,
+        };
+        if !in_time {
             return Err("it came too late".into());
         }
         Ok(())
@@ -300,7 +311,10 @@ pub(crate) async fn type_in<M: From<String> + Send>(
         while input.is_plain() {
             let Ok(more) = inputs.try_recv() else { break };
             match (&mut input, &more.input) {
-                (Input::Text { text }, Input::Text { text: added }) if printable(added) => {
+                // Never one with a beat into one without: it would be judged by the other's.
+                (Input::Text { text }, Input::Text { text: added })
+                    if printable(added) && beat.is_some() == more.beat.is_some() =>
+                {
                     text.push_str(added);
                     n = more.n;
                     // The oldest of them says how old the write is.
@@ -370,19 +384,25 @@ mod tests {
     #[tokio::test]
     async fn an_input_is_written_only_within_its_time_of_the_clock() {
         let now = AtomicU64::new(10_000);
-        let may = async |beat: Option<u64>| {
+        let may_lack = async |beat: Option<u64>, may_lack: bool| {
             let timely = Timely {
                 gate: &Open,
                 beat,
+                may_lack,
                 clock: || now.load(Ordering::SeqCst),
             };
             timely.may().await
         };
+        let may = async |beat| may_lack(beat, false).await;
         assert_eq!(may(Some(10_000)).await, Ok(()));
         assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(()));
         for late in [None, Some(10_001), Some(10_000 - LATE_MS - 1)] {
             assert_eq!(may(late).await, Err("it came too late".into()), "{late:?}");
         }
+        // The hub's own panes take a page that says none, and still refuse a late one.
+        assert_eq!(may_lack(None, true).await, Ok(()));
+        assert!(may_lack(Some(10_001), true).await.is_err());
+        assert!(may_lack(Some(1), true).await.is_err());
         // Asked again at each write: the Enter of a message whose paste was in time.
         let beat = Some(10_000);
         assert_eq!(may(beat).await, Ok(()));
