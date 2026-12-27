@@ -4278,7 +4278,11 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    name passes in a newer push run, which may still be going; cancelled, skipped or still running
    proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
    A failed run whose failed jobs are not known stands, as does any failure, until a whole newer
-   run is green. The jobs are read of every run since a workflow's last
+   run is green. A run of the workflow started by hand on the base lifts a red (#2555), each such run by itself, once
+   every job still failed in the push runs whose latest attempt started before it, and whose commit it has or contains,
+   has passed in it, and never once a job of it failed or was cancelled; one that cannot be judged (its jobs, the failed
+   ones or the comparison of the commits unread) is named with the red. These runs are listed only while the base is red,
+   and the merge and the leads' tell name the one that lifted it. The jobs are read of every run since a workflow's last
    green one that failed, was cancelled or is still going: GitHub can end a run `cancelled` with a
    failed job in it. A finished run's jobs never change, so the tick keeps them in `ci-jobs.json`
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a

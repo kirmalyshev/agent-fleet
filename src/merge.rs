@@ -1649,6 +1649,9 @@ async fn main_gate(
     for note in &ci.unread {
         say(format!("#{n}: CI of {base}: {note}"));
     }
+    for lifted in &ci.lifted {
+        say(format!("#{n}: {base}: {}", lifted.says()));
+    }
     let reds = ci.red;
     if reds.is_empty() {
         return Ok(());
