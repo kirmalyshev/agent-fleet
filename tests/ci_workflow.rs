@@ -49,12 +49,21 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
         "superseded runs must not keep competing for macOS runners"
     );
     let macos = macos_job(&text);
-    assert!(
-        macos.contains(
-            "    concurrency:\n      group: build-macos-${{ github.event.pull_request.number || github.ref }}\n      cancel-in-progress: false\n"
-        ),
-        "main's macOS jobs run one at a time, and a running one finishes"
+    // #1563: two slots on main, the second for a push whose run number is odd; a PR keeps one.
+    // Emptying '-second' is the way back to one.
+    let odd = [1, 3, 5, 7, 9]
+        .map(|n| format!("endsWith(github.run_number, '{n}')"))
+        .join(" || ");
+    let group = format!(
+        "    concurrency:\n      group: build-macos-${{{{ github.event.pull_request.number || github.ref }}}}${{{{ github.event_name == 'push' && ({odd}) && '-second' || '' }}}}\n      cancel-in-progress: false\n"
     );
+    assert!(
+        macos.contains(&group),
+        "main's macOS jobs run two at a time at most, and a running one finishes"
+    );
+    // Two may end in either order, and the older one's cache is then the newest: without
+    // incremental results it holds the same dependencies, so a restore of it costs nothing.
+    assert!(macos.contains("      CARGO_INCREMENTAL: \"0\"\n"));
     let runner = macos
         .lines()
         .find_map(|l| l.trim().strip_prefix("runs-on:"))
@@ -474,6 +483,56 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         assert!(ok && said.contains("::warning::the tests left"), "{said}");
         assert!(said.contains("left-by-a-test"), "{said}");
     }
+    // Each is listed with when it changed and, 3 deep, what it holds: names and sizes.
+    let deep = "mkdir -p \"$TMPDIR/a/b/c/d/e\" \"$TMPDIR/z\" && printf secret >\"$TMPDIR/a/b/f\"";
+    let (_, said) = run(deep, fine);
+    let listed: Vec<Vec<&str>> = said
+        .lines()
+        .skip_while(|l| !l.starts_with("::error::the tests left"))
+        .skip(1)
+        .map(|l| l.split(' ').collect())
+        .collect();
+    let paths: Vec<&str> = listed.iter().map(|l| l[2]).collect();
+    assert_eq!(
+        paths,
+        ["a", "z", "a/b", "a/b/c", "a/b/c/d", "a/b/f"],
+        "{said}"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|l| l[0].len() == 20 && l[0].ends_with('Z')),
+        "{said}"
+    );
+    assert_eq!(listed[5][1], "6", "{said}");
+    assert!(!said.contains("secret"), "{said}");
+    // A folder full of files hides no other leftover, and the list is bounded.
+    let many =
+        "mkdir \"$TMPDIR/a\" \"$TMPDIR/z\" && for i in $(seq 100); do : >\"$TMPDIR/a/$i\"; done";
+    let (_, said) = run(many, fine);
+    assert!(said.lines().any(|l| l.ends_with(" z")), "{said}");
+    // A leftover's line starts with its date; a line of the run of tests/ with the time alone.
+    assert_eq!(
+        said.lines().filter(|l| l.starts_with("20")).count(),
+        40,
+        "{said}"
+    );
+    // A line of the run of tests/ says when it was written, not when it was printed.
+    let two = "echo 'test a::one ... ok'; sleep 2; echo 'test a::two ... ok'";
+    let (_, said) = run("sleep 3", two);
+    let at = |test: &str| {
+        let line = said
+            .lines()
+            .find(|l| l.ends_with(&format!("test {test} ... ok")));
+        let time = line.and_then(|l| l.split(' ').next()).unwrap_or_default();
+        assert!(time.len() == 9 && time.ends_with('Z'), "{said}");
+        time.to_string()
+    };
+    assert_ne!(at("a::one"), at("a::two"), "{said}");
+    // A process a test leaves holds no part of the script.
+    let from = std::time::Instant::now();
+    assert!(run(fine, "sleep 30 & echo done").0);
+    assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
     // What runs in `setup-e2e` is under the same checks.
     for red in ["exit 101", slow, leaves] {
         let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
@@ -680,6 +739,59 @@ fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
         "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
     ] {
         assert!(publish.contains(part), "{part}");
+    }
+}
+
+/// #1563: with two Mac jobs on main an older commit's build may be published last, and two
+/// publishes may clean up at once. A release's `createdAt` is its commit's date, so the newest
+/// commits stay whatever ended last, and a build the other one already deleted fails nothing.
+#[test]
+fn the_cleanup_of_builds_goes_by_the_commit_not_by_what_ended_last() {
+    let text = workflow();
+    let (_, step) = job(&text, "publish")
+        .split_once("    - name: Keep the newest 20\n")
+        .expect("the cleanup step");
+    let (_, run) = step.split_once("      run: |\n").expect("its script");
+    let script: String = run
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("        "))
+        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
+        .collect();
+    // Commit 1 is the oldest, and its build was published last.
+    let list: Vec<String> = (1..=22)
+        .map(|n| {
+            format!(
+                r#"{{"tagName":"build-c{n:02}","createdAt":"2026-01-01T00:{n:02}:00Z","publishedAt":"2026-01-02T00:{:02}:00Z"}}"#,
+                30 - n
+            )
+        })
+        .collect();
+    let gh = r#"gh() {
+      case "$1 $2" in
+        "api "*) ;;
+        "release list") while [ "$1" != --jq ]; do shift; done; echo "$LIST" | jq -r "$2" ;;
+        "release delete") echo "gone $3"; return "$DELETE" ;;
+      esac
+    }
+    "#;
+    for delete in ["0", "1"] {
+        let out = Command::new("bash")
+            .args(["-eo", "pipefail", "-c", &format!("{gh}{script}")])
+            .env("GITHUB_REPOSITORY", "o/r")
+            .env("LIST", format!("[{}]", list.join(",")))
+            .env("DELETE", delete)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        for tag in ["build-c02", "build-c01"] {
+            assert!(said.contains(&format!("gone {tag}\n")), "{said}");
+        }
+        assert_eq!(said.matches("gone ").count(), 2, "{said}");
+        assert_eq!(
+            said.matches("::warning::").count(),
+            2 * usize::from(delete == "1")
+        );
     }
 }
 
@@ -1349,4 +1461,32 @@ fn no_file_of_tests_falls_out_of_both_jobs() {
     let mut both = [here, elsewhere].concat();
     both.sort();
     assert_eq!(both, all);
+}
+
+fn phone_workflow() -> String {
+    include_str!("../.github/workflows/mobile.yml").to_string()
+}
+
+/// #1563: no PR waits for a Mac. A PR runs `ios` only with the label `mac`. A label starts no run:
+/// its other jobs would be skipped on the same head, and the merge queue takes of each name the
+/// newest check and counts a skipped one as passed.
+#[test]
+fn a_pull_request_runs_ios_only_with_the_label_mac_and_a_label_starts_no_run() {
+    let text = phone_workflow();
+    assert!(!text.contains("\n    types:") && !text.contains("github.event.action"));
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))\n"
+    ));
+}
+
+/// On `main` one `ios` runs and one waits.
+#[test]
+fn main_has_one_group_for_ios_and_never_ends_a_running_one() {
+    let text = phone_workflow();
+    let (_, ios) = text.split_once("\n  ios:\n").expect("ios");
+    assert!(ios.contains(
+        "      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}\n      \
+         cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    ));
 }

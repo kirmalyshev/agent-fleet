@@ -1,6 +1,11 @@
 // First: its macro is for every module after it.
 #[macro_use]
 mod said;
+/// The watcher of tests/common, for the crate's own tests that start a tmux server.
+#[cfg(all(test, unix))]
+#[path = "../tests/common/watch.rs"]
+#[allow(dead_code)] // The unit tests name less than the binaries of tests/.
+mod test_watch;
 
 mod adopt;
 mod agent_id;
@@ -77,6 +82,7 @@ mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod remote_pane;
 mod replay;
 mod repo_scripts;
 mod restart;
@@ -266,6 +272,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     // tests/forge_gate.rs holds it so.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
         forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
+    }
+    // Before anything that reads a config or asks a hub: every new pane on macOS runs it (#2481).
+    if let Cmd::LowerCheck { pid } = cli.cmd {
+        let said = crate::platform::lower_answer(crate::platform::base_priority(pid));
+        println!("{said}");
+        if said != "low" {
+            // The pane's guard takes the output; this stays on its screen.
+            eprintln!("agent-fleet: lower check of process {pid}: {said}");
+        }
+        return Ok(());
     }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
@@ -536,6 +552,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         port,
         agreed,
         service,
+        test,
+        again,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -547,6 +565,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             port: *port,
             agreed: agreed.clone(),
             service: *service,
+            test: *test,
+            again: *again,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
@@ -652,12 +672,40 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             )
             .await?;
         }
+        Cmd::Panes { cmd } => {
+            let Some(dir) = crate::fleet_config::machine_dir(&ctx.cli.instance) else {
+                bail!("this machine has no config folder");
+            };
+            let token_file = match cmd {
+                cli::PanesCmd::On { token_file } => Some(token_file.as_path()),
+                cli::PanesCmd::Off => None,
+            };
+            if token_file.is_some() {
+                println!(
+                    "From now on whoever holds the hub's shared token, or a paired phone, sees the \
+                     screens of this machine's coordinator and leads, with whatever stands on \
+                     them, secrets included. `agent-fleet panes off` ends it."
+                );
+            }
+            remote_pane::turn(&dir, token_file)?;
+            match token_file {
+                Some(_) => println!(
+                    "on: its running host connects by itself (`agent-fleet doctor` says if it \
+                     cannot)"
+                ),
+                None => println!("off: the board reads no pane of this machine"),
+            }
+        }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
-            eprintln!(
-                "wrote a {scope} token to {}; restart the hub to accept it",
-                out.display()
-            );
+            // The hub reads pane tokens at each connection, the others when it starts.
+            let next = match scope.strip_prefix("panes:") {
+                Some(host) => {
+                    format!("copy it to {host} and run `agent-fleet panes on <the copy>` there")
+                }
+                None => "restart the hub to accept it".into(),
+            };
+            eprintln!("wrote a {scope} token to {}; {next}", out.display());
         }
         Cmd::HostInstall { user, host_args } => {
             let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
@@ -782,13 +830,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 scratch,
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
-            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
-                .await
-                .inspect_err(|e| {
-                    eprintln!(
-                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
-                    )
-                });
+            let every = std::time::Duration::from_secs(5);
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -805,7 +848,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Without `--as`: the tick writes as the host.
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
-            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
+            let instance = ctx.cli.instance.clone();
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick, instance).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -1511,6 +1555,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     );
                 }
             }
+            if let Some(config) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                let missing = remote_pane::missing(&config, &ctx.paths.dir);
+                f.extend(doctor::panes_findings(&ctx.host_name(), missing));
+            }
             let extra = doctor::extra_findings(&state, &ctx.host_name());
             let seen: std::collections::HashSet<String> =
                 f.iter().map(|x| x.subject.clone()).collect();
@@ -1655,7 +1703,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
+        Cmd::Hook { .. } | Cmd::Worktree { .. } | Cmd::LowerCheck { .. } => {
+            unreachable!("handled before the context")
+        }
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,

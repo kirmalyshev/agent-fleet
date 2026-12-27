@@ -94,6 +94,15 @@ impl Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PanesCmd {
+    /// Let them be read. It takes the file `mint-token panes:<this machine>` wrote on the hub's
+    /// machine; the running host picks it up by itself.
+    On { token_file: PathBuf },
+    /// No longer. Open views end within a second.
+    Off,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
     Hub {
@@ -110,13 +119,20 @@ pub(crate) enum Cmd {
         check: bool,
     },
     /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
-    /// agents on that host), into the hub's token table. Run it where the hub runs.
+    /// agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing
+    /// and only lets that host show its panes. Run it where the hub runs.
     MintToken {
-        /// `host:<name>` or `agent:<name>`.
+        /// `host:<name>`, `agent:<name>` or `panes:<name>`.
         scope: String,
         /// A new file (mode 0600) to write the token to; copy it to that host.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Whether the board on the hub may show the panes of this machine's coordinator and leads,
+    /// read only. Off until turned on; run it on the machine whose panes they are.
+    Panes {
+        #[command(subcommand)]
+        cmd: PanesCmd,
     },
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
@@ -252,7 +268,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service", "test", "again"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -284,7 +300,7 @@ pub(crate) enum Cmd {
         /// On trial, may change or go away: only give the person's own chats the skill `fleet`
         /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
         /// touches nothing else.
-        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service", "test", "again"])]
         chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
@@ -295,6 +311,13 @@ pub(crate) enum Cmd {
         /// that already runs is not moved yet.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Run the last test: one small task through the fleet, on the plan of the agent
+        /// program. Needs `--agreed test-task`, now or in a run before.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        test: bool,
+        /// With --test: test a fleet that passed before. It spends again.
+        #[arg(long, requires = "test")]
+        again: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -463,6 +486,10 @@ pub(crate) enum Cmd {
         #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// What a lowered pane's shell asks of itself on macOS (#2481): `low`, `not low` or
+    /// `cannot read`. It reads no config and asks no hub.
+    #[command(hide = true)]
+    LowerCheck { pid: u32 },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -631,6 +658,9 @@ pub(crate) enum Cmd {
         /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
         #[arg(long, value_parser = parse_expect)]
         expect: Option<i64>,
+        /// The kind of work, as you know it; kept beside what `assess` says of the title.
+        #[arg(long, value_parser = crate::assess::KINDS)]
+        kind: Option<String>,
         /// An extra brief token, `KEY=VALUE`. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
@@ -726,6 +756,11 @@ pub(crate) enum Cmd {
         /// is not read, so over ssh only what the operator gave up goes.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
+        /// With --give-up: the tree is on this other host. Asks that host through the hub, waits
+        /// for its answer and prints it; the path is that machine's. It judges the asker by the
+        /// same record: the agent of this pane, else this machine's host. --as is not read.
+        #[arg(long, requires = "give_up", value_name = "HOST")]
+        host: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
@@ -1283,6 +1318,29 @@ pub(crate) enum PrCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
+    /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
+    /// coordinator, or a lead for its own goals and projects. It is no approval.
+    Decide {
+        /// The goal, the question where one was asked, and what the person said. `-` for the
+        /// last reads it from the standard input.
+        #[arg(required = true, num_args = 1..=3)]
+        words: Vec<String>,
+        /// It holds for the whole project, not one goal: give no goal.
+        #[arg(long)]
+        whole_project: bool,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long, requires = "whole_project")]
+        new_project: bool,
+        /// The earlier decision that no longer holds.
+        #[arg(long, value_name = "DECISION")]
+        changes: Option<String>,
+        /// Your own earlier note that this one puts right.
+        #[arg(long, value_name = "DECISION")]
+        corrects: Option<String>,
+        /// The Start new text's event id, where the words are quoted from it.
+        #[arg(long)]
+        re: Option<String>,
+    },
     /// Write down a goal: a lead, the coordinator or the person.
     ///
     /// Without --project: the project of your open work, else of this folder's repository. The
@@ -1456,6 +1514,18 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
+    /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
+    #[command(group = clap::ArgGroup::new("as").required(true))]
+    Mark {
+        ask: String,
+        /// It is only a question or a comment: it leaves the decisions.
+        #[arg(long, group = "as")]
+        comment: bool,
+        /// It is a decision.
+        #[arg(long, group = "as")]
+        decision: bool,
+    },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

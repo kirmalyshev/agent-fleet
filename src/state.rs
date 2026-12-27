@@ -25,6 +25,7 @@ pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
+pub(crate) use given::SETUP_TEST_CHAT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use given::{chat_task_head, chat_task_text};
 pub use giveups::Giveup;
@@ -46,7 +47,7 @@ mod asks;
 mod batches;
 mod cards;
 mod ci;
-mod decisions;
+pub(crate) mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;

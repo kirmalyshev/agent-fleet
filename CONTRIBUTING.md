@@ -35,9 +35,6 @@ A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
-On a PR it also asks for the label `mac` when `src/platform/macos.rs` changes: without the label
-nothing of that file runs on a Mac before it is on `main`. A test elsewhere that behaves
-differently on a Mac (an empty folder's size, say) is not caught.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
@@ -91,7 +88,7 @@ installers goes there.
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
 | `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof; `found/take.rs` takes a chat in on the person's yes and gives it back. |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
@@ -150,6 +147,7 @@ installers goes there.
 | `src/hub/goals/press.rs` | The presses of that page, `POST /board/goals`, and the held "Not a goal". |
 | `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
+| `src/hub/panes/remote.rs` | A view of a pane on another machine (#2500): a host's two sockets, the view's table, and the relay, which passes frames one way and no keystroke the other. |
 | `src/hub/link.rs` | The one-time codes that sign a browser in to the board (#2170): the codes held, `/ui/code` and `/ui/sign-in` (docs/PROTOCOL.md, The board). |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
@@ -169,6 +167,7 @@ installers goes there.
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
+| `src/host/panes.rs` | This machine's panes read on the hub's board (#2500): dials the hub, proves seat, life and pane, sends the screen, types nothing. |
 | `src/host/succession.rs` | The host's side of a succession: the old pane leaves the name, the event, the name put back when the hub refuses, and one a dead host left half done. |
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
@@ -177,6 +176,7 @@ installers goes there.
 | `src/mux/taken.rs` | Chats taken in from T3 Code (#2193): their own file in the data dir, and each as a pane that is listed and never changed or read. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
 | `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a control mode client nothing is written to, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
+| `src/remote_pane.rs` | What the hub and a host share for a pane on another machine: `panes.toml`, the pane token, finding a pane by its id. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
@@ -231,7 +231,7 @@ installers goes there.
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
-| `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. `src/tokens/codex.rs` reads Codex's files. |
+| `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. `src/tokens/codex.rs` reads Codex's files, `src/tokens/billing.rs` keeps and sums what a price needs. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
@@ -469,11 +469,22 @@ which also downloads the pinned toolchain meanwhile); a pull request restores it
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
 builds clean. The `test` job alone optimises the dependencies (`.github/cargo-test.toml`, part of its
-cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job. The macOS check comes after the merge: a push to `main` always runs `build-macos`, and a macOS
-host takes only a commit that it passed on. A PR that wants it before the merge (code only macOS
-compiles, or a change to how processes are found, stopped or files deleted there) gets the label
-`mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
-merge for it where `[merge] label_checks` names the label (#1563).
+cache key). After each push `prune-caches` leaves the newest 2 Rust caches of each job.
+
+**No PR waits for a Mac before its merge** (#1563). `main` is checked on a Mac after each merge or
+lot of merges: a push to `main` always runs `build-macos`, a macOS host takes only a commit that it
+passed on, and a release needs it green on its very commit. The label `mac` is a tool, not a gate:
+an author sets it to see a Mac run before the merge, for code no Mac has run (code only macOS
+compiles, or a change to how processes are found, stopped or files deleted there). Nobody waits
+for that job: it is not a required check, and this repository sets no `[merge] label_checks`.
+
+The phone app's `ios` job (`.github/workflows/mobile.yml`) follows the same rule: on a PR only with
+the label `mac`; on each push to `main` that can change the app, one running and one waiting, a
+newer push replacing the waiting one; by night and by hand. For `ios` on a PR, set the label before
+the push, or start the Phone app workflow by hand on the branch. So a commit of `main` may have no `ios`
+run of its own. Nothing releases the phone app today. Whatever does one day needs `ios` green on the
+very commit it releases: it starts a run there and waits for it, never taking a neighbour's.
+
 On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
@@ -483,8 +494,9 @@ the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not 
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes (beside a PR that no red workflow's `paths` can reach) only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
-time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs two at a
+time (a push takes the second slot when its run's number is odd), a running one is not cancelled,
+and GitHub replaces a waiting one of the same slot with a newer push's. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.

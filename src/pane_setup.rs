@@ -53,6 +53,14 @@ pub(crate) fn path_first_line(bin: &Path) -> String {
     format!("export PATH={bin}:\"$PATH\"")
 }
 
+/// The platform's `lower_check` with `exe`, this program, in its place. A program that is not
+/// there, or not known, says nothing and so never `low`.
+fn lower_check(exe: Option<PathBuf>) -> String {
+    let exe = exe.unwrap_or_default();
+    let exe = crate::cmdline::sh_quote(&exe.to_string_lossy());
+    crate::platform::FACTS.lower_check.replace("{exe}", &exe)
+}
+
 /// Put the shell of `pane`, and so the agent program and all it starts, below the person's own
 /// programs (#2367). Call it first: where the shell is replaced, the new one reads its startup
 /// files again, over which the setup lines must go. Errs when the shell does not say it is in
@@ -61,7 +69,7 @@ pub(crate) async fn lower(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     let Some(line) = crate::platform::FACTS.lower_shell else {
         return Ok(());
     };
-    let guard = output_guard(crate::platform::FACTS.lower_check, "low\n");
+    let guard = output_guard(&lower_check(crate::cmdline::this_exe().ok()), "low\n");
     let line = if crate::platform::FACTS.lower_replaces_shell {
         pane_input(sock, pane, line).await?;
         // Its own marker: the first probe's is still on the screen.
@@ -406,4 +414,22 @@ pub fn cargo_debuginfo_line(
             })
             .fold("export".to_string(), |l, a| format!("{l} {a}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2481: macOS asks this program by its full path for the shell's own pid; Linux asks
+    /// `nice`, as before.
+    #[test]
+    fn the_lower_check_is_this_program_by_its_full_path_on_a_mac_only() {
+        let said = lower_check(Some("/opt/a b/agent-fleet".into()));
+        if cfg!(target_os = "macos") {
+            assert_eq!(said, "'/opt/a b/agent-fleet' lower-check $$");
+            assert_eq!(lower_check(None), "'' lower-check $$");
+        } else {
+            assert_eq!(said, crate::platform::FACTS.lower_check);
+        }
+    }
 }

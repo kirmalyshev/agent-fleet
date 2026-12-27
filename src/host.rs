@@ -35,6 +35,8 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+mod panes;
+pub(crate) use panes::serve as panes_loop;
 mod presence;
 mod quota;
 mod ran;

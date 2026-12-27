@@ -227,3 +227,14 @@ pub fn parse_swapusage(s: &str) -> Option<(u64, u64)> {
     };
     Some((get("used")?, get("total")?))
 }
+
+/// Whether `netstat -rn` (BSD/macOS) holds an up non-loopback default route (#2351).
+pub(super) fn has_default_route(netstat: &str) -> bool {
+    netstat.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        cols.len() >= 4
+            && cols[0] == "default"
+            && cols[2].contains('U')
+            && !cols[3].starts_with("lo")
+    })
+}

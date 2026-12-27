@@ -141,7 +141,8 @@ pub(crate) struct Facts {
     pub lower_shell: Option<&'static str>,
     /// Whether that line replaces the shell with a new one, which must be awaited.
     pub lower_replaces_shell: bool,
-    /// What a shell runs to say `low` when it is in that class.
+    /// What a shell runs to say `low` when it is in that class. `{exe}` stands for this
+    /// program's full path, quoted.
     pub lower_check: &'static str,
 }
 
@@ -228,6 +229,20 @@ pub(crate) use os::memory;
 /// programs: the agents' work must not freeze their windows (#2367). Lower, never stopped.
 pub(crate) use os::lower_command;
 
+/// The priority of `pid` that the processor time it used does not move (#2481). macOS only:
+/// `None` elsewhere, and where it cannot be read.
+pub(crate) use os::base_priority;
+
+/// The answer of `lower-check`: a clamped program stands at a base priority of 20 or less, an
+/// unclamped shell at 31. One that cannot be read is never `low`.
+pub(crate) fn lower_answer(base: Option<i32>) -> &'static str {
+    match base {
+        Some(..=20) => "low",
+        Some(_) => "not low",
+        None => "cannot read",
+    }
+}
+
 /// [`lower_command`] where `lower`, else `program` as it is.
 pub(crate) fn class_command(program: &std::ffi::OsStr, lower: bool) -> std::process::Command {
     match lower {
@@ -263,7 +278,60 @@ pub(crate) use os::frees_its_blocks;
 /// proves nothing.
 pub(crate) use os::data_dir;
 
+/// Whether this host has an up non-loopback default route (#2351); `None` when it cannot be read.
+pub(crate) use os::has_network_route;
+
+/// How an `io::Error` from a network call relates to host connectivity (#2351).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NetError {
+    /// The host itself has no route or the resolver returned a temporary failure.
+    NoNetwork,
+    /// Name resolution failed (e.g. Linux `Name or service not known`, macOS `nodename nor
+    /// servname provided, or not known`, which macOS also returns when offline).
+    DnsLookup,
+    /// Target-specific failure (e.g. `ConnectionRefused`).
+    Other,
+}
+
+/// Classifies an `io::Error` from a network probe across Linux and macOS resolver texts (#2351).
+pub(crate) fn classify_net_error(io: &std::io::Error) -> NetError {
+    if matches!(
+        io.kind(),
+        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::NetworkDown
+    ) {
+        return NetError::NoNetwork;
+    }
+    let msg = io.to_string().to_ascii_lowercase();
+    if msg.contains("temporary failure in name resolution")
+        || msg.contains("network is unreachable")
+        || msg.contains("network is down")
+    {
+        return NetError::NoNetwork;
+    }
+    if msg.contains("failed to lookup address information")
+        || msg.contains("name or service not known")
+        || msg.contains("nodename nor servname provided, or not known")
+        || msg.contains("no address associated with hostname")
+    {
+        return NetError::DnsLookup;
+    }
+    NetError::Other
+}
+
 pub(crate) type Services = HashMap<u32, String>;
+
+#[cfg(test)]
+mod lower_answer_tests {
+    use super::lower_answer;
+
+    #[test]
+    fn a_priority_that_cannot_be_read_is_never_low() {
+        assert_eq!(lower_answer(Some(20)), "low");
+        assert_eq!(lower_answer(Some(4)), "low");
+        assert_eq!(lower_answer(Some(31)), "not low");
+        assert_eq!(lower_answer(None), "cannot read");
+    }
+}
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod lower_tests {
@@ -392,6 +460,9 @@ pub(crate) mod pty {
             unsafe {
                 let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
                 assert!(fd >= 0, "posix_openpt");
+                // Held by the test alone: a shell that inherited it would never see its
+                // terminal end, and would outlive the test (#2429).
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0, "fcntl");
                 let master = File::from(OwnedFd::from_raw_fd(fd));
                 assert_eq!(libc::grantpt(fd), 0, "grantpt");
                 assert_eq!(libc::unlockpt(fd), 0, "unlockpt");
@@ -562,5 +633,75 @@ mod terminal_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(got, None);
+    }
+
+    #[test]
+    fn default_route_parsers_work_for_linux_and_macos() {
+        let v4_up = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                     eth0\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let v4_only_local = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+                             eth0\t0002A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
+        let v6_up = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 eth0\n";
+        assert_eq!(
+            super::procfs::has_default_route(Some(v4_up), None),
+            Some(true)
+        );
+        assert_eq!(
+            super::procfs::has_default_route(Some(v4_only_local), Some("")),
+            Some(false)
+        );
+        assert_eq!(
+            super::procfs::has_default_route(Some(v4_only_local), Some(v6_up)),
+            Some(true)
+        );
+        assert_eq!(super::procfs::has_default_route(None, None), None);
+
+        let bsd_up = "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n\
+                      default 192.168.1.1 UGScg en0\n127 127.0.0.1 UCS lo0\n";
+        let bsd_down = "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n\
+                        127 127.0.0.1 UCS lo0\n";
+        assert!(super::tools::has_default_route(bsd_up));
+        assert!(!super::tools::has_default_route(bsd_down));
+    }
+
+    #[test]
+    fn net_error_classification_covers_linux_and_macos_resolver_texts() {
+        use super::{NetError, classify_net_error};
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            classify_net_error(&Error::new(ErrorKind::NetworkUnreachable, "no route")),
+            NetError::NoNetwork
+        );
+        assert_eq!(
+            classify_net_error(&Error::new(ErrorKind::NetworkDown, "down")),
+            NetError::NoNetwork
+        );
+        assert_eq!(
+            classify_net_error(&Error::other(
+                "failed to lookup address information: Temporary failure in name resolution"
+            )),
+            NetError::NoNetwork
+        );
+        assert_eq!(
+            classify_net_error(&Error::other(
+                "failed to lookup address information: nodename nor servname provided, or not known"
+            )),
+            NetError::DnsLookup
+        );
+        assert_eq!(
+            classify_net_error(&Error::other(
+                "failed to lookup address information: Name or service not known"
+            )),
+            NetError::DnsLookup
+        );
+        assert_eq!(
+            classify_net_error(&Error::new(ErrorKind::ConnectionRefused, "refused")),
+            NetError::Other
+        );
+        assert_eq!(
+            classify_net_error(&Error::new(ErrorKind::HostUnreachable, "no route to host")),
+            NetError::Other
+        );
     }
 }

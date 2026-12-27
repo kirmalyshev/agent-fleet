@@ -1,7 +1,8 @@
 //! `assess`: what `assess` reads from the hub's records, or from a log file, and an issue's title
-//! through `gh`.
+//! through `gh`; what a spawn shows and keeps of it.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::*;
 
@@ -10,7 +11,7 @@ use crate::*;
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// An issue: `owner/name#12`, or `12` with `--repo`.
-    #[arg(required_unless_present_any = ["title", "score"])]
+    #[arg(required_unless_present_any = ["title", "score", "correct"])]
     pub issue: Option<String>,
     /// What is to be done, in words, instead of an issue.
     #[arg(long, requires = "repo", conflicts_with = "issue")]
@@ -30,9 +31,61 @@ pub(crate) struct Args {
     pub db: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
+    /// Give a task the kind it is, `task:<name>/<n>` or `owner/name#12`; the last one counts.
+    #[arg(long, value_name = "TASK", requires = "kind",
+          conflicts_with_all = ["issue", "title", "score", "db", "repo", "json"])]
+    pub correct: Option<String>,
+    #[arg(long, requires = "correct", value_parser = crate::assess::KINDS)]
+    pub kind: Option<String>,
+}
+
+/// The advice a spawn shows: `None` where the hub gives no record within a second, and the spawn
+/// waits no longer.
+pub(crate) async fn at_spawn(
+    ctx: &crate::cli::ctx::Ctx,
+    repo: &str,
+    title: &str,
+    issue: Option<u64>,
+) -> Option<assess::Advice> {
+    let read = async { ctx.client()?.assess(Some(repo)).await };
+    let records = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .ok()?
+        .ok()?;
+    Some(assess::advise(
+        &assess::Rules::shipped(),
+        &records,
+        title,
+        repo,
+        issue,
+    ))
+}
+
+/// `--correct`: the kind alone, on a task the hub knows.
+async fn correct(ctx: &crate::cli::ctx::Ctx, what: &str, kind: Option<String>) -> Result<()> {
+    let task = match cli::leads::issue(what, None) {
+        Some((repo, n)) => state::task_id(repo, n),
+        None => what.to_string(),
+    };
+    let state = ctx.client()?.state().await?;
+    let project = &state
+        .tasks
+        .get(&task)
+        .with_context(|| format!("no task {task}"))?
+        .project;
+    let body = Known::TaskAssessed(event::TaskAssessed {
+        kind,
+        ..Default::default()
+    });
+    let e = Envelope::new(ctx.me().await?, project, body).task(&task);
+    ctx.write(e).await?;
+    Ok(())
 }
 
 pub(crate) async fn run(ctx: &crate::cli::ctx::Ctx, asked: &Args) -> Result<()> {
+    if let Some(what) = &asked.correct {
+        return correct(ctx, what, asked.kind.clone()).await;
+    }
     let rules = assess::Rules::shipped();
     // The repository and, of an issue, its number and title.
     let task = if asked.score {
