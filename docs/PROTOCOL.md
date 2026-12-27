@@ -2440,6 +2440,18 @@ the host re-reads it each minute.
   it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
   filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
   checkouts' own disk.
+- Before it runs a connected repository's `clean`, the sweep brings a checkout that is only
+  behind up to `origin/HEAD` (#2011), for a repository with a `.agent-fleet` there: a fetch and
+  `git merge --ff-only`, with no hook of the checkout, only on the default branch, with nothing
+  uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, no
+  merge gate running from it, and no process whose cwd is in it (unread cwds hold it too), the
+  last two asked right before the merge. No file that git ignores is overwritten, in the checkout
+  or in a submodule: that pull is held. The fetch asks for nothing and gets 60 s, then its
+  process group is killed.
+  A checked-out submodule whose pin moves is updated with the pull; one whose new commit cannot
+  be had, or that the pull would remove, holds the checkout. A pull is logged with both commits. A
+  checkout held behind is told to the repository's lead, else the coordinator, once a head
+  (`checkouts-held.json` in the data dir).
 - Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
   root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
   what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
