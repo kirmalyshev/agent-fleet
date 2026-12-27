@@ -24,7 +24,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Every job but `publish` only reads, whatever the repository's default is.
+# Only the jobs that publish, and `prune-caches`, may write, whatever the repository's default is.
 permissions:
   contents: read
 
@@ -503,6 +503,82 @@ jobs:
         path: agent-fleet-${{ matrix.target }}
         if-no-files-found: error
         retention-days: 1
+
+  # The server's program, as soon as main's Linux checks are green (#2374): `publish` waits for
+  # the Mac too. The tag `linux-` is one no Mac follows: a `build-` tag says tested on a Mac. What
+  # can fail here is GitHub's (attestation, upload, tag), and a red job of `main` holds every merge:
+  # each step goes on, the next one asks how it went, and the job ends green with an `::error`. A
+  # host then finds no program and builds, as before.
+  linux-program:
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.clippy.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.web-shard.result == 'success' &&
+      needs.host-install.result == 'success' &&
+      needs.setup-e2e.result == 'success' &&
+      needs.binary.result == 'success'
+    needs: [clippy, test, web-shard, host-install, setup-e2e, binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      continue-on-error: true
+      id: get
+      with:
+        pattern: agent-fleet-*
+        merge-multiple: true
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      if: steps.get.outcome == 'success'
+      timeout-minutes: 3
+      continue-on-error: true
+      id: attest
+      with:
+        subject-path: agent-fleet-*
+    - name: Publish
+      if: steps.attest.outcome == 'success'
+      timeout-minutes: 5
+      continue-on-error: true
+      id: publish
+      run: |
+        tag="linux-$GITHUB_SHA"
+        draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+        if [ "$draft" = false ]; then exit 0; fi
+        if [ "$draft" = true ]; then gh release delete "$tag" --yes; fi
+        if ! gh release create "$tag" agent-fleet-* --target "$GITHUB_SHA" \
+          --prerelease --latest=false --title "Linux build of main at ${GITHUB_SHA::8}" \
+          --notes "Made by CI for self-update, not a product release. Check the file with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+        then
+          # As in `publish`: a commit whose workflow files are no longer main's may be refused.
+          workflows() {
+            gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
+          }
+          ours=$(workflows "$GITHUB_SHA") && theirs=$(workflows main) && [ "$ours" != "$theirs" ] || exit 1
+          echo "::notice::no Linux build for $GITHUB_SHA: main has other workflow files by now"
+        fi
+    - if: steps.publish.outcome != 'success'
+      timeout-minutes: 1
+      run: echo "::error::no Linux program was published for $GITHUB_SHA; hosts build it themselves"
+    - name: Keep the newest 20
+      timeout-minutes: 3
+      continue-on-error: true
+      run: |
+        gh release list --limit 200 --json tagName,createdAt --jq '[.[]
+          | select(.tagName | startswith("linux-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
+        while read -r tag; do
+          gh release delete "$tag" --yes --cleanup-tag || echo "::warning::$tag was not deleted"
+        done
 
   # It asks the parts of `web`, not `web`: that job takes seconds and waited up to 25 min for a
   # machine, the Mac's program with it.

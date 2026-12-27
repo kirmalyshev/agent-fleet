@@ -1293,6 +1293,10 @@
             }
           ]
         },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
+        },
         "FreedKinds": {
           "additionalProperties": false,
           "description": "Bytes freed of each kind; a kind left out freed none.",
@@ -2860,6 +2864,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [
@@ -8672,6 +8687,10 @@
           },
           "type": "object"
         },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
+        },
         "GateRun": {
           "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
           "oneOf": [
@@ -11862,6 +11881,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [

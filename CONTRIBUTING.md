@@ -549,3 +549,7 @@ Once every other job is green, `publish` attests the file and publishes it as th
 released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.
+
+`linux-program` publishes the Linux x86_64 program as `linux-<commit>` once every Linux check is
+green, without waiting for the Mac, attested by the run of its commit; the newest 20 are kept. It
+is for a host to download (#2374; none does yet).
