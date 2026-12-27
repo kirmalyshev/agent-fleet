@@ -116,7 +116,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.renamed` | to?, title? (`task rename`: `to` the new id `task:<project>/<slug>`, same project; at least one of the two). The hub refuses it while no host, or not every host that reported in the week before the event, has said `renames: true` (an older replica skips the event and keeps the old slug), a task that does not exist, a `to` that exists or that any record names, a slug with a `:` or a space, and an owned task's rename by anyone but its owner, the owner's lead chain or the root coordinator. The fold moves every record naming the task (state, handoffs, blockers, asks, deps, owner) to `to` and keeps `renamed[old] = to` | task | agent |
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
-| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`), reason? (#2576: read, nothing writes it yet) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`), reason? (why, when the writer is not the one whose work it is, #2576) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
 | | `task.record` | state (`open` `completed` `not_planned`), at — what the forge says of the issue or pull request that is the task's record, which the task's own `task.state` does not say: an agent may close its task with the issue open (#2573). `at` is when the forge says it came to that state, else when the writer asked. The fold keeps one value on the task, none read as `open`; any state follows any by date: a later word stands, a repeat included, an older one changes nothing. A task whose link changes (a url given to it, or a new id where the id is its link) drops the value, and a task nobody wrote of is not made. No writer yet: readers first. | task | host |
 | | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Written by `spawn` (with `--kind`, when given) and by `assess --correct` (the kind alone) | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
@@ -352,8 +352,12 @@ finished task, and terminal after terminal are refused. A terminal state by the 
 lead chain or the root coordinator closes an orphaned task — and one by the host serving its
 repository, on the same two outcomes; any other progress on one is refused.
 `submitted` on an orphaned task, naming the assignment in `re`, from a host, the last owner's lead
-chain or the root coordinator, takes it back to `queued` (#2576). Nothing writes it yet: hubs and
-hosts read it first.
+chain or the root coordinator, takes it back to `queued` (#2576). Two write it, both only for a
+task that reads `working`, so that one waiting for input keeps saying so. A release by hand (`task
+rm --release`, the terminal screen's release) writes it right after its `task.unassigned`, reason
+`released`. And the host of the root coordinator writes it for a task whose last owner is gone for
+good (presence no longer remembers it, or a retire removed it and it is not up) with no spawn open
+under its name, reason `owner <id> retired`, `down since <T>` or `gone`.
 A terminal state closes a still queued task (there is no owner to protect).
 
 Each host asks GitHub once a minute about the records of the open tasks its repositories
