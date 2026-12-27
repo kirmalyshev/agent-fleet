@@ -2939,7 +2939,8 @@ pub struct MergeDone {
     pub pr: u64,
     /// The approved head that was merged.
     pub sha: String,
-    /// The merge commit on the base branch, when `gh` reported it.
+    /// The merge commit on the base branch, or the head where none is named; absent for a PR
+    /// closed without a merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// `--skip-review`: why a due independent review was missing, when it was overridden.
