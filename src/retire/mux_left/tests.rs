@@ -311,3 +311,112 @@ fn only_a_retired_agents_reparented_server_is_looked_at() {
         assert!(fx.judged().is_empty(), "{name}");
     }
 }
+
+/// Real tmux servers on sockets of their own, ended with the test.
+struct Servers(Vec<PathBuf>);
+
+impl Servers {
+    fn tmux(socket: &std::path::Path) -> std::process::Command {
+        let mut c = std::process::Command::new("tmux");
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
+        c.args(["-f", "/dev/null", "-S"]).arg(socket);
+        c
+    }
+
+    fn run(socket: &std::path::Path, args: &[&str]) -> String {
+        let out = Self::tmux(socket)
+            .current_dir(socket.parent().unwrap())
+            .env("SHELL", "/bin/sh")
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A server in the scratch of `name` under `base`: a login shell, and a stand-in whose
+    /// script lies there.
+    fn start(&mut self, base: &std::path::Path, name: &str) -> (PathBuf, u32) {
+        let dir = base.join("s").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("claude");
+        crate::write_script(&script, "#!/bin/sh\nread x\n");
+        let socket = dir.join("s");
+        self.0.push(socket.clone());
+        Self::run(&socket, &["new-session", "-d"]);
+        // Two words, so that tmux runs them as they are, under no `sh -c`.
+        let script = script.to_str().unwrap();
+        Self::run(&socket, &["new-window", "-d", "/bin/sh", script]);
+        let pid = Self::run(&socket, &["display-message", "-p", "#{pid}"]);
+        (socket, pid.parse().unwrap())
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for socket in &self.0 {
+            let _ = Self::tmux(socket).arg("kill-server").output();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays() {
+    if crate::platform::listening(std::process::id()).is_none() {
+        return; // Where the system does not tell sockets, every server stays.
+    }
+    if std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
+    let mut servers = Servers(Vec::new());
+    let (_, left) = servers.start(&base, "t-1");
+    let (watched, stays) = servers.start(&base, "t-2");
+    // A control-mode client, which needs no terminal; it leaves when its input closes.
+    let mut client = Servers::tmux(&watched)
+        .args(["-C", "attach"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut view = crate::host::View::default();
+    for (i, name) in ["t-1", "t-2"].into_iter().enumerate() {
+        let agent = format!("agent:h/s/{name}");
+        let ended = serde_json::json!({
+            "request": { "agent": agent, "host": "h" }, "by": "human:p", "project": "p",
+            "since": Utc::now(),
+            "result": { "agent": agent, "ok": true, "outcome": "retired", "text": "t" } });
+        view.state
+            .retires
+            .insert(format!("r{i}"), serde_json::from_value(ended).unwrap());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let procs = Procs::read();
+    let under = procs.tree(left);
+    assert_eq!(under.len(), 3, "the server, its shell and its stand-in");
+
+    stop(Arc::new(view), "h", "s", &base, &procs).await;
+
+    for pid in under {
+        assert!(
+            !crate::scan::alive(pid),
+            "pid {pid} of the left-over server"
+        );
+    }
+    assert!(
+        crate::scan::alive(stays),
+        "somebody is attached to this one"
+    );
+    drop(client.stdin.take());
+    client.wait().unwrap();
+}

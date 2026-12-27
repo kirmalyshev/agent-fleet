@@ -205,8 +205,6 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     tty.to_str()?.starts_with("/dev/tty").then_some(tty)
 }
 
-/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
-/// `argc` argv strings, then the environment to the blob's end.
 pub fn owner(_: u32) -> Option<u32> {
     None
 }
@@ -215,6 +213,8 @@ pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
     None
 }
 
+/// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
+/// `argc` argv strings, then the environment to the blob's end.
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
     let mut size = 0usize;
