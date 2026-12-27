@@ -47,17 +47,31 @@ impl Proof {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The gits this thread started here.
+    static GITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// git in `tree`, untrusted, fed `input`: its stdout as it came.
 fn git(tree: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    GITS.with(|c| c.set(c.get() + 1));
     let mut child = crate::git::untrusted(tree, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git: {e}"))?;
-    // Written whole before the answer is read: only `restore` is fed, and it prints nothing.
-    let fed = child.stdin.take().map(|mut i| i.write_all(input));
-    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    // Written beside the reading: an answer longer than a pipe holds would stall both.
+    let (stdin, mut fed) = (child.stdin.take(), None);
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.map(|mut i| i.write_all(input)));
+        let out = child.wait_with_output();
+        fed = writer.join().ok().flatten();
+        out
+    })
+    .map_err(|e| format!("git: {e}"))?;
     match fed {
         Some(Ok(())) if out.status.success() => Ok(out.stdout),
         _ => Err(format!(
@@ -96,33 +110,70 @@ fn entry(tree: &Path, at: &str, path: &str) -> Result<Option<String>, String> {
     Ok(Some(format!("{mode} {oid}")))
 }
 
-/// Whether the file at `path` is, byte for byte and in its executable bit, what one of `landed`
-/// holds there, and the index holds nothing third: a staged version that is neither `HEAD`'s nor
-/// that one is work of its own.
-fn on_the_remote(tree: &Path, path: &str, landed: &[String]) -> Result<bool, String> {
-    let file = tree.join(path);
-    // A link or a folder is left for a person.
-    let Ok(meta) = std::fs::symlink_metadata(&file) else {
-        return Ok(false);
-    };
-    if !meta.is_file() {
-        return Ok(false);
+/// How many commits holding a file's bytes are asked for its mode: past them, doubt keeps it.
+const MODES: usize = 8;
+
+/// `cat-file --batch-check` over `names`, one answer each.
+fn batch(tree: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    let mut input = names.join("\n");
+    input.push('\n');
+    let out = git(tree, &["cat-file", "--batch-check"], input.as_bytes())?;
+    let out = String::from_utf8_lossy(&out);
+    Ok(out.lines().map(str::to_string).collect())
+}
+
+/// Which of `paths` are, byte for byte and in their executable bit, what one of `landed` holds
+/// there, with nothing third in the index: a staged version that is neither `HEAD`'s nor that one
+/// is work of its own. One git reads all of `landed` for all of `paths`.
+fn on_the_remote(tree: &Path, paths: &[&str], landed: &[String]) -> Result<Vec<bool>, String> {
+    let mut got = vec![false; paths.len()];
+    if landed.is_empty() {
+        return Ok(got);
     }
-    #[cfg(unix)]
-    let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
-    #[cfg(not(unix))]
-    let exec = false;
-    let oid = text(tree, &["hash-object", "--", path])?;
-    let here = format!("{} {oid}", if exec { "100755" } else { "100644" });
-    let (head, index) = (entry(tree, "HEAD", path)?, entry(tree, "", path)?);
-    for at in landed {
-        if entry(tree, at, path)?.as_deref() == Some(here.as_str())
-            && (index == head || index.as_deref() == Some(here.as_str()))
-        {
-            return Ok(true);
+    // What is here, of each plain file: a link or a folder is left for a person.
+    let mut here = Vec::new();
+    for (n, path) in paths.iter().enumerate() {
+        let Ok(meta) = std::fs::symlink_metadata(tree.join(path)) else {
+            continue;
+        };
+        if !meta.is_file() || path.contains('\n') {
+            continue;
+        }
+        #[cfg(unix)]
+        let exec = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
+        #[cfg(not(unix))]
+        let exec = false;
+        // No clean filter: one that drops content would call two different files equal.
+        let oid = text(tree, &["hash-object", "--no-filters", "--", path])?;
+        here.push((n, if exec { "100755" } else { "100644" }, oid));
+    }
+    if here.is_empty() {
+        return Ok(got);
+    }
+    let names: Vec<String> = here
+        .iter()
+        .flat_map(|(n, _, _)| landed.iter().map(|at| format!("{at}:{}", paths[*n])))
+        .collect();
+    let answers = batch(tree, &names)?;
+    if answers.len() != names.len() {
+        return Err(holds_work(tree));
+    }
+    for ((n, mode, oid), answers) in here.into_iter().zip(answers.chunks(landed.len())) {
+        let entry_here = format!("{mode} {oid}");
+        let fits = landed
+            .iter()
+            .zip(answers)
+            .filter(|(_, a)| a.split(' ').next() == Some(oid.as_str()));
+        for (at, _) in fits.take(MODES) {
+            if entry(tree, at, paths[n])?.as_deref() == Some(entry_here.as_str()) {
+                let index = entry(tree, "", paths[n])?;
+                got[n] = index == entry(tree, "HEAD", paths[n])?
+                    || index.as_deref() == Some(entry_here.as_str());
+                break;
+            }
         }
     }
-    Ok(false)
+    Ok(got)
 }
 
 /// The status of `tree` as deleted files, untracked ignored directories and files `landed` holds;
@@ -144,6 +195,9 @@ fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
     // A name that is no UTF-8 could not be restored or removed by what is kept of it.
     let status = String::from_utf8(status).map_err(|_| holds_work(tree))?;
     let (mut got, mut work) = (Listing::default(), Vec::new());
+    // Changed files and whether each is untracked; new folders with their files.
+    let mut changed: Vec<(String, bool)> = Vec::new();
+    let mut folders: Vec<(String, std::ops::Range<usize>)> = Vec::new();
     for line in status.split('\0').filter(|e| !e.is_empty()) {
         let (code, path) = line.split_at_checked(3).ok_or_else(|| holds_work(tree))?;
         if code == " D " {
@@ -158,27 +212,32 @@ fn listing(tree: &Path, landed: &[String]) -> Result<Listing, String> {
                 git(tree, &args, b"")?
             };
             let inside = String::from_utf8(inside).map_err(|_| holds_work(tree))?;
-            let files: Vec<&str> = inside.split('\0').filter(|f| !f.is_empty()).collect();
-            let mut all = !files.is_empty();
-            for f in &files {
-                all &= !f.ends_with('/') && on_the_remote(tree, f, landed)?;
-            }
-            match all {
-                true => got.merged.extend(files.iter().map(|f| Merged {
-                    path: f.to_string(),
-                    untracked: true,
-                })),
-                false => got.built.push(path.to_string()),
-            }
-        } else if matches!(code, " M " | "M  " | "MM " | "?? ")
-            && on_the_remote(tree, path, landed)?
-        {
-            got.merged.push(Merged {
-                path: path.to_string(),
-                untracked: code == "?? ",
-            });
+            let from = changed.len();
+            let files = inside.split('\0').filter(|f| !f.is_empty());
+            changed.extend(files.map(|f| (f.to_string(), true)));
+            folders.push((path.to_string(), from..changed.len()));
+        } else if matches!(code, " M " | "M  " | "MM " | "?? ") {
+            changed.push((path.to_string(), code == "?? "));
         } else {
             work.push(path.to_string());
+        }
+    }
+    let paths: Vec<&str> = changed.iter().map(|(p, _)| p.as_str()).collect();
+    let same = on_the_remote(tree, &paths, landed)?;
+    let mut in_folder = vec![false; changed.len()];
+    let mut taken = vec![false; changed.len()];
+    for (folder, files) in folders {
+        in_folder[files.clone()].fill(true);
+        match !files.is_empty() && same[files.clone()].iter().all(|s| *s) {
+            true => taken[files].fill(true),
+            false => got.built.push(folder),
+        }
+    }
+    for (n, (path, untracked)) in changed.into_iter().enumerate() {
+        if taken[n] || (!in_folder[n] && same[n]) {
+            got.merged.push(Merged { path, untracked });
+        } else if !in_folder[n] {
+            work.push(path);
         }
     }
     if !work.is_empty() {
@@ -199,7 +258,7 @@ fn differs(tree: &Path, work: &[String]) -> String {
         n => format!(" and {n} more"),
     };
     format!(
-        "{}: {}{more} differ from HEAD, the default branch and every merged PR head",
+        "{}: {}{more} differ from HEAD and from what is merged",
         holds_work(tree),
         named.join(", ")
     )
@@ -288,6 +347,21 @@ pub(crate) fn prove(tree: &Path, now: SystemTime) -> Result<Proof, String> {
     prove_landed(tree, now, &[])
 }
 
+/// Those of `shas` that are commits of this repository.
+fn here(tree: &Path, shas: Vec<String>) -> Result<Vec<String>, String> {
+    if shas.is_empty() {
+        return Ok(shas);
+    }
+    let names: Vec<String> = shas.iter().map(|s| format!("{s}^{{commit}}")).collect();
+    let answers = batch(tree, &names)?;
+    Ok(shas
+        .into_iter()
+        .zip(answers)
+        .filter(|(_, a)| a.split(' ').nth(1) == Some("commit"))
+        .map(|(s, _)| s)
+        .collect())
+}
+
 /// The default branch of `origin`, as last fetched.
 pub(crate) fn default_branch(tree: &Path) -> Option<String> {
     ["origin/HEAD", "origin/main", "origin/master"]
@@ -321,11 +395,8 @@ pub(crate) fn prove_landed(
     if stopped || ahead != "0" {
         return Err(holds_work(tree));
     }
-    let landed: Vec<String> = landed
-        .iter()
-        .filter(|sha| text(tree, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_ok())
-        .cloned()
-        .collect();
+    let landed: Vec<String> = landed.iter().cloned().collect();
+    let landed = here(tree, landed)?;
     let Listing {
         deleted,
         built,
@@ -388,6 +459,9 @@ pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<Option<String>, Stoppe
 
 fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), String> {
     let changed = || format!("{} changed since the proof", tree.display());
+    // It may ask GitHub for a while, so it comes before the look: present files are written over.
+    // A repository inside, a build directory's too, with work of its own.
+    crate::retire::repos_pushed_in_pass(tree).map_err(|why| why.to_string())?;
     let now = listing(tree, &proof.landed)?;
     if text(tree, &["rev-parse", "HEAD"])? != proof.tip
         || now.deleted != proof.deleted
@@ -404,8 +478,10 @@ fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), 
             tree.display()
         ));
     }
-    // A repository inside, a build directory's too, with work of its own.
-    crate::retire::repos_pushed_in_pass(tree).map_err(|why| why.to_string())?;
+    let merged: Vec<&str> = proof.merged.iter().map(|m| m.path.as_str()).collect();
+    if on_the_remote(tree, &merged, &proof.landed)?.contains(&false) {
+        return Err(changed());
+    }
     let tracked: Vec<&str> = proof
         .merged
         .iter()
@@ -751,5 +827,36 @@ pub(crate) mod tests {
             "mine\n"
         );
         assert!(tree.join("new/deep/f").exists());
+    }
+
+    #[test]
+    fn the_gits_of_a_proof_do_not_grow_with_the_merged_heads() {
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        let mut heads = Vec::new();
+        for n in 0..40 {
+            std::fs::write(co.join("src/a"), format!("{n}\n")).unwrap();
+            git_at(&co, ago(7200), &["commit", "-q", "-am", "n"]);
+            heads.push(text(&co, &["rev-parse", "HEAD"]).unwrap());
+        }
+        std::fs::write(tree.join("src/a"), "0\n").unwrap();
+        let gits = |heads: &[String]| {
+            let before = GITS.with(|c| c.get());
+            let proof = prove_landed(&tree, SystemTime::now(), heads).unwrap();
+            assert_eq!(proof.merged.len(), 1, "{proof:?}");
+            GITS.with(|c| c.get()) - before
+        };
+        assert_eq!(gits(&heads[..2]), gits(&heads));
+    }
+
+    /// A clean filter that drops content calls two different files equal: the bytes are asked.
+    #[test]
+    fn a_change_a_clean_filter_would_hide_is_work() {
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        let drop = ["config", "filter.drop.clean", "sed /mine/d"];
+        git_at(&co, ago(7200), &drop);
+        std::fs::write(co.join(".git/info/attributes"), "src/a filter=drop\n").unwrap();
+        std::fs::write(tree.join("src/a"), "x\nmine\n").unwrap();
+        let landed = vec![default_branch(&tree).unwrap()];
+        assert!(prove_landed(&tree, SystemTime::now(), &landed).is_err());
     }
 }
