@@ -130,12 +130,24 @@ fn spawn_disk_needed(floor: u64) -> u64 {
     floor.saturating_add(SPAWN_DISK)
 }
 
+/// The free disk of `host` less the room kept for the trees its last report may not show yet,
+/// and how many those are (#2830). A spawn into a given tree or the checkout makes none.
+fn disk_left(state: &State, host: &str, h: &crate::state::Host) -> (u64, u64) {
+    let trees = state
+        .unseen_spawns(host, h.ts, Utc::now())
+        .filter(|sp| sp.request.worktree.is_none() && !sp.request.in_place)
+        .count() as u64;
+    let left = h.disk_free.saturating_sub(trees.saturating_mul(SPAWN_DISK));
+    (left, trees)
+}
+
 /// `(free, needed)` bytes where `host` has too little disk for a spawn. Unlike load, memory and
 /// swap, this does not pass within the hour.
 pub(crate) fn too_full(cfg: &FleetConfig, state: &State, host: &str) -> Option<(u64, u64)> {
     let h = state.hosts.get(host)?;
     let needed = spawn_disk_needed(cfg.limits().min_disk_free);
-    (h.disk_total > 0 && h.disk_free < needed).then_some((h.disk_free, needed))
+    let (left, _) = disk_left(state, host, h);
+    (h.disk_total > 0 && left < needed).then_some((left, needed))
 }
 
 pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
@@ -145,12 +157,20 @@ pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec
     let limits = cfg.limits();
     let mut out = h.pressure(&limits);
     // A spawn that would take the host under its floor is refused like one already under it.
+    let (left, trees) = disk_left(state, host, h);
     if h.disk_total > 0
         && h.disk_free >= limits.min_disk_free
-        && h.disk_free < spawn_disk_needed(limits.min_disk_free)
+        && left < spawn_disk_needed(limits.min_disk_free)
     {
+        let kept = match trees {
+            0 => String::new(),
+            n => format!(
+                ", {:.1} GB of it kept for {n} just started",
+                (h.disk_free - left) as f64 / 1e9
+            ),
+        };
         out.push(format!(
-            "disk free {:.1} GB: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
+            "disk free {:.1} GB{kept}: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
             h.disk_free as f64 / 1e9,
             SPAWN_DISK as f64 / 1e9,
             limits.min_disk_free as f64 / 1e9
@@ -623,6 +643,73 @@ mod tests {
             },
         );
         assert_eq!(pick(&s, None).unwrap().profile, usual.profile);
+    }
+
+    /// #2830: a tree a spawn is still to make, or made since the last report, is not free disk.
+    #[test]
+    fn disk_is_kept_for_the_trees_the_last_report_does_not_show() {
+        let c = cfg(CFG).unwrap();
+        let floor = c.limits().min_disk_free;
+        let now = Utc::now();
+        let full = |spawn: serde_json::Value, age: i64, ok: Option<bool>| {
+            let mut s = State::default();
+            let mut h = machine_host(0.1);
+            h.disk_free = floor + SPAWN_DISK + 1;
+            h.ts = now;
+            s.hosts.insert("h".into(), h);
+            let mut req = serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            });
+            for (k, v) in spawn.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let at = now - chrono::Duration::minutes(age);
+            let by = |kind, id: &str| crate::event::Actor {
+                kind,
+                id: id.into(),
+            };
+            let req = serde_json::from_value(req).unwrap();
+            let mut ask = crate::event::Envelope::new(
+                by(crate::event::ActorKind::Agent, "agent:h/s/lead"),
+                "p",
+                crate::event::Known::SpawnRequested(Box::new(req)),
+            );
+            ask.ts = at;
+            let re = ask.id.clone();
+            s.apply(&ask.into_event());
+            if let Some(ok) = ok {
+                let mut res = crate::event::Envelope::new(
+                    by(crate::event::ActorKind::Host, "host:h"),
+                    "p",
+                    crate::event::Known::SpawnResult(crate::event::SpawnResult {
+                        branch: None,
+                        agent: "agent:h/s/a".into(),
+                        ok,
+                        pane: None,
+                        worktree: None,
+                        error: None,
+                    }),
+                )
+                .re(&re);
+                res.ts = at;
+                s.apply(&res.into_event());
+            }
+            (too_full(&c, &s, "h").is_some(), host_pressure(&c, &s, "h"))
+        };
+        let none = serde_json::json!({});
+        let (kept, why) = full(none.clone(), 0, None);
+        assert!(kept, "asked: {why:?}");
+        assert!(why[0].starts_with("disk free") && why[0].contains("kept for 1 just started"));
+        assert!(full(none.clone(), 1, Some(true)).0, "started");
+        assert!(!full(none.clone(), 1, Some(false)).0, "failed");
+        assert!(!full(none, 9, Some(true)).0, "the report shows it");
+        for given in [
+            serde_json::json!({ "worktree": "/w/x" }),
+            serde_json::json!({ "in_place": true }),
+        ] {
+            assert!(!full(given.clone(), 0, None).0, "{given} makes no tree");
+        }
     }
 
     #[test]
