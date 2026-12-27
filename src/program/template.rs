@@ -88,6 +88,7 @@ pub(super) const PROGRAM: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         // Its first words that start no session, such as `status`: the hook then lets an agent run
         // them.
@@ -124,6 +125,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         start,
         account,
         version_of,
+        detaching,
         commands,
         sign_in,
         skills,
@@ -135,6 +137,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(turn_prompt.is_none() && newline.is_none());
     assert!(matches!(token_log, TokenLog::No));
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
+    assert!(detaching.is_none());
     assert!(skills.is_none());
 
     let ProgramScreen {

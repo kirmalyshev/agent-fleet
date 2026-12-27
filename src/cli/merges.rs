@@ -241,19 +241,12 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             .and_then(|o| crate::pr_lifecycle::carried_review(o, sha, &me.id)),
     );
     merge::post_verdict(&gh, &repo, pr, v, sha, &by).await?;
-    if v == event::Verdict::Ready {
-        match crate::forge::remote_of(&repo) {
-            Some(crate::forge::Remote::OneDev(_)) => println!(
-                "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
-                crate::forge::pr_name(&repo, pr),
-                crate::forge::pr_url(&repo, pr)
-            ),
-            Some(crate::forge::Remote::GitLab(_)) => println!(
-                "approved. `agent-fleet merge` does not merge on GitLab yet: a person merges it at {}",
-                crate::forge::pr_url(&repo, pr)
-            ),
-            None => {}
-        }
+    if v == event::Verdict::Ready && crate::forge::remote_of(&repo).is_some() {
+        println!(
+            "approved: `agent-fleet merge {} {sha}` merges it; where the branch wants a review on the server, a person merges it at {}",
+            crate::forge::pr_name(&repo, pr),
+            crate::forge::pr_url(&repo, pr)
+        );
     }
     Ok(())
 }
@@ -522,17 +515,12 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
         };
-        if let Some(server) = crate::forge::onedev_of(&repo) {
+        if let Some(server) = crate::forge::remote_of(&repo) {
             bail!(
-                "no batch on OneDev: merge {repo}'s pull requests one at a time, {}",
+                "no batch on {}: merge {repo}'s pull requests one at a time, {}",
+                server.forge(),
                 server.pulls_url()
             );
-        }
-        if matches!(
-            crate::forge::remote_of(&repo),
-            Some(crate::forge::Remote::GitLab(_))
-        ) {
-            bail!("agent-fleet merge does not merge on GitLab yet: a person merges there");
         }
         return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
@@ -564,18 +552,12 @@ async fn merge_one(
     let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
-    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(&repo) {
-        bail!(
-            "agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
-            server.pr_url(pr)
-        );
-    }
-    let cfg = match crate::forge::onedev_of(&repo) {
+    let cfg = match crate::forge::remote_of(&repo) {
         Some(server) => {
-            merge::onedev::required(&repo, pr)?;
+            merge::server::required(&repo, pr)?;
             let here = git_toplevel().ok().map(PathBuf::from);
             let co = merge::checkout(&repo, machine.as_deref(), here)?;
-            merge::onedev::plan(&server, &repo, pr, &co, &machine_cfg).await?
+            merge::server::plan(&server, &repo, pr, &co, &machine_cfg).await?
         }
         None => merge::plan(&gh, &repo, pr, &machine_cfg).await?,
     };
@@ -631,7 +613,7 @@ async fn merge_one(
         hub_now: Some(&hub_now),
         machine: &machine_cfg,
         checkout: &co,
-        tick: std::time::Duration::from_secs(1),
+        tick: tick(),
         gh_limit: crate::forge::LIMIT,
     };
     let merged = loop {
@@ -689,6 +671,17 @@ async fn merge_one(
         }
     }
     Ok(())
+}
+
+/// [`merge::Ask::tick`] of the merge command: 1 s, or the shorter one a test sets, so that it need
+/// not sit through the reads of a preview that stays wrong.
+fn tick() -> std::time::Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_TICK_MS").ok();
+    let set = set.and_then(|ms| ms.parse().ok());
+    set.map_or(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis,
+    )
 }
 
 #[cfg(test)]

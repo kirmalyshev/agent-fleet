@@ -464,14 +464,7 @@ async fn report_recovered_rotation(
     {
         eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
     }
-    let how = if recovered.at_shell {
-        format!(
-            "start it with: agent-fleet coordinator claude --pane {}",
-            recovered.pane
-        )
-    } else {
-        "inspect the rotation and start it again".into()
-    };
+    let how = rotate::after_recovery(recovered);
     let text = format!(
         "coordinator rotation of {agent} attempt {} failed: {}; {how}",
         recovered.attempt, recovered.reason
@@ -836,7 +829,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
         for (slug, read) in reds {
             match read {
-                Ok(Some((branch, ci))) => {
+                Ok(Some((branch, mut ci))) => {
+                    red_main::gone::dismiss(&state, slug, &mut ci);
                     for note in &ci.unread {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }

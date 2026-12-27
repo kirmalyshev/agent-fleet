@@ -148,6 +148,7 @@ installers goes there.
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
+| `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/chats.rs` | The board's part of work handed in from a chat (#2192): `given.chats` (the tasks, the answers chats gave) and `/board/retake`, "This was not me". |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
@@ -207,6 +208,7 @@ installers goes there.
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
 | `src/forge/gitlab.rs` | A GitLab server over its REST API: the list, one merge request (`gitlab/pulls.rs`) and in `gitlab/writes.rs` a merge request and a comment; the token from its file, to that server alone. |
+| `src/merge/server.rs` | The merge on a server of the settings: the preview commit, its checks, the one push. |
 | `src/forge/remote.rs` | The server a repository's entry names, of either kind: what a caller asks of either. |
 | `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
@@ -238,6 +240,7 @@ installers goes there.
 | `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |
 | `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
 | `src/merge/gate_trees.rs` | The removal of a gate script's own `merge-gate.XXXXXX` checkouts that nothing uses (#2348). |
+| `src/sweep/images.rs` | The disk sweep's removal of old untagged Docker images a build left (#2473): the proof for each, and what stays is reported with its size. |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
 | `src/tree.rs` | Who owns a worktree (`owners`), and its ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
 | `src/treelock.rs` | The fleet's git lock on a worktree an agent has (#1544): the host scan puts it on and takes off a gone agent's where no removal would, every removal of the fleet's lifts it after its proofs (`lift`, back on if the tree stays). |
@@ -309,7 +312,8 @@ installers goes there.
 | `src/repo_scripts.rs` | The scripts a repository hands the fleet by their place (#1902): `repo check`'s states, the word in `repo ls`, the samples in `src/samples/` and the brief for an agent that fills them in. Runs none of them. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
-| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. |
+| `src/lead_advice/offers.rs` | #2576: which task nobody holds each lead that was free for 30 min could be given, and why; how many are too old to offer. Pure. |
+| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
 | `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
@@ -547,3 +551,7 @@ Once every other job is green, `publish` attests the file and publishes it as th
 released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.
+
+`linux-program` publishes the Linux x86_64 program as `linux-<commit>` once every Linux check is
+green, without waiting for the Mac, attested by the run of its commit; the newest 20 are kept. It
+is for a host to download (#2374; none does yet).

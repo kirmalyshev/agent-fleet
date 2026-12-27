@@ -490,6 +490,9 @@ impl Host {
         let Some(plain) = plain else {
             return refuse("its screen cannot be read");
         };
+        if crate::program::screen::session_list(Some(kind), &plain) {
+            return refuse("its pane shows the program's list of sessions");
+        }
         if crate::stuck::background_shell(&plain) {
             return refuse("a background shell of it still runs; a restart would stop it");
         }

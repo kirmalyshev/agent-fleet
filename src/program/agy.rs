@@ -95,6 +95,7 @@ pub(super) const AGY: Program = Program {
         sessions: Sessions::Unknown,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::Option(&["-p", "--print", "--prompt"]),

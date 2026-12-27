@@ -725,8 +725,11 @@ pub(crate) async fn nudge(
         let Some(screen) = crate::stuck::screen_of(host, &pane).await else {
             continue;
         };
-        // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::program::screen::dialog_open(&screen) {
+        // A selection dialog takes an Enter as an answer, and a list of sessions takes a line as
+        // a new one (#2617): never type into either.
+        if crate::program::screen::dialog_open(&screen)
+            || crate::program::screen::session_list(a.kind.as_deref(), &screen)
+        {
             continue;
         }
         let n = seen
@@ -754,10 +757,8 @@ pub(crate) async fn nudge(
             }
             Act::Continue => {
                 let kind = a.kind.as_deref().unwrap_or_default();
-                matches!(
-                    crate::stuck::box_text(&host.cfg.mux, p, kind).await,
-                    Ok(None)
-                ) && prompt(host, p, CONTINUE).await
+                matches!(crate::stuck::in_box(&host.cfg.mux, p, kind).await, Ok(None))
+                    && prompt(host, p, CONTINUE).await
             }
             Act::Unhang => {
                 let k = keys(host, p, &["escape"]).await;
@@ -2058,6 +2059,7 @@ mod tests {
                 succeeds: None,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: None,
                 with_cleanup: None,
                 programs: None,

@@ -27,9 +27,9 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
-pub(crate) mod onedev;
 mod rebuild;
 mod serve;
+pub(crate) mod server;
 pub(crate) mod stack;
 
 pub(crate) use serve::serve;
@@ -1724,6 +1724,8 @@ async fn main_gate(
     a: &Ask<'_>,
     base: &str,
     head: &str,
+    // What was said of a red that lets it past: asked twice in a run, said once.
+    told: &mut std::collections::BTreeSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let n = a.pr;
@@ -1742,7 +1744,9 @@ async fn main_gate(
     }
     let (holds, past) = crate::red_main::holding(a.gh, a.repo, base, head, &reds).await;
     for line in past {
-        say(format!("#{n}: {line}"));
+        if told.insert(line.clone()) {
+            say(format!("#{n}: {line}"));
+        }
     }
     let Some(red) = holds.first() else {
         return Ok(());
@@ -2104,17 +2108,14 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
-    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(a.repo) {
-        bail!(
-            "#{n}: agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
-            server.pr_url(n)
-        );
-    }
-    if let Some(server) = crate::forge::onedev_of(a.repo) {
+    if let Some(server) = crate::forge::remote_of(a.repo) {
         if covered.is_some() {
-            bail!("#{n}: no batch on OneDev: merge one pull request at a time");
+            bail!(
+                "#{n}: no batch on {}: merge one pull request at a time",
+                server.forge()
+            );
         }
-        return onedev::run(a, &server, detach, say).await;
+        return server::run(a, &server, detach, say).await;
     }
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
@@ -2153,10 +2154,11 @@ pub(crate) async fn run_detaching(
         None => false,
     };
     let pushed = conflicts || mergeable == "CONFLICTING";
+    let mut told = std::collections::BTreeSet::new();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, &head, say).await?;
+        main_gate(a, &pr.base, &head, &mut told, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2213,7 +2215,7 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, &head, say).await?;
+        main_gate(a, &pr.base, &head, &mut told, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
@@ -2320,7 +2322,9 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
     match (&m.commit, m.already) {
         (Some(c), false) => format!("{repo}#{pr} MERGED at {c} (head {})", m.head),
         (Some(c), true) => format!("{repo}#{pr} was already MERGED at {c} (head {})", m.head),
-        (None, _) => format!(
+        // A server says it is merged and not at which commit.
+        (None, true) => format!("{repo}#{pr} was already MERGED (head {})", m.head),
+        (None, false) => format!(
             "{repo}#{pr} merge issued at head {}, not seen MERGED yet",
             m.head
         ),
