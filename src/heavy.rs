@@ -410,6 +410,64 @@ pub(crate) fn take(
     seat_job(root, me, now, register).map(Some)
 }
 
+/// Start `me`'s job and record its seat, under the lock `take` holds.
+fn seat_job(
+    root: &Path,
+    me: &Waiter,
+    now: DateTime<Utc>,
+    register: &mut dyn FnMut() -> Result<u32>,
+) -> Result<u32> {
+    let build = me.scope == BUILD_SCOPE;
+    let hdir = dir(root);
+    std::fs::create_dir_all(hdir.join("running"))?;
+    let job = match register() {
+        Ok(p) => p,
+        Err(e) => {
+            unticket(root, me.pid);
+            return Err(e);
+        }
+    };
+    // From here a job runs — a write that fails must not leave it unrecorded and seatless:
+    // `last` ahead of the mark (a crash between them reads as an admission too recent to
+    // space, never as an old one), then the mark, then the owner. Any of them failing stops
+    // the job's group and drops the seat before the error goes up.
+    let seated = write(&hdir.join("last"), &format!("{}\n", now.timestamp()))
+        .and_then(|()| {
+            write(
+                &hdir.join("running").join(job.to_string()),
+                &mark(job, me.scope, me.cwd, now, me.token),
+            )
+        })
+        .and_then(|()| reseat(root));
+    if let Err(e) = seated {
+        stop_job(job);
+        let _ = std::fs::remove_file(hdir.join("running").join(job.to_string()));
+        let _ = reseat(root);
+        unticket(root, me.pid);
+        return Err(e);
+    }
+    unticket(root, me.pid);
+    // Beside the lock dir, which goes with its last job. Lost, the next gate goes first once more.
+    let turn = after_gate_path(root);
+    if is_gate(me.scope) {
+        let _ = std::fs::write(turn, "");
+    } else if !build {
+        let _ = std::fs::remove_file(turn);
+    }
+    Ok(job)
+}
+
+/// Whether a build that runs is to be ended: it goes last on this machine, memory is short,
+/// and a job that is no build runs or waits.
+pub(crate) fn gives_way(root: &Path, rule: &Rule, m: &Measure) -> Result<bool> {
+    if !rule.builds_last() || !m.under_floor(rule) {
+        return Ok(false);
+    }
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
+    prune(root, Utc::now().timestamp());
+    Ok(running(root).iter().any(|r| !r.is_build()) || tickets(root).iter().any(|t| !t.is_build()))
+}
+
 /// The scope of a host's build of itself in the queue.
 pub(crate) const BUILD_SCOPE: &str = "agent-fleet self-update build";
 
@@ -443,12 +501,12 @@ impl Seat {
         &self.token
     }
 
-    /// One look at the queue (`take`): whether the job may run now.
     /// Whether the job that got this seat is to be ended (`gives_way`).
     pub fn gives_way(&self, measure: &dyn Fn() -> Measure) -> Result<bool> {
         gives_way(&self.root, &self.rule, &measure())
     }
 
+    /// One look at the queue (`take`): whether the job may run now.
     /// `overdue`: the update is due long enough to go beside one job.
     pub fn try_take(&mut self, measure: &dyn Fn() -> Measure, overdue: bool) -> Result<bool> {
         let me = Waiter {
@@ -1255,8 +1313,16 @@ mod tests {
         assert!(looks(root, &build, BUILD_SCOPE, false, calm(), 100));
         let gives = |m: Measure| gives_way(root, &ONE_AT_A_TIME, &m).unwrap();
         assert!(!gives(short_of_memory()), "no other job");
+        let second = Sleeper::new();
+        assert!(!looks(root, &second, BUILD_SCOPE, false, calm(), 150));
+        assert!(!gives(short_of_memory()), "a second build is no job");
         assert!(!looks(root, &job, "a", false, short_of_memory(), 200));
         assert!(!gives(calm()));
+        let unread = Measure {
+            memory_free: None,
+            ..calm()
+        };
+        assert!(!gives(unread), "what cannot be read is not short");
         assert!(gives(short_of_memory()));
         assert!(!gives_way(root, &OVERLAPPING, &short_of_memory()).unwrap());
         // Ended, the build's seat goes, and the job starts.
