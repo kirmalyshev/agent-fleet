@@ -143,8 +143,9 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "clippy",
         "test",
         "build-macos",
-        "web",
+        "web-shard",
         "host-install",
+        "setup-e2e",
         "binary",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
@@ -659,6 +660,13 @@ fn web_passes_only_when_every_part_succeeded() {
     ] {
         assert!(web.contains(line), "{line}");
     }
+    // `publish` asks each part itself (the list above), so that it waits for no machine of `web`'s.
+    let publish = job(&text, "publish");
+    for part in ["web-shard", "host-install", "setup-e2e"] {
+        let asked = format!("      needs.{part}.result == 'success' &&\n");
+        assert!(publish.contains(&asked), "{asked}");
+    }
+    assert!(!publish.contains("needs.web.result"));
 }
 
 /// #1563: `setup` is proven beside the root install, not after it, and still blocks a merge

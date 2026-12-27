@@ -496,6 +496,8 @@ jobs:
         if-no-files-found: error
         retention-days: 1
 
+  # It asks the parts of `web`, not `web`: that job takes seconds and waited up to 25 min for a
+  # machine, the Mac's program with it.
   # Only a commit whose checks are all green is published. The one job that may write: it runs no
   # code of the crate or its dependencies.
   publish:
@@ -504,10 +506,11 @@ jobs:
       needs.clippy.result == 'success' &&
       needs.test.result == 'success' &&
       needs.build-macos.result == 'success' &&
-      needs.web.result == 'success' &&
+      needs.web-shard.result == 'success' &&
       needs.host-install.result == 'success' &&
+      needs.setup-e2e.result == 'success' &&
       needs.binary.result == 'success'
-    needs: [clippy, test, build-macos, web, host-install, binary]
+    needs: [clippy, test, build-macos, web-shard, host-install, setup-e2e, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
