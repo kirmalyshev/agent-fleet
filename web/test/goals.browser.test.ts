@@ -138,7 +138,7 @@ test('a hub older than goals: the tab stays and says to update it', async () => 
   for (const size of WIDTHS)
     await open('#tab=goals&token=good', size, async tab => {
       await tab.getByRole('heading', {name: 'This hub is older than goals'}).waitFor();
-      await tab.getByText('Update it to see them.').waitFor();
+      await tab.getByText('Update it to see them.', {exact: true}).waitFor();
       await tab.getByRole('link', {name: /^Goals\b/}).waitFor();
       await fits(tab);
     });

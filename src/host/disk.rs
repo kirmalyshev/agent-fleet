@@ -1083,6 +1083,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.memory += trep.memory;
             rep.measured += trep.measured;
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
@@ -1312,6 +1313,7 @@ impl Host {
                 .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.memory += pads.memory + trep.memory;
             rep.measured += pads.measured + trep.measured;
             rep.cleared.absorb(&pads.cleared);
             rep.cleared.absorb(&trep.cleared);
@@ -1537,12 +1539,13 @@ impl Host {
                     };
                     let bytes = size.disk;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
-                    rep.freed += bytes;
-                    rep.measured += size.measured();
-                    let repo = repo.file_name().and_then(|n| n.to_str());
-                    rep.cleared.tree_freed(repo, &size);
-                    rep.removed
-                        .push(format!("{path} ({:.1} GB){unseen}", bytes as f64 / 1e9));
+                    if rep.took(Path::new(&path), bytes) {
+                        rep.measured += size.measured();
+                        let repo = repo.file_name().and_then(|n| n.to_str());
+                        rep.cleared.tree_freed(repo, &size);
+                    }
+                    let said = crate::sweep::size_said(&path, bytes);
+                    rep.removed.push(format!("{path} ({said}){unseen}"));
                     continue;
                 }
                 Err(Idle::Owned(_) | Idle::Ready { .. }) => continue,

@@ -298,15 +298,18 @@ type Props = Omit<ComponentProps<typeof ChatComposer>, 'onSubmit' | 'input' | 'h
   sendLabel?: string;
   /** The send button is elsewhere: a phone's window has it on its title row, above the keyboard (#1659). */
   hasNoSend?: boolean;
+  /** Text only: no attach button, and a file dropped or pasted stays out (#2500). */
+  hasNoFiles?: boolean;
 };
 
-export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', ...rest}: Props) {
+export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel = 'Send', hasNoFiles, ...rest}: Props) {
   const {draft = '', files = []} = useKept().cards[field] ?? {};
   const box = useRef<HTMLDivElement>(null);
+  const noBox = useRef<HTMLDivElement>(null);
   const add = (some: File[]) => attachFiles(field, some);
-  useDropTarget(box, add);
+  useDropTarget(hasNoFiles ? noBox : box, add);
   useFailedFiles(files, file => detachFile(field, file.key));
-  const shown = files.filter(file => file.phase !== 'failed');
+  const shown = hasNoFiles ? [] : files.filter(file => file.phase !== 'failed');
   return (
     <div
       ref={box}
@@ -314,7 +317,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
       onPaste={event => {
         // Pasted text stays text.
         const some = [...event.clipboardData.files];
-        if (!some.length) return;
+        if (!some.length || hasNoFiles) return;
         event.preventDefault();
         add(some);
       }}>
@@ -332,9 +335,9 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
             <textarea value={draft} style={FIELD} {...text} />
           </VStack>
         }
-        footerActions={<PlusMenu add={add} />}
+        footerActions={!hasNoFiles && <PlusMenu add={add} />}
         // The library names its button itself; its own name is taken by the note's.
-        sendButton={<>{!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, files) || isUploading(files)} onSend={onSend} />}</>}
+        sendButton={<>{!hasNoSend && <ChatSendButton {...({label: sendLabel} as object)} isDisabled={!!isSendOff || !composed(draft, hasNoFiles ? [] : files) || (!hasNoFiles && isUploading(files))} onSend={onSend} />}</>}
       />
     </div>
   );

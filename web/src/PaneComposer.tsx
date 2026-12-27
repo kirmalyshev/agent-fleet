@@ -32,17 +32,19 @@ type Props = {
   isBlocked: boolean;
   /** When that was asked for. */
   stateAt: number;
+  /** A pane of another computer: its path would be a file of the hub's machine. */
+  hasNoFiles?: boolean;
   /** `false`: the pane is not live, and nothing was sent. */
   send: (input: Input, settle?: (outcome: Outcome) => void) => boolean;
 };
 
-export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateAt, send}: Props) {
+export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateAt, hasNoFiles = false, send}: Props) {
   const field = paneField(agent);
   const card = useKept().cards[field] ?? {};
   const isSending = card.send?.at === 'sending';
   const failed = card.send?.at === 'failed' ? card.send : null;
   const atPrompt = isBlocked || !!failed?.isBlocked;
-  const hasMessage = !!card.draft?.trim() || !!card.files?.length;
+  const hasMessage = !!card.draft?.trim() || (!hasNoFiles && !!card.files?.length);
   // The agent went on: a state read since the refusal says so, and the draft stays.
   const isLifted = !!failed?.isBlocked && !isBlocked && stateAt > (failed.since ?? 0);
   useEffect(() => {
@@ -67,8 +69,8 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateA
   const deliver = (anyway: boolean) => {
     const {draft = '', files = [], send: now} = cardOf(field);
     const text = draft.trim();
-    const done = files.flatMap(file => (file.phase === 'done' && file.file ? [file.file] : []));
-    if (now?.at === 'sending' || isUploading(files) || (!text && !done.length)) return;
+    const done = hasNoFiles ? [] : files.flatMap(file => (file.phase === 'done' && file.file ? [file.file] : []));
+    if (now?.at === 'sending' || (!hasNoFiles && isUploading(files)) || (!text && !done.length)) return;
     if (isBlocked && !anyway) return setCard(field, {send: {at: 'failed', why: 'the agent waits at a prompt', isBlocked: true, since: Date.now()}});
     at.current = null;
     setCard(field, {send: {at: 'sending'}});
@@ -91,6 +93,7 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateA
       )}
       <Composer
         field={field}
+        hasNoFiles={hasNoFiles}
         onSend={() => deliver(false)}
         isSendOff={!isLive || isSending}
         text={{
@@ -126,18 +129,18 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateA
  * What was left unsent in a field this page no longer shows (#2093): pasted into the terminal, with
  * no Enter, or thrown away. Each part goes once the hub says it was typed.
  */
-export function KeptMessage({agent, isLive, send}: Pick<Props, 'agent' | 'isLive' | 'send'>) {
+export function KeptMessage({agent, isLive, hasNoFiles, send}: Pick<Props, 'agent' | 'isLive' | 'hasNoFiles' | 'send'>) {
   const field = paneField(agent);
   const {draft = '', files = []} = useKept().cards[field] ?? {};
   const [refused, setRefused] = useState<string | null>(null);
   const [isSending, setSending] = useState(false);
   const text = draft.trim();
-  const done = files.filter(file => file.phase === 'done' && file.file);
+  const done = hasNoFiles ? [] : files.filter(file => file.phase === 'done' && file.file);
   if (!text && !done.length) return null;
 
   const discard = () => {
     setCard(field, {draft: '', send: undefined});
-    files.forEach(file => detachFile(field, file.key));
+    if (!hasNoFiles) files.forEach(file => detachFile(field, file.key));
   };
   const paste = () => {
     setRefused(null);
