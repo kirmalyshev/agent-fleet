@@ -1137,6 +1137,23 @@ async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
     mine.map(|q| q.request.reason.clone())
 }
 
+/// Whether the coordinator `id`, queued before, is out of the queue and being started. One
+/// that was dropped or whose retry failed is not: nothing is left to wait for.
+async fn out_of_queue(ctx: &Ctx, slug: &str, id: &str) -> bool {
+    queued_coordinator(ctx, slug).await.is_none()
+        && state(ctx)
+            .await
+            .is_some_and(|s| starting(&s, id, Utc::now()).is_some())
+}
+
+fn for_its_role(wait: Duration, open: &str, place: &str) -> String {
+    format!(
+        "waiting up to {} s for the coordinator to take its role (`{open}`, {place} \
+         `coordinator` shows it)",
+        wait.as_secs()
+    )
+}
+
 /// Waits for the answer to `request`, as long as for one asked now.
 async fn answered(ctx: &Ctx, request: &str) -> Result<()> {
     let result = until(SPAWN_WAIT, async || {
@@ -1598,13 +1615,31 @@ async fn coordinator(
             wait.as_secs()
         )));
     } else if !wait.is_zero() && up().await.is_none() {
-        say(note(format!(
-            "waiting up to {} s for the coordinator to take its role (`{open}`, {place} \
-             `coordinator` shows it)",
-            wait.as_secs()
-        )));
+        say(note(for_its_role(wait, &open, place)));
     }
-    match until(wait, up).await {
+    // While it is queued, the wait is for its turn. One that leaves the queue with a start has
+    // that start still ahead, and a pane that may ask a person: it gets a wait of its own, once.
+    let first = until(wait, async || match up().await {
+        Some(id) => Some(Some(id)),
+        None => (queued && out_of_queue(ctx, slug, &id).await).then_some(None),
+    })
+    .await;
+    let found = match first {
+        Some(None) => {
+            let wait = if person {
+                ROLE_WAIT_PERSON
+            } else {
+                role_wait()
+            };
+            say(note(format!(
+                "the coordinator left the queue: {}",
+                for_its_role(wait, &open, place)
+            )));
+            until(wait, up).await
+        }
+        other => other.flatten(),
+    };
+    match found {
         Some(id) => {
             say(good(format!("the coordinator is up ({id})")));
             record_coordinator(ctx, panes, program, &id).await?;

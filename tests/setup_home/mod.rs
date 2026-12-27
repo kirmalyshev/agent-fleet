@@ -14,6 +14,8 @@ case "$*" in
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
+# A test makes the start slow: no prompt box until then.
+[ -f "$HOME/start-s" ] && sleep "$(cat "$HOME/start-s")"
 box
 while IFS= read -r line; do
   while IFS= read -r -t 0.2 more; do line=$more; done
@@ -98,7 +100,10 @@ impl Home {
             false => l.to_string(),
         };
         let lines: Vec<String> = machine.lines().map(line).collect();
-        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        // Renamed into place: a host that reads it meanwhile finds the old or the new one.
+        let new = file.with_extension("new");
+        std::fs::write(&new, lines.join("\n") + "\n").unwrap();
+        std::fs::rename(&new, &file).unwrap();
     }
 
     pub fn setup(&self, more: &[&str]) -> Output {
