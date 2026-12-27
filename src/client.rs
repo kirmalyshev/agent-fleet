@@ -240,9 +240,16 @@ pub fn write_new_token(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
-/// on a fresh line so this one is not glued onto it.
+/// Appends `line` and syncs it.
 fn append_line(path: &Path, line: &str) -> Result<()> {
+    write_line(path, line)?.sync_data()?;
+    Ok(())
+}
+
+/// Appends `line` without syncing it, and returns the file: the caller syncs it before it says
+/// the line is kept, and after it lets go of the spool lock (#2611). A writer killed mid-line
+/// leaves a tail with no newline; start on a fresh line so this one is not glued onto it.
+fn write_line(path: &Path, line: &str) -> Result<File> {
     let mut f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -260,9 +267,12 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
     out.push_str(line);
     out.push('\n');
     f.write_all(out.as_bytes())?;
-    f.sync_data()?;
-    Ok(())
+    Ok(f)
 }
+
+/// How many sent lines the spool may hold in front of the unsent ones before it is rewritten
+/// without them, while writers keep the replay from catching up.
+const SENT_KEPT: usize = 500;
 
 /// How long ordinary writes spool without asking the hub after a post got no answer.
 const COOLDOWN: Duration = Duration::from_secs(60);
@@ -401,6 +411,9 @@ pub struct Client {
     /// Lets the ordering test pause both the current locked append and the former separate append.
     #[cfg(test)]
     before_spool_append: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// A test ends the replay here, as a killed flusher would.
+    #[cfg(test)]
+    dies_at: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -531,6 +544,8 @@ impl Client {
             post_timeout: post_timeout(),
             #[cfg(test)]
             before_spool_append: None,
+            #[cfg(test)]
+            dies_at: None,
         }
     }
 
@@ -863,7 +878,9 @@ impl Client {
         Ok(raw)
     }
 
-    /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
+    /// Runs `f` holding the spool lock. Held only for local file work, never across a request,
+    /// and never across a sync but that of a rewrite that leaves lines unsent (#2611): a sync
+    /// waits seconds for a busy disk, and every writer waits for this lock.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = self.spool.with_extension("lock");
         let _held = crate::lock::lock_blocking_read_only_too(&lock)?;
@@ -890,7 +907,11 @@ impl Client {
         if let Some(hook) = &self.before_spool_append {
             hook();
         }
-        self.locked(|| append_line(&self.spool, &line))
+        // Synced outside the lock. A replay that rewrote the spool meanwhile synced the line in
+        // the new file; one that emptied it had sent the line.
+        self.locked(|| write_line(&self.spool, &line))?
+            .sync_data()?;
+        Ok(())
     }
 
     fn reject(&self, line: &str, why: &str) -> Result<()> {
@@ -959,13 +980,14 @@ impl Client {
     ) -> Result<(Flushed, Option<Post>)> {
         let line = raw.map(serde_json::to_string).transpose()?;
         let own_id = raw.and_then(|r| r["id"].as_str());
-        let (pending, mut flusher) = self.locked(|| {
+        let (pending, mut flusher, written) = self.locked(|| {
             let pending = self.spool_lines()?.len();
             if pending == 0 {
-                return Ok((0, None));
+                return Ok((0, None, None));
             }
             // The line goes to the spool either way: this flush sends it, or the one that runs.
             let flusher = crate::lock::try_lock(&self.spool.with_extension("flush"))?;
+            let mut written = None;
             if let Some(line) = &line {
                 #[cfg(test)]
                 if let Some(hook) = &self.before_spool_append
@@ -973,10 +995,13 @@ impl Client {
                 {
                     hook();
                 }
-                append_line(&self.spool, line)?;
+                written = Some(write_line(&self.spool, line)?);
             }
-            Ok((pending, flusher))
+            Ok((pending, flusher, written))
         })?;
+        if let Some(f) = written {
+            f.sync_data()?;
+        }
         if pending == 0 {
             return Ok((Flushed::default(), None));
         }
@@ -991,24 +1016,35 @@ impl Client {
         }
         let mut out = Flushed::default();
         let mut own_post = None;
+        // Lines at the head of the spool that are judged and still in it. Only the holder of the
+        // replay lock takes lines out, so they stay at the head.
+        let mut sent = 0;
         loop {
             // Release the replay lock while still holding the spool lock when empty. A writer
             // then either queued before this check, or sees an empty spool and can post directly.
             let lines = self.locked(|| {
                 let lines = self.spool_lines()?;
-                if lines.is_empty() {
-                    flusher.take();
+                // Fewer lines than were sent: not the file they were in, so read it whole.
+                if lines.len() < sent {
+                    sent = 0;
                 }
-                Ok(lines)
+                if lines.len() == sent {
+                    self.drop_head(&mut sent)?;
+                    flusher.take();
+                    return Ok(None);
+                }
+                Ok(Some(lines))
             })?;
-            if lines.is_empty() {
+            let Some(lines) = lines else {
+                out.left = 0;
                 return Ok((out, own_post));
-            }
+            };
 
             let mut done = 0;
             // Recorded only as the lines leave the spool: a replay cut short judges them again.
             let mut refused = Vec::new();
-            for entry in &lines {
+            let rejected_before = out.rejected;
+            for entry in &lines[sent..] {
                 if limit.is_some_and(|max| out.sent + out.rejected >= max) {
                     break;
                 }
@@ -1052,33 +1088,71 @@ impl Client {
                 }
                 done += 1;
             }
-            // Drop the replayed head and keep whatever was appended meanwhile. Write, then
-            // rename: a crash leaves a whole spool, and replaying it again is harmless.
-            out.left = self.locked(|| {
-                let verdicts = self.spool.with_extension("verdicts.jsonl");
-                for v in &refused {
-                    append_line(&verdicts, v)
-                        .with_context(|| format!("write {}", verdicts.display()))?;
-                }
-                let now = self.spool_lines()?;
-                let tmp = self.spool.with_extension("tmp");
-                let mut f = File::create(&tmp)?;
-                for entry in &now[done..] {
-                    writeln!(f, "{entry}")?;
-                }
-                let left = now.len() - done;
-                f.sync_all()?;
-                std::fs::rename(&tmp, &self.spool)?;
-                Ok(left)
-            })?;
-            if out.stuck.is_some() {
-                return Ok((out, own_post));
+            sent += done;
+            self.step("sent")?;
+            // On disk before their lines leave the spool.
+            let verdicts = self.spool.with_extension("verdicts.jsonl");
+            for v in &refused {
+                append_line(&verdicts, v)
+                    .with_context(|| format!("write {}", verdicts.display()))?;
             }
-            if limit.is_some_and(|max| out.sent + out.rejected >= max) && out.left > 0 {
-                out.capped = true;
-                return Ok((out, own_post));
+            self.step("judged")?;
+            // While writers keep adding lines the sent ones stay in the file, and it is emptied
+            // once the replay catches up. It is rewritten only when this replay ends with lines
+            // unsent, when a line was refused (it must not be judged a second time), or when the
+            // sent ones pile up.
+            let full = limit.is_some_and(|max| out.sent + out.rejected >= max);
+            let ends = out.stuck.is_some() || full;
+            if ends || out.rejected > rejected_before || sent >= SENT_KEPT {
+                out.left = self.locked(|| self.drop_head(&mut sent))?;
+                if out.stuck.is_some() {
+                    return Ok((out, own_post));
+                }
+                if full && out.left > 0 {
+                    out.capped = true;
+                    return Ok((out, own_post));
+                }
             }
         }
+    }
+
+    /// Takes the first `sent` lines out of the spool and returns how many stay. Called under the
+    /// spool lock by the holder of the replay lock. With none left the file is emptied in place,
+    /// with no sync: a power cut can only bring back lines the hub knows by their id.
+    fn drop_head(&self, sent: &mut usize) -> Result<usize> {
+        let lines = self.spool_lines()?;
+        if *sent == 0 {
+            return Ok(lines.len());
+        }
+        let left = &lines[(*sent).min(lines.len())..];
+        if left.is_empty() {
+            OpenOptions::new()
+                .write(true)
+                .open(&self.spool)?
+                .set_len(0)?;
+        } else {
+            // Write, then rename: a crash leaves a whole spool, and replaying it again is
+            // harmless.
+            let tmp = self.spool.with_extension("tmp");
+            let mut f = File::create(&tmp)?;
+            for entry in left {
+                writeln!(f, "{entry}")?;
+            }
+            f.sync_all()?;
+            self.step("written")?;
+            std::fs::rename(&tmp, &self.spool)?;
+        }
+        *sent = 0;
+        Ok(left.len())
+    }
+
+    /// Where a test ends a replay, as a killed flusher would.
+    fn step(&self, _at: &str) -> Result<()> {
+        #[cfg(test)]
+        if self.dies_at == Some(_at) {
+            bail!("died at {_at}");
+        }
+        Ok(())
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
@@ -2704,6 +2778,89 @@ mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         base
+    }
+
+    /// #2611: a replay that dies at any step loses no line, and each lands once, in order.
+    #[tokio::test]
+    async fn a_replay_that_dies_at_any_step_lands_each_line_once() {
+        for step in ["sent", "judged", "written"] {
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool.jsonl");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+            let mut dies = Client::new(&base, "tok".into(), spool.clone());
+            dies.dies_at = Some(step);
+            let events = [block(1), block(2), block(3)];
+            for e in &events {
+                dies.queue(e).unwrap();
+            }
+            // A limit of two: a rewrite with one line unsent, so every step is passed.
+            let cut = dies.flush_spool_limited(2).await.unwrap_err();
+            assert_eq!(cut.to_string(), format!("died at {step}"));
+
+            let next = Client::new(&base, "tok".into(), spool);
+            assert_eq!(next.spool_lines().unwrap().len(), 3, "{step}");
+            let last = block(4);
+            next.queue(&last).unwrap();
+            assert_eq!(next.flush_spool().await.unwrap().sent, 4, "{step}");
+            assert!(next.spool_lines().unwrap().is_empty(), "{step}");
+            let ids: Vec<_> = next
+                .events_after(None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            let want: Vec<_> = events.iter().chain([&last]).map(|e| e.id.clone()).collect();
+            assert_eq!(ids, want, "{step}");
+            hub.abort();
+        }
+    }
+
+    /// #2611: the file is emptied under the lock, so a line appended at any time is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn lines_appended_while_a_replay_empties_the_spool_all_land_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Client::new(&base, "tok".into(), spool.clone());
+                tokio::spawn(async move {
+                    let mut ids = Vec::new();
+                    for n in 0..25 {
+                        let e = block(n);
+                        c.queue(&e).unwrap();
+                        ids.push(e.id);
+                        c.flush_spool().await.unwrap();
+                    }
+                    ids
+                })
+            })
+            .collect();
+        let mut wrote = Vec::new();
+        for w in writers {
+            wrote.push(w.await.unwrap());
+        }
+        let c = Client::new(&base, "tok".into(), spool);
+        c.flush_spool().await.unwrap();
+        assert!(c.spool_lines().unwrap().is_empty());
+        let landed: Vec<_> = c
+            .events_after(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(landed.len(), 100);
+        for ids in wrote {
+            let in_hub: Vec<_> = landed.iter().filter(|i| ids.contains(i)).collect();
+            assert_eq!(in_hub, ids.iter().collect::<Vec<_>>());
+        }
+        hub.abort();
     }
 
     /// A refusal counts only once its line leaves the spool: a replay cut short judges the
