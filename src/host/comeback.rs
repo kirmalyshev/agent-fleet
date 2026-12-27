@@ -631,6 +631,28 @@ impl Host {
     }
 }
 
+/// Why herdr would not start `agent` again under its name (#2512), with all it takes to do it by
+/// hand: only a name the fleet gave a pane that had none is one, and no rename reaches an agent
+/// that is down.
+fn name_by_hand(agent: &str, record: &Record) -> Option<String> {
+    let why = (record.mux == "herdr")
+        .then(|| crate::mux::herdr_name_problem(crate::agent_id::short(agent)))
+        .flatten()?;
+    let session = record.fleet_session.as_deref()?;
+    let fleet = record.args.as_deref().unwrap_or_default();
+    let args = crate::program::start::resume_args(&record.kind, session, fleet)?;
+    let quote = crate::cmdline::sh_quote;
+    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
+    Some(format!(
+        "{why}. So it is not started. By hand, in a herdr pane: `cd {} && {} {}`, then \
+         `agent-fleet adopt <pane> <new-name>`. In another pane than before that is a new agent: its \
+         role and tasks stay with {agent}: hand them over",
+        quote(&record.folder),
+        record.kind,
+        args.join(" ")
+    ))
+}
+
 /// What a verdict is read from, besides the log: the host's files, read and never written.
 struct Files<'a> {
     data: &'a Path,
@@ -677,7 +699,9 @@ impl Files<'_> {
             Some(Source::Coordinator) => may_start_coordinator(self.data),
             _ => MayStart::Yes,
         };
+        let name = found.and_then(|r| name_by_hand(agent, r));
         let verdict = decide(&Facts {
+            name,
             ended,
             record: &record,
             profile,

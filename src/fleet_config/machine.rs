@@ -637,31 +637,35 @@ pub enum Follows {
     Releases,
 }
 
-#[derive(Default, Deserialize)]
+/// The machine's `[update]` table.
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-struct UpdateConfig {
-    follow: Follows,
+pub struct UpdateConfig {
+    pub follow: Follows,
+    /// `false`: no program made on GitHub is downloaded (#2374). Nothing reads it yet; it is
+    /// accepted first, since a release that does not know a key here takes nothing.
+    #[allow(dead_code)]
+    pub download: Option<bool>,
 }
 
-/// The machine's `[update] follow`, `main` when there is no fleet.toml or no table. Only this
+/// The machine's `[update]`, `follow = "main"` when there is no fleet.toml or no table. Only this
 /// table is read: a mistake in another, or a key a newer version knows, must not keep a host from
 /// updating. An unknown value here, or a file that is no TOML, is an error: taking `main` for it
 /// would move a machine past every release, for good.
-pub fn update_follows(dir: &Path) -> Result<Follows> {
+pub fn update_config(dir: &Path) -> Result<UpdateConfig> {
     let p = file(dir);
     let src = match std::fs::read_to_string(&p) {
         Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Follows::Main),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
     };
     let mut table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
     let Some(update) = table.remove("update") else {
-        return Ok(Follows::Main);
+        return Ok(Default::default());
     };
-    let c: UpdateConfig = update
+    update
         .try_into()
-        .with_context(|| format!("{}: [update]", p.display()))?;
-    Ok(c.follow)
+        .with_context(|| format!("{}: [update]", p.display()))
 }
 
 /// The machine's `[watch_prs]`: which open PRs of each repository the fleet watches. No file or
@@ -681,7 +685,7 @@ pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
-/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
+/// by [`forge_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -707,8 +711,8 @@ pub struct ForgeServer {
     pub required_jobs: Option<Vec<String>>,
 }
 
-/// The `[forge."owner/repo"]` entries of kind `onedev`.
-pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+/// The `[forge."owner/repo"]` entries of `kind`, a kind of server.
+pub fn forge_entries(dir: &Path, kind: &str) -> Result<BTreeMap<String, ForgeServer>> {
     let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
         return Ok(Default::default());
     };
@@ -717,7 +721,7 @@ pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries
         .into_iter()
-        .filter(|(_, e)| e.kind == "onedev")
+        .filter(|(_, e)| e.kind == kind)
         .collect())
 }
 
@@ -797,6 +801,10 @@ pub struct HeavyConfig {
     /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// A self-update waits behind every job and gives way when memory runs short, as on a
+    /// machine with no load ceiling. A binary from before this key refuses the whole file.
+    #[serde(default)]
+    pub update_last: bool,
 }
 
 /// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
@@ -826,6 +834,7 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
         .map(|h| {
             h.check()?;
             Ok(crate::heavy::Rule {
+                update_last: h.update_last,
                 max_load_per_core: h.max_load_per_core,
                 min_memory_free: crate::state::Limits::default().min_memory_free,
             })

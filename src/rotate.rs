@@ -971,6 +971,7 @@ pub async fn finish(
             late,
             steps: None,
             folder: None,
+            tells: None,
         },
     )
     .await
@@ -984,6 +985,8 @@ pub struct FinishWatch<'a> {
     pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<StepWrite>>,
     /// `[coordinator] cwd`: the replacement starts there.
     pub folder: Option<Folder<'a>>,
+    /// The fleet's tells by id: a doorbell of one left unsent in the box is the fleet's own.
+    pub tells: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1246,10 +1249,12 @@ async fn swap(
         late,
         steps,
         folder,
+        tells,
     } = watch;
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
+    let mut kind = String::new();
     for _ in 0..REST_TRIES {
         herdr_call(
             sock,
@@ -1261,6 +1266,10 @@ async fn swap(
         let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
         let status = got["agent"]["agent_status"].as_str().unwrap_or_default();
         if matches!(status, "idle" | "done") {
+            got["agent"]["agent"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut kind);
             resting = true;
             break;
         }
@@ -1274,6 +1283,21 @@ async fn swap(
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
+    // A list of sessions has no input box: what is typed there starts a session of its own.
+    if screen(sock, pane)
+        .await
+        .is_ok_and(|t| ended::shows_list(&t))
+    {
+        bail!(
+            "{pane} shows the program's list of its sessions, not an input box; nothing was \
+             typed there and the old session was not told to exit. Open the coordinator's \
+             session there (enter), or close the list, then rotate again"
+        );
+    }
+    // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
+    clear_box(sock, pane, &kind, tells)
+        .await
+        .context("the old session was not told to exit; it is still the coordinator")?;
     // What tells this session apart, while the pane still holds it (#2409).
     let held = ended::capture(sock, pane).await.context(
         "tell the old session apart before /exit; it was not told to exit and is still the \
@@ -1714,6 +1738,34 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
          coordinator claude --pane {pane}"
     ))
     .into())
+}
+
+/// Makes sure nothing stands in the input box before `/exit` is typed there: a doorbell of the
+/// fleet whose Enter did not land is sent and its turn waited out, anything else is refused.
+async fn clear_box(
+    sock: &Mux,
+    pane: &str,
+    kind: &str,
+    tells: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    let Some(text) = crate::stuck::box_text(sock, pane, kind).await? else {
+        return Ok(());
+    };
+    if !crate::tell::our_ring(&text, |id| tells.is_some_and(|t| t.contains(id))) {
+        bail!("its input box holds unsent text in {pane}");
+    }
+    keys(sock, pane, &["enter"]).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    herdr_call(
+        sock,
+        "agent.wait",
+        json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
+    )
+    .await?;
+    if crate::stuck::box_text(sock, pane, kind).await?.is_some() {
+        bail!("a doorbell of the fleet still stands unsent in {pane}");
+    }
+    Ok(())
 }
 
 async fn screen(sock: &Mux, pane: &str) -> Result<String> {
@@ -2634,6 +2686,7 @@ mod tests {
                 late: None,
                 steps: Some(&step_tx),
                 folder: None,
+                tells: None,
             },
         )
         .await
@@ -2941,6 +2994,10 @@ mod tests {
         on_stay: bool,
         /// Whether the dialog is answered.
         answered: Mutex<bool>,
+        /// The program's list of sessions is on the screen.
+        list: bool,
+        /// What stands unsent in the input box until an `enter`.
+        boxed: Mutex<Option<String>>,
         /// `agent.send_keys`, in order.
         keys: Mutex<Vec<String>>,
         /// `agent.rename`, as (target, name).
@@ -3045,8 +3102,17 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
+            let rule = "─".repeat(20);
+            let boxed = self.boxed.lock().unwrap().clone();
+            if self.list {
+                let list = "❯ describe a task for a new session\n  ? for shortcuts\n";
+                return json!({ "read": { "text": list } });
+            }
             let text = match self.dialog_up() {
-                false => "❯ \n".to_string(),
+                false => match boxed {
+                    Some(t) => format!("\x1b[0m{rule}\n❯ {t}\n{rule}\n"),
+                    None => "❯ \n".to_string(),
+                },
                 true if self.on_stay => EXIT_DIALOG
                     .replace("❯ 1.", "  1.")
                     .replace("  3. Stay", "❯ 3. Stay"),
@@ -3054,6 +3120,54 @@ mod tests {
             };
             json!({ "read": { "text": text } })
         }
+    }
+
+    /// #2566: `/exit` is never typed after a person's text; a doorbell of the fleet left
+    /// unsent is sent first.
+    #[tokio::test]
+    async fn exit_is_typed_only_into_an_empty_box() {
+        let ours = "[fleet lead→coordinator] OK r#1: go (ack 01A)";
+        for (boxed, exits) in [("half a thought", false), (ours, true)] {
+            let pane = Pane {
+                boxed: Mutex::new(Some(boxed.into())),
+                ..Pane::default()
+            };
+            let (d, fake, sock, start) = rig(pane, 0).await;
+            let backup = rotating_path(d.path());
+            let tells = std::collections::BTreeSet::from(["01A".to_string()]);
+            let watch = FinishWatch {
+                tells: Some(&tells),
+                ..FinishWatch::default()
+            };
+            let done =
+                finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+            assert_eq!(done.is_ok(), exits, "{boxed}: {done:?}");
+            let sent: &[&str] = if exits { &["/exit"] } else { &[] };
+            assert_eq!(*fake.prompts.lock().unwrap(), sent, "{boxed}");
+        }
+    }
+
+    /// #2617: what is typed into the list of sessions starts a session of its own.
+    #[tokio::test]
+    async fn nothing_is_typed_into_the_list_of_sessions() {
+        let pane = Pane {
+            list: true,
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{why:#}").contains("list of its sessions"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
     }
 
     #[tokio::test]
@@ -3360,6 +3474,9 @@ mod tests {
                     "agent.send_keys" => {
                         for k in req["params"]["keys"].as_array().unwrap() {
                             let k = k.as_str().unwrap().to_string();
+                            if k == "enter" {
+                                fake.boxed.lock().unwrap().take();
+                            }
                             if k == "enter" && !fake.deaf {
                                 *fake.answered.lock().unwrap() = true;
                             }
@@ -3724,13 +3841,16 @@ mod tests {
 
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
+        // The box is read right before `/exit`, so it is never typed over a person's text.
         assert_eq!(
-            calls[..6],
+            calls[..8],
             [
                 rest[0],
                 rest[1],
                 rest[0],
                 rest[1],
+                "agent.read",
+                "agent.read",
                 "pane.process_info",
                 "agent.prompt"
             ],

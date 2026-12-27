@@ -6,6 +6,7 @@
 //! runs it under pressure, at most once an interval, and reports what it did.
 
 use crate::cleared::Cleared;
+use crate::platform::{Apple, Held};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ mod copies;
 pub(crate) mod deletions;
 mod keep;
 pub(crate) mod leftover;
+pub(crate) mod proof;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
@@ -707,6 +709,40 @@ pub struct Report {
     pub short: Vec<String>,
     /// `freed` by repository and kind, as far as the passes measured it.
     pub cleared: Cleared,
+    /// What went from folders that lie in memory (#2631): no disk came free with it, so none of
+    /// it is in `freed`, `measured` or `cleared`.
+    pub memory: u64,
+}
+
+/// Whether what lies at `path` costs memory, not disk (#2631): the one place that decides it. A
+/// removed folder is judged by what held it.
+pub(crate) fn lies_in_memory(path: &Path) -> bool {
+    // A test names its own folder in memory, whatever its machine's temp dir is.
+    #[cfg(test)]
+    return MEMORY.with_borrow(|m| m.as_ref().is_some_and(|m| path.starts_with(m)));
+    #[cfg(not(test))]
+    held_in_memory(path, in_memory)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEMORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn held_in_memory(path: &Path, in_memory: fn(&Path) -> bool) -> bool {
+    // A kept line may name a pass, not a path.
+    path.is_absolute() && path.ancestors().find(|a| a.exists()).is_some_and(in_memory)
+}
+
+/// A size at `path` as a report says it.
+pub(crate) fn size_said(path: &str, bytes: u64) -> String {
+    let of = if lies_in_memory(Path::new(path)) {
+        " of memory"
+    } else {
+        ""
+    };
+    format!("{:.1} GB{of}", bytes as f64 / 1e9)
 }
 
 impl Report {
@@ -714,7 +750,7 @@ impl Report {
     /// was freed or a selected kept item is fresh news. A removal-only sweep under 0.1 GB
     /// still reads "freed 0.0 GB" and stays quiet.
     pub fn info_worthy(&self) -> bool {
-        self.freed >= 100_000_000 || !self.kept.is_empty()
+        self.freed + self.memory >= 100_000_000 || !self.kept.is_empty()
     }
 
     pub fn empty(&self) -> bool {
@@ -722,6 +758,35 @@ impl Report {
             && self.kept.is_empty()
             && self.ran.is_empty()
             && self.transcripts.count == 0
+    }
+
+    /// Counts a removal of `bytes` at `path`; true when disk came free.
+    pub(crate) fn took(&mut self, path: &Path, bytes: u64) -> bool {
+        let disk = !lies_in_memory(path);
+        *(if disk {
+            &mut self.freed
+        } else {
+            &mut self.memory
+        }) += bytes;
+        disk
+    }
+
+    /// The first line of both renderings. No second `freed` in it: `crate::freed` adds them.
+    fn headline(&self, why: &str) -> String {
+        let mut t = format!(
+            "disk sweep ({why}): freed {:.1} GB {} {}{}",
+            self.freed as f64 / 1e9,
+            crate::freed::UNSHARED,
+            crate::freed::MEASURED,
+            self.measured
+        );
+        if self.memory > 0 {
+            t.push_str(&format!(
+                ", and {:.1} GB of memory",
+                self.memory as f64 / 1e9
+            ));
+        }
+        t
     }
 
     /// Adds what stays at `path` (or a pass's own name, for a problem), its bytes, and why.
@@ -732,6 +797,7 @@ impl Report {
     /// Fold another sweep part into this report, for the full record kept on disk.
     pub fn absorb(&mut self, other: Report) {
         self.freed += other.freed;
+        self.memory += other.memory;
         self.measured += other.measured;
         self.cleared.absorb(&other.cleared);
         self.removed.extend(other.removed);
@@ -746,13 +812,7 @@ impl Report {
     /// stable reasons `select_told` chose for it. The full report stays in `text` for
     /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
     pub fn notice(&self, why: &str) -> String {
-        let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB {} {}{}",
-            self.freed as f64 / 1e9,
-            crate::freed::UNSHARED,
-            crate::freed::MEASURED,
-            self.measured
-        );
+        let mut t = self.headline(why);
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
             for (i, (p, b, w)) in self.kept.iter().take(3).enumerate() {
@@ -761,25 +821,19 @@ impl Report {
                 }
                 let reason = w.reason().split_whitespace().collect::<Vec<_>>().join(" ");
                 let p = p.replace(['\n', '\r'], " ");
-                t.push_str(&format!("kept {p} ({:.1} GB): {reason}", *b as f64 / 1e9));
+                t.push_str(&format!("kept {p} ({}): {reason}", size_said(&p, *b)));
             }
         }
         t
     }
 
     pub fn text(&self, why: &str) -> String {
-        let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB {} {}{}",
-            self.freed as f64 / 1e9,
-            crate::freed::UNSHARED,
-            crate::freed::MEASURED,
-            self.measured
-        );
+        let mut t = self.headline(why);
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
         }
         for (p, b, w) in &self.kept {
-            t.push_str(&format!("\nkept {p} ({:.1} GB): {w}", *b as f64 / 1e9));
+            t.push_str(&format!("\nkept {p} ({}): {w}", size_said(p, *b)));
         }
         for r in &self.ran {
             t.push_str(&format!("\nclean {r}"));
@@ -920,6 +974,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
     let mut out = Told {
         info: Report {
             freed: rep.freed,
+            memory: rep.memory,
             measured: rep.measured,
             removed: rep.removed.clone(),
             ran: rep.ran.clone(),
@@ -1241,11 +1296,12 @@ async fn reap_tree(
         Ok(()) => {
             let bytes = size.disk;
             eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
-            rep.freed += bytes;
-            rep.measured += size.measured();
-            rep.cleared.tree_freed(repo.as_deref(), &size);
+            if rep.took(tree, bytes) {
+                rep.measured += size.measured();
+                rep.cleared.tree_freed(repo.as_deref(), &size);
+            }
             rep.removed
-                .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
+                .push(format!("{path} ({})", size_said(&path, bytes)));
         }
         // A tree not yet old enough is no news, and the report does not repeat it.
         Err(why) if why.reason() == TOO_NEW => {}
@@ -1290,11 +1346,12 @@ async fn reap_target(
     match crate::cache::remove_unused_with(dir, probe).await {
         Ok(Some(f)) => {
             eprintln!("agent-fleet host: removed {path} ({} bytes)", f.bytes);
-            rep.freed += f.bytes;
-            rep.measured += f.measured;
-            rep.cleared.add(None, kind, f.bytes);
+            if rep.took(dir, f.bytes) {
+                rep.measured += f.measured;
+                rep.cleared.add(None, kind, f.bytes);
+            }
             rep.removed
-                .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
+                .push(format!("{path} ({})", size_said(&path, f.bytes)));
         }
         Ok(None) => {
             let bytes = measured_size(dir).await;
@@ -3037,6 +3094,8 @@ pub enum Regen {
     Build,
     /// A retired agent's scratch dir; the processes it leaked there are stopped first.
     Retired,
+    /// A tool's cache (`Facts::tool_caches`), taken last: it costs a download to fill again.
+    Download,
 }
 
 /// One floor-pass candidate; candidates sort by class, then oldest first.
@@ -3155,6 +3214,62 @@ pub fn build_caches() -> Vec<PathBuf> {
         .collect()
 }
 
+/// This machine's tool caches the floor pass may delete (#2473), where they are by default.
+pub(crate) fn tool_caches() -> Vec<(PathBuf, Held)> {
+    // A test's sweep never empties the real caches.
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Some(b) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    crate::platform::FACTS
+        .tool_caches
+        .iter()
+        .map(|(c, held)| (b.home_dir().join(c), *held))
+        .collect()
+}
+
+/// The floor pass's candidates among `caches`: each that is a real directory (a link to another
+/// disk is a person's arrangement) and that nothing in `apple` holds (not told: all that
+/// could be held are), and what a removal of it that failed half way left.
+pub(crate) fn cache_candidates(
+    caches: &[(PathBuf, Held)],
+    apple: Option<Apple>,
+) -> Vec<Regenerable> {
+    let aside = |p: &PathBuf| {
+        let name = p.file_name()?.to_str()?;
+        Some(p.with_file_name(format!(".{name}.agent-fleet-removing")))
+    };
+    caches
+        .iter()
+        .filter(|(path, held)| {
+            let free = match held {
+                Held::OpenFile => true,
+                Held::Build => apple.is_some_and(|a| !a.building),
+                Held::BootedOrBuild => apple.is_some_and(|a| !a.booted && !a.building),
+            };
+            if !free && path.is_dir() {
+                eprintln!(
+                    "agent-fleet host: disk floor: {} left: a simulator or Xcode may use it",
+                    path.display()
+                );
+            }
+            free
+        })
+        .flat_map(|(p, _)| [Some(p.clone()), aside(p)])
+        .flatten()
+        .filter_map(|path| {
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            m.is_dir().then(|| Regenerable {
+                class: Regen::Download,
+                mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                path,
+            })
+        })
+        .collect()
+}
+
 /// Stops the processes a retired agent leaked (#577): only an orphan (`orphan`), never one
 /// `kill`'s own guard protects (an agent, a pane, a multiplexer, a fleet daemon) nor this one:
 /// TERM, then KILL 2 s on to each still the same orphan.
@@ -3236,6 +3351,58 @@ fn stop_leaked_in(
     }
 }
 
+async fn relieve_holders(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let holders = probe(dir).await?.holders;
+    // Only what started before the agent went away is its leak.
+    stop(
+        holders
+            .into_iter()
+            .filter(|&h| since.is_some_and(|t| crate::scan::started_of(h).is_some_and(|s| s <= t)))
+            .collect(),
+    );
+    Ok(probe(dir).await?.holders.is_empty())
+}
+
+/// Whether the retired agent's scratch `dir` was moved aside: it holds a repository that may be
+/// somebody's work. A process still in it keeps it where it is.
+async fn aside_first(
+    dir: &Path,
+    probe: Prober,
+    stop: &impl Fn(Vec<u32>),
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<bool, String> {
+    let temp = crate::tmpdir::repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir));
+    // A scratch can hold hundreds of thousands of files: walked off the runtime.
+    let (at, roots) = (dir.to_path_buf(), temp.clone());
+    let work = tokio::task::spawn_blocking(move || {
+        let repos = crate::tmpdir::repos::find(&at);
+        !repos.unread.is_empty()
+            || repos
+                .found
+                .iter()
+                .any(|r| crate::tmpdir::repos::could_be_work(r, &roots))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !work {
+        return Ok(false);
+    }
+    if !relieve_holders(dir, probe, stop, since).await? {
+        return Err("a process is in it".into());
+    }
+    let at = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::tmpdir::repos::set_aside(&at, &temp))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|held| held.is_some())
+        .map_err(|e| e.to_string())
+}
+
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
 /// open: no age, grace or person waited for. A retired agent's dir goes only while
@@ -3269,6 +3436,25 @@ pub async fn relieve(
                 continue;
             }
         }
+        // #2567: a retired agent's scratch with a repository in it that may be work is never
+        // removed whole: it is moved aside and proved, as at the pane's close.
+        if c.class == Regen::Retired {
+            match aside_first(&c.path, probe, &stop, since).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    rep.keep(
+                        path,
+                        0,
+                        Keep::quiet("moved aside to prove its repositories"),
+                    );
+                    continue;
+                }
+                Err(why) => {
+                    rep.keep(path, measured_size(&c.path).await, Keep::unproven(why));
+                    continue;
+                }
+            }
+        }
         let mut got = crate::cache::remove_unused_with(&c.path, probe).await;
         let mut held = Vec::new();
         if c.class == Regen::Retired && matches!(got, Ok(None)) {
@@ -3299,15 +3485,17 @@ pub async fn relieve(
                     "agent-fleet host: disk floor: removed {path} ({} bytes)",
                     f.bytes
                 );
-                rep.freed += f.bytes;
-                rep.measured += f.measured;
                 let kind = match c.class {
                     Regen::Build => crate::cleared::BUILD_OUTPUT,
                     Regen::Retired => crate::cleared::TEMPORARY,
+                    Regen::Download => crate::cleared::CACHES,
                 };
-                rep.cleared.add(None, kind, f.bytes);
+                if rep.took(&c.path, f.bytes) {
+                    rep.measured += f.measured;
+                    rep.cleared.add(None, kind, f.bytes);
+                }
                 rep.removed
-                    .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
+                    .push(format!("{path} ({})", size_said(&path, f.bytes)));
             }
             Ok(None) if held.is_empty() => rep.keep(path, bytes(), Keep::plain("in use")),
             Ok(None) => rep.keep(path, bytes(), Keep::leaked(&held)),
@@ -3317,8 +3505,9 @@ pub async fn relieve(
 }
 
 /// The one decision card (#577) a host sends when it is still under the floor once every
-/// regenerable thing is gone: what is left, largest first, with sizes, for one ask. `None`
-/// when nothing is short.
+/// regenerable thing is gone: what is left, with sizes, for one ask: unique work, which only a
+/// person may decide on, before the rest (#2473), each largest first. `None` when nothing is
+/// short.
 pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<String> {
     if short.is_empty() {
         return None;
@@ -3331,19 +3520,29 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             short.join("; ")
         ));
     }
+    let other = |w: &Keep| w.class() != Class::Work;
     let mut k: Vec<_> = kept.iter().collect();
-    k.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    k.sort_by(|a, b| (other(&a.2), b.1, &a.0).cmp(&(other(&b.2), a.1, &b.0)));
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
-         What is left holds work that exists nowhere else, or is in use; raise ONE ask with \
-         these sizes where measured:",
+         Raise ONE ask with these sizes where measured; only the unique work is a person's \
+         to decide:",
         short.join("; ")
     );
+    let mut section = None;
     for (p, b, w) in k {
+        if section != Some(other(w)) {
+            section = Some(other(w));
+            t.push_str(if other(w) {
+                "\nKept for another reason (in use, or not proved safe):"
+            } else {
+                "\nUnique work (not pushed, not merged or not committed):"
+            });
+        }
         if *b == 0 {
             t.push_str(&format!("\n{p} (size not measured): {w}"));
         } else {
-            t.push_str(&format!("\n{p} ({:.1} GB): {w}", *b as f64 / 1e9));
+            t.push_str(&format!("\n{p} ({}): {w}", size_said(p, *b)));
         }
     }
     Some(t)
@@ -5071,6 +5270,69 @@ mod tests {
              to ever clear the floor"
         );
         assert!(short_filesystems(&roots, 50_000_000, fs).is_empty());
+    }
+
+    /// #2631: a folder in memory and one on disk in the same report.
+    #[test]
+    fn what_goes_from_memory_is_said_and_summed_apart() {
+        MEMORY.set(Some("/mem".into()));
+        let mut rep = Report::default();
+        assert!(rep.took(Path::new("/disk/a"), 2_000_000_000));
+        assert!(!rep.took(Path::new("/mem/b"), 3_000_000_000));
+        rep.keep("/mem/c", 1_000_000_000, Keep::plain("in use"));
+        rep.keep("/disk/d", 1_000_000_000, Keep::plain("in use"));
+        for said in [rep.notice("x"), rep.text("x")] {
+            let first = "freed 2.0 GB unshared measured=0, and 3.0 GB of memory";
+            assert!(said.contains(first), "{said}");
+            assert!(said.contains("kept /mem/c (1.0 GB of memory)"), "{said}");
+            assert!(said.contains("kept /disk/d (1.0 GB)"), "{said}");
+        }
+        // The one reader of those lines counts the disk alone.
+        let read = crate::freed::said_by_notice(&rep.notice("x"));
+        assert_eq!(read, Some(2_000_000_000));
+        let card = floor_card(&["/disk: 1.0 GB free".into()], &rep.kept).unwrap();
+        assert!(card.contains("/mem/c (1.0 GB of memory)"), "{card}");
+        MEMORY.set(None);
+    }
+
+    /// #2631: a floor pass that is short of disk does not count memory as progress.
+    #[tokio::test]
+    async fn the_floor_pass_counts_nothing_from_memory_as_freed() {
+        let root = tmp("t2631");
+        let dir = root.join("mem/a-target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blob"), [1; 4096]).unwrap();
+        MEMORY.set(Some(root.join("mem")));
+        let mut rep = Report::default();
+        let cands = floor_candidates(Some(&root.join("mem")), None, &[], &[]);
+        let probe: Prober = |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![],
+                    unseen: vec![],
+                })
+            })
+        };
+        relieve(cands, 1, |_| Some(0), probe, |_| {}, |_| None, &mut rep).await;
+        MEMORY.set(None);
+        assert!(!dir.exists());
+        assert_eq!((rep.freed, rep.measured), (0, 0), "{rep:?}");
+        assert!(
+            rep.memory > 0 && rep.cleared == Cleared::default(),
+            "{rep:?}"
+        );
+        assert!(rep.removed[0].contains("GB of memory)"), "{rep:?}");
+    }
+
+    #[test]
+    fn a_removed_folder_is_judged_by_what_held_it() {
+        let root = tmp("t2631h");
+        let held = |p: &Path| held_in_memory(p, |a| a.is_dir());
+        assert!(held(&root.join("gone/deeper")));
+        assert!(
+            !held(Path::new("target caches")),
+            "a pass's name is no path"
+        );
     }
 
     #[test]
@@ -7079,12 +7341,97 @@ mod tests {
         assert!(c.contains("/home: 1.2 GB free"), "{c}");
         let b = c.find("/w/b (3.0 GB)").unwrap();
         let a = c.find("/w/a (1.0 GB): 2 commits on no remote").unwrap();
-        assert!(b < a, "{c}");
+        // #2473: the smaller unique work comes before what is kept for another reason.
+        let unique = c.find("Unique work (").unwrap();
+        let other = c.find("Kept for another reason").unwrap();
+        assert!(unique < a && a < other && other < b, "{c}");
         assert!(
             c.contains("/w/c (size not measured): down only 4m"),
             "an unmeasured quiet keep is not a false 0.0 GB: {c}"
         );
         assert!(!c.contains("/w/c (0.0 GB)"), "{c}");
+    }
+
+    /// #2473: the tool caches go after build output and retired scratch, each whole.
+    #[tokio::test]
+    async fn the_floor_takes_tool_caches_last_and_no_link_to_one() {
+        let root = tmp("t2473");
+        let (pip, npm) = (root.join("pip"), root.join("npm/_cacache"));
+        std::fs::create_dir_all(&pip).unwrap();
+        std::fs::write(pip.join("wheel"), [1; 10]).unwrap();
+        ancient(&pip);
+        std::fs::create_dir_all(root.join("npm/._cacache.agent-fleet-removing")).unwrap();
+        std::fs::create_dir_all(&npm).unwrap();
+        let moved = root.join("elsewhere");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join("go-build")).unwrap();
+        let build = root.join("cache/a-target");
+        std::fs::create_dir_all(&build).unwrap();
+
+        let caches = [
+            pip.clone(),
+            npm.clone(),
+            root.join("go-build"),
+            root.join("no"),
+        ]
+        .map(|p| (p, Held::OpenFile));
+        let mut cands = cache_candidates(&caches, None);
+        assert_eq!(cands.len(), 3, "{cands:?}");
+        cands.extend(floor_candidates(Some(&root.join("cache")), None, &[], &[]));
+        cands.sort();
+        assert_eq!(cands[0].path, build, "a cache is taken after build output");
+
+        let mut rep = Report::default();
+        let probe: Prober = |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![],
+                    unseen: vec![],
+                })
+            })
+        };
+        relieve(cands, 1, |_| Some(0), probe, |_| {}, |_| None, &mut rep).await;
+        assert!(!pip.exists() && !npm.exists(), "{rep:?}");
+        assert!(!root.join("npm/._cacache.agent-fleet-removing").exists());
+        assert!(moved.exists() && root.join("go-build").exists(), "{rep:?}");
+        assert!(rep.kept.is_empty(), "{rep:?}");
+    }
+
+    /// #2473: a booted simulator or an Xcode build holds the caches they use, and so does an
+    /// answer that cannot be had.
+    #[test]
+    fn a_booted_simulator_or_a_build_holds_its_caches() {
+        let root = tmp("t2473h");
+        let caches = [
+            ("sim", Held::BootedOrBuild),
+            ("modules", Held::Build),
+            ("pip", Held::OpenFile),
+        ]
+        .map(|(n, held)| {
+            std::fs::create_dir_all(root.join(n)).unwrap();
+            (root.join(n), held)
+        });
+        let table = |args: &str| {
+            let name = args.split(['/', ' ']).next_back().unwrap_or_default();
+            let line = format!("7 1 7 10 0:01.00 Sat Nov 15 21:31:45 2025 S {args}");
+            let t = crate::platform::tools::parse_ps(&line);
+            assert!(!t.is_empty(), "{name}");
+            t
+        };
+        let taken = |t: &std::collections::HashMap<u32, crate::platform::Proc>| {
+            let mut n: Vec<String> = cache_candidates(&caches, crate::platform::apple_running(t))
+                .into_iter()
+                .map(|c| c.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        let booted = table("/Run times/iOS 18.0.simruntime/sbin/launchd_sim /d/boot.plist");
+        assert_eq!(taken(&booted), ["modules", "pip"]);
+        let building = table("/Applications/Xcode.app/usr/bin/xcodebuild test");
+        assert_eq!(taken(&building), ["pip"]);
+        assert_eq!(taken(&Default::default()), ["pip"], "not told");
+        assert_eq!(taken(&table("/bin/zsh")), ["modules", "pip", "sim"]);
     }
 
     /// #614: a holder that started after its agent went away is a person's, not a leak.
@@ -7128,6 +7475,41 @@ mod tests {
 
     /// #577: the job's list of retired dirs is minutes old; a respawn of the same id reuses
     /// the dir, so one no longer retired stays.
+    #[tokio::test]
+    async fn the_floor_pass_moves_a_repository_that_may_be_work_aside_and_takes_the_rest() {
+        let root = tmp("t2567f");
+        let (work, plain) = (root.join("sess/work"), root.join("sess/plain"));
+        std::fs::create_dir_all(work.join("repo/.git")).unwrap();
+        std::fs::write(
+            work.join("repo/.git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/thing.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("f"), "x").unwrap();
+        let retired = [work.clone(), plain.clone()];
+        let cands = floor_candidates(None, None, &retired, &[]);
+        let mut rep = Report::default();
+        relieve(
+            cands,
+            u64::MAX,
+            |_| Some(0),
+            idle_probe(),
+            |_| {},
+            |_| Some(None),
+            &mut rep,
+        )
+        .await;
+        assert!(!work.exists() && !plain.exists(), "{rep:?}");
+        let held = root.join(".held/sess");
+        let moved: Vec<PathBuf> = std::fs::read_dir(held)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved[0].join("repo/.git/config").is_file(), "{rep:?}");
+    }
+
     #[tokio::test]
     async fn a_dir_no_longer_retired_stays() {
         let root = tmp("t577r");

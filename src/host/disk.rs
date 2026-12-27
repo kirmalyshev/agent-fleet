@@ -1033,11 +1033,20 @@ impl Host {
                 return;
             }
         };
+        let checkouts: Vec<PathBuf> = match self.cfg.checkouts_now() {
+            Ok(c) => c.into_values().collect(),
+            Err(e) => {
+                eprintln!("agent-fleet host: leftover scratch not looked at: {e:#}");
+                return;
+            }
+        };
         let ground = leftover::Ground {
             host: &self.cfg.host,
             session: &self.cfg.session,
             data_dir: &self.cfg.data_dir,
             history: &history,
+            checkouts: &checkouts,
+            pr_head: crate::sweep::real_pr_head,
             probe,
             clock: std::time::SystemTime::now,
             // Two sweeps apart at most, and no less than a day.
@@ -1074,6 +1083,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.memory += trep.memory;
             rep.measured += trep.measured;
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
@@ -1141,6 +1151,7 @@ impl Host {
                 }
                 Err(e) => pads.keep("scratchpads", 0, Keep::problem(format!("unproven: {e}"))),
             }
+            self.settle_held(true, &mut pads).await;
             // A tree removed by whatever road leaves its dev slot claimed; one with a service
             // still up is kept and named.
             match crate::dev::prune_gone() {
@@ -1241,6 +1252,7 @@ impl Host {
             )
             .await;
             if let Some(cli) = crate::devin::cli_dir() {
+                crate::devin::sweep_sessions(&cli, &mut trep).await;
                 crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;
             }
             // Under the floor (#577): every regenerable thing goes, oldest first, no age or
@@ -1287,8 +1299,21 @@ impl Host {
                     &mut trep,
                 )
                 .await;
+                // Tool caches after all that, so what runs now is asked just before they go.
+                let apple = crate::platform::apple_running(&crate::platform::processes());
+                crate::sweep::relieve(
+                    crate::sweep::cache_candidates(&crate::sweep::tool_caches(), apple),
+                    crate::sweep::floor_line(),
+                    fs,
+                    probe,
+                    stop,
+                    retired_since,
+                    &mut trep,
+                )
+                .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.memory += pads.memory + trep.memory;
             rep.measured += pads.measured + trep.measured;
             rep.cleared.absorb(&pads.cleared);
             rep.cleared.absorb(&trep.cleared);
@@ -1514,12 +1539,13 @@ impl Host {
                     };
                     let bytes = size.disk;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
-                    rep.freed += bytes;
-                    rep.measured += size.measured();
-                    let repo = repo.file_name().and_then(|n| n.to_str());
-                    rep.cleared.tree_freed(repo, &size);
-                    rep.removed
-                        .push(format!("{path} ({:.1} GB){unseen}", bytes as f64 / 1e9));
+                    if rep.took(Path::new(&path), bytes) {
+                        rep.measured += size.measured();
+                        let repo = repo.file_name().and_then(|n| n.to_str());
+                        rep.cleared.tree_freed(repo, &size);
+                    }
+                    let said = crate::sweep::size_said(&path, bytes);
+                    rep.removed.push(format!("{path} ({said}){unseen}"));
                     continue;
                 }
                 Err(Idle::Owned(_) | Idle::Ready { .. }) => continue,

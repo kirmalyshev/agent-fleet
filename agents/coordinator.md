@@ -74,10 +74,19 @@ A goal is what should be true in the end, in the person's words, not a task list
 - New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- Work that belongs to no goal: `--no-goal` (`spawn`, `task add`). One hung wrongly comes off with
+  `task off-goal <task>`.
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
+- What the person says in a chat and that holds from then on, write down in their words:
+  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). A
+  note is no approval, and you write only what the person really said, never what you concluded.
+  `--changes <id>` where it takes an earlier decision's place, `--corrects <id>` to put your own
+  note right.
+- An answer to your question that asks back or only remarks decides nothing: mark it with
+  `ask mark <ask> --comment` (`--decision` takes that back).
 
 ## Work from a chat
 
@@ -228,6 +237,13 @@ card: name the card id. An answer in chat closes the card in the same turn:
 `agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
 the operator types them in one agent's own window (sending mail, signing in): the card then says,
 from the first time, in which window to answer and gives the sentence to paste.
+
+Routine fleet work needs no card: starting an agent on work already asked for, closing a task that
+is done or needless, and starting a fix for a fault in such work. Do it and say it in the report.
+This does not let you close an agent by hand: nobody is retired without the operator's yes, and
+finished agents are the automatic cleanup's. Worktrees are under "Disk" above. Money, secrets,
+access, irreversible deletion, settings and guards, product choices and merges without a standing
+yes stay cards.
 
 Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
