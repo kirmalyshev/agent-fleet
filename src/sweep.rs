@@ -1791,6 +1791,11 @@ async fn sweep_target_caches_with(
         Ok(m) => m,
         Err(e) => return skipped(rep, format!("{e:#}")),
     };
+    // A folder proved absent, as `~/.cache` on a new computer, has nothing to sweep. A link that
+    // points nowhere is there, and it fails below as anything else that cannot be read.
+    if std::fs::symlink_metadata(cache).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
     match free(cache) {
         Ok(f) if f >= cfg.target_cache_free_gb => return,
         Ok(_) => {}
@@ -5656,6 +5661,32 @@ mod tests {
             "{rep:?}"
         );
         assert_eq!(rep.freed, held);
+    }
+
+    #[tokio::test]
+    async fn a_cache_folder_that_is_not_there_is_nothing_to_sweep() {
+        let root = tmp("t2151nocache");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12; // always short
+        let mut rep = Report::default();
+        sweep_target_caches(&root.join("not/yet"), &c, idle_probe(), &mut rep).await;
+        assert!(rep.kept.is_empty() && rep.removed.is_empty(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cache_folder_that_cannot_be_read_stays_a_problem() {
+        let root = tmp("t2151badcache");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12;
+        for cache in ["file/under", "dangling"] {
+            let mut rep = Report::default();
+            sweep_target_caches(&root.join(cache), &c, idle_probe(), &mut rep).await;
+            assert_eq!(rep.kept.len(), 1, "{cache}: {rep:?}");
+        }
     }
 
     #[tokio::test]

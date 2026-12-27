@@ -514,11 +514,24 @@ pub(crate) async fn merge(ctx: &Ctx) -> Result<()> {
         let (repo, None) = spawn::parse_target(target)? else {
             bail!("--batch takes <owner/repo>, not one PR: {target}");
         };
+        if let Some(server) = crate::forge::onedev_of(&repo) {
+            bail!(
+                "agent-fleet merge does not merge on OneDev yet: a person merges each pull request of {repo} at {}",
+                server.pulls_url()
+            );
+        }
         return merge_batch(ctx, &repo, only, *max, *dry_run).await;
     }
-    let (repo, Some(pr)) = spawn::parse_target(target)? else {
+    let (repo, Some(pr)) = spawn::parse_pr_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
+    if crate::forge::onedev_of(&repo).is_some() {
+        bail!(
+            "agent-fleet merge does not merge on OneDev yet: a person merges {} at {}",
+            crate::forge::pr_name(&repo, pr),
+            crate::forge::pr_url(&repo, pr)
+        );
+    }
     let sha = sha.as_deref().context("the approved head sha")?;
     let skip_review = skip_review.as_deref();
     merge_one(

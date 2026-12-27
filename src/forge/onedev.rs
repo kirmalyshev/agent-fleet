@@ -93,6 +93,11 @@ impl Server {
         })
     }
 
+    /// The page of the project's pull requests.
+    pub fn pulls_url(&self) -> String {
+        format!("{}{}/~pulls", self.base, self.project)
+    }
+
     /// The page of the pull request `number`.
     pub fn pr_url(&self, number: u64) -> String {
         format!("{}{}/~pulls/{number}", self.base, self.project)
