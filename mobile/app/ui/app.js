@@ -103,7 +103,7 @@ function waitFor(hub) {
   if ($('wait').hidden) show('wait');
   $('wait-why').textContent = '';
   $('wait-title').textContent = `Connecting to ${hub.name ?? hub.address}`;
-  $('wait-address').textContent = hub.name ? hub.address : '';
+  $('wait-address').textContent = [hub.name && hub.address, hub.atStart && 'open last time'].filter(Boolean).join(' · ');
   const others = known.filter(other => other.id !== hub.id);
   $('others-box').hidden = !others.length;
   $('others').replaceChildren(
@@ -226,15 +226,21 @@ $('start-over').onclick = () =>
   invoke('start_over').then(home, trouble => say(`${trouble?.message ?? trouble}. Clear the app's data in the system's settings, then pair again.`));
 $('device').value = /Android/.test(navigator.userAgent) ? 'Android phone' : 'iPhone';
 
-/** The app says where to go after `#`; alone, one paired hub opens at once. */
+/**
+ * The app says where to go after `#`. At a start, with no board kept, it opens the hub that was open
+ * last, and one paired hub opens at once.
+ */
 async function start() {
   const then = location.hash.slice(1);
   await home();
   if (then.startsWith('open=')) {
     const hub = known.find(h => h.id === then.slice(5));
     if (hub) await open(hub);
-  } else if (!then && known.length === 1) {
-    await open(known[0]);
+  } else if (!then) {
+    const last = !known.some(hub => hub.open) && known.find(hub => hub.last);
+    if (last) last.atStart = true;
+    const hub = last || (known.length === 1 && known[0]);
+    if (hub) await open(hub);
   }
 }
 addEventListener('hashchange', start);

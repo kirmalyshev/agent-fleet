@@ -207,34 +207,21 @@ await step('04-a-second-hub-is-a-second-write-to-the-key-store', async () => {
   await toHubs();
   assert.equal((await listed()).length, 2);
 });
-await step('05-both-are-there-after-a-restart', async () => {
-  await driver.switchContext('NATIVE_APP');
-  const id = isIos ? {bundleId: appId} : {appId};
-  await driver.execute('mobile: terminateApp', id);
-  await driver.execute('mobile: activateApp', id);
-  await sleep(5000);
-  await inWeb();
-  await onScreen('home');
-  const names = await listed();
-  assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
-});
-// The app anew, on its list: no board is kept behind it.
+// The app anew: it opens the hub that was open last.
 const restart = async () => {
   await driver.switchContext('NATIVE_APP');
   const id = isIos ? {bundleId: appId} : {appId};
   await driver.execute('mobile: terminateApp', id);
   await driver.execute('mobile: activateApp', id);
   await inWeb();
-  await onScreen('home');
 };
-// From the press to the board drawn with its rows: an upper bound, by the time one look takes.
-const drawn = async press => {
-  const from = await page(`const at = Date.now(); ${press}; return at`);
-  const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
-  return Number(await driver.waitUntil(() => page(`return ${seen} ? Date.now() : 0`).catch(() => 0), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'})) - from;
-};
-// The element of the page that scrolls; how far it can differs from screen to screen.
-const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
+await step('05-both-are-there-after-a-restart', async () => {
+  await restart();
+  await onBoard('the hub open last did not open');
+  await toHubs();
+  const names = await listed();
+  assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
+});
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   try {
     const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
@@ -267,13 +254,22 @@ await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   } finally {
     // For the steps after, also when this one fails.
     await restart();
+    await onBoard();
   }
 });
 await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
-  hubs('stop', 'a');
+  // Hub a is opened last, and then is away at the next start.
+  if ((await page('return location.hostname')) === '127.0.0.1') await toHubs();
   await openHub('demo-a');
-  await said('Trying again');
-  hubs('start', 'a');
+  await onBoard();
+  hubs('stop', 'a');
+  try {
+    await restart();
+    await until(`return document.getElementById('wait-address')?.textContent.includes('open last time') && !!document.querySelector('#others li')`, 'no waiting screen at the start');
+    await said('could not be reached');
+  } finally {
+    hubs('start', 'a');
+  }
   await onBoard('it did not come back', 90000);
 });
 await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async () => {

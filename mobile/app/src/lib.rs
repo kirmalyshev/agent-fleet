@@ -96,6 +96,8 @@ struct HubView {
     name: Option<String>,
     /// Its board is kept behind the list: the way back to it loads nothing anew.
     open: bool,
+    /// Its board was the last one opened: the one to open at a start.
+    last: bool,
 }
 
 impl From<agent_fleet_phone::Hub> for HubView {
@@ -105,6 +107,7 @@ impl From<agent_fleet_phone::Hub> for HubView {
             address: hub.address,
             name: hub.name,
             open: false,
+            last: false,
         }
     }
 }
@@ -126,13 +129,16 @@ fn read(link: &str) -> Result<PairLink, Trouble> {
 
 #[tauri::command]
 fn hubs(app: State<'_, App>) -> Result<Vec<HubView>, Trouble> {
-    let list = hubs_of(&app)?.list()?;
+    let hubs = hubs_of(&app)?;
+    let list = hubs.list()?;
+    let last = hubs.last()?;
     let shown = lock(&app.way)
         .kept()
         .then(|| lock(&app.shown).clone())
         .flatten();
     let marked = list.into_iter().map(HubView::from).map(|mut hub| {
         hub.open = shown.as_ref() == Some(&hub.id);
+        hub.last = last.as_ref() == Some(&hub.id);
         hub
     });
     Ok(marked.collect())
@@ -147,6 +153,7 @@ fn read_link(link: String) -> Result<HubView, Trouble> {
         address: link.address().to_owned(),
         name: link.name().map(str::to_owned),
         open: false,
+        last: false,
     })
 }
 
@@ -398,7 +405,10 @@ async fn open<R: Runtime>(
         Ok(())
     };
     let stale = Trouble::new("stale", "another call took over");
-    switch(&app.way, &app.open, probe, make, go, stale).await
+    switch(&app.way, &app.open, probe, make, go, stale).await?;
+    // The board is up: a store that will not take this only costs the next start the list.
+    let _ = hubs.opened(&id);
+    Ok(())
 }
 
 /// Cookies, storage and caches of every hub page before this one.
