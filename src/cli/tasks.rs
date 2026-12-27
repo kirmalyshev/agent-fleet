@@ -3,6 +3,7 @@
 //! unless another live host still serves it.
 
 use crate::client::Refused;
+use crate::state::decisions::search::{self, Sought};
 use crate::*;
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -872,8 +873,36 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
             Known::BlockerRaised(body),
         ))
         .await?;
+    } else {
+        // The wait is one way of three to be held; say what stays, so it is not a surprise.
+        let mut none = true;
+        for line in crate::doctor::holds_of(&s, &me.id).filter_map(|h| still_held(&h)) {
+            println!("{line}");
+            none = false;
+        }
+        if none {
+            println!("nothing holds you now");
+        }
     }
     Ok(())
+}
+
+/// What `wait --clear` leaves holding its caller, and how that ends. `None` for a wait of its
+/// own, which the clear has just ended.
+fn still_held(h: &crate::doctor::AgentHold<'_>) -> Option<String> {
+    use crate::doctor::AgentHold;
+    match h {
+        AgentHold::Blocker { id, task, b } => Some(format!(
+            "still held: {task}: {} (set by {}, since {}); ends with: agent-fleet unblock {id}",
+            b.what,
+            b.by,
+            b.since.format("%-d %b %H:%MZ")
+        )),
+        AgentHold::Dep { task, dep } => Some(format!(
+            "still held: {task} waits for {dep}; ends when that task does"
+        )),
+        AgentHold::Wait(_) => None,
+    }
 }
 
 pub(crate) async fn unblock(ctx: &Ctx) -> Result<()> {
@@ -908,6 +937,7 @@ where
         rule,
         why,
         passes,
+        new_fact,
         options,
         recommendation,
         context,
@@ -1028,10 +1058,35 @@ where
             // decision is the operator's. With no state it is raised for the operator, so
             // that no question is lost.
             let state = ctx.state().await;
-            let addressee = match &state {
+            let mut addressee = match &state {
                 Ok(s) if passes.is_empty() => s.addressee_of(&ctx.me().await?.id),
                 _ => None,
             };
+            let new_fact = match new_fact.as_deref().map(str::trim) {
+                Some("") => bail!("--new-fact says what changed"),
+                fact => fact,
+            };
+            // After an "already decided" the next question is for the one above, who finds the
+            // decision (#2509).
+            if let Ok(s) = &state
+                && addressee.is_none()
+                && passes.is_empty()
+                && new_fact.is_none()
+            {
+                let me = ctx.me().await?.id;
+                let task = ctx.task_id(task);
+                if let Some(told) = s.told_it_was_decided(&task, &me, question, now) {
+                    addressee = s.next_up(&me, |_| false);
+                    match &addressee {
+                        Some(to) => eprintln!(
+                            "agent-fleet: the operator said of {told} that it was already decided, so this goes to {to} and not to the operator. A new fact: --new-fact '<what changed>'"
+                        ),
+                        None => bail!(
+                            "nothing was raised: the operator said of {told} that it was already decided. Find the decision with `agent-fleet decisions <words>`, in the repository or in the log; to ask again, name what changed with --new-fact '<what changed>'"
+                        ),
+                    }
+                }
+            }
             let (rule, why) = (given(rule), given(why));
             if addressee.is_none() && (rule.is_none() || why.is_none()) {
                 bail!("{}", without_rule(std::env::args().skip(1)));
@@ -1044,6 +1099,7 @@ where
                 );
             }
             let machine = run_on.clone().unwrap_or_else(|| ctx.host_name());
+            let context = with_fact(context.as_deref(), new_fact);
             let context = with_commands(context.as_deref(), &machine, run)?;
             if let Some(why) = context.as_deref().and_then(wall_of_text) {
                 bail!("{why}");
@@ -1063,6 +1119,10 @@ where
             }
             if pictures.len() > hub::MAX_ASK_IMAGES {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
+            }
+            if let Ok(s) = &state {
+                let card = addressee.is_none() && new_fact.is_none();
+                look_back(ctx, now, s, &ctx.task_id(task), question, card).await?;
             }
             let context = match check(question.clone(), context.clone(), options.clone()).await? {
                 Some(note) => match context {
@@ -1149,6 +1209,125 @@ where
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// `agent-fleet decisions <words>` (#2509).
+pub(crate) async fn decisions(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
+    let Cmd::Decisions { words, json } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let words = words.join(" ");
+    let found = ctx
+        .client()?
+        .decisions(&Sought {
+            words: &words,
+            all: true,
+            ..Sought::default()
+        })
+        .await?;
+    if *json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+    } else if found.is_empty() {
+        println!("no decision holds these words: {words}");
+    } else {
+        for f in &found {
+            print!("{}", ui::found(f, now));
+        }
+    }
+    Ok(())
+}
+
+/// The line of a card that says what changed since it was asked (#2509).
+fn with_fact(context: Option<&str>, fact: Option<&str>) -> Option<String> {
+    let context = context.map(str::trim_end).filter(|c| !c.is_empty());
+    match (context, fact) {
+        (context, None) => context.map(String::from),
+        (None, Some(fact)) => Some(format!("New fact: {fact}")),
+        (Some(context), Some(fact)) => Some(format!("New fact: {fact}\n{context}")),
+    }
+}
+
+/// Shows what was asked and answered before on `task` and in like words, and with `card`, for a
+/// card to the operator that names no new fact, refuses a repeat (#2509). A hub that cannot
+/// search says so and refuses nothing by it.
+async fn look_back(
+    ctx: &Ctx,
+    now: DateTime<Utc>,
+    s: &State,
+    task: &str,
+    question: &str,
+    card: bool,
+) -> Result<()> {
+    let me = ctx.me().await?.id;
+    let sought = Sought {
+        words: question,
+        task: Some(task),
+        asker: Some(&me),
+        all: false,
+    };
+    let found = match ctx.client()?.decisions(&sought).await {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("agent-fleet: earlier decisions are not searched ({e:#})");
+            Vec::new()
+        }
+    };
+    let mut earlier = String::new();
+    // What the state has of this task and the book does not: open and unanswered ones.
+    let here = s.renamed_to(task).map_or(task, String::as_str);
+    let mut of_task: Vec<_> = s
+        .asks
+        .iter()
+        .filter(|(id, a)| {
+            (a.ask().task.as_deref())
+                .is_some_and(|t| s.renamed_to(t).map_or(t, String::as_str) == here)
+                && !found.iter().any(|f| f.ask.as_deref() == Some(id.as_str()))
+        })
+        .collect();
+    of_task.sort_by_key(|(_, a)| a.ask().since);
+    for (id, a) in of_task {
+        let became = s.closed_how(id).unwrap_or_else(|| "is open".into());
+        earlier.push_str(&format!(
+            "  {id} {}: \"{}\" {}\n",
+            ui::ago(now, a.ask().since),
+            ui::visible(&a.ask().question),
+            ui::visible(&became),
+        ));
+    }
+    for f in &found {
+        earlier.push_str(&ui::found(f, now));
+    }
+    if !card {
+        if !earlier.is_empty() {
+            eprintln!("Asked or decided before:\n{earlier}");
+        }
+        return Ok(());
+    }
+    let why = if let Some((id, open)) = s.repeated_card(task, &me, question, now) {
+        Some(match open {
+            true => format!("this question is still open on the board ({id})"),
+            false => format!("{task} had an answered card within the last hour ({id})"),
+        })
+    } else {
+        found
+            .iter()
+            .find(|f| {
+                f.whose != "agent"
+                    && f.question
+                        .as_deref()
+                        .is_some_and(|q| search::same_question(q, question))
+            })
+            .map(|f| format!("this question was answered before ({})", f.id))
+    };
+    if let Some(why) = why {
+        bail!(
+            "nothing was raised: {why}. Act on what was answered:\n\n{earlier}\nIf something changed since, say what: --new-fact '<what changed>'"
+        );
+    }
+    if !earlier.is_empty() {
+        eprintln!("Asked or decided before:\n{earlier}");
     }
     Ok(())
 }
@@ -1763,6 +1942,43 @@ where
 mod tests {
     use super::*;
 
+    /// #2446: `wait --clear` ends the caller's own wait alone, and says what else holds it.
+    #[test]
+    fn wait_clear_says_what_still_holds() {
+        let at = "2026-12-27T07:46:00Z".parse().unwrap();
+        let blocker = crate::state::Blocker {
+            task: Some("task:r/1".into()),
+            what: "tree not closed".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+            by: "agent:h/s/a".into(),
+            since: at,
+        };
+        let say = |h| super::still_held(&h);
+        assert_eq!(
+            say(crate::doctor::AgentHold::Blocker {
+                id: "01B",
+                task: "task:r/1",
+                b: &blocker
+            })
+            .unwrap(),
+            "still held: task:r/1: tree not closed (set by agent:h/s/a, since 27 Dec 07:46Z); \
+             ends with: agent-fleet unblock 01B"
+        );
+        assert!(
+            say(crate::doctor::AgentHold::Dep {
+                task: "task:r/1",
+                dep: "task:r/2"
+            })
+            .unwrap()
+            .contains("waits for task:r/2")
+        );
+        assert_eq!(say(crate::doctor::AgentHold::Wait(&blocker)), None);
+    }
+
     #[test]
     fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
         assert_eq!(
@@ -1802,6 +2018,189 @@ mod tests {
             assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
             assert_eq!(options, ["a"]);
         }
+    }
+
+    /// #2509: the sequence of 26 Dec replayed. The repeats are refused with the earlier answers,
+    /// the card after "already decided" goes to the lead above, and `decisions` finds the first
+    /// answer.
+    #[tokio::test]
+    async fn a_repeated_card_is_refused_or_goes_to_the_lead() {
+        use crate::event::{AgentRole, AgentUp, Level};
+
+        const ME: &str = "agent:h/s/lead";
+        const ROOT: &str = "agent:h/s/root";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut h = hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap();
+        h.read_book();
+        let app = hub::router(h, "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let client = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let host = |body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            Envelope::new(actor, "r", body)
+        };
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (ME, Level::DomainLead, Some(ROOT)),
+        ] {
+            client
+                .write_unspooled(&host(Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                })))
+                .await
+                .unwrap();
+            client
+                .write_unspooled(&host(Known::AgentRole(AgentRole {
+                    agent: agent.into(),
+                    level: Some(level),
+                    lead: lead.map(Into::into),
+                    domain: None,
+                })))
+                .await
+                .unwrap();
+        }
+        let ask = |question: &'static str, extra: &[&'static str]| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", ME, "--project", "r", "ask", "task:r/1", question]);
+            args.extend(["--rule", "access or login", "--why", "An account."]);
+            args.extend(extra);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, Utc::now(), |_, _, _| async { Ok(None) }).await }
+        };
+        let raised = || async {
+            let events = client.all_events().await.unwrap();
+            events
+                .into_iter()
+                .filter_map(|e| match e.body {
+                    Body::Known(Known::AskRaised(a)) => Some((e.id, a)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let answer = |id: String, words: &'static str| {
+            let http = reqwest::Client::new();
+            let url = format!("{base}/board/answer");
+            async move {
+                let body = serde_json::json!({ "ask": id, "answer": words });
+                let res = http.post(url).bearer_auth("tok").json(&body).send().await;
+                assert!(res.unwrap().status().is_success());
+            }
+        };
+
+        ask("Which API user account do I create, and who owns it?", &[])
+            .await
+            .unwrap();
+        let first = raised().await[0].0.clone();
+        answer(first.clone(), "The shared one; the marketing lead owns it").await;
+
+        let refused = ask("The invite form is filled in: may I send it?", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("within the last hour"), "{refused}");
+        assert!(refused.contains("The shared one"), "{refused}");
+        assert!(refused.contains("--new-fact"), "{refused}");
+        assert_eq!(raised().await.len(), 1);
+
+        // A named new fact gets past, and the card shows it.
+        ask(
+            "The invite form is filled in: may I send it?",
+            &["--new-fact", "the tab holds another account"],
+        )
+        .await
+        .unwrap();
+        let second = raised().await[1].clone();
+        assert_eq!(
+            second.1.context.as_deref(),
+            Some("New fact: the tab holds another account")
+        );
+        answer(
+            second.0,
+            "already decided. WHY DOES THE FLEET NOT TRACK DECISIONS",
+        )
+        .await;
+
+        ask(
+            "'already decided' does not say what was decided: what?",
+            &[],
+        )
+        .await
+        .unwrap();
+        let third = raised().await[2].1.clone();
+        assert_eq!(third.addressee.as_deref(), Some(ROOT), "{third:?}");
+        let tells: Vec<_> = client
+            .all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            tells
+                .iter()
+                .any(|m| m.to == ROOT && m.text.contains("find the decision")),
+            "{tells:?}"
+        );
+
+        // A lead's standing task takes questions that have nothing to do with each other: a
+        // second one passes while the first is open, and after it is answered.
+        let standing = |question: &'static str| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", ME, "--project", "r", "ask", "task:r/lead", question]);
+            args.extend(["--rule", "money", "--why", "It costs."]);
+            let ctx = Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            };
+            async move { ask_with(&ctx, Utc::now(), |_, _, _| async { Ok(None) }).await }
+        };
+        standing("Renew the domain for another year?")
+            .await
+            .unwrap();
+        standing("Buy a second build machine?").await.unwrap();
+        let open = standing("Buy a second build machine?").await.unwrap_err();
+        assert!(open.to_string().contains("still open"), "{open}");
+        let renew = raised().await[3].0.clone();
+        answer(renew, "yes").await;
+        standing("Which payment card do we use?").await.unwrap();
+        let again = standing("Renew that domain for two years?")
+            .await
+            .unwrap_err();
+        assert!(again.to_string().contains("answered card"), "{again}");
+
+        let found = client
+            .decisions(&Sought {
+                words: "API user account",
+                all: true,
+                ..Sought::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].ask.as_deref(), Some(first.as_str()));
+        assert_eq!(found[0].whose, "operator");
+        server.abort();
     }
 
     /// #1498: a long line and two links on one line are refused; a list, and a long address
@@ -2413,7 +2812,10 @@ mod tests {
         let now = Utc::now();
         ask(&run(worker, &[]), now).await.unwrap();
         ask(&run(root, &[]), now).await.unwrap();
-        let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
+        // The same question while its card is open names what changed (#2509).
+        let mut again = vec!["--lead", "agent:h/s/x", "--ref", "o/r#9"];
+        again.extend(["--new-fact", "another PR"]);
+        let named = run(root, &again);
         ask(&named, now).await.unwrap();
         // #1750: with its lead up, the implementer's ask and its ASK tell are for that lead,
         // which is told; the others' are for the operator.

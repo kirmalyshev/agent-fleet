@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 mod common;
+use common::ClosedHome as _;
 
 use std::fs;
 use std::net::TcpListener;
@@ -114,7 +115,7 @@ impl Repo {
         c.arg("dev")
             .args(args)
             .current_dir(dir)
-            .env("HOME", &self.home)
+            .closed_home(&self.home)
             .env("AGENT_FLEET_HOME", self.home.join("data"))
             .env("AGENT_FLEET_DEV_SHARED", self.home.join("shared"))
             .env_remove("AGENT_FLEET_INSTANCE");

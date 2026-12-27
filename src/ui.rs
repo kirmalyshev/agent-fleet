@@ -613,6 +613,25 @@ pub fn asks(s: &State, now: DateTime<Utc>) -> String {
     out
 }
 
+/// One decision as `decisions` and `ask` print it: when, where, whose, and the words.
+pub fn found(f: &crate::state::decisions::search::Found, now: DateTime<Utc>) -> String {
+    let who = match f.whose.as_str() {
+        "operator" => "the operator".to_string(),
+        "chat" => format!("the operator, as {} wrote it down", short(&f.by)),
+        _ => format!("{} (an agent)", short(&f.by)),
+    };
+    let asked = f.question.as_deref().map_or_else(String::new, |q| {
+        format!("    asked: {}\n", visible(q).replace('\n', " "))
+    });
+    format!(
+        "  {} {} ago, {}, by {who}\n{asked}    said:  {}\n",
+        f.ask.as_deref().unwrap_or(&f.id),
+        ago(now, f.at),
+        f.task.as_deref().unwrap_or(&f.project),
+        visible(&f.words).replace('\n', " "),
+    )
+}
+
 /// Another agent's text as a terminal may show it: each character a reader does not see, or
 /// that reorders the text, is written out. Line ends stay.
 pub fn visible(text: &str) -> String {

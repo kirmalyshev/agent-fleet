@@ -1,5 +1,8 @@
-//! A GitLab server (#2141): where `[forge]` says it is, and what is read of it over its REST API.
-//! Nothing here writes to it.
+//! A GitLab server (#2141): where `[forge]` says it is, and what is asked of it over its REST
+//! API: the list here, one merge request in `pulls`, the writes in `writes`.
+
+mod pulls;
+mod writes;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,6 +23,9 @@ const LIST_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long one call may take.
 const LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a write may take: one given up on may still be done by the server afterwards.
+const WRITE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A project of one server, as an entry of `[forge]` names it.
 #[derive(Debug, Clone)]
@@ -65,13 +71,26 @@ impl Server {
         self.project.replace('/', "%2F")
     }
 
-    /// The answer to a `GET` of `api/v4/<path>`.
-    async fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    /// One call of `api/v4/<path>`, a `POST` when it has a body: the status, what was answered
+    /// and the token sent.
+    async fn call(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, String, String)> {
         let url = self.base.join(&format!("api/v4/{path}"))?;
         let token = server::token(&self.token_file)?;
-        let answer = server::client(&self.base, LIMIT)
-            .build()?
-            .get(url)
+        let limit = match body {
+            Some(_) => WRITE_LIMIT,
+            None => LIMIT,
+        };
+        let client = server::client(&self.base, limit).build()?;
+        let request = match body {
+            Some(body) => client.post(url).json(body),
+            None => client.get(url),
+        };
+        let answer = request
             .query(query)
             .bearer_auth(&token)
             .send()
@@ -82,30 +101,76 @@ impl Server {
             .text()
             .await
             .with_context(|| format!("{} stopped answering", self.base))?;
+        Ok((status, text, token))
+    }
+
+    /// Why `status` is no success. `sent` is the free text of a write; a server that says it, or
+    /// the token, back must not get it into a log.
+    fn refusal(
+        &self,
+        path: &str,
+        status: StatusCode,
+        text: &str,
+        token: &str,
+        sent: &[&str],
+    ) -> anyhow::Error {
         if status == StatusCode::UNAUTHORIZED {
-            bail!(
+            return anyhow::anyhow!(
                 "{} refuses the token in {}: make a new access token there and put it in the file",
                 self.base,
                 self.token_file.display()
             );
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
-            bail!(
+            return anyhow::anyhow!(
                 "{} answered {status}: it limits how often it is asked. Try again later",
                 self.base
             );
         }
-        if !status.is_success() {
-            // A server that says the token back must not get it into a log.
-            bail!(
-                "{} answered {status} to api/v4/{path}{}: the token needs the scope read_api and at least the role Reporter on {}",
-                self.base,
-                words(&text, &[&token]),
-                self.project
-            );
-        }
-        serde_json::from_str(&text)
+        // Only these two are how a right that is missing is answered.
+        let needs = match status {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                let needs = match sent.is_empty() {
+                    true => "the scope read_api and at least the role Reporter",
+                    false => "the scope api and at least the role Developer",
+                };
+                format!(": the token needs {needs} on {}", self.project)
+            }
+            _ => String::new(),
+        };
+        let mut hidden = vec![token];
+        hidden.extend_from_slice(sent);
+        anyhow::anyhow!(
+            "{} answered {status} to api/v4/{path}{}{needs}",
+            self.base,
+            words(text, &hidden)
+        )
+    }
+
+    fn read(&self, path: &str, text: &str) -> Result<Value> {
+        serde_json::from_str(text)
             .with_context(|| format!("{} did not answer api/v4/{path} as GitLab does", self.base))
+    }
+
+    /// The answer to a `GET`, `None` where there is no such thing.
+    async fn find(&self, path: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
+        let (status, text, token) = self.call(path, query, None).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(self.refusal(path, status, &text, &token, &[]));
+        }
+        self.read(path, &text).map(Some)
+    }
+
+    /// The answer to a `GET` of `api/v4/<path>`.
+    async fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let (status, text, token) = self.call(path, query, None).await?;
+        if !status.is_success() {
+            return Err(self.refusal(path, status, &text, &token, &[]));
+        }
+        self.read(path, &text)
     }
 
     /// Signs in and reads the project.
@@ -195,7 +260,7 @@ impl Server {
         // A fork's builds run in the fork, which the token may not see: not known, not none.
         let here = mr["source_project_id"] == mr["target_project_id"];
         let checks = match here && !head.is_empty() {
-            true => Some(self.builds(&head).await?),
+            true => self.builds(&head).await?,
             false => None,
         };
         Ok(OpenPr {
@@ -214,19 +279,23 @@ impl Server {
 
     /// The builds of the commit `sha` as checks, triggers and outside reports too: GitLab lists
     /// the last try of each job, of every pipeline of the commit, so a red job of an older
-    /// pipeline stays red.
-    async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
+    /// pipeline stays red. `None`, said, where there are more than one page holds: a job left
+    /// out would read as passed, and a large project's one merge request must not take the list.
+    async fn builds(&self, sha: &str) -> Result<Option<Vec<Check>>> {
         let path = format!("projects/{}/repository/commits/{sha}/statuses", self.id());
         let count = PAGE.to_string();
         let found = self.json(&path, &[("per_page", count.as_str())]).await?;
         let found = found
             .as_array()
             .with_context(|| format!("{} listed no builds", self.base))?;
-        // A list this long may leave a job out, and a job left out would read as passed.
         if found.len() >= PAGE {
-            bail!("{}: more builds of {sha} than one page holds", self.base);
+            eprintln!(
+                "agent-fleet: {}: {sha} has {PAGE} builds or more, so its checks are not known",
+                self.project
+            );
+            return Ok(None);
         }
-        Ok(found.iter().filter_map(check).collect())
+        Ok(Some(found.iter().filter_map(check).collect()))
     }
 }
 

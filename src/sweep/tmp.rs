@@ -155,11 +155,13 @@ pub async fn sweep_tmp(
         }
         match remove(&path, is_dir, uid, probe, pr_head).await {
             Ok(()) => {
-                rep.freed += bytes;
-                rep.measured += size.measured();
-                rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
+                if rep.took(&path, bytes) {
+                    rep.measured += size.measured();
+                    rep.cleared.add(None, crate::cleared::TEMPORARY, bytes);
+                }
+                let at = path.display().to_string();
                 rep.removed
-                    .push(format!("{} ({:.1} GB)", path.display(), bytes as f64 / 1e9));
+                    .push(format!("{at} ({})", super::size_said(&at, bytes)));
             }
             Err(why) => rep.keep(path.display().to_string(), size.held, why),
         }

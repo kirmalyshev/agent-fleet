@@ -153,8 +153,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -362,6 +362,32 @@ pub fn unknown_panes(
                     name.map_or(String::new(), |n| format!(" ({n})"))
                 ),
             )
+        })
+        .collect()
+}
+
+/// `agent-name`: an agent of `host` up under a name its multiplexer (`refuses`) will not start a
+/// program under, as the pane id the fleet gives a pane without a name: no restart and no return
+/// after a crash until it has one (#2512).
+pub fn unusable_names(
+    s: &State,
+    host: &str,
+    refuses: impl Fn(&str) -> Option<String>,
+) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter(|(_, a)| a.host == host)
+        .filter(|(_, a)| !a.pane.as_deref().is_some_and(crate::mux::chat_pane))
+        .filter_map(|(id, _)| {
+            let why = refuses(crate::agent_id::short(id))?;
+            Some(finding(
+                "agent-name",
+                id.clone(),
+                format!(
+                    "{why}; until then it is not restarted and does not come back after a \
+                     crash: agent-fleet rename {id} <new-name>"
+                ),
+            ))
         })
         .collect()
 }
@@ -792,6 +818,16 @@ fn mb(kb: u64) -> String {
     format!("{:.0} MB", kb as f64 / 1024.0)
 }
 
+/// `mb` of what lies at `path`, which may cost memory rather than disk (#2631).
+fn mb_at(path: &std::path::Path, kb: u64) -> String {
+    let of = if crate::sweep::lies_in_memory(path) {
+        " of memory"
+    } else {
+        ""
+    };
+    format!("{}{of}", mb(kb))
+}
+
 /// Adds to each `tmp` line what the host's last list of leftover scratch says keeps the dir.
 pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<String, String>) {
     for f in found {
@@ -871,7 +907,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
                 } else {
                     "; no agent up".into()
                 };
-                let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
+                let size = mb_at(&ae.path(), b / 1024);
+                let detail = format!("{size} in {}{up}", ae.path().display());
                 out.push(finding("tmp", &id, detail));
             }
         }
@@ -973,7 +1010,7 @@ pub async fn scratchpad_findings(
             format!(
                 "{secrets}{}{}; {owner}",
                 if exact { "" } else { "at least " },
-                mb(b / 1024)
+                mb_at(&pad, b / 1024)
             ),
         ));
     }
@@ -1757,15 +1794,25 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
-/// `None` when no open task of its is held.
-pub fn held(s: &State, id: &str) -> Option<String> {
-    for (tid, t) in &s.tasks {
-        if t.owner() != Some(id) || t.state().is_terminal() {
-            continue;
-        }
-        for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
+/// One thing that holds an agent on purpose.
+pub enum AgentHold<'a> {
+    /// An open blocker on a task it owns.
+    Blocker {
+        id: &'a str,
+        task: &'a str,
+        b: &'a crate::state::Blocker,
+    },
+    /// A task it owns waits for another that is not finished.
+    Dep { task: &'a str, dep: &'a str },
+    /// Its own `agent-fleet wait`.
+    Wait(&'a crate::state::Blocker),
+}
+
+impl AgentHold<'_> {
+    /// As `ps`, `doctor` and the `HELD` ring say it.
+    pub fn text(&self) -> String {
+        match self {
+            AgentHold::Blocker { b, .. } => {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1773,27 +1820,56 @@ pub fn held(s: &State, id: &str) -> Option<String> {
                 if let Some(w) = &b.unblocks_when {
                     d += &format!(" · unblocks {w}");
                 }
-                return Some(d);
+                d
             }
-        }
-        if let Some(dep) = t
-            .blocked_by
-            .iter()
-            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()))
-        {
-            return Some(format!("held: waits for {dep}"));
+            AgentHold::Dep { dep, .. } => format!("held: waits for {dep}"),
+            AgentHold::Wait(b) => match &b.unblocks_when {
+                Some(w) => format!("held: {} · until {w}", b.what),
+                None => format!("held: {}", b.what),
+            },
         }
     }
-    declared_wait(s, id)
+
+    /// When it was set; a dependency records no such moment.
+    pub fn since(&self) -> Option<DateTime<Utc>> {
+        match self {
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => Some(b.since),
+            AgentHold::Dep { .. } => None,
+        }
+    }
 }
 
-/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
-pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let b = s.wait_of(id)?;
-    Some(match &b.unblocks_when {
-        Some(w) => format!("held: {} · until {w}", b.what),
-        None => format!("held: {}", b.what),
-    })
+/// Every intentional hold on `id`: per open task of its, the open blockers and unfinished deps,
+/// then its own declared wait.
+pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold<'a>> {
+    let tasks = s
+        .tasks
+        .iter()
+        .filter(move |(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
+    tasks
+        .flat_map(move |(tid, t)| {
+            let blockers = s
+                .blockers
+                .iter()
+                .filter(move |(_, b)| b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b));
+            let deps = t
+                .blocked_by
+                .iter()
+                .filter(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()));
+            blockers
+                .map(|(bid, b)| AgentHold::Blocker {
+                    id: bid,
+                    task: tid,
+                    b,
+                })
+                .chain(deps.map(|dep| AgentHold::Dep { task: tid, dep }))
+        })
+        .chain(s.wait_of(id).map(AgentHold::Wait))
+}
+
+/// The intentional hold on an agent: the first of [`holds_of`]. `None` when nothing holds it.
+pub fn held(s: &State, id: &str) -> Option<String> {
+    holds_of(s, id).next().map(|h| h.text())
 }
 
 /// A "~21m" or "ETA 3h" in a hold's scope, as a duration.
@@ -3304,6 +3380,38 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].subject, "agent:h/s/coordinator");
         assert!(f[0].detail.contains("agent_pane_busy"), "{}", f[0].detail);
+    }
+
+    #[test]
+    fn an_agent_up_under_a_name_herdr_will_not_start_is_named_with_the_rename() {
+        let mut s = State::default();
+        for (id, host, pane) in [
+            ("agent:h/s/w1:p1", "h", "w1:p1"),
+            ("agent:h/s/fine", "h", "w2:p1"),
+            ("agent:other/s/w3:p1", "other", "w3:p1"),
+        ] {
+            s.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: host.into(),
+                    kind: None,
+                    pane: Some(pane.into()),
+                    state: crate::event::AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+        }
+        let got = unusable_names(&s, "h", crate::mux::herdr_name_problem);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "agent:h/s/w1:p1");
+        let rename = "agent-fleet rename agent:h/s/w1:p1 <new-name>";
+        assert!(got[0].detail.ends_with(rename), "{}", got[0].detail);
     }
 
     #[test]

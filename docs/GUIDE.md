@@ -416,8 +416,11 @@ is merged by a person. A fleet older than this one ignores `required_jobs` and m
 
 ### A repository on GitLab
 
-So far the fleet only reads it: `dev prs` lists its open merge requests with their conflicts and
-jobs. Agents do not open, review or merge them yet.
+`dev prs` lists its open merge requests with their conflicts and jobs, and agents open, review and
+judge them as on OneDev above: `pr open` and `pr comment`, `group/app#pr3` for the merge request
+(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. `agent-fleet merge`
+does not merge there yet: a person does. A line of a comment or a description that starts with `/`
+is sent with a `\` before it, since GitLab would run it as a command of the token's account.
 
 ```toml
 [forge."group/app"]
@@ -426,11 +429,12 @@ url = "https://gitlab.example.org/group/app"   # the server and the project's pa
 token_file = "~/.config/agent-fleet/gitlab-token"
 ```
 
-The token needs the scope `read_api` and at least the role Reporter. `token_file` is read as for
+To read, the token needs the scope `read_api` and at least the role Reporter; to open and comment,
+the scope `api` and at least the role Developer. `token_file` is read as for
 OneDev above, `agent-fleet doctor` checks it, and it names what a merge by the fleet will not do as
 the project is set: required squash, fast-forward only, merge trains. A job that failed reads as
 red even where its pipeline passes without it (`allow_failure`); a manual job nobody started, and
-that the pipeline does not wait for, is left out. A merge request from a fork shows no checks. A
+that the pipeline does not wait for, is left out. A commit with 100 builds or more shows no checks. A merge request from a fork shows no checks. A
 GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
 `url` is read as the project's.
 
@@ -620,6 +624,10 @@ at its default place, and only while nothing has a file in it open. It leaves th
 caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
 kept goes to the coordinator, unique work first.
+
+Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
+memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
+not as freed disk.
 
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
@@ -1771,6 +1779,11 @@ someone else than the asker writes it, the hub tells the asker those words in th
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
 deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
 settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
+What was decided before is found with `agent-fleet decisions <words>`, and `ask` shows it to an
+agent before it raises a question: a repeated question, or a second card within an hour on an
+issue already answered, is refused unless the agent says what changed (`--new-fact`, shown on the card). When
+you answer only "already decided", the agent's lead is told to find the decision, so it does not
+come back to you.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -2304,6 +2317,11 @@ task and keeps stay. `agent-fleet restart --all` does this host's agents one at 
 the caller, lists the ones it skipped with the reason, and stops at the first that does not come
 back; that agent's lead gets the command to recover it.
 
+An agent in a pane herdr has no name for is named by its pane, as `w1:p1`, and herdr starts no
+program under such a name. So it is not restarted (nothing is closed), a bare one is not put
+right, and it does not come back by itself after a crash: its lead gets the commands to resume it
+by hand. `agent-fleet doctor` names each one with the `agent-fleet rename` that mends it.
+
 An agent starts with only its browser MCP servers. To give a running one another, put
 `mcp = ["name"]` on its claude profile in fleet.toml (once every host runs a build that reads the
 key) and restart the agent; new agents of the profile start with it. For one agent only, name it on
@@ -2433,7 +2451,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
 | `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
-| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
+| `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
+| `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
