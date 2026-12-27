@@ -1219,6 +1219,7 @@ mod tests {
             "task:r/8",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         ));
         let mut r = req(None);
@@ -1255,6 +1256,7 @@ mod tests {
             "task:r/10",
             Known::TaskState(crate::event::TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         ));
         assert_eq!(

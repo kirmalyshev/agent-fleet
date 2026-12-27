@@ -697,7 +697,10 @@ mod tests {
     }
 
     fn finish(s: &mut State, agent: &str, task: &str, attempt: &str, state: TaskState) {
-        let body = Known::TaskState(TaskStateChanged { state });
+        let body = Known::TaskState(TaskStateChanged {
+            state,
+            reason: None,
+        });
         s.apply(&ev(agent, body).task(task).re(attempt).into_event());
     }
 

@@ -2461,6 +2461,7 @@ mod tests {
                 reviewer,
                 Known::TaskState(TaskStateChanged {
                     state: crate::event::TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(task)
@@ -5117,10 +5118,16 @@ mod tests {
         // #460: the sequencer refuses the reviewer's `completed` until its REVIEW exists; a
         // cancel stays the lead's call.
         let state_change = |state| {
-            from(&reviewer, Known::TaskState(TaskStateChanged { state }))
-                .task(&task)
-                .re(&assignment)
-                .into_event()
+            from(
+                &reviewer,
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
+            )
+            .task(&task)
+            .re(&assignment)
+            .into_event()
         };
         // Another agent's `review.posted` is not the independent reviewer's evidence.
         s.apply(
@@ -5200,6 +5207,7 @@ mod tests {
                 &reviewer,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(&task)
@@ -5235,6 +5243,7 @@ mod tests {
                 &reviewer,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task(&task)
