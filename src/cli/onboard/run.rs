@@ -299,7 +299,16 @@ impl Record {
             let file = w.file.to_string_lossy();
             file.ends_with("-hub.service") || file.ends_with("-host.service")
         });
-        self.shift.unwrap_or_else(|| shift::unrecorded(has))
+        match self.shift {
+            // A release that does not know `shift` took the services away and left it: without
+            // a unit of theirs on record there are none.
+            Some(left) if left.at == At::Services && !has => Shift {
+                at: At::Panes,
+                ..left
+            },
+            Some(shift) => shift,
+            None => shift::unrecorded(has),
+        }
     }
 }
 
@@ -564,6 +573,17 @@ mod tests {
             std::fs::write(file(dir.path()), record.to_string()).unwrap();
             assert_eq!(stands(dir.path()).unwrap(), at);
         }
+    }
+
+    #[test]
+    fn services_that_an_older_remove_took_away_are_no_longer_where_the_fleet_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let shift = serde_json::json!({ "attempt": 4, "state": "services" });
+        let record = serde_json::json!({ "shift": shift, "services": { "units": [] } });
+        std::fs::write(file(dir.path()), record.to_string()).unwrap();
+        assert_eq!(stands(dir.path()).unwrap(), At::Panes);
+        take_over(dir.path()).unwrap();
+        assert_eq!(stands(dir.path()).unwrap(), At::Panes);
     }
 
     #[test]

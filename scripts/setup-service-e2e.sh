@@ -468,7 +468,9 @@ user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$ou
   { cat "$out"; fail "the move failed"; }
 root rm /home/u/.local/share/agent-fleet/setup.json
 # `--remove` takes nothing while an agent other than the coordinator runs.
-user "agent-fleet retire s-after-the-move --as $coordinator </dev/null" >"$out" 2>&1 ||
+# Its name begins with the profile the spawn picked.
+last=$(user 'agent-fleet ps' | grep -o '^agent:[^ ]*after-the-move' | head -1)
+user "agent-fleet retire ${last##*/} --as $coordinator </dev/null" >"$out" 2>&1 ||
   { cat "$out"; fail "the agent was not retired"; }
 for _ in $(seq 120); do windows | grep -qi move || break; sleep 1; done
 ! windows | grep -qi move || { user 'agent-fleet ps' || true; fail "the agent is still there"; }
