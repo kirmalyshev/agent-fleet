@@ -4894,7 +4894,9 @@ first frame and each second after. On `/board/pane` the hub upgrades and sends f
 `probe` itself and refuses every other input, which no host receives. `gone` with `"final": true`
 is not tried again; without it the page retries. At most 4 views a host; a host has 10 s to answer;
 the hub holds one message of at most 4 MiB a view, and ends one whose browser takes nothing for
-30 s. Nothing shown is logged or kept.
+30 s. Nothing shown is logged or kept. Once reading of a machine is on, whoever holds the hub's
+shared token or a paired phone sees the screens of its coordinator and leads, with whatever stands
+on them, secrets included. Every agent on the hub's machine could too.
 
 **What a paired phone reaches** is a router of its own: `/`, `/board/app/<build>/<name>`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/goals/decisions`, `GET /board/panes`, the WebSocket

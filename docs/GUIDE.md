@@ -1609,9 +1609,13 @@ agent-fleet panes on panes.token
 
 The running host picks it up by itself. `agent-fleet panes off` there ends open views within a
 second (a view waiting on a stalled line notices when the line moves, or after 30 s, and nothing
-more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
-holds the hub's shared token or a paired phone then sees the screens of that machine's coordinator
-and leads, with whatever stands on them, secrets included. The token posts nothing and reads
+more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens:
+
+> Once reading of a machine is on, whoever holds the hub's shared token or a paired phone sees the
+> screens of its coordinator and leads, with whatever stands on them, secrets included. Every agent
+> on the hub's machine could too.
+
+The token posts nothing and reads
 nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
 line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
 carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches

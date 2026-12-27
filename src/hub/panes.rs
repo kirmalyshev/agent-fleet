@@ -30,7 +30,7 @@ use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{Fit, Output, View, sessions};
 use crate::program::Program;
-use crate::remote_pane::{Muxes, OrcaPanes, find, tty_size};
+use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
 
 mod remote;
@@ -156,9 +156,6 @@ async fn locate(
     find(&muxes, session, name, pane, sessions, orca).await
 }
 
-const PRICE: &str = "Turned on, whoever holds the hub's shared token or a paired phone sees the \
-                     screens of that machine's coordinator and leads, with whatever stands on them.";
-
 /// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
 fn elsewhere(host: &str) -> String {
     format!(
@@ -229,12 +226,12 @@ pub(super) async fn get_panes(
                         "If it was turned off: turns it on with the file carried there before"
                             .into();
                     v["commands"] = json!([peek(), on]);
-                    v["price"] = PRICE.into();
+                    v["price"] = WHO_READS.into();
                 }
                 Offered::Never => {
                     v["reason"] = json!(format!("it runs on host {}, another computer", s.host));
                     v["commands"] = json!([peek(), mint, on]);
-                    v["price"] = PRICE.into();
+                    v["price"] = WHO_READS.into();
                 }
             }
         }
