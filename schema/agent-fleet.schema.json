@@ -11872,7 +11872,7 @@
               "type": "string"
             },
             "person": {
-              "description": "The person put it there: only the person moves it again.",
+              "description": "The person put it there: only the person moves it, or anything past it.",
               "type": "boolean"
             }
           },
