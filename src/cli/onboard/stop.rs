@@ -200,7 +200,9 @@ fn render(halt: &Halt, here: &[String], named: impl Fn(&str) -> String) -> Strin
         let _ = writeln!(now, "  {line}");
     }
     // Stopped before anything: what the person has to do comes first and whole.
-    if let Then::Run(command) = &halt.then {
+    if let Then::Run(command) = &halt.then
+        && halt.person
+    {
         let mut out = named(
             "\nsetup stopped. It has started nothing yet, and needs one thing from you first.\n\n\
              What needs you:\n",
@@ -225,7 +227,11 @@ fn render(halt: &Halt, here: &[String], named: impl Fn(&str) -> String) -> Strin
     if matches!(halt.then, Then::Setup) {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
     }
-    named(&out)
+    let mut out = named(&out);
+    if let Then::Run(command) = &halt.then {
+        let _ = writeln!(out, "  Then run the same command again:\n    {command}");
+    }
+    out
 }
 
 /// Writes down that the run stopped, and says the three parts. The token is in none of them.
@@ -283,6 +289,23 @@ mod tests {
             app_open: true,
             findings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_failure_with_its_own_command_is_not_said_to_have_started_nothing() {
+        let halt = Halt::failed_then("w", "n", "agent-fleet setup --port 1");
+        let halt = halt.downcast::<Halt>().unwrap();
+        let said = render(&halt, &[], str::to_string);
+        assert!(
+            said.starts_with("\nsetup stopped.\n\nWhat failed:\n  w"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with(
+                "  n\n  Then run the same command again:\n    agent-fleet setup --port 1\n"
+            ),
+            "{said}"
+        );
     }
 
     #[test]
