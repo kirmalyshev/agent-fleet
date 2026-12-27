@@ -2317,7 +2317,9 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
     match (&m.commit, m.already) {
         (Some(c), false) => format!("{repo}#{pr} MERGED at {c} (head {})", m.head),
         (Some(c), true) => format!("{repo}#{pr} was already MERGED at {c} (head {})", m.head),
-        (None, _) => format!(
+        // A server says it is merged and not at which commit.
+        (None, true) => format!("{repo}#{pr} was already MERGED (head {})", m.head),
+        (None, false) => format!(
             "{repo}#{pr} merge issued at head {}, not seen MERGED yet",
             m.head
         ),

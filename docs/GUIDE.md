@@ -402,7 +402,8 @@ with a merge commit: a pull request set to squash or rebase is refused. Set its 
 Merge Commit (for new ones: the project's settings, Pull Request, Default Merge Strategy). It takes
 the server's preview commit of the merge, whose two parents have to be the base as it is and the
 reviewed head, and pushes it to the base branch, never by force: that one ref, with no hook of the
-checkout, no tag or submodule along and no credential helper. Before that:
+checkout, no tag or submodule along and no credential helper. A commit pushed to the branch in the
+last moment does not land, and the merge says so. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;
@@ -447,9 +448,8 @@ preview commit, the gate, one push without force), with what GitLab needs on top
 - Refused: a merge request from a fork, squash (required, or ticked on it), fast-forward only,
   merge trains, `--batch`, and anything GitLab itself says is in the way (draft, open threads,
   missing approvals): a push would not ask it.
-- The token has to be one that may push to the base: on a protected branch, by default, the role
-  Maintainer.
-- A commit pushed to the branch in the last moment does not land, and the merge says so.
+- The token (scope `api`) needs no more than to be allowed to push to the base. A protected branch
+  lets Maintainers by default; where it lets Developers push, a Developer's token is enough.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:

@@ -136,8 +136,9 @@ fn gitlab(t: &Path, at: &str) -> String {
         } else {
             "mergeable"
         };
+        let state = if has("merged") { "merged" } else { "opened" };
         format!(
-            r#"{{"iid":2,"state":"opened",{projects}"sha":"{}","source_branch":"feat","target_branch":"base","detailed_merge_status":"{status}"}}"#,
+            r#"{{"iid":2,"state":"{state}",{projects}"sha":"{}","source_branch":"feat","target_branch":"base","detailed_merge_status":"{status}"}}"#,
             tip("feat")
         )
     } else if let Some(branch) = at.strip_prefix("/api/v4/projects/2/repository/branches/") {
@@ -473,5 +474,14 @@ fn what_gitlab_alone_refuses_is_not_pushed() {
     sh(&app, &format!("git push -q origin {other}:refs/heads/base"));
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("the branch is behind base"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+#[test]
+fn a_merge_request_that_is_merged_is_said_to_be_so() {
+    let fleet = Fleet::on("gitlab");
+    std::fs::write(fleet.at().join("merged"), "").unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(ok && said.contains("was already MERGED (head "), "{said}");
     assert!(!fleet.pushed(), "{said}");
 }
