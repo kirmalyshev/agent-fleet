@@ -80,7 +80,14 @@ impl State {
             .tasks
             .values()
             .any(|t| t.owner_or_finisher() == Some(agent));
-        let done = match owed.next() {
+        let next = owed.next();
+        if next.is_none()
+            && let Some(by) = self.superseded(agent)
+        {
+            let by = crate::agent_id::short(by);
+            return format!("{by} replaced it; the cleanup takes it once nothing keeps it");
+        }
+        let done = match next {
             Some((id, _)) => match owed.count() {
                 0 => format!("still owed: {id}"),
                 n => format!("still owed: {id} and {n} more"),
@@ -210,6 +217,13 @@ mod tests {
         );
         says(&s, None, "where auto_retire is off");
         says(&s, Some(false), "the cleanup does not take it");
+        s.tasks.clear();
+        s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: "agent:h/s/a-2".into(),
+            old_closed: false,
+            name: Default::default(),
+        };
+        says(&s, Some(true), "a-2 replaced it; the cleanup takes it");
     }
 
     use super::*;
