@@ -2230,6 +2230,40 @@ mod tests {
         }
     }
 
+    /// #2409: the settings restart of the coordinator waits before `/exit` while no successor
+    /// may be started, and goes on by itself once it may.
+    #[tokio::test]
+    async fn a_coordinator_is_not_told_to_exit_while_a_note_of_an_earlier_one_stands() {
+        let (f, _repo) = bare(|_| {}).await;
+        let data = f.host.cfg.data_dir.clone();
+        let crate::starts::Read::Found(mut r) = crate::starts::read(&data, AGENT) else {
+            panic!("no record");
+        };
+        r.source = crate::starts::Source::Coordinator;
+        crate::starts::save(&data, &r);
+        // Of a program that keeps no records: whether it runs stays not known.
+        let other = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: chrono::Utc::now(),
+            session: "other".into(),
+            folder: data.clone(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(&data, &other).unwrap();
+
+        passes(&f, &mut Default::default(), 2).await;
+
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert!(f.fake.lock().unwrap().starts.is_empty());
+        crate::ended::unproved::forget(&data).unwrap();
+        passes(&f, &mut Default::default(), 2).await;
+        assert!(!f.fake.lock().unwrap().starts.is_empty());
+    }
+
     #[tokio::test]
     async fn one_message_names_all_of_a_leads_agents_and_each_lead_has_its_own() {
         let f = fx(|_| {}).await;

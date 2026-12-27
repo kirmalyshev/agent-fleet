@@ -253,6 +253,18 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
             format!("{why}. The record is in {}", file.display()),
         )
     });
+    let unread = crate::ended::unproved::unread(data_dir).map(|why| {
+        let file = crate::ended::unproved::path(data_dir);
+        finding(
+            "coordinator-unread",
+            "coordinator",
+            format!(
+                "whether an earlier coordinator runs is not known: {why}. It was only seen at \
+                 work, so a coordinator is still started. The record is in {}",
+                file.display()
+            ),
+        )
+    });
     let seat = match crate::seat::read(data_dir) {
         crate::seat::Read::Seat(s)
             if !matches!(s.at, crate::seat::At::Seated { .. })
@@ -290,7 +302,7 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
         )],
         _ => Vec::new(),
     };
-    seat.into_iter().chain(unproved).collect()
+    seat.into_iter().chain(unproved).chain(unread).collect()
 }
 
 /// `comeback`: the return after a crash waits for room (#2215).

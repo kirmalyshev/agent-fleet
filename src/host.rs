@@ -45,6 +45,7 @@ mod ran;
 mod restart;
 mod retire;
 mod seat_move;
+mod seat_note;
 mod starts;
 mod succession;
 pub(crate) use succession::FINISH_HOLDS;
@@ -238,6 +239,8 @@ pub(crate) struct Host {
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
     /// The step of a coordinator's move that runs (#2227).
     moving: seat_move::Moving,
+    /// A look for the note of the coordinator's session is under way.
+    noting: std::sync::atomic::AtomicBool,
     /// Blockers whose job's end is being asked about, so that none is resolved twice.
     asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
@@ -718,6 +721,7 @@ impl Host {
             view: Mutex::default(),
             retiring_live: Mutex::default(),
             moving: Default::default(),
+            noting: Default::default(),
             asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
@@ -1568,7 +1572,10 @@ impl Host {
         let mut looked = Default::default();
         loop {
             tokio::select! {
-                _ = vt.tick() => self.watch_trees(&mut vanished).await,
+                _ = vt.tick() => {
+                    self.note_coordinator();
+                    self.watch_trees(&mut vanished).await;
+                }
                 _ = tick.tick() => {
                     self.keep_starts(&mut looked).await;
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
