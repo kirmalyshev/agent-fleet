@@ -1322,6 +1322,7 @@ impl Host {
                 succeeds: Some(true),
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
                 programs: Some(programs()),
@@ -1485,6 +1486,8 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
+                // Written once every reader has it (#2598).
+                heavy: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -6147,6 +6150,7 @@ pub(crate) mod tests {
                     succeeds: None,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: None,
                     with_cleanup: None,
                     programs: None,
