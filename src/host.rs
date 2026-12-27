@@ -330,6 +330,9 @@ pub(crate) struct Host {
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::rejects::Rejects>,
+    /// What told the session of an agent being replaced apart, before its replacement started
+    /// (`ended::in_the_way`), by its id.
+    pub(crate) noted: Mutex<HashMap<String, crate::ended::Held>>,
     /// Handoffs whose old pane was left up, and when each was last tried (`spawn.rs`).
     pub(crate) kept_panes: Mutex<HashMap<String, Option<Instant>>>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
@@ -763,6 +766,7 @@ impl Host {
             folded: Default::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
+            noted: Mutex::default(),
             kept_panes: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),

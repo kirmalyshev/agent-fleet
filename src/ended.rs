@@ -227,45 +227,51 @@ impl NotProved {
 
 /// Before the session in `pane` is replaced: what would refuse its end and does not pass by
 /// itself, as a turn or a shell does. That is a session which is not the pane's own and writes
-/// under its name, or records that cannot be read. Only looks.
-pub(crate) async fn in_the_way(sock: &Mux, pane: &str) -> Result<(), NotProved> {
+/// under its name, or records that cannot be read. Only looks. Returns what tells the pane's
+/// session apart now, for [`end_moved`]: the pane may not tell it later.
+pub(crate) async fn in_the_way(sock: &Mux, pane: &str) -> Result<Option<Held>, NotProved> {
     let held = held_in(sock, pane).await.map_err(NotProved::Unread)?;
     let Some(held) = held else {
-        return Ok(());
+        return Ok(None);
     };
-    match ask(&held, false) {
+    let found = match ask(&held, false) {
         Answer::Still { elsewhere, .. } => {
             let strangers: Vec<_> = elsewhere.into_iter().filter(|o| o.stranger).collect();
             may_end(&strangers, &[], SystemTime::now()).map_err(NotProved::Stands)
         }
         Answer::Ended => Ok(()),
         Answer::Unknown(why) => Err(NotProved::Unread(anyhow::anyhow!(why))),
-    }
+    };
+    found.map(|()| Some(held))
 }
 
 /// Ends what the program moved out of `pane`, waiting `turn` for one that is in a turn. A
-/// session still in its pane is left alone: closing the pane ends it.
+/// session still in its pane is left alone: closing the pane ends it. Both sessions are asked
+/// about: the one `noted` before the replacement was started, and the one the pane tells now. A
+/// session moved in between leaves a pane that tells none, or another.
 pub(crate) async fn end_moved(
     sock: &Mux,
     pane: &str,
+    noted: Option<&Held>,
     turn: Duration,
 ) -> Result<Vec<String>, NotProved> {
-    let held = held_in(sock, pane).await.map_err(NotProved::Unread)?;
-    let Some(held) = held else {
-        return Ok(Vec::new());
-    };
-    if !elsewhere(&held).map_err(NotProved::Unread)? {
-        return Ok(Vec::new());
-    }
-    let ended = async {
-        let left = finish_off(&held, false, turn, Duration::from_secs(1)).await?;
-        // Asked of a pane that still runs, `finish_off` leaves the last word to its caller.
-        if elsewhere(&held)? {
-            bail!("it still runs outside its pane");
+    let now = held_in(sock, pane).await.map_err(NotProved::Unread)?;
+    let mut left = Vec::new();
+    for held in noted.into_iter().chain(&now) {
+        if !elsewhere(held).map_err(NotProved::Unread)? {
+            continue;
         }
-        Ok(left)
-    };
-    ended.await.map_err(NotProved::Stands)
+        let ended = async {
+            let more = finish_off(held, false, turn, Duration::from_secs(1)).await?;
+            // Asked of a pane that still runs, `finish_off` leaves the last word to its caller.
+            if elsewhere(held)? {
+                bail!("it still runs outside its pane");
+            }
+            Ok(more)
+        };
+        left.extend(ended.await.map_err(NotProved::Stands)?);
+    }
+    Ok(left)
 }
 
 /// Ends what the program moved on, waiting `turn` for one that is in a turn, and proves that

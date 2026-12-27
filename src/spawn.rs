@@ -2116,13 +2116,24 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     // A replacement is not started where its predecessor could not be ended (#2506): refused
     // now it costs nothing, and the handoff can be asked again.
     if let Some(pane) = replaced_pane(host, state, r)
-        && let Err(no) = crate::ended::in_the_way(&host.cfg.mux, pane).await
-        // Records nobody can read hold only a name that goes over: two would lead.
-        && (matches!(no, NotProved::Stands(_)) || name_goes_over(state, r))
+        && let Some(old) = r.replaces.as_deref().map(|x| state.replaced_agent(x))
     {
-        let why = format!("the agent it replaces could not be ended: {:#}", no.why());
-        reject(host, id, sp, &why, state).await;
-        return;
+        match crate::ended::in_the_way(&host.cfg.mux, pane).await {
+            Ok(held) => {
+                let mut noted = host.noted.lock().unwrap();
+                match held {
+                    Some(held) => noted.insert(old.to_string(), held),
+                    None => noted.remove(old),
+                };
+            }
+            // Records nobody can read hold only a name that goes over: two would lead.
+            Err(no) if matches!(no, NotProved::Stands(_)) || name_goes_over(state, r) => {
+                let why = format!("the agent it replaces could not be ended: {:#}", no.why());
+                reject(host, id, sp, &why, state).await;
+                return;
+            }
+            Err(_) => {}
+        }
     }
     // The one rule for every start of the root: none while it sits in a chat or is on its way.
     if r.level == Some(Level::RootCoordinator) {
@@ -2256,7 +2267,7 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
                 // A newcomer's pane under the same id: nothing in it is the replaced agent's.
                 Some(pane) if held_by_another(host, &old.request.agent, pane).await => true,
                 Some(pane) => {
-                    crate::ended::end_moved(&host.cfg.mux, pane, Duration::ZERO)
+                    end_noted(host, &old.request.agent, pane, Duration::ZERO)
                         .await
                         .is_ok()
                         && close_replaced(host, old, None).await
@@ -2269,6 +2280,17 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
             false => kept.insert(id, Some(Instant::now())),
         };
     }
+}
+
+/// [`crate::ended::end_moved`] with what was noted of `agent` before its replacement started.
+pub(crate) async fn end_noted(
+    host: &Host,
+    agent: &str,
+    pane: &str,
+    turn: Duration,
+) -> Result<Vec<String>, NotProved> {
+    let noted = host.noted.lock().unwrap().get(agent).cloned();
+    crate::ended::end_moved(&host.cfg.mux, pane, noted.as_ref(), turn).await
 }
 
 /// Whether `pane` answers for someone who is not `agent`.
@@ -2531,8 +2553,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     if let Some((v, pane)) = view
                         .as_ref()
                         .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
-                        && let Err(no) =
-                            crate::ended::end_moved(&host.cfg.mux, pane, MOVED_TURN).await
+                        && let Err(no) = end_noted(host, old_agent, pane, MOVED_TURN).await
                     {
                         match no {
                             NotProved::Unread(why) if !name_goes_over(&v.state, r) => {
@@ -7840,13 +7861,17 @@ profile = "devin"
 
         /// The second session: `moved` from the pane's own, or nobody's.
         fn second(&self, moved: bool) {
-            let worker = json!({ "sessionId": "second", "replPid": self.shells[1].id(),
+            Self::write_second(&self.dir, self.shells[1].id(), moved);
+        }
+
+        fn write_second(dir: &Path, pid: u32, moved: bool) {
+            let worker = json!({ "sessionId": "second", "replPid": pid,
                 "startedAt": Utc::now().timestamp_millis(),
                 "dispatch": { "source": "shell" } });
             let all = json!({ "proto": 1, "workers": { "second01": worker } });
-            std::fs::write(self.dir.join("daemon/roster.json"), all.to_string()).unwrap();
+            std::fs::write(dir.join("daemon/roster.json"), all.to_string()).unwrap();
             if moved {
-                let job = self.dir.join("jobs/second01");
+                let job = dir.join("jobs/second01");
                 std::fs::create_dir_all(&job).unwrap();
                 let state = json!({ "state": "idle", "sessionId": "second",
                     "movedFromSessionId": "old" });
@@ -7989,6 +8014,40 @@ profile = "devin"
         close_kept(&host, &state).await;
         let calls = stub.calls();
         assert!(calls.contains(&"pane.close".into()), "{calls:?}");
+    }
+
+    /// #2506: the program moves the old session away while its replacement is being started. The
+    /// pane then tells another session, and the one noted first is still asked about.
+    #[tokio::test]
+    async fn a_session_moved_during_its_handover_is_still_asked_about() {
+        if crate::platform::environ(std::process::id()).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let records = Records::new(dir.path());
+        let (host, stub, r, mut state) = handoff_of_a_claude(dir.path(), &records).await;
+        let (folder, pane, second) = (
+            records.dir.clone(),
+            records.shells[0].id(),
+            records.shells[1].id(),
+        );
+        *stub.on_call.lock().unwrap() = Some(Box::new(move |method| {
+            if method != "workspace.create" {
+                return;
+            }
+            let now = Utc::now().timestamp_millis();
+            let list = json!({ "pid": pane, "sessionId": "list", "startedAt": now });
+            let file = folder.join(format!("sessions/{pane}.json"));
+            std::fs::write(file, list.to_string()).unwrap();
+            Records::write_second(&folder, second, true);
+        }));
+
+        ask_and_run(&host, &r, &mut state).await;
+
+        let calls = stub.calls();
+        assert!(calls.contains(&"workspace.create".into()), "{calls:?}");
+        assert!(!calls.contains(&"pane.close".into()), "{calls:?}");
     }
 
     /// #2506: records nobody can read hold a name that goes over, not a plain agent.

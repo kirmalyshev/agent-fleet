@@ -94,7 +94,7 @@ impl Host {
         // The name is taken only from a session that cannot go on outside its pane (#2506):
         // there it would still write as the name.
         if let Some(pane) = held.and_then(|a| self.movable_pane(a)) {
-            crate::ended::end_moved(&self.cfg.mux, pane, Duration::ZERO)
+            crate::spawn::end_noted(self, &due.name, pane, Duration::ZERO)
                 .await
                 .map_err(crate::ended::NotProved::why)
                 .with_context(|| format!("{} may run on outside its pane", due.name))?;
