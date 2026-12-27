@@ -2481,11 +2481,20 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         // This group never leaves on TERM: the stop waits the whole grace.
         SHORT_STOP_GRACE.set(Some(Duration::from_secs(2)));
         let mut child = Command::new("sh")
-            .args(["-c", "trap '' TERM; sleep 60"])
+            .args(["-c", "trap '' TERM; echo ready; sleep 60"])
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
         let pid = child.id();
+        // Read before the stop: a TERM that comes before the trap is set ends `sh` (#2536).
+        let mut ready = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut ready,
+        )
+        .unwrap();
+        assert_eq!(ready, "ready\n");
         std::thread::spawn(move || child.wait());
         let started = Procs::read()
             .0
