@@ -1228,7 +1228,9 @@ waits in the queue. A desktop, a machine on AC and one whose power cannot be rea
 mouse's or a phone's battery is not the machine's.
 
 The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
-after those once when AC is back. This happens without `[heavy]` too.
+after those once when AC is back. This happens without `[heavy]` too. A tell right after the
+machine slept on battery says so, so that alarms after a wake are not taken for something else.
+The hosts listing and the board show a host's charge while it is on battery.
 
 Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
 line before a rollback: an older binary refuses the file):

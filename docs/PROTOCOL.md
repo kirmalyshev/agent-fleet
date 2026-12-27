@@ -1917,7 +1917,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `[heavy]`, and tells the root coordinator once when on battery at 20% or less, once at 10% or
   less (`BLOCKED`, with the charge and how many wait in the queue, no command line), and, only after such a tell, once
   that AC is back (`INFO`). What was told is kept in `battery.json` in the host's data dir, so a
-  restart says nothing twice. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  restart says nothing twice. A tell made within 30 min after the looks stopped for over 5 min,
+  the last one on battery, says from when and at what charge (the machine slept or the host was
+  stopped): in memory only, so a host that died with the battery says nothing of it. The look's
+  reading goes in `host.health` as `machine.power`, left out where there is no battery or it
+  cannot be read; `ps` hosts and the board say "on battery at N%", and `doctor` has a `battery`
+  finding at 20% or less, which rings nobody. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -1940,6 +1945,7 @@ how many worktrees may hold any of a set of resources at once.
 |---|---|
 | `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and, only when nothing keeps it (`recommend::keeps`) and no hold is on it, says to close its task so that the cleanup takes it, or by hand to ask the person (`ask retire`). The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `skipped` | `doctor` ran past its 60 s budget: names the checks of this machine's disks and programs it did not do (temp dirs and folders, scratchpads, connected repos, build folders, browser tabs, caches; `--apply`'s cache cleanup always runs) |
+| `battery` | a host whose last report says it runs on its battery at 20% or less: a person plugs it in (#2472). It rings nobody: the host's own watch tells the coordinator at 20% and at 10% |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `session-records` | records of a program's sessions, in the config folder of `doctor`'s own environment, that cannot be read in two looks half a second apart: how many and the first. A handoff or `coordinator rotate` may then not prove that the old session ended |
 | `stale` | an agent idle, done or blocked for 2 h |

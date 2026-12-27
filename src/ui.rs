@@ -279,6 +279,13 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
                 .chain(&h.mux_down)
                 .chain(&pressure)
                 .cloned()
+                .chain(
+                    h.machine
+                        .as_ref()
+                        .and_then(|m| m.power)
+                        .filter(|_| crate::doctor::host_live(h.ts, now))
+                        .and_then(|p| p.words()),
+                )
                 .collect::<Vec<_>>()
                 .join("; ")
         );
@@ -1132,6 +1139,8 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
                 gb(m.memory_total)
             )
         });
+        let battery = x.machine.as_ref().and_then(|m| m.power?.words());
+        let battery = battery.map_or_else(String::new, |w| format!("  {w}"));
         let pressure = x.pressure(&crate::state::Limits::default());
         let pressure = if pressure.is_empty() {
             String::new()
@@ -1140,7 +1149,7 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
         };
         let _ = writeln!(
             out,
-            "{h}  disk {:.1}/{:.1} GB free  agents {}  commit {}  ({} ago){machine}{pressure}",
+            "{h}  disk {:.1}/{:.1} GB free  agents {}  commit {}  ({} ago){machine}{battery}{pressure}",
             gb(x.disk_free),
             gb(x.disk_total),
             x.agents,

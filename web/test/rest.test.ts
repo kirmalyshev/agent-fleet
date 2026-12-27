@@ -52,3 +52,13 @@ test('only a failure not ended well since is wrong now, and it says what to do',
   assert.equal(toDo(studio.recent[0]), 'Nothing to do.');
   assert.match(toDo(studio.recent[1]), /pane/);
 });
+
+test('a host on battery says its charge, and one on AC or without a battery says nothing', () => {
+  const r = rest();
+  const m = {cores: 1, load1: 0, load5: 0, load15: 0, memory_used: 0, memory_total: 0};
+  const said = (power?: {on_battery: boolean; percent: number}) => {
+    r.state.hosts.studio.machine = {...m, power};
+    return hostRows(r, null, 'studio')[0].battery;
+  };
+  assert.deepEqual([said({on_battery: true, percent: 19}), said({on_battery: false, percent: 19}), said()], ['on battery at 19%', '', '']);
+});
