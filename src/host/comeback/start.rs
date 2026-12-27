@@ -665,6 +665,7 @@ impl Host {
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "that return after a crash is over".into(),
+                standing: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }

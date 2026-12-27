@@ -595,6 +595,7 @@ fn the_book_has_what_was_written_before_it_was_read_and_after() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         })
     };
     let state = h.state.clone();
@@ -621,6 +622,7 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         }),
     );
     let strike = json!({"do": "strike", "note": note});
@@ -733,6 +735,7 @@ fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
             said: said.into(),
             corrects: None,
             changes: None,
+            standing: None,
         })
     };
     let envelope = |body| {
@@ -776,6 +779,7 @@ fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer()
             said: "chat".into(),
             corrects: None,
             changes,
+            standing: None,
         })
     };
     let first = lead_says(&mut h, note("one", None));
@@ -845,6 +849,7 @@ async fn the_second_of_two_strikes_or_marks_is_refused_while_the_first_waits() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         }),
     );
     bed.closed.store(true, std::sync::atomic::Ordering::SeqCst);

@@ -1,6 +1,6 @@
 // "What you told your leads" (#2584): what a lead wrote down as said by the person, the newest
 // open on the goals page and all of them behind "All notes". "That is wrong" takes one back.
-import {useEffect, useState} from 'react';
+import {useEffect, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -15,6 +15,7 @@ import {pressId} from '../answers.ts';
 import {GOAL_PATHS, MAX_CHARS, type GoalsBoard, type Note, type Notes} from '../goals.ts';
 import {postPress} from '../goalsPress.ts';
 import {dayTime, short} from '../goalsView.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Failed, usePress} from './GoalActs.tsx';
 import {Dim, Words} from './goalParts.tsx';
@@ -27,8 +28,11 @@ export const NOTES_ADDRESS = '#goals/notes';
 /** `task:owner/repo/12` as `owner/repo#12`. */
 const taskName = (id: string) => id.replace(/^task:/, '').replace(/\/(\d+)$/, '#$1');
 
-function about(n: Note): string {
-  if (n.task) return `About ${taskName(n.task.id)}${n.task.title ? `, ${n.task.title}` : ''}`;
+function about(n: Note): ReactNode {
+  if (n.task) {
+    const name = taskName(n.task.id);
+    return <>About {n.task.url ? <ExtLink href={n.task.url} type="supporting">{name}</ExtLink> : name}{n.task.title ? `, ${n.task.title}` : ''}</>;
+  }
   return n.goal ? `About the goal: ${n.goal.text}` : `About all of ${n.project}`;
 }
 

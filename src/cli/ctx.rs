@@ -253,7 +253,28 @@ impl Ctx {
             .map_or(self.cli.project.clone(), |(p, _)| p.to_string())
     }
 
+    /// The agent whose session this one was moved from (#2619): the pane variables are then
+    /// those of whoever started the daemon.
+    fn moved_from(&self) -> Option<Actor> {
+        let var = |k: &str| std::env::var(k).ok();
+        let env = var("AGENT_FLEET_AGENT");
+        // A typed `--as` stands.
+        if self.cli.me.is_some() && self.cli.me != env {
+            return None;
+        }
+        match crate::whose::whose(&var, Some(&self.paths.dir)) {
+            crate::whose::Whose::Agent { id, .. } => Some(Actor {
+                kind: ActorKind::Agent,
+                id,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn me(&self) -> Result<Actor> {
+        if let Some(agent) = self.moved_from() {
+            return Ok(agent);
+        }
         if let Some(id) = &self.cli.me {
             return Ok(Actor {
                 kind: ActorKind::Agent,
@@ -323,6 +344,9 @@ impl Ctx {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SOCKET_PATH").is_ok();
+        if let Some(agent) = self.moved_from() {
+            return Ok(agent);
+        }
         if !in_pane && self.chat_agent().is_none() {
             return self.me().await;
         }

@@ -26,6 +26,7 @@ use crate::lock::Held;
 use crate::sweep::{Keep, Phrase};
 
 mod kept;
+pub(crate) mod mux_left;
 mod serve;
 
 pub(crate) use kept::DIR as KEPT_DIR;
@@ -758,6 +759,10 @@ pub(crate) fn open_pr_keeps(
     agent: &str,
     open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
 ) -> Option<String> {
+    // Its retire closes the pane alone: the tree and its PR are the successor's (#2698).
+    if state.superseded(agent).is_some() {
+        return None;
+    }
     let Some(sp) = crate::state::find_spawn(state, agent) else {
         return Some(format!(
             "{agent} has no spawn record to name its repository"
@@ -875,7 +880,15 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
     {
         s += &format!("  {l}\n");
     }
-    s += &format!("decide: {decide_cmd} --decide=delete|keep|stash");
+    // By name, an agent's retire needs the person's card too (#2674).
+    let card = match decide_cmd.contains("--worktree") {
+        true => "",
+        false => "; an agent adds --card <id>",
+    };
+    s += &format!(
+        "decide: {decide_cmd} --decide=stash|keep (stash loses nothing{card})\n\
+         deleting it is a person's own command, outside every agent: {decide_cmd} --decide=delete"
+    );
     s
 }
 
@@ -925,6 +938,9 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let file = dir.join(format!("{}-{stamp}.patch", name.replace('/', "-")));
+    if let Some(line) = tree_line(&crate::scan::real(&wt.to_string_lossy())) {
+        patch.splice(0..0, line.into_bytes());
+    }
     std::fs::write(&file, &patch).with_context(|| format!("write {}", file.display()))?;
     // Proof it gives the work back: applied to HEAD in a scratch index, never this tree's.
     let index = dir.join(format!(".check-{stamp}.index"));
@@ -941,6 +957,122 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         bail!("the patch does not apply back to HEAD");
     }
     Ok(file)
+}
+
+/// The first line of a saved patch, naming the tree it was saved from: `git apply` skips what
+/// stands before the first `diff --git`. `None` for a path one line cannot hold.
+fn tree_line(tree: &str) -> Option<String> {
+    (!tree.contains(['\n', '\r'])).then(|| format!("agent-fleet-tree: {tree}\n"))
+}
+
+/// What an answer for a gone tree `wt` says of the work saved from it (#2714): the patches under
+/// `dir` whose first line names it, and a commits patch under one of `names`, those written since
+/// `since`. A retire cut after the removal told nobody. Never an error: what could not be looked
+/// at is said.
+fn saved_work(
+    dir: Result<PathBuf>,
+    wt: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    names: &[&str],
+) -> String {
+    // As `save_patch` resolved it, with the tree itself gone.
+    let path = Path::new(wt);
+    let tree = match (path.parent(), path.file_name()) {
+        (Some(up), Some(name)) => Path::new(&crate::scan::real(&up.to_string_lossy()))
+            .join(name)
+            .to_string_lossy()
+            .into_owned(),
+        _ => wt.to_string(),
+    };
+    let mut unread = None;
+    let found = dir.and_then(|d| patches_of(&d, &tree, since, names, &mut unread));
+    let (changes, commits) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            unread = Some(format!("{e:#}"));
+            Default::default()
+        }
+    };
+    let list = |files: &[PathBuf]| {
+        let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+        files.join(", ")
+    };
+    let mut out = String::new();
+    if !changes.is_empty() {
+        let files = list(&changes);
+        out += &format!("\nuncommitted changes saved from it: {files} (on this host)");
+    }
+    if !commits.is_empty() {
+        let files = list(&commits);
+        out += &format!("\ncommits saved under its name: {files} (on this host)");
+    }
+    if let Some(why) = unread {
+        out += &format!("\nsaved work not looked for: {why}");
+    }
+    out
+}
+
+/// `saved_work`'s two lists. Only regular `*.patch` files (no link is followed), and of one only
+/// as much of its first line as would name `tree`. A file that cannot be read is told in
+/// `unread`, the others still looked at.
+fn patches_of(
+    dir: &Path,
+    tree: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    names: &[&str],
+    unread: &mut Option<String>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    use std::io::Read;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    // Room for a clock that runs ahead of the one that wrote the spawn: a patch left out is
+    // worse than an older one named, whose time is in its name.
+    let since = since.map(|t| std::time::SystemTime::from(t - chrono::Duration::minutes(10)));
+    let line = tree_line(tree);
+    let commits_names: Vec<String> = names
+        .iter()
+        .map(|n| format!("{}-commits.patch", n.replace('/', "-")))
+        .collect();
+    let (mut changes, mut commits) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+        let file = entry.path();
+        if file.extension().is_none_or(|x| x != "patch") {
+            continue;
+        }
+        // Neither look follows a link.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                *unread = Some(format!("{}: {e}", file.display()));
+                continue;
+            }
+        };
+        if !meta.is_file() || since.is_some_and(|s| meta.modified().is_ok_and(|m| m < s)) {
+            continue;
+        }
+        if commits_names
+            .iter()
+            .any(|n| entry.file_name().as_os_str() == std::ffi::OsStr::new(n))
+        {
+            commits.push(file);
+        } else if let Some(line) = &line {
+            let mut head = Vec::new();
+            let read = std::fs::File::open(&file)
+                .and_then(|f| f.take(line.len() as u64).read_to_end(&mut head));
+            match read {
+                Ok(_) if head == line.as_bytes() => changes.push(file),
+                Ok(_) => {}
+                Err(e) => *unread = Some(format!("{}: {e}", file.display())),
+            }
+        }
+    }
+    changes.sort();
+    commits.sort();
+    Ok((changes, commits))
 }
 
 /// The `ahead` commits `rev-list HEAD --not --remotes` counts, as one `git am` patch under
@@ -1022,19 +1154,7 @@ pub async fn run_hook(
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
-            if let Some(why) = script_refuses(checkout, Some(script)) {
-                return Err(Keep::problem(format!("{why}; nothing removed")).into());
-            }
-            // Again after `assess`: written since, it would go with the script's removal. A
-            // script found by its place also gets no locked tree, whichever path came here.
-            let refused = if script == REPO_RETIRE {
-                removal_refuses(wt, reviewer)
-            } else {
-                work_refuses(Path::new(wt), reviewer)
-            };
-            if let Some(why) = refused {
-                return Err(Keep::work(format!("{why}; nothing removed")).into());
-            }
+            script_may_run(checkout, wt, script, reviewer)?;
             let why = match table_or_why(crate::scan::table_wait().await) {
                 Ok(mut procs) => {
                     procs.0.retain(|pid, _| !leave.contains(pid));
@@ -1046,9 +1166,6 @@ pub async fn run_hook(
                 return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
             let (path, args) = crate::fleet_config::command_in(checkout, script);
-            if !path.is_file() {
-                bail!("retire script {script:?} is not in {}", checkout.display());
-            }
             let mut cmd = tokio::process::Command::new(&path);
             cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
@@ -1095,7 +1212,7 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
+    let out = crate::kill::limited_in_group(cmd, script_limit())
         .await
         .with_context(|| format!("{what} did not start or finish; nothing removed"))?;
     if !out.status.success() {
@@ -1123,8 +1240,141 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
-/// The script of a removal that stays its caller's own (`hold`).
-const CALLER_HOOK: &str = ".agent-fleet/hook";
+/// The `hook` of a checkout as `caller_script` runs it, when there is no retire script.
+const CALLER_HOOK: &str = ".agent-fleet/hook retire";
+
+/// How long a repository's script may run before it, and what it started, are ended.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own limit, so that one that hangs a script does not take five minutes.
+    pub(crate) static SCRIPT_LIMIT_HERE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn script_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = SCRIPT_LIMIT_HERE.get() {
+        return limit;
+    }
+    SCRIPT_LIMIT
+}
+
+/// What of the repository's own removes a tree for a caller's own removal (`dev clean`, the
+/// idle sweep, the TUI `x`): the script `agent-fleet retire` picks (`script_of`), else an
+/// executable `.agent-fleet/hook`, run as `hook retire`. `None`: the caller removes the tree.
+/// Err: a fleet.toml that cannot be read, so the tree is kept.
+pub fn caller_script(
+    checkout: &Path,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only a file that names a script, or cannot be read, is loaded: the machine's may list
+    // repositories and settings and nothing else.
+    let names = |t: toml::Table| match t.get("retire") {
+        Some(toml::Value::String(_)) => true,
+        Some(toml::Value::Table(t)) => t.contains_key("script"),
+        Some(_) => true,
+        None => false,
+    };
+    let may_name = |dir: &Path| match std::fs::read_to_string(dir.join("fleet.toml")) {
+        Ok(src) => src.parse::<toml::Table>().map_or(true, names),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let configured = may_name(&checkout.join(".agent-fleet")) || machine.is_some_and(may_name);
+    let cfg = configured
+        .then(|| crate::fleet_config::load_in(checkout, machine))
+        .transpose()
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    let hooked = || {
+        std::fs::metadata(checkout.join(".agent-fleet/hook"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    Ok(script_of(cfg.as_ref().map(|c| &c.0), checkout)
+        .map(str::to_string)
+        .or_else(|| hooked().then(|| CALLER_HOOK.to_string())))
+}
+
+/// Why a removal that stays its caller's own left the tree there.
+#[derive(Debug)]
+pub struct NotRemoved {
+    pub why: Keep,
+    /// A script ran past its limit: the repository's other trees wait for the next pass.
+    pub ran_past: bool,
+}
+
+impl From<Keep> for NotRemoved {
+    fn from(why: Keep) -> Self {
+        NotRemoved {
+            why,
+            ran_past: false,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.why.fmt(f)
+    }
+}
+
+/// What `run_hook` asks before it starts `script`, readable before a caller stops anything.
+pub fn script_may_run(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    reviewer: bool,
+) -> std::result::Result<(), Keep> {
+    if let Some(why) = script_refuses(checkout, Some(script)) {
+        return Err(Keep::problem(format!("{why}; nothing removed")));
+    }
+    // Again after `assess`: written since, it would go with the script's removal. A script
+    // found by its place also gets no locked tree, whichever path came here.
+    let refused = if script == REPO_RETIRE {
+        removal_refuses(wt, reviewer)
+    } else {
+        work_refuses(Path::new(wt), reviewer)
+    };
+    if let Some(why) = refused {
+        return Err(Keep::work(format!("{why}; nothing removed")));
+    }
+    if !crate::fleet_config::command_in(checkout, script)
+        .0
+        .is_file()
+    {
+        return Err(Keep::plain(format!(
+            "retire script {script:?} is not in {}",
+            checkout.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `script` (`caller_script`) on `wt` as `agent-fleet retire` does, under the retire locks
+/// `held`. Ok only once the tree is gone; then its dev slot is freed, and the line says what
+/// could not be. The fleet removes nothing here itself.
+pub async fn run_caller_script(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    held: &(Held, Held),
+) -> std::result::Result<Option<String>, NotRemoved> {
+    // A gone tree no longer resolves to the path its dev slot is claimed by.
+    let real = crate::scan::real(wt);
+    run_hook(checkout, wt, Some(script), &[], &held.1, false, &[])
+        .await
+        .map_err(|e| NotRemoved {
+            ran_past: e.downcast_ref::<crate::kill::TimedOut>().is_some(),
+            why: Keep::of_error(&e),
+        })?;
+    if Path::new(wt).try_exists().ok() != Some(false) {
+        return Err(Keep::plain(format!("tree still on disk after its removal: {wt}")).into());
+    }
+    Ok(crate::dev::release(Path::new(&real))
+        .err()
+        .map(|e| format!("dev slot not freed yet: {e:#}")))
+}
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -3087,13 +3337,13 @@ async fn guarded_leaving(
 
 /// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
 /// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
-/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
-/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+/// uncommitted change. `Ok(None)`: the tree is already gone. `script` (`caller_script`) judges
+/// the tree as it does for `read`. Err is the line to show (#120).
 pub async fn hold(
     checkout: &Path,
     wt: &str,
     base: &str,
-    hook: bool,
+    script: Option<&str>,
     wait: Duration,
 ) -> std::result::Result<Option<(Held, Held)>, String> {
     let tree = Path::new(wt);
@@ -3103,7 +3353,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(CALLER_HOOK),
+        script,
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",
@@ -3380,6 +3630,82 @@ fn retire_points_back(
     )
 }
 
+/// #2437: the pane of a borrowed reviewer that is older than its failed request. The newest
+/// earlier spawn of its id that was answered ok names it, nothing ended that incarnation since,
+/// no other agent reports that pane, and the multiplexer shows it there now, in the author's
+/// tree. `None`: not proved. `Err`: proved, but the pane is not one to close now.
+async fn earlier_pane(
+    h: &Here<'_>,
+    sp: &crate::state::Spawn,
+    mux: &Mux,
+) -> Option<std::result::Result<String, &'static str>> {
+    let id = &sp.request.agent;
+    let up = h.state.agents.get(id)?;
+    let pane = up.pane.as_deref()?;
+    let tree = sp.request.worktree.as_deref()?;
+    let was = h
+        .state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == *id && s.since < sp.since)
+        .filter(|s| s.result().is_some_and(|r| r.ok))
+        .max_by_key(|s| s.since)?;
+    let ended = !matches!(was.handoff, crate::handoff::Handoff::None)
+        || h.state.retires_of(id).any(|r| {
+            r.since >= was.since && r.closed().is_some_and(|(outcome, _)| outcome.removed())
+        });
+    let shared = h
+        .state
+        .agents
+        .iter()
+        .any(|(a, x)| a != id && x.host == h.host && x.pane.as_deref() == Some(pane));
+    if was.request.host != h.host
+        || was.result()?.pane.as_deref() != Some(pane)
+        || was.request.worktree.as_deref() != Some(tree)
+        || ended
+        || shared
+    {
+        return None;
+    }
+    let seen = Some((up.life.as_str(), Some(pane)));
+    crate::mux::proven_pane(mux, &sp.request.name, Some(tree), was.since, seen)
+        .await
+        .ok()?;
+    Some(pane_quiet(mux, up, pane).await.map(|()| pane.to_string()))
+}
+
+/// Restart's checks before it types into a pane, here before one is closed: nothing typed and
+/// unsent, nothing running, and a screen that can be read.
+async fn pane_quiet(
+    mux: &Mux,
+    up: &crate::state::Agent,
+    pane: &str,
+) -> std::result::Result<(), &'static str> {
+    if up.state == crate::event::AgentState::Working {
+        return Err("it is working");
+    }
+    let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = crate::mux::herdr_call(mux, "agent.read", params).await;
+    let Ok(Some(ansi)) = got.map(|v| v["read"]["text"].as_str().map(str::to_string)) else {
+        return Err("its screen cannot be read");
+    };
+    let kind = up.kind.as_deref().unwrap_or_default();
+    match crate::program::screen::typed(kind, &ansi) {
+        Some(false) => {}
+        Some(true) => return Err("its prompt line holds an unsent draft"),
+        None => return Err("its prompt line is not on the screen (a dialog?)"),
+    }
+    let plain = crate::program::screen::plain(&ansi);
+    if crate::program::screen::session_list(Some(kind), &plain) {
+        return Err("its pane shows the program's list of sessions");
+    }
+    if crate::stuck::background_shell(&plain) {
+        return Err("a background shell of it still runs");
+    }
+    Ok(())
+}
+
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::agent_id::short(&sp.request.agent);
@@ -3435,12 +3761,28 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 match proof {
                     Ok(p) => Some(p),
                     Err(missing) => {
-                        return Ok(done(
-                            RetireOutcome::Refused,
-                            format!(
-                                "{agent}: its spawn has no pane on record, and {missing}; nothing closed"
-                            ),
-                        ));
+                        let earlier = match h.sock.as_ref() {
+                            Some(s) => earlier_pane(h, sp, s).await,
+                            None => None,
+                        };
+                        let why = match earlier {
+                            Some(Ok(p)) => Ok(p),
+                            Some(Err(busy)) => Err(format!("its pane is proved, and {busy}")),
+                            None => Err(format!("its spawn has no pane on record, and {missing}")),
+                        };
+                        match why {
+                            Ok(p) => Some(p),
+                            Err(why) => {
+                                return Ok(done(
+                                    RetireOutcome::Refused,
+                                    format!(
+                                        "{agent}: {why}; nothing closed. A person looks at its pane \
+                                         and, with no half-written text and no running command \
+                                         in it, closes it; the cleanup does the rest"
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -3866,7 +4208,16 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => gone_done(&wt, &clean.stopped),
+        Outcome::Gone => gone_done(
+            &wt,
+            &clean.stopped,
+            &saved_work(
+                Ok(patches.clone()),
+                &wt,
+                Some(sp.since),
+                &names_of(&wt, Some(sp)),
+            ),
+        ),
         Outcome::Refused(why) => Done {
             ok: false,
             outcome: RetireOutcome::Refused,
@@ -3906,19 +4257,59 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     for (id, _) in &superseded {
         notes.extend(stop_detached(h.state, h.host, id).await);
     }
-    Ok(gone_done(wt, &notes.join("; ")))
+    let saved = saved_work(
+        patches_of_spawn(h),
+        wt,
+        Some(h.sp.since),
+        &names_of(wt, Some(h.sp)),
+    );
+    Ok(gone_done(wt, &notes.join("; "), &saved))
+}
+
+/// Where this retire's `stash` writes, for an answer that stashes nothing.
+fn patches_of_spawn(h: &Here<'_>) -> Result<PathBuf> {
+    let repo = &h.sp.request.repo;
+    let registered = h
+        .machine
+        .as_deref()
+        .map(crate::fleet_config::registered)
+        .transpose()?
+        .and_then(|mut r| r.remove(repo));
+    let checkout = checkout_for(repo, registered, h.cwd_checkout.clone())?;
+    // None at all is no error here: `--worktree` stashes without one too.
+    let named = |d: &Path| d.join("fleet.toml").exists();
+    let cfg = if named(&checkout.join(".agent-fleet")) || h.machine.as_deref().is_some_and(named) {
+        Some(crate::fleet_config::load_in(&checkout, h.machine.as_deref())?.0)
+    } else {
+        None
+    };
+    let home = crate::tmpdir::home();
+    let patches = cfg.as_ref().and_then(|c| c.retire_patches.as_deref());
+    patches_dir(patches, home.as_deref(), h.data_dir)
+}
+
+/// The names a sweep may have saved `wt`'s commits under: its directory's and its branch's.
+fn names_of<'a>(wt: &'a str, sp: Option<&'a crate::state::Spawn>) -> Vec<&'a str> {
+    let dir = Path::new(wt).file_name().and_then(|n| n.to_str());
+    let branch = sp.map(|s| {
+        let answered = s.result().and_then(|r| r.branch.as_deref());
+        answered.unwrap_or(&s.request.branch)
+    });
+    dir.into_iter()
+        .chain(branch.filter(|b| !b.is_empty()))
+        .collect()
 }
 
 /// The tree was already gone. `notes` says what stopping the agent's jobs came to: the fold
 /// drops its keeps on this answer, so a process left running must be named here.
-fn gone_done(wt: &str, notes: &str) -> Done {
+fn gone_done(wt: &str, notes: &str, saved: &str) -> Done {
     let tail = match notes {
         "" => String::new(),
         n => format!(" ({n})"),
     };
     done(
         RetireOutcome::Gone,
-        format!("{wt} was already retired{tail}"),
+        format!("{wt} was already retired{tail}{saved}"),
     )
 }
 
@@ -4598,7 +4989,10 @@ async fn try_path(
             close_unrecorded(u, sock, h.wt).await?;
             notes = stop_detached(h.state, h.host, &u.agent).await;
         }
-        return Ok(gone_done(h.wt, &notes.join("; ")));
+        // No repository to ask where its `stash` writes: the default place is looked in.
+        let patches = patches_dir(None, None, h.data_dir);
+        let saved = saved_work(patches, h.wt, None, &names_of(h.wt, None));
+        return Ok(gone_done(h.wt, &notes.join("; "), &saved));
     }
     // A refusal with an `up` agent still retires the agent — the pane closes and the answer
     // names the tree it left and why (#903); `--worktree` keeps the plain refusal. A
@@ -5014,7 +5408,10 @@ async fn try_path(
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => gone_done(&wt, &clean.stopped),
+        Outcome::Gone => {
+            let saved = saved_work(Ok(patches.clone()), &wt, None, &names_of(&wt, None));
+            gone_done(&wt, &clean.stopped, &saved)
+        }
         Outcome::Refused(why) => done(RetireOutcome::Refused, why.to_string()),
     })
 }
@@ -5263,11 +5660,34 @@ mod tests {
         );
         let wt = f.wt.to_str().unwrap();
         let wait = std::time::Duration::from_secs(5);
-        let why = hold(&f.co, wt, "origin/main", true, wait)
+        let why = hold(&f.co, wt, "origin/main", Some(CALLER_HOOK), wait)
             .await
             .err()
             .unwrap();
         assert!(why.contains("commits on no branch"), "{why}");
+    }
+
+    /// #2034: a machine file that names no script needs to be no whole config; one that cannot
+    /// be read keeps the trees.
+    #[test]
+    fn a_callers_script_is_asked_only_of_a_file_that_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, machine) = (dir.path().join("repo"), dir.path().join("machine"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        let file = machine.join("fleet.toml");
+        for src in [
+            "[repos]\n",
+            "[repos]\n[retire]\nby_agents = true\n",
+            "[retire]\ntranscripts = \"delete\"\n",
+        ] {
+            std::fs::write(&file, src).unwrap();
+            assert_eq!(caller_script(&repo, Some(&machine)), Ok(None), "{src}");
+        }
+        // A folder under the name: no file to read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(caller_script(&repo, Some(&machine)).is_err());
     }
 
     /// #2631: what a retire takes from memory is no freed disk, to this hub or an older one,
@@ -5927,6 +6347,196 @@ mod tests {
         }
     }
 
+    const REVIEWER: &str = "agent:h/s/s-rv1-01234567";
+    const IDLE_BOX: &str = "────────────────────\n❯ \n────────────────────\n";
+
+    /// The state of #2437: a borrowed reviewer whose first spawn was answered ok in pane `p9`,
+    /// up since then, and a later request for it that was answered failed.
+    fn older_reviewer(f: &Fx) -> (crate::state::State, crate::state::Spawn) {
+        let author = "agent:h/s/t-1";
+        f.mark(author);
+        let (mut s, _) = spawned_in(f, author);
+        let mut request = s.spawns["e1"].request.clone();
+        request.agent = REVIEWER.into();
+        request.name = "s-rv1-01234567".into();
+        request.worktree = Some(f.wt().into());
+        request.why = format!("{author} READY o/r#1 at 01234567; profile p has review = \"s\"");
+        let now = chrono::Utc::now();
+        let answered = |minutes: i64, ok: bool| {
+            let at = now - chrono::Duration::minutes(minutes);
+            let result = crate::event::SpawnResult {
+                branch: None,
+                agent: REVIEWER.into(),
+                ok,
+                pane: ok.then(|| "p9".into()),
+                worktree: ok.then(|| f.wt().into()),
+                error: (!ok).then(|| "no host recorded a start of this request".into()),
+            };
+            crate::state::Spawn::requested(request.clone(), "host:h".into(), "p".into(), at)
+                .with_answer_for_test(Some(result), Some(at))
+        };
+        s.spawns.insert("rv0".into(), answered(120, true));
+        let failed = answered(30, false);
+        s.spawns.insert("rv1".into(), failed.clone());
+        let mut up = crate::spawn::tests::live_agent();
+        let born = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+        up.life = ulid::Ulid::from_datetime(born).to_string();
+        up.kind = Some("claude".into());
+        up.pane = Some("p9".into());
+        s.agents.insert(REVIEWER.into(), up);
+        (s, failed)
+    }
+
+    /// A multiplexer that shows the reviewer in pane `p9`, in `cwd`, with `screen`.
+    fn reviewer_herdr(dir: &Path, cwd: &str, screen: &str) -> (Mux, Calls) {
+        let got = serde_json::json!({ "id": "fleet", "result": { "agent": {
+            "agent": "claude", "name": "s-rv1-01234567", "pane_id": "p9", "cwd": cwd } } });
+        let read = serde_json::json!({ "id": "fleet", "result": { "read": { "text": screen } } });
+        herdr_script(
+            dir,
+            &[
+                ("agent.get", got.to_string().leak()),
+                ("agent.read", read.to_string().leak()),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn an_older_reviewer_is_closed_on_its_earlier_answer_and_its_author_retires_next() {
+        let f = fx();
+        let (mut s, rv) = older_reviewer(&f);
+        let author = s.spawns["e1"].clone();
+        let url = "https://github.com/o/r.git";
+        sh(&f.co, &["remote", "add", "origin", url]);
+        // As pushed: the author's tree holds nothing no remote has.
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        crate::spawn::tests::fleet_toml(&f.co);
+        let (sock, calls) = reviewer_herdr(f.co.parent().unwrap(), f.wt(), IDLE_BOX);
+        let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["agent.get", "agent.read", "pane.close"]
+        );
+        assert!(f.wt.exists(), "the tree is the author's");
+
+        s.agents.remove(REVIEWER);
+        s.agents.insert_away(REVIEWER.into(), chrono::Utc::now());
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _) = herdr(dir.path());
+        let d = run_here(&here_with(&f, &s, &author, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists(), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn an_older_reviewer_stays_without_the_proof_or_with_something_in_its_pane() {
+        type Change = fn(&mut crate::state::State);
+        let as_it_is: Change = |_| {};
+        let cases: [(&str, Change, bool, &str); 10] = [
+            (
+                "no earlier answer",
+                |s| {
+                    s.spawns.remove("rv0");
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "the newest answer names another pane",
+                |s| {
+                    let mut newer = s.spawns["rv0"].clone();
+                    newer.since += chrono::Duration::minutes(5);
+                    let mut result = newer.result().unwrap().clone();
+                    result.pane = Some("p7".into());
+                    let newer = newer.with_answer_for_test(Some(result), None);
+                    s.spawns.insert("rv05".into(), newer);
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "ended by a handoff",
+                |s| {
+                    s.spawns.get_mut("rv0").unwrap().handoff = crate::handoff::Handoff::Replaced {
+                        by: "agent:h/s/s-9".into(),
+                        old_closed: false,
+                        name: Default::default(),
+                    };
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "the author reports the same pane",
+                |s| {
+                    s.agents.get_mut("agent:h/s/t-1").unwrap().pane = Some("p9".into());
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "ended by a retire",
+                |s| {
+                    let ended = serde_json::json!({
+                        "request": { "agent": REVIEWER, "host": "h" }, "by": "human:p",
+                        "project": "p", "since": chrono::Utc::now(),
+                        "result": { "agent": REVIEWER, "ok": true, "outcome": "retired",
+                            "text": "t" } });
+                    s.retires
+                        .insert("r1".into(), serde_json::from_value(ended).unwrap());
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "it is working",
+                |s| {
+                    s.agents.get_mut(REVIEWER).unwrap().state = crate::event::AgentState::Working;
+                },
+                true,
+                IDLE_BOX,
+            ),
+            ("the pane is elsewhere", as_it_is, false, IDLE_BOX),
+            (
+                "typed text",
+                as_it_is,
+                true,
+                "────────────────────\n❯ half a thought\n────────────────────\n",
+            ),
+            ("no prompt line", as_it_is, true, "a dialog"),
+            (
+                "a background shell",
+                as_it_is,
+                true,
+                "────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on · 1 shell still running\n",
+            ),
+        ];
+        for (name, change, inside, screen) in cases {
+            let why = match name {
+                "it is working" => "it is working",
+                "typed text" => "unsent draft",
+                "no prompt line" => "not on the screen",
+                "a background shell" => "background shell",
+                _ => "no pane on record",
+            };
+            let f = fx();
+            let (mut s, rv) = older_reviewer(&f);
+            change(&mut s);
+            let cwd = if inside { f.wt() } else { "/" };
+            let (sock, calls) = reviewer_herdr(f.co.parent().unwrap(), cwd, screen);
+            let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{name}: {}", d.text);
+            assert!(d.text.contains(why), "{name}: {}", d.text);
+            assert!(d.text.contains("A person looks"), "{name}: {}", d.text);
+            assert!(
+                !calls.lock().unwrap().iter().any(|c| c == "pane.close"),
+                "{name}"
+            );
+            assert!(f.wt.exists(), "{name}");
+        }
+    }
+
     /// `e1` of `spawned_in(f, id)` marked `Replaced` by `by` — a handoff-replaced spawn.
     fn marked_replaced(s: &mut crate::state::State, by: &str) {
         s.spawns.get_mut("e1").unwrap().handoff = crate::handoff::Handoff::Replaced {
@@ -6505,6 +7115,46 @@ mod tests {
         let (sock, _) = herdr_replying(f.co.parent().unwrap(), reply);
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+    }
+
+    /// #2714: a retire cut after the removal told nobody where the work went.
+    #[tokio::test]
+    async fn a_gone_answer_names_the_work_saved_from_that_tree() {
+        let f = fx();
+        let (s, sp) = spawned_in(&f, "agent:h/s/t-1");
+        let origin = ["remote", "add", "origin", "git@github.com:o/r.git"];
+        sh(&f.co, &origin);
+        std::fs::write(f.wt.join("new.txt"), "new\n").unwrap();
+        std::fs::write(f.wt.join("new.bin"), [0u8, 159, 1]).unwrap();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let go_on = || None;
+        let here = here_with(&f, &s, &sp, sock, &go_on);
+        let dir = patches_of_spawn(&here).unwrap();
+        let found = vec![];
+        let saved = save_patch(&f.wt, &dir, "t-1", &found).unwrap();
+        // A link and another tree's patch are not named.
+        std::os::unix::fs::symlink(&saved, dir.join("link.patch")).unwrap();
+        std::fs::write(dir.join("other.patch"), "agent-fleet-tree: /elsewhere\n").unwrap();
+        // It still applies, the untracked file and the binary one with it.
+        let patch = saved.to_string_lossy().into_owned();
+        sh(&f.co, &["apply", "--check", &patch]);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let d = run_here(&here).await;
+        assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
+        let named = format!("saved from it: {patch} (on this host)");
+        assert!(d.text.ends_with(&named), "{}", d.text);
+    }
+
+    #[test]
+    fn a_patches_folder_that_cannot_be_listed_is_said_not_failed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let said = saved_work(Ok(file.path().into()), "/w/t", None, &[]);
+        assert!(
+            said.starts_with("\nsaved work not looked for: list "),
+            "{said}"
+        );
+        assert_eq!(saved_work(Ok("/w/none".into()), "/w/t", None, &[]), "");
+        assert_eq!(tree_line("/w/a\nb"), None);
     }
 
     #[tokio::test]
@@ -7394,6 +8044,16 @@ profile = "p"
         sh(&f.wt, &["switch", "-q", "--detach"]);
         let why = open_pr_keeps(&s, id, &heads(&[])).expect("no branch to name");
         assert!(why.contains("cannot be named"), "{why}");
+        // #2698: once replaced, its retire closes the pane alone, and no PR is its own.
+        let mut s = s;
+        for sp in s.spawns.values_mut() {
+            sp.handoff = crate::handoff::Handoff::Replaced {
+                by: "agent:h/s/t-2".into(),
+                old_closed: false,
+                name: Default::default(),
+            };
+        }
+        assert_eq!(open_pr_keeps(&s, id, &heads(&["feat"])), None);
     }
 
     #[cfg(unix)]
@@ -8087,7 +8747,9 @@ profile = "p"
             "a.txt — work",
             "new.txt — work",
             "1 file changed",
-            "decide: agent-fleet retire dv-1 --decide=delete|keep|stash",
+            "decide: agent-fleet retire dv-1 --decide=stash|keep",
+            "an agent adds --card <id>",
+            "a person's own command, outside every agent: agent-fleet retire dv-1 --decide=delete",
         ] {
             assert!(why.contains(want), "missing {want:?} in:\n{why}");
         }

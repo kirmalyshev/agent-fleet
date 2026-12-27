@@ -133,8 +133,9 @@ pub fn plan(f: &Facts) -> Result<Plan, String> {
     };
     let named = f.fleet_toml.as_deref().and_then(mux);
     let needs_herdr = match named {
-        Some("tmux" | "orca") => false,
-        Some(_) => true,
+        Some("herdr") => true,
+        // Every other name is `agent-fleet`'s to judge, also one this app does not know.
+        Some(_) => false,
         // An existing fleet.toml is not edited: with none named it means herdr.
         None => f.fleet_toml.is_some() || f.herdr || !f.tmux,
     };
@@ -402,6 +403,22 @@ mod tests {
         assert_eq!(s.copy_from.as_deref(), Some(Path::new("/app/agent-fleet")));
         f.carried = None;
         assert!(plan(&f).is_err());
+    }
+
+    #[test]
+    fn only_herdr_or_no_multiplexer_named_asks_for_herdr() {
+        for name in ["t3code", "one-the-app-does-not-know"] {
+            let mut f = fresh(Os::Linux);
+            f.herdr = false;
+            f.fleet_toml = Some(format!("mux = \"{name}\"\n"));
+            let s = start(&f);
+            assert!(!s.use_tmux, "{name}");
+            assert!(!s.host.text.contains("herdr"), "{name}");
+        }
+        let mut f = fresh(Os::Linux);
+        f.herdr = false;
+        f.fleet_toml = Some("mux = \"herdr\"\n".into());
+        assert!(plan(&f).unwrap_err().contains("herdr is not installed"));
     }
 
     #[test]

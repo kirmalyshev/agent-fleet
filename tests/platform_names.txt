@@ -6,6 +6,5 @@ kill/hidden 4
 merge 4
 mux/orca 1
 scan/open_files 20
-standin 6
-tui 1
+standin 2
 worktree 1

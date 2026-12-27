@@ -635,7 +635,8 @@ pub(crate) enum Cmd {
         json: bool,
     },
     /// What was typed in agents' panes and answered, kept with passwords and tokens masked:
-    /// list it or forget it. An agent sees and forgets only its own pane's.
+    /// list it or forget it. An agent sees and forgets only its own pane's; a person at a
+    /// terminal of their own, all.
     Said {
         #[command(subcommand)]
         cmd: SaidCmd,
@@ -770,8 +771,8 @@ pub(crate) enum Cmd {
         fresh: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
-    /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
+    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
@@ -1108,6 +1109,14 @@ pub(crate) enum Cmd {
         /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
         #[arg(long, conflicts_with_all = ["json", "apply"])]
         comeback: bool,
+        /// Say that the passages this machine's `brief.md` or `coordinator.md` lacks now are
+        /// left out on purpose: they are not named again, one the shipped text adds or words anew
+        /// is. Lists what it marks. A person, or the coordinator.
+        #[arg(long, value_name = "FILE", value_parser = ["brief.md", "coordinator.md"], requires = "why", conflicts_with_all = ["json", "apply", "comeback"])]
+        left_out: Option<String>,
+        /// Why they are left out, kept beside them with who said so and when.
+        #[arg(long, requires = "left_out")]
+        why: Option<String>,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -1325,8 +1334,18 @@ pub(crate) enum RepoCmd {
         dir: Option<PathBuf>,
         /// The `origin` is on no forge: connect it with none, only git (no pull requests,
         /// issues or checks). Written to `[forge]` of fleet.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "forge")]
         no_forge: bool,
+        /// The server of its own the repository is on [asked on a terminal when `origin` is not
+        /// on GitHub].
+        #[arg(long, value_parser = ["gitlab", "onedev", "none"])]
+        forge: Option<String>,
+        /// The project's address there, `https://<server>/<project path>`.
+        #[arg(long, requires = "forge")]
+        url: Option<String>,
+        /// A job a merge wants a green build of; repeatable. With none, nothing is merged there.
+        #[arg(long = "required-job", requires = "forge")]
+        required_jobs: Vec<String>,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,

@@ -267,6 +267,7 @@ mod tests {
         let mut close = agent_ev(Known::AskWithdrawn(AskWithdrawn {
             reason: "stale".into(),
             answer: None,
+            standing: None,
         }));
         close.actor.id = DEV.into();
         close.re = Some(id.clone());

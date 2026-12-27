@@ -78,6 +78,41 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
     }));
 }
 
+for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
+  test(`at ${width} px the address of an agent that is not listed opens nobody and says who (#2721)`, () =>
+    hub.open('#tab=kanban&token=good', options, async page => {
+      await live(page);
+      await page.evaluate(() => void (location.hash = 'panes/stock-lead'));
+      await page.getByText('stock-lead has no terminal here').first().waitFor();
+      assert.equal(await page.locator('[data-pane]').count(), 0);
+      assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+    }));
+}
+
+test('an agent that leaves while one types: nobody takes its place, and the letters typed on do nothing (#2719, #2721)', () =>
+  hub
+    .open('#tab=kanban&token=good', DESK, async page => {
+      panes = [seat, {...seat, agent: 'agent:studio/acme/pay', role: 'domain-lead'}];
+      const pane = await live(page);
+      await page.evaluate(() => void (location.hash = 'panes/agent%3Astudio%2Facme%2Fpay'));
+      await page.locator('[data-pane="agent:studio/acme/pay"] .xterm-screen').click();
+      await page.keyboard.type('ls');
+      panes = [seat];
+      await page.getByText('No terminal: It is down or no longer a lead.').waitFor();
+      const address = page.url();
+      const said = pane.said.length;
+      await page.keyboard.type('gic');
+      await page.waitForTimeout(500);
+      assert.equal(page.url(), address);
+      assert.equal(await page.getByRole('dialog').count(), 0);
+      assert.equal(await page.locator('[data-pane]').count(), 0);
+      assert.equal(pane.said.length, said);
+      await page.keyboard.press('Escape');
+      await page.keyboard.type('gi');
+      await page.waitForFunction(() => location.hash === '#inbox');
+    })
+    .finally(() => (panes = [seat])));
+
 test('the terminal is drawn in a font the page has, Latin and Cyrillic', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await live(page);
@@ -202,6 +237,22 @@ test('the light theme colours the terminal for a light screen, and the dark one 
 
 /** One more write at the pane's own size. */
 const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
+
+test('the terminal made anew under the one who types keeps the keys: the system turns dark (#2719)', () =>
+  hub.open('#tab=kanban&token=good', {...DESK, colorScheme: 'light'}, async page => {
+    const pane = await live(page);
+    await page.locator('[data-pane] .xterm-screen').click();
+    const fill = () => page.locator('[data-pane] .xterm-scrollable-element').evaluate(node => getComputedStyle(node).backgroundColor);
+    const light = await fill();
+    await page.emulateMedia({colorScheme: 'dark'});
+    await page.waitForFunction(was => getComputedStyle(document.querySelector('[data-pane] .xterm-scrollable-element')!).backgroundColor !== was, light);
+    await page.getByText('Typing goes to this pane.').waitFor();
+    const address = page.url();
+    await page.keyboard.type('gi');
+    await page.waitForTimeout(300);
+    assert.equal(page.url(), address);
+    assert.deepEqual(pane.said.flatMap(m => ((m as {type: string}).type === 'text' ? [(m as {text: string}).text] : [])), ['g', 'i']);
+  }));
 
 // A program that prints what its terminal answered a colour query sets that colour (#1850).
 test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
