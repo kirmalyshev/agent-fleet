@@ -1617,6 +1617,11 @@ impl Client {
         Ok(self.get("/did").await?.json().await?)
     }
 
+    /// `GET /peers` (#2570): each link's side and state, for the shared token.
+    pub(crate) async fn peers(&self) -> Result<Vec<crate::peers::LinkState>> {
+        Ok(self.get("/peers").await?.json().await?)
+    }
+
     /// `GET /phones/devices` (#1853).
     pub async fn phones(&self) -> Result<Value> {
         Ok(self.get("/phones/devices").await?.json().await?)

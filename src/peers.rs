@@ -153,6 +153,37 @@ pub(crate) fn dialed(file: &Path) -> Result<Vec<Dialed>> {
     Ok(out)
 }
 
+/// Lets `name` in with `token` and with no older one: a new token is how one is taken back.
+pub(crate) fn let_in(dir: &Path, name: &str, token: &str) -> Result<()> {
+    let scope = format!("peer:{name}");
+    let mut kept = lines(&dir.join(TOKENS))?;
+    kept.retain(|l| l.split_whitespace().next() != Some(&scope));
+    kept.push(format!("{scope} {token}"));
+    write(dir, TOKENS, &kept)
+}
+
+/// Each `peer:<name> <token>` line of `file`, as name and token.
+pub(crate) fn tokens(file: &Path) -> Result<Vec<(String, String)>> {
+    let of = |line: &String| {
+        let (scope, token) = line.split_once(' ')?;
+        let name = scope.strip_prefix("peer:")?;
+        Some((name.to_string(), token.trim().to_string()))
+    };
+    Ok(lines(file)?.iter().filter_map(of).collect())
+}
+
+/// One side of a link as the hub knows it now: `GET /peers`, for `peer ls`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LinkState {
+    pub name: String,
+    /// This hub dials that one; else that one dials in.
+    pub dials: bool,
+    pub up: bool,
+    /// Since when it is up or down; absent for one not up since the hub started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The name of the peer `presented` is the token of, as `file` says now.
 pub(crate) fn accepted(
     file: &Path,

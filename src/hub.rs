@@ -2351,15 +2351,15 @@ impl Tokens {
 /// and its line in the hub's token table. The hub reads the table when it starts.
 pub fn mint(table: &Path, scope: &str, out: &Path) -> Result<()> {
     // A pane token and a peer's go into files of their own, which no older hub reads.
-    let peer = scope.strip_prefix("peer:");
-    let peer_table = table.with_file_name(crate::peers::TOKENS);
+    if let Some(peer) = scope.strip_prefix("peer:") {
+        crate::peers::check_name(peer)?;
+        let dir = table.parent().context("the token table has no directory")?;
+        let token = crate::client::write_new_token(out)?;
+        return crate::peers::let_in(dir, peer, &token);
+    }
     let pane = scope.strip_prefix("panes:");
     let pane_table = table.with_file_name(crate::remote_pane::TOKENS);
     let table = match pane {
-        None if peer.is_some() => {
-            crate::peers::check_name(peer.unwrap_or_default())?;
-            peer_table.as_path()
-        }
         Some(host) => {
             parse_scope(&format!("host:{host}"))?;
             pane_table.as_path()
@@ -2909,6 +2909,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .route("/peer/tell", post(peers::post_tell))
+        .route("/peers", get(peers::get_links))
         .merge(phones::operator_routes())
         .route("/ui/code", post(link::make).layer(Extension(links.clone())))
         .layer(middleware::from_fn_with_state(
