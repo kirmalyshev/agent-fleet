@@ -706,6 +706,7 @@ pub fn observe(
         review: (!pr.review.is_empty()).then(|| pr.review.to_ascii_lowercase()),
         mergeable,
         ci: None,
+        title: None,
     }
 }
 
@@ -1806,6 +1807,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: at(),
                 started: None,
@@ -2516,6 +2518,7 @@ esac
                     review: None,
                     mergeable: None,
                     ci: None,
+                    title: None,
                 },
                 by: "host:h".into(),
                 at: Utc::now(),

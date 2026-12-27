@@ -26,9 +26,16 @@ pub fn by_directory(cmd: &mut Command) {
     }
 }
 
+/// Where each git of a test run was started, for a test that counts the gits of one pass.
+#[cfg(test)]
+pub(crate) static STARTED: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// `git -C dir args`, on the repository at `dir` and no other. It takes no optional lock: a
 /// `status` that refreshed the index would hold the lock an agent's own git may need there.
 pub fn command(dir: &Path, args: &[&str]) -> Command {
+    #[cfg(test)]
+    STARTED.lock().unwrap().push(dir.to_path_buf());
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
     cmd.env("GIT_OPTIONAL_LOCKS", "0");

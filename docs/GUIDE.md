@@ -402,7 +402,8 @@ with a merge commit: a pull request set to squash or rebase is refused. Set its 
 Merge Commit (for new ones: the project's settings, Pull Request, Default Merge Strategy). It takes
 the server's preview commit of the merge, whose two parents have to be the base as it is and the
 reviewed head, and pushes it to the base branch, never by force: that one ref, with no hook of the
-checkout, no tag or submodule along and no credential helper. Before that:
+checkout, no tag or submodule along and no credential helper. A commit pushed to the branch in the
+last moment does not land, and the merge says so. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;
@@ -418,8 +419,7 @@ is merged by a person. A fleet older than this one ignores `required_jobs` and m
 
 `dev prs` lists its open merge requests with their conflicts and jobs, and agents open, review and
 judge them as on OneDev above: `pr open` and `pr comment`, `group/app#pr3` for the merge request
-(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. `agent-fleet merge`
-does not merge there yet: a person does. A line of a comment or a description that starts with `/`
+(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. A line of a comment or a description that starts with `/`
 is sent with a `\` before it, since GitLab would run it as a command of the token's account.
 
 ```toml
@@ -437,6 +437,19 @@ red even where its pipeline passes without it (`allow_failure`); a manual job no
 that the pipeline does not wait for, is left out. A commit with 100 builds or more shows no checks. A merge request from a fork shows no checks. A
 GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
 `url` is read as the project's.
+
+`agent-fleet merge group/app#pr3 <sha>` merges one at a time, as on OneDev above (the server's
+preview commit, the gate, one push without force), with what GitLab needs on top:
+
+- `required_jobs` in the `[forge."group/app"]` entry; a matrix or parallel job is named without
+  its part (`check`). GitLab builds the head, not the merge, so **the branch has to hold its base**.
+- Every job of every pipeline of the head has to have succeeded, the last try of each; one that
+  failed, runs or was skipped refuses, and so does a head with no job.
+- Refused: a merge request from a fork, squash (required, or ticked on it), fast-forward only,
+  merge trains, `--batch`, and anything GitLab itself says is in the way (draft, open threads,
+  missing approvals): a push would not ask it.
+- The token (scope `api`) needs no more than to be allowed to push to the base. A protected branch
+  lets Maintainers by default; where it lets Developers push, a Developer's token is enough.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
@@ -625,9 +638,20 @@ caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode ru
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
 kept goes to the coordinator, unique work first.
 
+With `[sweep] docker_untagged = true` in the machine's `fleet.toml` (off unless set), every due
+sweep on a host with a local Docker daemon also removes untagged images that
+BuildKit built, that no container, running or stopped, uses, and that the host has seen untagged
+for 24 hours. An image's own creation time does not count alone: a build wholly from the cache
+makes a new image with an old one. It never forces a removal, never
+takes an image's parents with it, and touches no tagged image and no volume. Any other old
+untagged image (one from `docker commit` or the classic builder) stays and is reported with its
+size. Without the key nothing is removed, the 24 hours are counted all the same, and at most
+once a day the report says in one line how many would go, their size at most and the key; and
+what cannot be read or written is then not reported.
+
 Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
-memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
-not as freed disk.
+memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
+it is summed apart, not as freed disk.
 
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
@@ -771,8 +795,10 @@ work: one whose remote is an address or a path outside the temp dirs. The folder
 it holds nothing unique: every commit on the connected checkout's remote, nothing uncommitted or
 stashed, no hook or setting of its own, every ignored file equal to the checkout's. What stays is
 told to the agent's lead with the failing proof and listed by `doctor`; push or copy what is
-needed, then delete the folder. A repository with no remote, or one in a temp dir, is taken for a
-test's and goes with the folder.
+needed, then delete the folder.
+The sweep and a retire remove a copy by the same proof: an ignored file equal to the checkout's
+does not keep it, a differing one does and is named. A repository with no remote, or one in a
+temp dir, is taken for a test's and goes with the folder.
 
 A closed agent's scratch folder that the host's sweep may remove (`[sweep]
 remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
@@ -1530,7 +1556,13 @@ option 1, exit and stop tasks: the tick probe runs outside the session, so there
 schedule to rebuild. An old session still in the pane an hour after `/exit` with no dialog up is
 reported at once (a `BLOCKED` tell to the standing leads; the rotation is still in flight, so no
 `rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
-starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
+starts, as rotate exists to make sure a coordinator runs.
+
+If the old coordinator went to Claude Code's background (`←` on an empty prompt, `/background`),
+rotate ends that session before it starts the new one. It starts none while that session is in a
+turn, while a shell it started is younger than 10 minutes or still writing, or while another
+background session writes under the coordinator's name, and says so at once:
+look with `claude agents`, end it or let it finish, and rotate again. `[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);
 three optional keys in `[coordinator]` give some back, for those two starts only, never a spawned
@@ -2404,6 +2436,19 @@ Two hosts declaring the same repository: the first keeps it until it has been si
 the second starts none and says so. Add the table only once the host runs a build that knows it:
 an older one refuses the whole fleet.toml.
 
+### Work for a free lead
+
+When a domain or implementation lead has been free for 30 minutes (nothing waits for it, and it is
+under its limit of reports, as `leads` says) and its repositories hold a task nobody has, the
+coordinator's host asks the coordinator once whether to give it, naming the task and why that one:
+one on an open goal first, then one that matches the lead's domain or areas, then the newest. It
+asks again only after something has waited on that lead and it is free again. While no host has
+room it asks nothing, and the question stays for when one has. A task counts as
+nobody's when it is `submitted`, or `working` with an owner that is down for an hour or retired;
+not while it has a blocker, an unfinished dependency, an open question or a spawn under way, or its
+goal is closing or ended. `agent-fleet doctor` shows the same as `free-lead`. A task nobody has
+moved for 14 days is offered to no lead: `doctor` counts those as `old-tasks`, to give or close.
+
 ## Glossary
 
 | Term | Meaning |
@@ -2452,7 +2497,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
-| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |
+| `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. An agent program on a tmux server of your own (socket and its working directory in your scratch, the server started by you, nobody attached, no fleet agent's conversation) is your trial and may be ended. A refusal kills nothing and is logged |
 | `keep` | Declare a process on this host intentional: it — and each descendant of it, whatever the descendant's working directory — gets no ORPHAN verdict or kill suggestion while the keep holds — until `--until` passes, the process exits, the owning agent retires, or, with no `--until` set, the owner stays down past a restart's length. Only the agent whose assigned worktree it runs in, or its lead, may keep it. A process no worktree owns is kept for `--for` — default: the caller — and only the named agent itself, a domain-lead or the root-coordinator may write that keep. The keeper may be an agent of another host (a job it started here over ssh), given a token here that may post as it. `proc`, `ps` and `doctor` show it kept, with `--why` |
 | `run` | Run a command detached, in its own process group, recorded as this agent's job: the `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the group id; its start time pins the record against pid reuse) attribute it and its whole subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers it, and your retire stops the group. For long jobs — dev stacks, release gates — that must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log. With `--heavy` and no `--detach` the command waits on the machine's heavy-job queue, then runs in the foreground with inherited stdio and its exit code |
 | `hook` | Hooks for agent harnesses |
@@ -2486,7 +2531,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score`, `assess --correct <task> --kind <kind>` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `spawn` shows it in two lines, with the usual time as a proposed `--expect` where none was given, waits for it no longer than a second, and keeps it, with `--kind <fix\|feature\|text-look\|research\|data\|operation>` when given; `--correct <task> --kind <kind>` gives a task its kind later, the last one counting. `--score` takes a kept advice as it was given, and sets the given kinds against the rules. `--db <hub.db>` reads a log file instead of asking the hub. |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
-| `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
+| `doctor` | What needs a look, printed with what was not checked first, then each finding that may need an act, and large kinds (duplicate pairs, temp folders, waiting orphan PRs, holds) as one line with a count; `--json` has every finding: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |

@@ -125,6 +125,19 @@ impl std::error::Error for CannotStart {}
 /// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
 const LOAD_MARGIN: f64 = 0.1;
 
+/// The free disk a spawn asks for: the floor, and the room for its own tree and build.
+fn spawn_disk_needed(floor: u64) -> u64 {
+    floor.saturating_add(SPAWN_DISK)
+}
+
+/// `(free, needed)` bytes where `host` has too little disk for a spawn. Unlike load, memory and
+/// swap, this does not pass within the hour.
+pub(crate) fn too_full(cfg: &FleetConfig, state: &State, host: &str) -> Option<(u64, u64)> {
+    let h = state.hosts.get(host)?;
+    let needed = spawn_disk_needed(cfg.limits().min_disk_free);
+    (h.disk_total > 0 && h.disk_free < needed).then_some((h.disk_free, needed))
+}
+
 pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     let Some(h) = state.hosts.get(host) else {
         return Vec::new();
@@ -134,7 +147,7 @@ pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec
     // A spawn that would take the host under its floor is refused like one already under it.
     if h.disk_total > 0
         && h.disk_free >= limits.min_disk_free
-        && h.disk_free < limits.min_disk_free.saturating_add(SPAWN_DISK)
+        && h.disk_free < spawn_disk_needed(limits.min_disk_free)
     {
         out.push(format!(
             "disk free {:.1} GB: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
@@ -830,6 +843,7 @@ profile = "devin"
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: Utc::now(),
             started: None,

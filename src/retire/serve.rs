@@ -689,7 +689,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 // The processes that name the scratchpads end with the close.
                 let pads = pads_left(host, &sp.request.agent).await;
                 let mut done = run_here(&here).await;
-                if done.ok
+                // Only a retire that happened: a decision to keep leaves the pane as it is.
+                if done.outcome == RetireOutcome::Retired
                     && let Some(left) = left_behind(host, state, sp, pads).await
                 {
                     done.text.push_str(&left);
@@ -2249,6 +2250,7 @@ mod tests {
                     succeeds: false,
                     scanned_at: None,
                     heavy_running: None,
+                    heavy: None,
                     homebrew: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
