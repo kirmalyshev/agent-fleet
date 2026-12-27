@@ -2052,10 +2052,10 @@ What differs from a herdr machine, with Orca's and tmux's columns beside it:
 |---|---|---|---|
 | Spawn, presence and `ps`, tells, screen reads, retire | yes | yes | yes |
 | Sweep's worktree labels | yes | no | no |
-| Programs a spawn takes | not `cursor`, `grok`, `omp`, `opencode`; `claude` from 2.1.295 | all | all |
+| Programs a spawn takes | not `cursor`, `grok`, `omp`, `opencode`; `claude` from 2.1.295 | any Orca detects as an agent | not `cursor`, `grok` |
 | Status of a program | its OSC 7501 report, else its screen | what Orca detects | its screen |
 | Panes tab | read only | read about once a second, and typed into | typed into |
-| `hook` commands, `adopt`, `tui` focus | no | no | no |
+| Mailbox doorbell (`hook mail`), `adopt`, `tui` focus | no | no | no |
 | `restart` ([#2563](https://github.com/kirmalyshev/agent-fleet/issues/2563)) | no: retire and spawn again | no | no |
 | `coordinator rotate` (#2563) | no: a coordinator there cannot hand over when its context is full, so run it in herdr | no | no |
 | `setup` (#2563) | no: start the hub and the host yourself | no | yes |
