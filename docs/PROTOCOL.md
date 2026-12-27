@@ -1889,7 +1889,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `[heavy]`, and tells the root coordinator once when on battery at 20% or less, once at 10% or
   less (`BLOCKED`, with the charge and how many wait in the queue, no command line), and, only after such a tell, once
   that AC is back (`INFO`). What was told is kept in `battery.json` in the host's data dir, so a
-  restart says nothing twice. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  restart says nothing twice. A tell made within 30 min after the looks stopped for over 5 min,
+  the last one on battery, says from when and at what charge (the machine slept or the host was
+  stopped): in memory only, so a host that died with the battery says nothing of it. The look's
+  reading goes in `host.health` as `machine.power`, left out where there is no battery or it
+  cannot be read; `ps` hosts and the board say "on battery at N%", and `doctor` has a `battery`
+  finding at 20% or less, which rings nobody. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds

@@ -313,6 +313,8 @@ pub(crate) struct Host {
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
     /// The server each pane's agent was last seen running under (`ran.rs`).
     ran: Mutex<ran::Ran>,
+    /// The battery as `battery::watch_loop` last read it (#2472).
+    pub(crate) power: Mutex<Option<crate::platform::Power>>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
@@ -741,6 +743,7 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
+            power: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
@@ -1304,6 +1307,18 @@ impl Host {
             .unwrap_or_else(|| self.cfg.data_dir.clone())
     }
 
+    /// This machine's numbers for `host.health`.
+    fn machine(&self) -> crate::event::MachineStats {
+        let power = *self.power.lock().unwrap_or_else(|e| e.into_inner());
+        crate::event::MachineStats {
+            power: power.map(|p| crate::event::PowerStats {
+                on_battery: p.on_battery,
+                percent: p.percent,
+            }),
+            ..crate::stats::machine_usage()
+        }
+    }
+
     /// The first `host.health`, sent as its own task beside the loops (#1245): one `statvfs` and the
     /// load, nothing the health loop samples (no disk breakdown, no checkouts, no stats). Under
     /// load that sampling took over 5 min, the watchdog stopped the host, and every restart
@@ -1324,7 +1339,7 @@ impl Host {
                 disk_free: s.f_bavail * s.f_frsize,
                 disk_total: s.f_blocks * s.f_frsize,
                 agents,
-                machine: Some(crate::stats::machine_usage()),
+                machine: Some(self.machine()),
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
@@ -1480,7 +1495,7 @@ impl Host {
                 disk_free,
                 disk_total,
                 agents,
-                machine: Some(crate::stats::machine_usage()),
+                machine: Some(self.machine()),
                 disk: Some(DiskReport {
                     sampled_at,
                     breakdown_at: report.measured,

@@ -2563,7 +2563,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+              "description": "The battery of a host that has one, as its watch last read it (#2472)."
             },
             "swap_total": {
               "default": 0,
@@ -10849,7 +10849,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+              "description": "The battery of a host that has one, as its watch last read it (#2472)."
             },
             "swap_total": {
               "default": 0,

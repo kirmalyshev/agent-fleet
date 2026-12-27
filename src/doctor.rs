@@ -2510,6 +2510,16 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(hold) = &h.held {
             out.push(held_finding(name, hold, h.commit.as_deref(), now));
         }
+        if let Some(p) = h.machine.as_ref().and_then(|m| m.power)
+            && p.percent <= crate::battery::LOW
+            && let Some(words) = p.words()
+        {
+            out.push(finding(
+                "battery",
+                name,
+                format!("{words}: plug it in, at 0% every agent on it stops at once"),
+            ));
+        }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
         {

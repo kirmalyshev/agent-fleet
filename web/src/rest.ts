@@ -18,7 +18,7 @@ export type Host = {
   /** Why no agent can start there, when its multiplexer is not reached. */
   mux_down?: string | null;
   agents: number; ts: string; disk_total: number; disk_free: number;
-  machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number} | null;
+  machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number; power?: {on_battery: boolean; percent: number} | null} | null;
   disk?: {breakdown?: {path: string; bytes: number}[]} | null;
   /** The agent programs it knows; absent for a host that sent no list. */
   programs?: {kind: string; source: string}[];
@@ -185,6 +185,7 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
         load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
         isLoaded: !!m && m.cores > 0 && m.load5 > 2 * m.cores,
         memory: m ? `${gb(m.memory_used)} of ${gb(m.memory_total)} GB` : '',
+        battery: m?.power?.on_battery ? `on battery at ${m.power.percent}%` : '',
         disk: `${gb(host.disk_free)} of ${gb(host.disk_total)} GB`,
         isFull: host.disk_total > 0 && host.disk_free < 5e9,
         largest: (host.disk?.breakdown ?? []).slice().sort((a, b) => b.bytes - a.bytes).slice(0, 3).map(e => `${e.path} ${gb(e.bytes)} GB`).join(' · '),

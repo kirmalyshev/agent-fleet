@@ -5,15 +5,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Host;
 use crate::platform::Power;
 
-const LOW: u8 = 20;
+pub(crate) const LOW: u8 = 20;
 const CRITICAL: u8 = 10;
 /// The time between two looks.
 const LOOK: std::time::Duration = std::time::Duration::from_secs(60);
+/// No look for this long: the machine was asleep, or the host was stopped.
+const AWAY: chrono::Duration = chrono::Duration::minutes(5);
 /// What was told, in the host's data dir: a restart, or a wake from hibernation, says nothing
 /// twice.
 const TOLD: &str = "battery.json";
@@ -55,6 +58,40 @@ impl Told {
         };
         self.may_become(to).then_some(to)
     }
+}
+
+/// The sentence of an absence goes with a tell of this long after the return, no later.
+const AFTER: chrono::Duration = chrono::Duration::minutes(30);
+
+/// What the looks know of a stretch without one that began on battery: when the last look
+/// before it was, the charge it read, and when the looks came back. In memory only: a host that
+/// died with the battery says nothing of it after its start.
+#[derive(Debug, Default)]
+struct Looks {
+    last: Option<(DateTime<Utc>, Power)>,
+    away: Option<(DateTime<Utc>, u8, DateTime<Utc>)>,
+}
+
+impl Looks {
+    fn look(&mut self, now: DateTime<Utc>, power: Power) {
+        if let Some((at, was)) = self.last
+            && now - at > AWAY
+            && was.on_battery
+        {
+            self.away = Some((at, was.percent, now));
+        }
+        self.away = self.away.filter(|(.., back)| now - *back < AFTER);
+        self.last = Some((now, power));
+    }
+}
+
+/// #2472: an alarm right after a wake is not to be taken for disk or memory pressure.
+fn away_words((since, percent, _): (DateTime<Utc>, u8, DateTime<Utc>)) -> String {
+    format!(
+        " This machine was not looked at from {} UTC (asleep or stopped), last on battery at \
+         {percent}%: alarms right after its return can come from that.",
+        since.format("%H:%M")
+    )
 }
 
 /// The tell of a move to `to`: its kind and text. It gives the number of what waits and no
@@ -102,14 +139,19 @@ fn save(dir: &Path, told: Told) {
 pub(crate) async fn watch_loop(host: Arc<Host>) {
     let dir: PathBuf = host.cfg.data_dir.clone();
     let mut told = load(&dir);
+    let mut looks = Looks::default();
     let mut every = tokio::time::interval(LOOK);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;
         // On macOS another program says it: off the runtime's threads.
-        let Ok(Some(power)) = tokio::task::spawn_blocking(crate::platform::power).await else {
+        let read = tokio::task::spawn_blocking(crate::platform::power).await;
+        let read = read.ok().flatten();
+        *host.power.lock().unwrap_or_else(|e| e.into_inner()) = read;
+        let Some(power) = read else {
             continue;
         };
+        looks.look(Utc::now(), power);
         let Some(to) = told.next(power) else {
             continue;
         };
@@ -119,7 +161,8 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
             .as_deref()
             .map(crate::heavy::waiting)
             .unwrap_or(0);
-        let (kind, text) = said(&host.cfg.host, to, power, waiting);
+        let (kind, mut text) = said(&host.cfg.host, to, power, waiting);
+        text.extend(looks.away.map(away_words));
         // Not sent: said again at the next look.
         if host
             .tell_ref(crate::event::COORDINATOR.into(), kind, "battery", text)
@@ -127,6 +170,7 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
         {
             told = to;
             save(&dir, told);
+            looks.away = None;
         }
     }
 }
@@ -164,6 +208,35 @@ mod tests {
         // A cable pulled and put back above the levels says nothing.
         assert_eq!(Told::Nothing.next(on(60)), None);
         assert_eq!(Told::Nothing.next(Power { percent: 60, ..ac }), None);
+    }
+
+    #[test]
+    fn a_return_after_a_time_away_on_battery_is_said() {
+        let at = |min: i64| DateTime::from_timestamp(1_800_000_000 + 60 * min, 0).unwrap();
+        let ac = Power {
+            on_battery: false,
+            percent: 3,
+        };
+        let mut looks = Looks::default();
+        looks.look(at(0), on(9));
+        looks.look(at(4), on(8));
+        assert_eq!(looks.away, None, "a few missed looks are no absence");
+        looks.look(at(40), ac);
+        assert_eq!(looks.away, Some((at(4), 8, at(40))));
+        // Kept for the tell through the looks right after, and for none much later.
+        for min in 41..=69 {
+            looks.look(at(min), ac);
+        }
+        assert_eq!(looks.away, Some((at(4), 8, at(40))));
+        let words = away_words(looks.away.unwrap());
+        assert!(words.contains("last on battery at 8%"), "{words}");
+        looks.look(at(70), ac);
+        assert_eq!(looks.away, None);
+        // A machine that was on AC ran out of nothing.
+        let mut looks = Looks::default();
+        looks.look(at(0), ac);
+        looks.look(at(90), on(60));
+        assert_eq!(looks.away, None);
     }
 
     #[test]

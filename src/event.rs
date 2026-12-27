@@ -1480,7 +1480,7 @@ pub struct MachineStats {
     pub swap_used: u64,
     #[serde(default)]
     pub swap_total: u64,
-    /// The battery of a host that has one (#2472). No writer sends it yet (wire phase 1).
+    /// The battery of a host that has one, as its watch last read it (#2472).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<PowerStats>,
 }
@@ -1490,6 +1490,14 @@ pub struct MachineStats {
 pub struct PowerStats {
     pub on_battery: bool,
     pub percent: u8,
+}
+
+impl PowerStats {
+    /// What a listing of hosts says of it: nothing on AC.
+    pub fn words(&self) -> Option<String> {
+        self.on_battery
+            .then(|| format!("on battery at {}%", self.percent))
+    }
 }
 
 /// One large directory in a host's cached disk-use breakdown.
