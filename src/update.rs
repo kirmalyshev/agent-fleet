@@ -879,7 +879,7 @@ async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: &Takes
             },
         };
     }
-    if takes == Takes::Head {
+    if *takes == Takes::Head {
         match proved(clone, running).await? {
             Proof::Unmarked => {}
             Proof::Newest(commit) => (target, picks) = (commit, true),
