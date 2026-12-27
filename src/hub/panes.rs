@@ -29,7 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::ORCA_BIN;
 use crate::mux::view::{Fit, Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Took, Typist, refused};
+use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::program::Program;
 use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
@@ -45,6 +45,8 @@ pub const PROTOCOL: &str = "agent-fleet.pane";
 const MAX_INPUT: usize = 1 << 20;
 /// How often an open pane is checked for a new size or a new occupant.
 const CHECK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+/// How often a view is told the hub's clock, for what is typed to come back with.
+const BEAT: Duration = Duration::from_secs(1);
 /// A browser that takes nothing for this long is gone.
 const STALLED: Duration = Duration::from_secs(30);
 /// The sizes `Fit to this screen` may ask for.
@@ -436,6 +438,20 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
             }
         }
     };
+    // Apart from the pane's calls, so a slow one does not age what is typed (#2632).
+    let beats = {
+        let out = out.clone();
+        async move {
+            let mut tick = tokio::time::interval(BEAT);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if out.send(Message::Text(beat().into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
     let reader = {
         let heard = heard.clone();
         async move {
@@ -469,6 +485,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         () = reader => {}
         () = input => {}
         () = prober => {}
+        () = beats => {}
     }
     drop(out);
     let abort = writer.abort_handle();
@@ -515,8 +532,7 @@ impl Gate for Own {
 }
 
 impl Typist for Own {
-    // Its own machine's panes: nothing waits on a line between.
-    async fn take(&self, input: Input, _: Option<u64>) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),
@@ -537,7 +553,18 @@ impl Typist for Own {
                 Err(why) => Took::Answer(refused(&why)),
             },
             Input::Probe => Took::Quiet,
-            typed => pane_input::write(self, &self.target, typed).await,
+            typed => {
+                let timely = Timely {
+                    gate: self,
+                    beat,
+                    // A tab opened by a build before the beats sends none, and must not go
+                    // dumb (#2632). It can be `false` once no such tab is left: a release
+                    // after the one that brought the beats.
+                    may_lack: true,
+                    clock: wall_ms,
+                };
+                pane_input::write(&timely, &self.target, typed).await
+            }
         }
     }
 }
