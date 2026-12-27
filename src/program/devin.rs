@@ -68,6 +68,7 @@ pub(super) const DEVIN: Program = Program {
         sessions: Sessions::Devin,
     },
     version_of: None,
+    detaching: None,
     commands: Commands {
         admin: &[],
         one_shot: OneShot::No,
@@ -77,6 +78,7 @@ pub(super) const DEVIN: Program = Program {
 };
 
 pub(super) const LINES: Lines = Lines {
+    session_list: |_| false,
     alert_icons: true,
     // Its notices are Alert titles: a title leads its line, so a reply that mentions one
     // mid-sentence is not a notice.

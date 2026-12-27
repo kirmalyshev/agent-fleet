@@ -200,6 +200,11 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the untagged images a build left, each on its own proof (#2473). Off unless set:
+    /// without it the sweep only says how many would go. An older binary refuses the key: set
+    /// it once every binary on the machine knows it.
+    #[serde(default)]
+    pub docker_untagged: bool,
     /// Remove the scratch folders of agents that are not up, which the host otherwise only
     /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
     /// refuses the key: set it once every binary on the machine knows it.
@@ -242,6 +247,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            docker_untagged: false,
             remove_leftover_scratch: false,
             every: default_every(),
         }
@@ -642,9 +648,9 @@ pub enum Follows {
 #[serde(deny_unknown_fields, default)]
 pub struct UpdateConfig {
     pub follow: Follows,
-    /// `false`: no program made on GitHub is downloaded (#2374). Nothing reads it yet; it is
-    /// accepted first, since a release that does not know a key here takes nothing.
-    #[allow(dead_code)]
+    /// `false`: no program made on GitHub is downloaded (#2374); the host builds. A release that
+    /// does not know the key takes nothing, so it is written only once every host runs one that
+    /// does.
     pub download: Option<bool>,
 }
 

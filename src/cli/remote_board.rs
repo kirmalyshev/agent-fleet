@@ -55,10 +55,14 @@ fn current(env: Option<String>, tmux: Option<&str>) -> Option<String> {
 /// nothing.
 pub(crate) fn person_reads() -> bool {
     use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::env::var_os("CLAUDECODE").is_none_or(|v| v.is_empty())
-        && crate::kill::table()
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !agent_runs_this()
+}
+
+/// Whether an agent of the fleet, or one like it, runs this command; also when that cannot be
+/// read. An agent that clears its environment and leaves its process tree passes.
+pub(crate) fn agent_runs_this() -> bool {
+    std::env::var_os("CLAUDECODE").is_some_and(|v| !v.is_empty())
+        || !crate::kill::table()
             .is_ok_and(|t| crate::kill::agent_of(&t, std::process::id()).is_none())
 }
 

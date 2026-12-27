@@ -31,6 +31,10 @@ pub enum What {
     Disabled,
     /// GitHub disabled it for inactivity: its notice stays.
     Stopped { id: u64 },
+    /// Dismissed by hand, up to this run.
+    Dismissed { by: String, reason: String },
+    /// It failed again after `dismissed` was dismissed: its notice is back.
+    Again { dismissed: u64 },
 }
 
 /// The folder GitHub takes a workflow file from. Another path (`dynamic/...`) is GitHub's own.
@@ -72,6 +76,32 @@ pub(super) async fn look(bin: &str, repo: &str, branch: &str, ci: &mut super::Ci
     ci.nights.retain(|n| kept(&n.workflow_id));
 }
 
+/// Takes out of `ci` the notices dismissed by hand, and notes those that failed again since.
+pub fn dismiss(s: &crate::state::State, repo: &str, ci: &mut super::Ci) {
+    let dismissed = |workflow: &str| s.dismissal(repo, workflow);
+    let red = ci.red.iter().map(|r| (&r.workflow, r.run, true));
+    let nights = ci.nights.iter().map(|n| (&n.workflow, n.run, false));
+    for (workflow, run, holds) in red.chain(nights) {
+        let what = match dismissed(workflow) {
+            None => continue,
+            Some(d) if run <= d.run => What::Dismissed {
+                by: d.by.clone(),
+                reason: d.reason.clone(),
+            },
+            Some(d) => What::Again { dismissed: d.run },
+        };
+        ci.gone.push(Finding {
+            workflow: workflow.clone(),
+            run,
+            holds,
+            what,
+        });
+    }
+    let quiet = |workflow: &str, run| dismissed(workflow).is_some_and(|d| run <= d.run);
+    ci.red.retain(|r| !quiet(&r.workflow, r.run));
+    ci.nights.retain(|n| !quiet(&n.workflow, n.run));
+}
+
 fn not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<forge::NotFound>().is_some()
 }
@@ -92,7 +122,10 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
     };
     let file = path.strip_prefix(FOLDER).and_then(|p| p.strip_prefix('/'));
     let missing = match file {
-        Some(file) => !in_folder(bin, repo, branch, file).await?,
+        Some(file) => !in_folder(bin, repo, branch)
+            .await?
+            .iter()
+            .any(|n| n == file),
         None => false,
     };
     if state == "deleted" || missing {
@@ -110,17 +143,53 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
     })
 }
 
-/// Whether the branch head has `name` in [`FOLDER`].
-async fn in_folder(bin: &str, repo: &str, branch: &str, name: &str) -> Result<bool> {
+/// The names in [`FOLDER`] at the branch head.
+async fn in_folder(bin: &str, repo: &str, branch: &str) -> Result<Vec<String>> {
     match forge::names_in(bin, repo, branch, FOLDER).await {
-        Ok(names) => Ok(names.iter().any(|n| n == name)),
+        Ok(names) => Ok(names),
         // No folder at all, if the token can list the repository's files.
         Err(e) if not_found(&e) => {
             forge::names_in(bin, repo, branch, "").await?;
-            Ok(false)
+            Ok(Vec::new())
         }
         Err(e) => Err(e),
     }
+}
+
+/// The commit that removed the workflow of `red`, where that ends its hold on merges (#2628):
+/// its file is not on the branch, that commit is newer than the newest failed one, and no
+/// workflow of the red's name is there. `None` or an Err: it holds as before.
+pub(super) async fn removed_after(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    red: &super::Red,
+) -> Result<Option<String>> {
+    if red.workflow_id == 0 {
+        return Ok(None);
+    }
+    let (_, path) = forge::workflow(bin, repo, red.workflow_id).await?;
+    let Some(file) = path.strip_prefix(FOLDER).and_then(|p| p.strip_prefix('/')) else {
+        return Ok(None);
+    };
+    let names = in_folder(bin, repo, branch).await?;
+    if names.iter().any(|n| n == file) {
+        return Ok(None);
+    }
+    let yaml = |n: &&String| n.ends_with(".yml") || n.ends_with(".yaml");
+    for other in names.iter().filter(yaml) {
+        let text = super::workflow_file(bin, repo, branch, other).await?;
+        // A name that is not read plainly could be this one.
+        match super::filters::plain_name(&text) {
+            Some(name) if name != Some(red.workflow.as_str()) => {}
+            _ => return Ok(None),
+        }
+    }
+    let Some(by) = forge::last_commit_of(bin, repo, branch, &path).await? else {
+        return Ok(None);
+    };
+    let failed = &red.failed[0];
+    Ok((by != *failed && super::contains(bin, repo, &by, failed).await?).then_some(by))
 }
 
 /// The last commit of the branch that touched `path`, which is not there now: the one that
@@ -169,6 +238,15 @@ pub fn rings(
                     ": GitHub disabled its workflow for inactivity, so its red stays; `gh workflow enable {id} -R {repo}`"
                 ),
             ),
+            What::Dismissed { by, reason } => (
+                format!("notice of {workflow} (run {run}) is dropped"),
+                format!(": dismissed by {by}: {reason}"),
+            ),
+            What::Again { dismissed } => (
+                // Once for each dismissal, however often it fails after it.
+                format!("{workflow} failed again after run {dismissed} was dismissed"),
+                format!(": run {run}"),
+            ),
             What::Disabled => (
                 format!("notice of {workflow} (run {run}) is dropped"),
                 ": its workflow is disabled by hand".to_string(),
@@ -199,7 +277,10 @@ pub fn rings(
                     .any(|m| told(s, spooled, to, &reference, &[m]));
             if heard && !told(s, spooled, to, &reference, &[&mark]) {
                 let still = match what {
-                    What::Stopped { .. } => "",
+                    What::Stopped { .. } | What::Again { .. } => "",
+                    What::Removed { .. } if *holds => {
+                        "; `agent-fleet merge` lets it pass only where the removal is newer than the failure"
+                    }
                     _ if *holds => "; `agent-fleet merge` still holds for it, as before",
                     _ => "",
                 };
@@ -231,10 +312,13 @@ mod tests {
             &gh,
             &format!(
                 r#"#!/bin/sh
+[ "$2" != -H ] || shift 2
 case "$2" in
   repos/o/r) f=repo ;;
   */actions/workflows/*) f=workflow ;;
+  */contents/.github/workflows/*) f=file ;;
   */contents/.github/workflows*) f=folder ;;
+  */compare/*) f=compare ;;
   */contents\?*) f=root ;;
   */commits\?*) f=commits; echo . >> {at}/asked_commits ;;
 esac
@@ -332,6 +416,126 @@ esac
         for (case, answers) in cases {
             assert!(found(answers).await.is_err(), "{case}");
         }
+    }
+
+    /// What `holding` says of a red of `weekly`, its file gone unless `answers` says otherwise.
+    async fn holds(answers: &[(&str, &str)]) -> (usize, Vec<String>) {
+        let active = workflow("active");
+        let mut all = vec![
+            ("workflow", active.as_str()),
+            ("folder", "ci.yml\n"),
+            ("file", "name: ci\n"),
+            ("commits", "0123456789\n"),
+            ("compare", "ahead\n"),
+        ];
+        for (name, says) in answers {
+            all.retain(|(n, _)| n != name);
+            all.push((name, says));
+        }
+        let (_dir, gh) = gh(&all);
+        let red = super::super::Red {
+            workflow: "weekly".into(),
+            workflow_id: 7,
+            green: None,
+            failed: vec!["abcdef0123".into()],
+            run: 5,
+            jobs: Vec::new(),
+            waiting: None,
+            unsure: None,
+        };
+        let (holds, said) = super::super::holding(&gh, "o/r", "main", "fff", &[red]).await;
+        (holds.len(), said)
+    }
+
+    #[tokio::test]
+    async fn a_workflow_removed_after_it_failed_holds_no_merge_and_says_by_which_commit() {
+        let (held, said) = holds(&[]).await;
+        assert_eq!(held, 0, "{said:?}");
+        assert_eq!(
+            said,
+            [
+                "goes past the red weekly (run 5): 01234567 removed its workflow file, after the failed abcdef01, and no workflow of that name is on main"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_other_answer_keeps_the_hold() {
+        let server = "!gh: Server Error (HTTP 500)";
+        let off = workflow("disabled_manually");
+        let cases: [(&str, &[(&str, &str)]); 12] = [
+            ("removed before the red run", &[("compare", "behind\n")]),
+            ("removed on a side branch", &[("compare", "diverged\n")]),
+            (
+                "removed by the failed commit",
+                &[("commits", "abcdef0123\n")],
+            ),
+            ("renamed, the name kept", &[("file", "name: weekly\n")]),
+            ("a name not read plainly", &[("file", "\"name\": x\n")]),
+            (
+                "disabled by hand, its file there",
+                &[("workflow", &off), ("folder", "weekly.yml\n")],
+            ),
+            ("no workflow answer", &[("workflow", server)]),
+            ("no folder answer", &[("folder", server)]),
+            ("no file answer", &[("file", server)]),
+            ("no commit answer", &[("commits", server)]),
+            ("no comparison", &[("compare", server)]),
+            ("no commit found", &[("commits", "")]),
+        ];
+        for (case, answers) in cases {
+            assert_eq!(holds(answers).await.0, 1, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_dismissed_notice_is_quiet_until_a_newer_run_fails() {
+        let mut s = crate::state::State::default();
+        root(&mut s);
+        let by = |id: &str| crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: id.into(),
+        };
+        let event = |who: &str, run| {
+            let data = crate::event::RedDismissed {
+                repo: "O/R".into(),
+                workflow: "weekly".into(),
+                run,
+                reason: "runs elsewhere now".into(),
+            };
+            let body = crate::event::Known::RedDismissed(data);
+            crate::event::Envelope::new(by(who), "p", body).into_event()
+        };
+        let heard = super::super::night::rings(&s, "o/r", "main", &ci().nights, &[]);
+        // Nobody but the coordinator and the repository's leads.
+        s.apply(&event("agent:h/s/c-1", 5));
+        assert!(s.dismissed.is_empty());
+        s.apply(&event("agent:h/s/root", 5));
+        let mut quiet = ci();
+        dismiss(&s, "o/r", &mut quiet);
+        assert!(quiet.nights.is_empty());
+        let said = rings(&s, "o/r", "main", &quiet.gone, &heard);
+        assert_eq!(
+            said[0].text,
+            "main: notice of weekly (run 5) is dropped: dismissed by agent:h/s/root: runs elsewhere now"
+        );
+        let mut newer = ci();
+        newer.nights[0].run = 6;
+        dismiss(&s, "o/r", &mut newer);
+        assert_eq!(newer.nights.len(), 1);
+        let again = rings(&s, "o/r", "main", &newer.gone, &heard);
+        assert_eq!(
+            again[0].text,
+            "main: weekly failed again after run 5 was dismissed: run 6"
+        );
+        let told: Vec<MsgSent> = heard.into_iter().chain(again).collect();
+        newer.nights[0].run = 7;
+        newer.gone.clear();
+        dismiss(&s, "o/r", &mut newer);
+        assert_eq!(rings(&s, "o/r", "main", &newer.gone, &told), []);
+        // An older run's dismissal, late, changes nothing.
+        s.apply(&event("agent:h/s/root", 4));
+        assert_eq!(s.dismissed["o/r weekly"].run, 5);
     }
 
     #[tokio::test]

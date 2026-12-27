@@ -66,6 +66,25 @@ impl Host {
         recent.drain(..over);
     }
 
+    /// Lists, once, that no `gh` here can check a downloaded program (#2374), for `doctor`; no
+    /// counter counts it.
+    pub(crate) fn can_check(&self, can: bool) {
+        if can {
+            return self.mark(|e| e.kind == crate::state::NO_CHECK);
+        }
+        let mut recent = self.n.recent.lock().unwrap();
+        recent.retain(|e| e.kind != crate::state::NO_CHECK);
+        recent.push(HostError {
+            at: Utc::now(),
+            kind: crate::state::NO_CHECK.into(),
+            subject: "gh".into(),
+            text: "no gh here can check a downloaded program, so this host builds: install a current gh on the service's PATH".into(),
+            recovered_at: None,
+        });
+        let over = recent.len().saturating_sub(KEEP);
+        recent.drain(..over);
+    }
+
     /// A later try of `subject` ended well.
     pub(crate) fn recovered(&self, of: Counted, subject: &str) {
         self.mark(|e| e.kind == of.name() && e.subject == subject);

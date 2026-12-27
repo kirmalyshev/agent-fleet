@@ -24,6 +24,7 @@ version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "blake2",
  "chrono",
  "clap",
@@ -35,6 +36,7 @@ dependencies = [
  "qrcode",
  "ratatui",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix 1.1.5",
  "schemars",

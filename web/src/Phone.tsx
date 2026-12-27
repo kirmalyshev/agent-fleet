@@ -7,68 +7,51 @@ import {HStack, LayoutFooter, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Tab as BarTab, TabList} from '@astryxdesign/core/TabList';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {Bot, ChevronRight, Ellipsis, Inbox, LogOut, MessagesSquare, SquareTerminal, Target, type LucideIcon} from 'lucide-react';
-import {useEffect, type ReactNode} from 'react';
+import {ChevronRight, Ellipsis, Inbox, LogOut, MessagesSquare, SquareTerminal, Target, type LucideIcon} from 'lucide-react';
+import type {ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import type {Tab} from './address.ts';
 import type {Board} from './board.ts';
 import {usePanes} from './OpenPane.tsx';
-import {load, save} from './storage.ts';
 import {tabAddress} from './taskView.ts';
 
-const BAR: {id: Tab; label: string; icon: LucideIcon}[] = [
+/** Agents is in More: Goals and the coordinator have the places (#2166). */
+const BAR: {id: Tab | 'coordinator'; label: string; icon: LucideIcon}[] = [
   {id: 'inbox', label: 'Inbox', icon: Inbox},
+  {id: 'goals', label: 'Goals', icon: Target},
+  {id: 'coordinator', label: 'Coordinator', icon: MessagesSquare},
   {id: 'panes', label: 'Panes', icon: SquareTerminal},
-  {id: 'agents', label: 'Agents', icon: Bot},
   {id: 'more', label: 'More', icon: Ellipsis},
 ];
 
-/** With goals (#2166): they and the coordinator have their places, and Agents is in More. */
-const GOALS_BAR: {id: Tab | 'coordinator'; label: string; icon: LucideIcon}[] = [
-  BAR[0],
-  {id: 'goals', label: 'Goals', icon: Target},
-  {id: 'coordinator', label: 'Coordinator', icon: MessagesSquare},
-  BAR[1],
-  BAR[3],
-];
+export type Coordinator = {/** Its pane, or the Panes tab while there is none to name. */ href: string; isThere: boolean};
 
-/** Whether the hub sent goals the last time: the bar is then drawn right before this load's answer. */
-const KEPT = 'agent-fleet-goals';
-
-export type GoalsBar = {/** The coordinator's pane, or the Panes tab while there is none to name. */ href: string; isThere: boolean} | null;
-
-/** The bar of a hub with goals, or `null` for the other one. */
-export function useGoalsBar(board: Board | null, token: string, card: string | null, tab: Tab): GoalsBar {
+/** Where the bar's Coordinator leads, and whether that is the page shown. */
+export function useCoordinator(board: Board | null, token: string, card: string | null, tab: Tab): Coordinator {
   const {isMobile} = useAppShellMobile();
-  const has = board ? !!board.goals : load(KEPT) === '1';
-  useEffect(() => {
-    if (board) save(KEPT, board.goals ? '1' : null);
-  }, [board]);
   const coordinator = board?.given?.coordinator;
-  const pane = usePanes(token, isMobile && has && !!coordinator)(coordinator ?? '');
-  if (!has) return null;
+  const pane = usePanes(token, isMobile && !!coordinator)(coordinator ?? '');
   return {href: pane ?? '#panes', isThere: tab === 'panes' && pane !== null && decodeURIComponent(pane) === `#panes/${card}`};
 }
 
 const GROUPS: {title: string; tabs: Tab[]}[] = [
-  {title: 'Work', tabs: ['goals', 'agents', 'kanban', 'tasks', 'tree', 'worktrees']},
+  {title: 'Work', tabs: ['agents', 'kanban', 'tasks', 'tree', 'worktrees']},
   {title: 'Health', tabs: ['findings', 'hosts', 'resources', 'stats', 'flow', 'doorbells']},
 ];
 
 /** Below the content, never over it, so it covers no terminal's input line. */
-export function TabBar({tab, waiting, goals}: {tab: Tab; waiting: number; goals: GoalsBar}) {
-  const bar = goals ? GOALS_BAR : BAR;
+export function TabBar({tab, waiting, coordinator}: {tab: Tab; waiting: number; coordinator: Coordinator}) {
   // A tab without a place of its own in the bar is one of More's.
-  const selected = goals?.isThere ? 'coordinator' : bar.some(t => t.id === tab) ? tab : 'more';
+  const selected = coordinator.isThere ? 'coordinator' : BAR.some(t => t.id === tab) ? tab : 'more';
   return (
     <LayoutFooter padding={0} hasDivider>
       {/* Every tab is a link, so the address changes and the choice follows it. */}
       <TabList aria-label="Views" value={selected} onChange={() => {}} layout="fill">
-        {bar.map(({id, label, icon}) => (
+        {BAR.map(({id, label, icon}) => (
           <BarTab
             key={id}
             value={id}
-            href={id === 'coordinator' ? goals!.href : `#${tabAddress(id)}`}
+            href={id === 'coordinator' ? coordinator.href : `#${tabAddress(id)}`}
             label={label}
             // The count is drawn on the icon; said, it follows the word.
             aria-label={id === 'inbox' && waiting > 0 ? `${label}: ${waiting} waiting` : undefined}
@@ -95,13 +78,11 @@ export function More({
   counts,
   status,
   onSignOut,
-  goals,
 }: {
   views: Record<Tab, {label: string; icon: LucideIcon}>;
   counts: Partial<Record<Tab, number>>;
   status: ReactNode;
   onSignOut: () => void;
-  goals: GoalsBar;
 }) {
   return (
     <VStack gap={5}>
@@ -114,7 +95,7 @@ export function More({
           <Card padding={0}>
             <List hasDividers density="spacious">
               {/* What the bar holds is not repeated here. */}
-              {group.tabs.filter(id => (goals ? id !== 'goals' : id !== 'agents' && (id !== 'goals' || counts.goals !== undefined))).map(id => (
+              {group.tabs.map(id => (
                 <ListItem
                   key={id}
                   href={`#${tabAddress(id)}`}

@@ -17,7 +17,10 @@ export function ProjectFoot({project, token, now}: {project: GoalProject; token:
   const path = GOAL_PATHS.reached(project.name);
   const reached = useAsked<Reached>(path, token, 3000, isOpen);
   const {open, working} = project.noGoal;
-  if (!project.reached && !open) return null;
+  const dropped = project.dropped ?? 0;
+  const ended = project.reached + dropped;
+  if (!ended && !open) return null;
+  const counted = [project.reached && `${plural(project.reached, 'goal')} reached`, dropped && `${plural(dropped, 'goal')} dropped`].filter(Boolean).join(', ');
   return (
     <>
       <Divider />
@@ -29,8 +32,8 @@ export function ProjectFoot({project, token, now}: {project: GoalProject; token:
             endContent={<Icon icon={ChevronRight} />}
           />
         )}
-        {project.reached > 0 && <ListItem
-          label={<Dim>{`${plural(project.reached, 'goal')} reached`}</Dim>}
+        {ended > 0 && <ListItem
+          label={<Dim>{counted}</Dim>}
           aria-expanded={isOpen}
           onClick={() => setOpen(!isOpen)}
           endContent={<Icon icon={isOpen ? ChevronUp : ChevronDown} />}
