@@ -1,8 +1,18 @@
 //! A command line as the log and the board may have it (#2598, #2663): the program and, for one
-//! known to have them, its subcommand; for a shell or interpreter the name of the script it runs. Nothing else, as an argument may carry a token, a home
-//! path or a person's words, and the log is kept, copied to replicas and read by every agent.
+//! known to have them, its subcommand; for a shell or interpreter the name of the script it runs.
+//! Nothing else, as an argument may carry a token, a home path or a person's words, and the log is
+//! kept, copied to replicas and read by every agent.
 
 use serde::{Deserialize, Serialize};
+
+/// The herdr verbs that type into a pane: what `hook bash` guards, and the only words kept after
+/// `herdr`.
+pub(crate) fn herdr_types(noun: &str, verb: &str) -> bool {
+    matches!(
+        (noun, verb),
+        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
+    )
+}
 
 /// A writer's only way to one is `of`. Reading takes any string, or the lines an older host wrote
 /// would not load.
@@ -86,8 +96,10 @@ fn cut(line: &str) -> String {
         }
     } else if program == "herdr" {
         let mut at = words.skip_while(|w| !matches!(*w, "pane" | "agent"));
-        for w in at.by_ref().take(2).filter(plain) {
-            out = format!("{out} {w}");
+        if let (Some(noun), Some(verb)) = (at.next(), at.next())
+            && herdr_types(noun, verb)
+        {
+            out = format!("{out} {noun} {verb}");
         }
     } else if WITH_SUBCOMMAND.contains(&program)
         && let Some(sub) = words.next().filter(plain)
@@ -129,6 +141,7 @@ mod tests {
             ("sh s3cret", "sh"),
             ("bash a=s3cret.sh", "bash"),
             ("herdr pane send-text w1 s3cret", "herdr pane send-text"),
+            ("herdr workspace create --label agent s3cret", "herdr"),
             (
                 "/usr/bin/herdr --session s agent prompt a s3cret",
                 "herdr agent prompt",

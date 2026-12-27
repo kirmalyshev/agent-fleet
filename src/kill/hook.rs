@@ -853,10 +853,7 @@ fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
         i += 1;
     }
     let verb = (w.get(i)?.as_str(), w.get(i + 1)?.as_str());
-    if !matches!(
-        verb,
-        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
-    ) {
+    if !crate::short_cmd::herdr_types(verb.0, verb.1) {
         return None;
     }
     // herdr takes these global options after the verb too: `pane send-text p1 x --session s1`.
