@@ -68,8 +68,12 @@ enum Mark {
     Good,
     /// To fix: the fleet does not work, or not all of it.
     Fix,
-    /// Worth a look, or not known: it fails no check.
+    /// A person has to do or decide something, or something does not work, and no check fails.
     Note,
+    /// Only said.
+    Said,
+    /// Waited for.
+    Wait,
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,6 +102,8 @@ impl Line {
             Mark::Good => ("✓", "32"),
             Mark::Fix => ("✗", "31"),
             Mark::Note => ("!", "33"),
+            Mark::Said => ("·", "2"),
+            Mark::Wait => ("…", "2"),
         };
         let text = named(&self.text);
         match colour {
@@ -110,6 +116,20 @@ impl Line {
 fn note(text: impl Into<String>) -> Line {
     Line {
         mark: Mark::Note,
+        text: text.into(),
+    }
+}
+
+fn fyi(text: impl Into<String>) -> Line {
+    Line {
+        mark: Mark::Said,
+        text: text.into(),
+    }
+}
+
+fn pending(text: impl Into<String>) -> Line {
+    Line {
+        mark: Mark::Wait,
         text: text.into(),
     }
 }
@@ -135,6 +155,21 @@ impl Report {
             n => writeln!(out, "{n} things to fix."),
         };
         out
+    }
+}
+
+/// What `--check` and a finished `setup` say of a repository's own scripts.
+fn scripts_line(slug: &str, word: &str) -> Line {
+    let check = format!("(`agent-fleet repo check {slug}`)");
+    match word {
+        crate::repo_scripts::BROKEN => note(format!("{slug}: {word} {check}")),
+        crate::repo_scripts::NO_CLEANUP => fyi(format!(
+            "{slug}: when an agent is closed, only its folder is deleted. If your project \
+             makes more (a database, containers), a script of yours can clean it up: \
+             {}",
+            crate::repo_scripts::SCRIPTS_GUIDE
+        )),
+        _ => fyi(format!("{slug}: {word} {check}")),
     }
 }
 
@@ -183,7 +218,7 @@ fn programs(needed: &[&str], missing: &[setup::Missing], agents: &[Found]) -> Ve
         } else {
             "installed"
         };
-        out.push(note(format!(
+        out.push(fyi(format!(
             "{also}, sign-in not checked: {}",
             unchecked.join(", ")
         )));
@@ -282,7 +317,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
         None => "run `agent-fleet setup`".into(),
     };
     out.push(match (up, f.reported) {
-        (false, _) => note("the host: not known while the hub does not answer"),
+        (false, _) => fyi("the host: not known while the hub does not answer"),
         (true, Some(_)) if f.host_ended => fix(format!(
             "`setup --remove` ended this machine's host ({host}): {run_host}"
         )),
@@ -305,7 +340,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
                 dir.display()
             ))
         } else if up && recent && !f.served.contains(slug) {
-            note(format!(
+            pending(format!(
                 "{slug} is connected, and the host does not report it yet"
             ))
         } else {
@@ -316,9 +351,9 @@ fn fleet(f: &Fleet) -> Vec<Line> {
         _ if f.seat == Sits::Unreadable => {
             fix("the coordinator's seat file cannot be read: see `agent-fleet doctor`")
         }
-        _ if f.seat == Sits::Moving => note("the coordinator is being moved"),
+        _ if f.seat == Sits::Moving => pending("the coordinator is being moved"),
         _ if f.seat == Sits::Chat && !f.app_open => fix(crate::seat::in_chat(false)),
-        (false, _) => note("the coordinator: not known while the hub does not answer"),
+        (false, _) => fyi("the coordinator: not known while the hub does not answer"),
         (true, Some(id)) if f.seat == Sits::Chat => {
             good(format!("the coordinator sits in a chat in T3 Code ({id})"))
         }
@@ -344,7 +379,7 @@ fn health(findings: &[doctor::Finding]) -> Vec<Line> {
         .take(FINDINGS_SHOWN)
         .map(|l| note(l.trim()))
         .collect();
-    out.push(note(match lines.count() {
+    out.push(fyi(match lines.count() {
         0 => "`agent-fleet doctor` says more".into(),
         n => format!("and {n} lines more: run `agent-fleet doctor`"),
     }));
@@ -598,9 +633,7 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {
         let found = crate::repo_scripts::check_all(co, Some(&dir)).await;
         let word = crate::repo_scripts::word(&found);
-        scripts.push(note(format!(
-            "{slug}: {word} (`agent-fleet repo check {slug}`)"
-        )));
+        scripts.push(scripts_line(slug, word));
     }
     if !scripts.is_empty() {
         report.0.push(("Repositories", scripts));
@@ -611,7 +644,7 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     // A fact, not something `setup` can fix.
     let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
     if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        report.0.push(("Limits", vec![note(line)]));
+        report.0.push(("Limits", vec![fyi(line)]));
     }
     print!("{}", report.render(std::io::stdout().is_terminal()));
     if report.to_fix() > 0 {
@@ -655,6 +688,18 @@ mod tests {
     use super::*;
 
     /// #2227: the way into the chat waits for a service move to be at rest.
+    #[test]
+    fn only_what_needs_a_person_has_the_exclamation_mark() {
+        let shown = |l: Line| l.render(false);
+        assert_eq!(shown(note("a")), "  ! a\n");
+        assert_eq!(shown(fyi("b")), "  · b\n");
+        assert_eq!(shown(pending("c")), "  … c\n");
+        let none = shown(scripts_line("o/r", crate::repo_scripts::NO_CLEANUP));
+        assert!(none.starts_with("  · o/r: when an agent is closed, only its folder is deleted."));
+        assert!(none.ends_with("#a-repositorys-own-scripts\n"), "{none}");
+        assert!(shown(scripts_line("o/r", crate::repo_scripts::BROKEN)).starts_with("  ! o/r"));
+    }
+
     #[test]
     fn a_half_done_service_move_is_not_at_rest() {
         let dir = tempfile::tempdir().unwrap();

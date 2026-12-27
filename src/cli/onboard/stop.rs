@@ -178,26 +178,39 @@ fn here(dir: &Path, f: &Fleet, ended: &Ended) -> Vec<String> {
     out
 }
 
-fn render(halt: &Halt, here: &[String]) -> String {
+/// The words go through `named`; a command of `Then::Run` is as it was given.
+fn render(halt: &Halt, here: &[String], named: impl Fn(&str) -> String) -> String {
+    let mut now = String::from("On this computer now:\n");
+    for line in here {
+        let _ = writeln!(now, "  {line}");
+    }
+    // Stopped before anything: what the person has to do comes first and whole.
+    if let Then::Run(command) = &halt.then {
+        let mut out = named(
+            "\nsetup stopped. It has started nothing yet, and needs one thing from you first.\n\n\
+             What needs you:\n",
+        );
+        for line in halt.next.lines() {
+            let _ = writeln!(out, "  {}", named(line));
+        }
+        let _ = writeln!(out, "  Then run the same command again:\n    {command}\n");
+        return out + &named(&now);
+    }
     let title = match halt.person {
         true => "What needs you",
         false => "What failed",
     };
     let mut out = format!(
-        "\nsetup stopped.\n\n{title}:\n  {}\n\nOn this computer now:\n",
+        "\nsetup stopped.\n\n{title}:\n  {}\n\n{now}\nWhat to do next:\n",
         halt.what
     );
-    for line in here {
-        let _ = writeln!(out, "  {line}");
-    }
-    out.push_str("\nWhat to do next:\n");
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
     if matches!(halt.then, Then::Setup) {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
     }
-    out
+    named(&out)
 }
 
 /// Writes down that the run stopped, and says the three parts. The token is in none of them.
@@ -229,15 +242,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         Ok(fleet) => here(dir, &fleet, &Ended::look(&ctx.paths.dir)),
         Err(e) => vec![format!("could not be looked at: {e:#}")],
     };
-    let said = render(&halt, &here);
-    print!("{}", named(&clean(said)));
-    // As it was given, so not passed through `named`.
-    if let Then::Run(command) = &halt.then {
-        println!(
-            "  Then run the same command again:\n    {}",
-            clean(command.clone())
-        );
-    }
+    print!("{}", clean(render(&halt, &here, named)));
 }
 
 #[cfg(test)]
@@ -263,6 +268,19 @@ mod tests {
             app_open: true,
             findings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_stop_before_anything_says_what_is_needed_first_and_whole() {
+        let again = "cd ~/app && agent-fleet setup".to_string();
+        let halt = Halt::before_anything("w", "Type:  x\n  Leave: /exit", again);
+        let halt = halt.downcast::<Halt>().unwrap();
+        assert_eq!(
+            render(&halt, &["h".into()], str::to_string),
+            "\nsetup stopped. It has started nothing yet, and needs one thing from you first.\n\n\
+             What needs you:\n  Type:  x\n    Leave: /exit\n  Then run the same command again:\n    \
+             cd ~/app && agent-fleet setup\n\nOn this computer now:\n  h\n"
+        );
     }
 
     #[test]
@@ -318,7 +336,7 @@ mod tests {
             then: Then::Setup,
             whole: None,
         };
-        let said = render(&halt, &[]);
+        let said = render(&halt, &[], str::to_string);
         let tea = in_fleet(&said, "tea");
         assert!(
             tea.contains("run `agent-fleet --instance tea setup --remove` first"),
@@ -342,17 +360,17 @@ mod tests {
             what: "w".into(),
             next: "n1\nn2".into(),
         };
-        let said = render(&halt(false), &["h".into()]);
+        let said = render(&halt(false), &["h".into()], str::to_string);
         assert_eq!(
             said,
             "\nsetup stopped.\n\nWhat failed:\n  w\n\nOn this computer now:\n  h\n\n\
              What to do next:\n  n1\n  n2\n  Then run `agent-fleet setup` again: what is done stays.\n"
         );
-        assert!(render(&halt(true), &[]).contains("What needs you:\n  w"));
+        assert!(render(&halt(true), &[], str::to_string).contains("What needs you:\n  w"));
         let alone = Halt {
             then: Then::Nothing,
             ..halt(false)
         };
-        assert!(render(&alone, &[]).ends_with("  n1\n  n2\n"));
+        assert!(render(&alone, &[], str::to_string).ends_with("  n1\n  n2\n"));
     }
 }

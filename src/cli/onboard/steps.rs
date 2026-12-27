@@ -955,7 +955,7 @@ fn model_of(args: &[String]) -> Option<&str> {
 /// What the coordinator runs on, and the line that changes it: it works all day, on a model that
 /// may cost more than the person expects.
 fn say_model(dir: &Path, on: &str) {
-    say(note(format!(
+    say(fyi(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
          {}/fleet.toml: it counts from the coordinator's next start",
         dir.display()
@@ -1629,7 +1629,7 @@ async fn proved_gone(ctx: &Ctx) -> Result<bool> {
     if !ours {
         return Ok(false);
     }
-    say(note(format!(
+    say(pending(format!(
         "looking for {} s that no host of this computer takes its lock",
         GONE_OVER.as_secs()
     )));
@@ -1650,7 +1650,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         && let Some(seen) = last
         && !proved_gone(ctx).await?
     {
-        say(note(format!(
+        say(pending(format!(
             "the hub heard this computer's host a moment ago, and whether it still runs is not \
              known: waiting up to {} s for its next report before starting one",
             report_gap().as_secs()
@@ -1839,7 +1839,7 @@ async fn served(ctx: &Ctx, slug: &str) {
     .await;
     match seen {
         Some(()) => say(good(format!("the host serves {slug}"))),
-        None => say(note(format!("the host does not report {slug} yet"))),
+        None => say(fyi(format!("the host does not report {slug} yet"))),
     }
 }
 
@@ -1902,7 +1902,7 @@ async fn coordinator(
     if let Some(id) = up().await
         && gone_from_here(ctx, Some(&panes.mux), &panes.made, &id).await
     {
-        say(note(format!(
+        say(pending(format!(
             "the list still names {id}, which no longer runs: waiting up to {} s for the host \
              to take it off",
             REPORT_WAIT.as_secs()
@@ -2015,7 +2015,7 @@ async fn coordinator(
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
                 let was = state(ctx).await.is_none_or(|s| s.agents.contains_key(&id));
-                say(note(format!(
+                say(pending(format!(
                     "waiting for this computer's host to start the coordinator, up to {} minutes",
                     SPAWN_WAIT.as_secs() / 60
                 )));
@@ -2063,7 +2063,7 @@ async fn coordinator(
                 }
                 let queued = queued_coordinator(ctx, slug).await;
                 if let Some(reason) = &queued {
-                    say(note(format!(
+                    say(pending(format!(
                         "the coordinator is not started yet: {reason}. It waits in the queue"
                     )));
                 }
@@ -2107,12 +2107,12 @@ async fn coordinator(
         _ => role_wait(),
     };
     if queued && up().await.is_none() {
-        say(note(format!(
+        say(pending(format!(
             "waiting up to {} s in case it can start",
             wait.as_secs()
         )));
     } else if !wait.is_zero() && up().await.is_none() {
-        say(note(for_its_role(wait, &open, place)));
+        say(pending(for_its_role(wait, &open, place)));
     }
     // While it is queued, the wait is for its turn. One that leaves the queue with a start has
     // that start still ahead, and a pane that may ask a person: it gets a wait of its own, once.
@@ -2128,7 +2128,7 @@ async fn coordinator(
             } else {
                 left_queue_wait()
             };
-            say(note(format!(
+            say(pending(format!(
                 "the coordinator left the queue: {}",
                 for_its_role(wait, &open, place)
             )));
@@ -2730,6 +2730,19 @@ async fn label_of(mux: &Mux, pane: &MadePane) -> Option<String> {
     found["label"].as_str().map(str::to_string)
 }
 
+/// The last words of `--remove`: what stays, and where Homebrew installed the program, how it goes.
+fn kept(settings: &Path, data: &Path, brew: bool) -> String {
+    let mut out = format!(
+        "\nKept: the settings in {}, the log and token in {}, and every worktree.",
+        settings.display(),
+        data.display()
+    );
+    if brew {
+        out.push_str("\nTo take the program off this computer too: brew uninstall agent-fleet");
+    }
+    out
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     seat_lets_remove(&ctx.paths.dir)?;
@@ -2738,11 +2751,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let host = made.pane(Role::Host).and_then(|p| p.program);
     let host_ran = host.is_some_and(Proven::alive);
     let stays = || {
-        println!(
-            "\nKept: the settings in {}, the log and token in {}, and every worktree.",
-            dir.display(),
-            ctx.paths.dir.display()
-        );
+        let brew = crate::cmdline::homebrew().is_some();
+        println!("{}", kept(dir, &ctx.paths.dir, brew));
     };
     if made.panes.is_empty() && made.server.is_none() {
         take_skill_away(&ctx)?;
@@ -2861,7 +2871,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
                     let slow = || {
-                        say(note(format!(
+                        say(pending(format!(
                             "the {name} takes a while to end: waiting up to a minute"
                         )));
                     };
@@ -2913,7 +2923,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             say(good("stopped the herdr server"));
             made.server = None;
         } else {
-            say(note(format!(
+            say(fyi(format!(
                 "left the herdr server (pid {}): it holds other workspaces; `{} server stop` \
                  ends it",
                 server.pid,
@@ -3023,6 +3033,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_removal_of_a_homebrew_install_ends_with_how_the_program_goes() {
+        let last = |brew| kept(Path::new("/s"), Path::new("/d"), brew);
+        assert!(
+            last(true).ends_with(
+                "\nTo take the program off this computer too: brew uninstall agent-fleet"
+            )
+        );
+        assert!(last(false).ends_with("and every worktree."));
+    }
 
     #[test]
     fn a_full_disk_is_said_and_one_with_room_is_not() {

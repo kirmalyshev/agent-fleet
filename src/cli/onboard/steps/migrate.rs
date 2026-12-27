@@ -547,7 +547,7 @@ impl<'a> Move<'a> {
             open = open_work(&state(self.ctx).await?, &host);
             if !open.is_empty() && !said {
                 said = true;
-                say(note(format!(
+                say(pending(format!(
                     "waiting for what is on its way: {}",
                     open.join(", ")
                 )));

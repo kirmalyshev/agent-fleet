@@ -274,7 +274,7 @@ pub(super) fn remove(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Res
         run::change_services(data_dir, |s| s.units.retain(|w| !gone.contains(&w.file)))?;
     }
     if made.linger {
-        say(note(format!(
+        say(fyi(format!(
             "your services still start with the computer (other ones may need that): `loginctl \
              disable-linger {}` turns it off",
             user()
@@ -343,7 +343,7 @@ pub(super) fn unlinger(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> R
     if loginctl(&["disable-linger", &user]).is_some_and(|o| o.status.success()) {
         run::change_services(data_dir, |s| s.linger = false)?;
     } else {
-        say(note(format!(
+        say(fyi(format!(
             "lingering stays on: `sudo loginctl disable-linger {user}` turns it off"
         )));
     }

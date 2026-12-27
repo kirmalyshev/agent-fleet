@@ -25,7 +25,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
     assert!(!out.status.success(), "{said}");
     let folder = home.at("repo").canonicalize().unwrap();
     for part in [
-        "setup has started nothing yet",
+        "has started nothing yet",
         &folder.display().to_string(),
         "&& claude\n",
         "Trust your folder:  cd ",

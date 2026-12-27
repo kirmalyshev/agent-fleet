@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use super::run::{self, Agreed, Journal, Step};
 use super::steps::{run_own_within, say, state, until};
 use super::stop::Halt;
-use super::{good, note as noted};
+use super::{fyi, good, note as noted, pending};
 use crate::cli::chat::{chat_actor, give};
 use crate::cli::ctx::Ctx;
 use crate::state::{
@@ -90,7 +90,7 @@ pub(super) async fn run(
         return Ok(());
     }
     if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
-        say(noted(
+        say(fyi(
             "not tested: the test is one small task on your agent program's plan; \
              `agent-fleet setup --agreed test-task` runs it",
         ));
@@ -125,7 +125,7 @@ pub(super) async fn run(
     };
     journal.reached(Step::Testing)?;
     println!("Now the test. The coordinator has one small task: \"{TASK}\"");
-    say(noted(format!(
+    say(pending(format!(
         "waiting up to {} minutes for it",
         limit.as_secs().div_ceil(60)
     )));
@@ -224,7 +224,7 @@ async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
         } else if its_own {
             retire(ctx, slug, checkout, task, agent).await;
         } else if now.agents.contains_key(agent) {
-            say(noted(format!(
+            say(fyi(format!(
                 "{agent} stays: it was not started for this test"
             )));
         }
