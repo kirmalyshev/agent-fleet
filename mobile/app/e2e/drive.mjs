@@ -142,19 +142,37 @@ await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
     console.log(said);
     assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high: ${said}`);
     assert.ok(Math.abs(at - (top + high)) <= 1, `the page begins at ${at}, the strip ends at ${top + high}: ${said}`);
+    // Where the app has the page, and whether it shows the strip. Android: from the app's own view
+    // tree, because Appium keeps a web view's old bounds while the keyboard changes them (its rects
+    // stayed 2125 high over a page 1392 high).
+    let dumped = '';
+    const layout = async () => {
+      if (isIos) return {strip: await strip.isDisplayed().catch(() => false), page: (await view()).y};
+      const lines = execFileSync('adb', ['shell', 'dumpsys', 'activity', 'top'], {encoding: 'utf8'}).split('\n');
+      const i = lines.findLastIndex(line => line.includes('.RustWebView{'));
+      assert.ok(i >= 0, 'no web view in the view tree');
+      // `Class{hash V......... ........ left,top-right,bottom ...}`; the strip is the view after the page's.
+      const [web, label] = [lines[i], lines[i + 1]].map(line => line.match(/\{\S+ (\S)\S* \S+ -?\d+,(-?\d+)-/));
+      dumped = `${lines[i].trim()} | ${lines[i + 1].trim()}`;
+      return {strip: label[1] === 'V', page: Number(web[2])};
+    };
+    const is = async (shown, y) => {
+      const now = await layout();
+      return now.strip === shown && Math.abs(now.page - y) <= 1;
+    };
+    assert.ok(await is(true, top + high), `before typing: ${dumped || (await seen())}`);
+    console.log(dumped);
     // While one types: no strip, and the page where the strip was.
     const [field] = await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
     assert.ok(field, `no field: ${said}`);
     await field.click();
     await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
-    const gone = async () => !(await strip.isDisplayed().catch(() => false)) && Math.abs((await view()).y - top) <= 1;
-    await driver.waitUntil(gone, {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${await seen()}`));
+    await driver.waitUntil(() => is(false, top), {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${dumped || (await seen())}`));
     await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
     await inWeb();
     await page('document.activeElement.blur()');
     await driver.switchContext('NATIVE_APP');
-    const back = async () => (await strip.isDisplayed().catch(() => false)) && Math.abs((await view()).y - (top + high)) <= 1;
-    await driver.waitUntil(back, {timeout: 10000}).catch(async () => assert.fail(`the strip did not come back: ${await seen()}`));
+    await driver.waitUntil(() => is(true, top + high), {timeout: 10000}).catch(async () => assert.fail(`the strip did not come back: ${dumped || (await seen())}`));
     return said;
   } finally {
     await inWeb();
