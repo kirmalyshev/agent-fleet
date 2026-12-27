@@ -180,10 +180,13 @@ pub struct Skip {
     pub pr: Option<(String, u64)>,
     /// `<host> <repo> <pr slug>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
     /// the tell's ref is then `TRUST_REF@` this, which the fold reads as a held cause (#585).
-    pub trust: Option<String>,
+    pub trust: Option<Box<str>>,
     /// What stays the same while the reason does, when `why` does not: it carries a load that
     /// changes every tick. One key is told once (#1316). `None`: `why` itself is.
     pub key: Option<Box<str>>,
+    /// A tell of its own about the PR at a head, sent once in place of the `BLOCKED` one, and
+    /// only while the PR holds that head (#2830).
+    pub ask: Option<Box<(crate::event::MsgSent, String)>>,
 }
 
 /// The key of a refusal that passes by itself: a host over its limits, a full cap, a quota.
@@ -231,6 +234,7 @@ impl From<String> for Skip {
             pr: None,
             trust: None,
             key: None,
+            ask: None,
         }
     }
 }
@@ -440,6 +444,7 @@ pub fn due(
                 pr: Some((slug.clone(), pr)),
                 trust: None,
                 key: None,
+                ask: None,
             })
         };
         let Some(worker_repo) = worker_repo(sp, ready).map(str::to_string) else {
@@ -462,6 +467,14 @@ pub fn due(
         else {
             continue;
         };
+        if let Some(named) = named_reviewer(s, open) {
+            let at = (slug.as_str(), pr, ready.sha.as_str());
+            let lead = lead_of(s, worker, ready_lead.clone());
+            out.push(Err(named_word(at, named, lead)));
+            if named.1.is_none() {
+                continue;
+            }
+        }
         let in_place = sp.is_some_and(|sp| sp.request.in_place);
         let mut tree = sp.and_then(|sp| {
             let r = sp.result().filter(|r| r.ok && !sp.request.in_place)?;
@@ -546,6 +559,76 @@ pub(crate) struct Handoff {
     pub event: crate::event::ReviewHandoff,
 }
 
+/// The PR's named reviewer, and what keeps it from reviewing now. `None`: none is named, or the
+/// named one may not review this PR. While it can, the host starts no reviewer of its own and
+/// hands none the new head (#2830).
+fn named_reviewer<'a>(
+    s: &State,
+    open: &'a crate::pr_lifecycle::OpenPr,
+) -> Option<(&'a str, Option<&'static str>)> {
+    use crate::event::AgentState;
+    let n = open.named_reviewer.as_ref()?;
+    if crate::pr_lifecycle::naming_refused(open, &n.reviewer, &n.by).is_some() {
+        return None;
+    }
+    let state = s.agents.get(&n.reviewer).map(|a| a.state);
+    let why = match state {
+        _ if s.retire_open(&n.reviewer) => Some("is being retired"),
+        None => Some("is gone"),
+        Some(AgentState::Idle | AgentState::Working | AgentState::Done) => None,
+        Some(AgentState::Blocked) => Some("is blocked"),
+        Some(AgentState::Unknown) => Some("cannot be read"),
+    };
+    Some((&n.reviewer, why))
+}
+
+/// What the host says instead of, or beside, its own reviewer of `slug#pr` at `sha`: the named
+/// one is asked, or the lead hears why it cannot be.
+fn named_word(
+    (slug, pr, sha): (&str, u64, &str),
+    (name, why): (&str, Option<&str>),
+    lead: String,
+) -> Skip {
+    let (to, kind, key, text) = match why {
+        None => (
+            name.to_string(),
+            crate::event::TellKind::Review.wire(),
+            format!("named {name} {slug}#{pr} {sha}"),
+            format!(
+                "{slug}#{pr} is ready at {sha}: you are its named reviewer, so the host starts none. \
+                 Review it (`git fetch origin`), post ONE comment on the PR whose last line is exactly \
+                 `REVIEW: {sha} <n findings>`, never push or merge, then \
+                 `agent-fleet review-posted {slug}#{pr} {sha} <n>`."
+            ),
+        ),
+        Some(why) => (
+            lead,
+            "INFO",
+            format!("named cannot {name} {slug}#{pr} {sha}"),
+            format!(
+                "{name}, named to review {slug}#{pr}, {why}: the host sees to the review itself at {}",
+                crate::pr_lifecycle::short_sha(sha)
+            ),
+        ),
+    };
+    let tell = crate::event::MsgSent {
+        to,
+        kind: kind.into(),
+        reference: format!("{slug}#{pr}"),
+        text: text.clone(),
+        closes: Vec::new(),
+        group: None,
+    };
+    Skip {
+        why: text,
+        tell: None,
+        pr: Some((slug.to_string(), pr)),
+        trust: None,
+        key: Some(key.into()),
+        ask: Some(Box::new((tell, sha.to_string()))),
+    }
+}
+
 /// The handoffs this host owes: a PR whose review is `Due` at a new sha, whose worker is this
 /// host's, and whose last reviewer is still up here (working, idle or done; no retire asked, not
 /// blocked or unreadable), and whose earlier spawn is still on record. Anything else is the
@@ -571,6 +654,9 @@ pub(crate) fn handoffs(s: &State, host: &str, session: &str) -> Vec<Handoff> {
             || agent_place(worker) != Some((host, session))
             || !crate::pr_lifecycle::independent_reviewer(open, reviewer, worker)
         {
+            continue;
+        }
+        if named_reviewer(s, open).is_some_and(|(_, why)| why.is_none()) {
             continue;
         }
         let Some((slug, pr)) = pr_of(key, "") else {
@@ -906,6 +992,7 @@ fn pick(
             .and_then(|l| l.trust)
             .filter(|_| trusted_out == attempts),
         key: (!keys.is_empty()).then(|| keys.join("; ").into()),
+        ask: None,
     })
 }
 
@@ -1023,6 +1110,7 @@ fn want(
         pr: None,
         trust: None,
         key: None,
+        ask: None,
     };
     // The spawn-time check (#713): the author's tree is borrowed only while its HEAD is the PR
     // head right now. A tree that moved — or whose record is stale — is not a failed review
@@ -1051,7 +1139,7 @@ fn want(
             .filter(|p| *p != w.host)
             .unwrap_or(&w.host);
         if untrusted(s, &prof.kind, on, opened_repo) {
-            sk.trust = Some(format!("{on} {opened_repo} {slug}#{pr}"));
+            sk.trust = Some(format!("{on} {opened_repo} {slug}#{pr}").into());
         }
         sk
     })?;
@@ -1557,7 +1645,15 @@ async fn serve_with(
     release::run(host, state, &repos, warned).await;
     release::run_fixes(host, state, &repos, warned).await;
     release::run_clean(host, state, &repos, warned).await;
+    // The hosts this pass has given a reviewer its own tree: the snapshot does not show it, so
+    // the next one there waits for the next pass, which counts it (#2830).
+    let mut new_tree = HashSet::new();
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
+        if w.as_ref()
+            .is_ok_and(|w| w.request.worktree.is_none() && new_tree.contains(&w.request.host))
+        {
+            continue;
+        }
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
             && warned.contains(&e.said())
@@ -1569,9 +1665,11 @@ async fn serve_with(
             Ok(w) => Some((w.repo.clone(), w.pr)),
             Err(e) => e.pr.clone(),
         };
-        if key
-            .as_ref()
-            .is_some_and(|(r, n)| handed_prs.contains(&(r.to_ascii_lowercase(), *n)))
+        let asks = matches!(&w, Err(e) if e.ask.is_some());
+        if !asks
+            && key
+                .as_ref()
+                .is_some_and(|(r, n)| handed_prs.contains(&(r.to_ascii_lowercase(), *n)))
         {
             continue;
         }
@@ -1583,6 +1681,23 @@ async fn serve_with(
         {
             continue;
         }
+        if let Err(Skip {
+            ask: Some(ask),
+            pr: Some((repo, pr)),
+            ..
+        }) = &w
+            && !held(
+                host,
+                state,
+                warned,
+                open_checks,
+                (gh, now),
+                (repo, *pr, &ask.1),
+            )
+            .await
+        {
+            continue;
+        }
         let mut w = match w {
             Ok(w) => w,
             Err(e) => {
@@ -1590,6 +1705,13 @@ async fn serve_with(
                 let Some(text) = e.first(warned) else {
                     continue;
                 };
+                if let Some(ask) = &e.ask {
+                    let tell = Known::MsgSent(ask.0.clone());
+                    if !host.publish(host.presence(tell)).await {
+                        warned.remove(&e.said());
+                    }
+                    continue;
+                }
                 // The fleet's own words, with git's or a path: nothing else may show them.
                 let shown = crate::cmdline::without_userinfo(&text);
                 eprintln!("agent-fleet host: review: {shown}");
@@ -1631,6 +1753,7 @@ async fn serve_with(
         crate::handoff::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
+        let takes_tree = w.request.worktree.is_none().then(|| w.request.host.clone());
         let (agent, lead, why) = (
             w.request.agent.clone(),
             w.request.lead.clone(),
@@ -1642,6 +1765,7 @@ async fn serve_with(
         {
             continue;
         }
+        new_tree.extend(takes_tree);
         let why = crate::cmdline::unlogged(&why);
         eprintln!("agent-fleet host: review: spawn requested for {agent}: {why}");
         // The lead heard that none started: say that one does now (#1316).
@@ -2135,6 +2259,154 @@ mod tests {
             self.seen = log.len();
             new
         }
+    }
+
+    /// #2830: four reviews due at once on a host with disk for one tree: one reviewer starts, and
+    /// the pass after it counts that tree before a health report shows it.
+    #[tokio::test]
+    async fn four_due_reviews_on_a_host_with_room_for_one_start_one() {
+        for (rooms, second) in [(1, 0), (4, 1)] {
+            let mut s = worker("devin");
+            let floor = FleetConfig::parse(TOML).unwrap().limits().min_disk_free;
+            let mut h = crate::spawn::tests::machine_host(0.1);
+            h.disk_free = floor + rooms * crate::fleet_config::SPAWN_DISK + 1;
+            h.ts = Utc::now();
+            s.hosts.insert("h".into(), h);
+            for pr in 12..16 {
+                tell(&mut s, "READY", &format!("o/r#{pr}"), SHA);
+            }
+            // The worker is long up: its own start holds no disk.
+            s.spawns.clear();
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            let spawns = |w: &[(&str, String, String)]| w.iter().filter(|x| x.0 == "spawn").count();
+            assert_eq!(spawns(&t.tick(&s, 0).await), 1, "room for {rooms}");
+            for e in t.host.replica.lock().unwrap().all().unwrap() {
+                s.apply(&e);
+            }
+            assert_eq!(spawns(&t.tick(&s, 2).await), second, "room for {rooms}");
+        }
+    }
+
+    /// The named reviewer of `o/r#12`, as `agent-fleet reviewer` folds it.
+    fn named(s: &mut State, reviewer: &str) {
+        for pr in s.prs.values_mut() {
+            let crate::pr_lifecycle::PrLifecycle::Open(o) = pr else {
+                continue;
+            };
+            o.named_reviewer = Some(crate::pr_lifecycle::NamedReviewer {
+                reviewer: reviewer.into(),
+                by: "agent:h/s/lead".into(),
+                at: Utc::now(),
+            });
+        }
+    }
+
+    const NAMED: &str = "agent:h/s/named";
+
+    /// #2830: a named reviewer that is up reviews the head: the host asks it once and starts none.
+    #[tokio::test]
+    async fn a_named_reviewer_that_is_up_is_asked_and_no_other_is_started() {
+        let mut s = worker("devin");
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            up(NAMED, AgentState::Working),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        named(&mut s, NAMED);
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        let wrote = t.tick(&s, 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "REVIEW")]);
+        assert!(
+            wrote[0].2.contains(&format!("REVIEW: {SHA} <n findings>")),
+            "{wrote:?}"
+        );
+        assert_eq!(kinds(&t.tick(&s, 2).await), []);
+    }
+
+    /// Told once is per reviewer: the one named after it at the same head hears it too.
+    #[tokio::test]
+    async fn a_reviewer_named_after_another_at_the_same_head_is_asked() {
+        let next = "agent:h/s/next";
+        let mut s = worker("devin");
+        for agent in [NAMED, next] {
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up(agent, AgentState::Idle),
+            );
+        }
+        tell(&mut s, "READY", "o/r#12", SHA);
+        named(&mut s, NAMED);
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        assert_eq!(kinds(&t.tick(&s, 0).await), [("tell", "REVIEW")]);
+        named(&mut s, next);
+        assert_eq!(kinds(&t.tick(&s, 2).await), [("tell", "REVIEW")]);
+        let log = t.host.replica.lock().unwrap().all().unwrap();
+        let to: Vec<&str> = log
+            .iter()
+            .filter_map(|e| match &e.body {
+                crate::event::Body::Known(Known::MsgSent(m)) => Some(m.to.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(to, [NAMED, next]);
+        assert_eq!(kinds(&t.tick(&s, 4).await), []);
+    }
+
+    /// One that cannot review now holds nothing back: the host's own starts and the lead hears why.
+    #[tokio::test]
+    async fn a_named_reviewer_that_cannot_review_leaves_the_host_to_start_one() {
+        for (state, retiring, why) in [
+            (Some(AgentState::Blocked), false, "is blocked"),
+            (None, false, "is gone"),
+            (Some(AgentState::Idle), true, "is being retired"),
+        ] {
+            let mut s = worker("devin");
+            if let Some(state) = state {
+                apply(&mut s, ActorKind::Host, "host:h", up(NAMED, state));
+            }
+            tell(&mut s, "READY", "o/r#12", SHA);
+            named(&mut s, NAMED);
+            if retiring {
+                let retire = serde_json::json!({ "agent": NAMED, "host": "h" });
+                let retire = Known::RetireRequested(serde_json::from_value(retire).unwrap());
+                apply(&mut s, ActorKind::Agent, "agent:h/s/lead", retire);
+            }
+            let mut t = Ticks::new();
+            t.holds(SHA);
+            let wrote = t.tick(&s, 0).await;
+            assert_eq!(
+                kinds(&wrote)[..2],
+                [("tell", "INFO"), ("spawn", "")],
+                "{why}"
+            );
+            assert!(wrote[0].2.contains(why), "{wrote:?}");
+            let again = t.tick(&s, 2).await;
+            assert!(kinds(&again).iter().all(|k| k.1 != "INFO"), "{why}: once");
+        }
+    }
+
+    /// The reviewer the host made last gets no new head beside a named one.
+    #[test]
+    fn a_named_reviewer_keeps_the_new_head_from_the_last_one() {
+        let (mut s, _, _) = standing();
+        let new = "89abcdef0123456789abcdef0123456789abcdef";
+        tell(&mut s, "READY", "o/r#12", new);
+        assert_eq!(handoffs(&s, "h", "s").len(), 1);
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            up(NAMED, AgentState::Idle),
+        );
+        named(&mut s, NAMED);
+        assert!(handoffs(&s, "h", "s").is_empty());
     }
 
     /// The (type, tell kind) of what a tick wrote.
