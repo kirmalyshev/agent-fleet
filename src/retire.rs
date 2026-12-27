@@ -1153,19 +1153,7 @@ pub async fn run_hook(
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
-            if let Some(why) = script_refuses(checkout, Some(script)) {
-                return Err(Keep::problem(format!("{why}; nothing removed")).into());
-            }
-            // Again after `assess`: written since, it would go with the script's removal. A
-            // script found by its place also gets no locked tree, whichever path came here.
-            let refused = if script == REPO_RETIRE {
-                removal_refuses(wt, reviewer)
-            } else {
-                work_refuses(Path::new(wt), reviewer)
-            };
-            if let Some(why) = refused {
-                return Err(Keep::work(format!("{why}; nothing removed")).into());
-            }
+            script_may_run(checkout, wt, script, reviewer)?;
             let why = match table_or_why(crate::scan::table_wait().await) {
                 Ok(mut procs) => {
                     procs.0.retain(|pid, _| !leave.contains(pid));
@@ -1177,9 +1165,6 @@ pub async fn run_hook(
                 return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
             let (path, args) = crate::fleet_config::command_in(checkout, script);
-            if !path.is_file() {
-                bail!("retire script {script:?} is not in {}", checkout.display());
-            }
             let mut cmd = tokio::process::Command::new(&path);
             cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
@@ -1226,7 +1211,7 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
+    let out = crate::kill::limited_in_group(cmd, script_limit())
         .await
         .with_context(|| format!("{what} did not start or finish; nothing removed"))?;
     if !out.status.success() {
@@ -1254,8 +1239,141 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
-/// The script of a removal that stays its caller's own (`hold`).
-const CALLER_HOOK: &str = ".agent-fleet/hook";
+/// The `hook` of a checkout as `caller_script` runs it, when there is no retire script.
+const CALLER_HOOK: &str = ".agent-fleet/hook retire";
+
+/// How long a repository's script may run before it, and what it started, are ended.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own limit, so that one that hangs a script does not take five minutes.
+    pub(crate) static SCRIPT_LIMIT_HERE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn script_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = SCRIPT_LIMIT_HERE.get() {
+        return limit;
+    }
+    SCRIPT_LIMIT
+}
+
+/// What of the repository's own removes a tree for a caller's own removal (`dev clean`, the
+/// idle sweep, the TUI `x`): the script `agent-fleet retire` picks (`script_of`), else an
+/// executable `.agent-fleet/hook`, run as `hook retire`. `None`: the caller removes the tree.
+/// Err: a fleet.toml that cannot be read, so the tree is kept.
+pub fn caller_script(
+    checkout: &Path,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only a file that names a script, or cannot be read, is loaded: the machine's may list
+    // repositories and settings and nothing else.
+    let names = |t: toml::Table| match t.get("retire") {
+        Some(toml::Value::String(_)) => true,
+        Some(toml::Value::Table(t)) => t.contains_key("script"),
+        Some(_) => true,
+        None => false,
+    };
+    let may_name = |dir: &Path| match std::fs::read_to_string(dir.join("fleet.toml")) {
+        Ok(src) => src.parse::<toml::Table>().map_or(true, names),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let configured = may_name(&checkout.join(".agent-fleet")) || machine.is_some_and(may_name);
+    let cfg = configured
+        .then(|| crate::fleet_config::load_in(checkout, machine))
+        .transpose()
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    let hooked = || {
+        std::fs::metadata(checkout.join(".agent-fleet/hook"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    Ok(script_of(cfg.as_ref().map(|c| &c.0), checkout)
+        .map(str::to_string)
+        .or_else(|| hooked().then(|| CALLER_HOOK.to_string())))
+}
+
+/// Why a removal that stays its caller's own left the tree there.
+#[derive(Debug)]
+pub struct NotRemoved {
+    pub why: Keep,
+    /// A script ran past its limit: the repository's other trees wait for the next pass.
+    pub ran_past: bool,
+}
+
+impl From<Keep> for NotRemoved {
+    fn from(why: Keep) -> Self {
+        NotRemoved {
+            why,
+            ran_past: false,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.why.fmt(f)
+    }
+}
+
+/// What `run_hook` asks before it starts `script`, readable before a caller stops anything.
+pub fn script_may_run(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    reviewer: bool,
+) -> std::result::Result<(), Keep> {
+    if let Some(why) = script_refuses(checkout, Some(script)) {
+        return Err(Keep::problem(format!("{why}; nothing removed")));
+    }
+    // Again after `assess`: written since, it would go with the script's removal. A script
+    // found by its place also gets no locked tree, whichever path came here.
+    let refused = if script == REPO_RETIRE {
+        removal_refuses(wt, reviewer)
+    } else {
+        work_refuses(Path::new(wt), reviewer)
+    };
+    if let Some(why) = refused {
+        return Err(Keep::work(format!("{why}; nothing removed")));
+    }
+    if !crate::fleet_config::command_in(checkout, script)
+        .0
+        .is_file()
+    {
+        return Err(Keep::plain(format!(
+            "retire script {script:?} is not in {}",
+            checkout.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `script` (`caller_script`) on `wt` as `agent-fleet retire` does, under the retire locks
+/// `held`. Ok only once the tree is gone; then its dev slot is freed, and the line says what
+/// could not be. The fleet removes nothing here itself.
+pub async fn run_caller_script(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    held: &(Held, Held),
+) -> std::result::Result<Option<String>, NotRemoved> {
+    // A gone tree no longer resolves to the path its dev slot is claimed by.
+    let real = crate::scan::real(wt);
+    run_hook(checkout, wt, Some(script), &[], &held.1, false, &[])
+        .await
+        .map_err(|e| NotRemoved {
+            ran_past: e.downcast_ref::<crate::kill::TimedOut>().is_some(),
+            why: Keep::of_error(&e),
+        })?;
+    if Path::new(wt).try_exists().ok() != Some(false) {
+        return Err(Keep::plain(format!("tree still on disk after its removal: {wt}")).into());
+    }
+    Ok(crate::dev::release(Path::new(&real))
+        .err()
+        .map(|e| format!("dev slot not freed yet: {e:#}")))
+}
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -3218,13 +3336,13 @@ async fn guarded_leaving(
 
 /// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
 /// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
-/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
-/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+/// uncommitted change. `Ok(None)`: the tree is already gone. `script` (`caller_script`) judges
+/// the tree as it does for `read`. Err is the line to show (#120).
 pub async fn hold(
     checkout: &Path,
     wt: &str,
     base: &str,
-    hook: bool,
+    script: Option<&str>,
     wait: Duration,
 ) -> std::result::Result<Option<(Held, Held)>, String> {
     let tree = Path::new(wt);
@@ -3234,7 +3352,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(CALLER_HOOK),
+        script,
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",
@@ -5541,11 +5659,34 @@ mod tests {
         );
         let wt = f.wt.to_str().unwrap();
         let wait = std::time::Duration::from_secs(5);
-        let why = hold(&f.co, wt, "origin/main", true, wait)
+        let why = hold(&f.co, wt, "origin/main", Some(CALLER_HOOK), wait)
             .await
             .err()
             .unwrap();
         assert!(why.contains("commits on no branch"), "{why}");
+    }
+
+    /// #2034: a machine file that names no script needs to be no whole config; one that cannot
+    /// be read keeps the trees.
+    #[test]
+    fn a_callers_script_is_asked_only_of_a_file_that_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, machine) = (dir.path().join("repo"), dir.path().join("machine"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        let file = machine.join("fleet.toml");
+        for src in [
+            "[repos]\n",
+            "[repos]\n[retire]\nby_agents = true\n",
+            "[retire]\ntranscripts = \"delete\"\n",
+        ] {
+            std::fs::write(&file, src).unwrap();
+            assert_eq!(caller_script(&repo, Some(&machine)), Ok(None), "{src}");
+        }
+        // A folder under the name: no file to read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(caller_script(&repo, Some(&machine)).is_err());
     }
 
     /// #2631: what a retire takes from memory is no freed disk, to this hub or an older one,

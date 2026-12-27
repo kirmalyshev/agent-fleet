@@ -21,7 +21,9 @@ use crate::agent_id::short;
 use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
+use crate::retire::NotRemoved;
 use crate::state::{State, worktree_key, worktree_of};
+use crate::sweep::Keep;
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -167,7 +169,9 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
         Err(why) => return kept(why),
     };
     if matches!(r.step, Step::Check) {
-        let how = if hook(&r.repo).is_some() {
+        let machine = crate::fleet_config::machine_dir(fleet.instance());
+        let script = crate::retire::caller_script(Path::new(&r.repo), machine.as_deref());
+        let how = if !matches!(script, Ok(None)) {
             "the repository's own retire hook"
         } else {
             // lint-allow(proof): the question's wording; `retire` removes, after the check above.
@@ -186,14 +190,21 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     }
     // `retire` reads git as it locks: off the screen's thread too.
     let (repo, path) = (r.repo.clone(), r.path.clone());
+    let machine = crate::fleet_config::machine_dir(fleet.instance());
     let rt = tokio::runtime::Handle::current();
-    let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
+    let removed =
+        tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path, machine.as_deref())))
+            .await;
     match removed {
-        Ok(Ok(())) => {
+        Ok(Ok(note)) => {
             let gh = crate::forge::program();
-            Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
+            let mut line = removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await;
+            if let Some(note) = note {
+                line += &format!("; {note}");
+            }
+            Stepped::Done(line)
         }
-        Ok(Err(e)) => Stepped::Done(e),
+        Ok(Err(e)) => Stepped::Done(e.to_string()),
         Err(e) => Stepped::Done(format!("the removal failed: {e}")),
     }
 }
@@ -1235,15 +1246,6 @@ fn pids_of(f: &Finding) -> Vec<u32> {
     })
 }
 
-/// `<repo>/.agent-fleet/hook`, when the repository ships one: it knows the stack, databases and
-/// caches a worktree holds, which fleet cannot.
-pub fn hook(repo: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let p = Path::new(repo).join(".agent-fleet/hook");
-    let meta = std::fs::metadata(&p).ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(p)
-}
-
 async fn act(fleet: &impl Fleet, pending: Pending) -> String {
     match pending {
         Pending::Task(task, body, verb, attempt) => match fleet.task(&task, *body, attempt).await {
@@ -1259,51 +1261,48 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
     }
 }
 
-/// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
-/// clean, pushed submodules. `Err` is the line to show.
-pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
+/// Removes the worktree at `path` of the checkout `repo`: by the repository's own script
+/// (`retire::caller_script`), else `sweep::remove_tree`, which refuses uncommitted or untracked
+/// files and takes a tree with clean, pushed submodules. `machine`: the instance's config dir.
+/// Ok: the tree is gone, with what could not be done after. `Err` is the line to show.
+pub async fn retire(
+    repo: &str,
+    path: &str,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, NotRemoved> {
+    let refused = |why: String| Keep::plain(format!("refused: {why}"));
     // Locked, and refused over real uncommitted changes, as every other removal (#120).
-    let hook = hook(repo);
-    let base = crate::fleet_config::load_in(Path::new(repo), None)
+    let script = crate::retire::caller_script(Path::new(repo), machine).map_err(refused)?;
+    let base = crate::fleet_config::load_in(Path::new(repo), machine)
         .map_or_else(|_| "origin/main".into(), |(c, _)| c.base);
-    let Some(_held) = crate::retire::hold(
+    let Some(held) = crate::retire::hold(
         Path::new(repo),
         path,
         &base,
-        hook.is_some(),
+        script.as_deref(),
         Duration::from_secs(30),
     )
     .await
-    .map_err(|why| format!("refused: {why}"))?
+    .map_err(refused)?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(hook) = hook else {
-        let tree = Path::new(path);
-        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+    if let Some(script) = script {
+        return crate::retire::run_caller_script(Path::new(repo), path, &script, &held)
             .await
-            .map_err(|why| format!("refused: {why}"))?;
-        return crate::sweep::remove_tree(tree, head.trim())
-            .await
-            .map_err(|why| format!("refused: {why}"));
-    };
-    let _lock = crate::treelock::lift(Path::new(path));
-    let out = tokio::process::Command::new(hook)
-        .args(["retire", path])
-        .output()
-        .await;
-    match out {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "refused: {}",
-            String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .last()
-                .unwrap_or("?")
-        )),
-        Err(e) => Err(format!("could not run: {e}")),
+            .map_err(|n| NotRemoved {
+                why: n.why.within("refused: "),
+                ..n
+            });
     }
+    let tree = Path::new(path);
+    let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+        .await
+        .map_err(refused)?;
+    crate::sweep::remove_tree(tree, head.trim())
+        .await
+        .map_err(|why| why.within("refused: "))?;
+    Ok(None)
 }
 
 /// The outcome line of a removed worktree: when its branch still has an open PR, the line says
@@ -2559,7 +2558,7 @@ fn help(f: &mut Frame) {
             "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
         ),
         Line::raw(
-            "Worktrees     x remove one no agent or spawn holds (.agent-fleet/hook retire, else",
+            "Worktrees     x remove one no agent or spawn holds (the repo's retire script, else",
         ),
         Line::raw("                git worktree remove) · K kill what a removed one left running"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
@@ -2702,7 +2701,7 @@ mod tests {
         );
         std::fs::write(wt.join("work.txt"), "x").unwrap();
         let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
-        let e = retire(r, w).await.unwrap_err();
+        let e = retire(r, w, None).await.unwrap_err().to_string();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("work.txt")).unwrap();
         // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
@@ -2715,10 +2714,10 @@ mod tests {
         g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
         g(&wt, &["commit", "-q", "-m", "sub"]);
         std::fs::write(wt.join("s/work.txt"), "x").unwrap();
-        let e = retire(r, w).await.unwrap_err();
+        let e = retire(r, w, None).await.unwrap_err().to_string();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("s/work.txt")).unwrap();
-        retire(r, w).await.unwrap();
+        retire(r, w, None).await.unwrap();
         assert!(!wt.exists());
     }
 
