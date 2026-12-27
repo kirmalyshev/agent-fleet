@@ -21,15 +21,86 @@ use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::{HostUpdate, State};
 
+/// The file beside the program that names its clone, for a program not built on this machine
+/// (#2374). Nothing writes it yet.
+const CLONE_RECORD: &str = "agent-fleet.clone";
+
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
 /// A build from the updater's own tree (`own_tree`) names the clone in `AGENT_FLEET_CLONE`.
-pub(crate) const CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
+pub(crate) const COMPILED_CLONE: &str = match option_env!("AGENT_FLEET_CLONE") {
     Some(clone) => clone,
     None => env!("CARGO_MANIFEST_DIR"),
 };
-/// What `CLONE` above is read with: a commit without it is not built from the updater's own tree,
-/// since that binary would take the tree, which is removed, for its clone.
+/// What `COMPILED_CLONE` above is read with: a commit without it is not built from the updater's
+/// own tree, since that binary would take the tree, which is removed, for its clone.
 const NAMES_ITS_CLONE: &str = "option_env!(\"AGENT_FLEET_CLONE\")";
+
+/// What the record beside the program says, checked or not.
+pub(crate) fn recorded_clone() -> Option<PathBuf> {
+    record_in(
+        &crate::cmdline::this_exe()
+            .ok()?
+            .with_file_name(CLONE_RECORD),
+    )
+}
+
+fn record_in(record: &Path) -> Option<PathBuf> {
+    let named = PathBuf::from(std::fs::read_to_string(record).ok()?.trim());
+    Some(named)
+}
+
+/// The clone this program updates itself from: the recorded one, when its `origin` is the
+/// repository the program names, else the path compiled in.
+pub(crate) fn clone_dir() -> PathBuf {
+    believed(recorded_clone(), Path::new(COMPILED_CLONE))
+}
+
+fn believed(recorded: Option<PathBuf>, compiled: &Path) -> PathBuf {
+    let ours = crate::fleet_config::slug_from_url(env!("CARGO_PKG_REPOSITORY"));
+    recorded
+        .filter(|p| {
+            p.is_absolute()
+                && crate::fleet_config::slug_of(p)
+                    .zip(ours)
+                    .is_some_and(|(its, ours)| its.eq_ignore_ascii_case(&ours))
+        })
+        .unwrap_or_else(|| compiled.into())
+}
+
+/// What a round of the update loop does.
+#[derive(Debug, PartialEq)]
+enum Round {
+    Take(Follows),
+    /// Somebody meant updates to work: said where `doctor` looks, unasked.
+    Say(String),
+    /// Nothing is wrong, this program just has no clone (the desktop app installs one built on
+    /// GitHub): nothing is asked or told, and a request is answered with the reason.
+    Refuse(String),
+}
+
+/// `clone` is what [`clone_dir`] answered, `recorded` what the record names, if there is one.
+fn round(
+    config: Result<crate::fleet_config::UpdateConfig>,
+    recorded: Option<&Path>,
+    clone: &Path,
+) -> Round {
+    let follow = match config {
+        Ok(config) => config.follow,
+        Err(e) => return Round::Say(format!("{e:#}")),
+    };
+    if clone.join(".git").exists() {
+        return Round::Take(follow);
+    }
+    let none = format!("there is no clone at {} to update from", clone.display());
+    match recorded {
+        Some(named) => Round::Say(format!(
+            "{CLONE_RECORD} names {}, which is no clone of this program, and {none}",
+            named.display()
+        )),
+        None => Round::Refuse(none),
+    }
+}
+
 /// Exit status after a replace: non-zero, so `Restart=on-failure` and launchd's `KeepAlive`
 /// (even with `SuccessfulExit=false`) both start the new binary.
 pub const RESTART_STATUS: i32 = 75;
@@ -1430,7 +1501,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
     let c = Ctx {
         me: &me,
         due: None,
-        clone: Path::new(CLONE),
+        clone: &clone_dir(),
         exe: &exe,
         running: COMMIT,
         poll: DRAIN_POLL,
@@ -1902,25 +1973,31 @@ pub async fn update_loop(host: Arc<Host>) {
             }
         }
         // Read each time: a change applies with no restart.
-        let follows = host
+        let config = host
             .cfg
             .config_dir
             .as_deref()
-            .map_or(Ok(Follows::Main), crate::fleet_config::update_follows);
-        let takes = match follows {
-            Ok(follows) => {
+            .map_or(Ok(Default::default()), crate::fleet_config::update_config);
+        let clone = clone_dir();
+        let takes = match round(config, recorded_clone().as_deref(), &clone) {
+            Round::Take(follows) => {
                 told = None;
                 Takes::here(follows)
             }
-            Err(e) => {
-                take_nothing(&io, &me, COMMIT, &format!("{e:#}"), &mut told).await;
+            Round::Say(why) => {
+                take_nothing(&io, &me, COMMIT, &why, &mut told).await;
+                continue;
+            }
+            Round::Refuse(why) => {
+                told = None;
+                refuse_updates(&io, &me, COMMIT, &why).await;
                 continue;
             }
         };
         let c = Ctx {
             me: &me,
             due: timer_state.due_since,
-            clone: Path::new(CLONE),
+            clone: &clone,
             exe: &exe,
             running: COMMIT,
             poll: DRAIN_POLL,
@@ -3255,9 +3332,61 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
     }
 
     #[test]
+    fn a_recorded_clone_is_believed_only_when_it_is_of_this_repository() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join(CLONE_RECORD);
+        let compiled = Path::new("/compiled/in");
+        let read = || believed(record_in(&record), compiled);
+        assert_eq!(read(), compiled, "no record: as before");
+
+        let repo = |name: &str, origin: &str| {
+            let dir = t.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            sh(&dir, &["init", "-q"]);
+            sh(&dir, &["remote", "add", "origin", origin]);
+            dir
+        };
+        let ours = repo("ours", &format!("{}.git", env!("CARGO_PKG_REPOSITORY")));
+        let other = repo("other", "https://github.com/someone/else.git");
+        for (named, want) in [
+            (ours.clone(), ours),
+            (other, compiled.to_path_buf()),
+            (t.path().join("gone"), compiled.to_path_buf()),
+            (PathBuf::from("relative"), compiled.to_path_buf()),
+        ] {
+            std::fs::write(&record, format!("{}\n", named.display())).unwrap();
+            assert_eq!(read(), want, "{named:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_record_or_a_wrong_setting_is_said_unasked_where_there_is_no_clone() {
+        let t = tempfile::tempdir().unwrap();
+        let (clone, none) = (t.path().join("clone"), t.path().join("none"));
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let ok = || Ok(Default::default());
+        assert_eq!(round(ok(), None, &clone), Round::Take(Follows::Main));
+        // A record not believed, with the compiled clone there: that one counts.
+        assert_eq!(round(ok(), Some(&none), &clone), Round::Take(Follows::Main));
+        // No record, no clone: the desktop app's program. Silent until asked.
+        let Round::Refuse(why) = round(ok(), None, &none) else {
+            panic!("said unasked");
+        };
+        assert!(why.contains("there is no clone at"), "{why}");
+        // A record that names no clone of this program: somebody meant it to work.
+        let gone = t.path().join("gone");
+        let Round::Say(why) = round(ok(), Some(&gone), &none) else {
+            panic!("kept quiet");
+        };
+        assert!(why.contains(CLONE_RECORD) && why.contains("gone"), "{why}");
+        let wrong = round(Err(anyhow::anyhow!("[update] is wrong")), None, &none);
+        assert_eq!(wrong, Round::Say("[update] is wrong".into()));
+    }
+
+    #[test]
     fn the_update_setting_is_main_unless_the_machine_asks_for_releases() {
         let t = tempfile::tempdir().unwrap();
-        let read = || crate::fleet_config::update_follows(t.path());
+        let read = || crate::fleet_config::update_config(t.path()).map(|c| c.follow);
         assert_eq!(read().unwrap(), Follows::Main, "no fleet.toml");
         for (toml, want) in [
             ("", Follows::Main),
@@ -3267,6 +3396,15 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         ] {
             std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
             assert_eq!(read().unwrap(), want, "{toml:?}");
+        }
+        // The key of #2374, accepted before anything reads it; without it, the old shape.
+        for (toml, want) in [
+            ("[update]\nfollow = \"releases\"\n", None),
+            ("[update]\ndownload = false\n", Some(false)),
+        ] {
+            std::fs::write(t.path().join("fleet.toml"), toml).unwrap();
+            let config = crate::fleet_config::update_config(t.path()).unwrap();
+            assert_eq!(config.download, want, "{toml:?}");
         }
         // A mistake in another table, or a key of a newer version, is not this setting's.
         for (update, want) in [

@@ -4586,6 +4586,15 @@ first-parent commit of `origin/main` that has a `build-<commit>` tag on the remo
 release CI publishes once every check is green, the macOS one too. With no such commit after its
 own it answers `failed` and says so. Linux hosts take the head of `origin/main`.
 
+**The clone** (#2374). A host updates from the clone its program was built in. A file
+`agent-fleet.clone` beside the program may name another by an absolute path; it is believed only
+when that path's `origin` is the repository the program names, else the built-in path counts.
+With no clone at the path, the host takes nothing: where a record names one, it says why, as below
+for a wrong `[update]`; with no record (a program built elsewhere, as the desktop app installs),
+it asks and tells nothing, and answers a request `failed` with the reason.
+Nothing writes the file yet. `[update]` also accepts `download = false`, which nothing reads yet:
+write it only once every host runs a release that knows the key.
+
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
 again each few seconds; `main`, the default, is what the paragraph above says), a host takes the
 release with the highest version whose commit is on `origin/main` and comes after the one it runs,
