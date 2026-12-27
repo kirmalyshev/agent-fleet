@@ -66,8 +66,11 @@ To build the app, with `npm install -g @tauri-apps/cli@2.13.1`, in `app/`:
 
 ```sh
 tauri android init && platform/android.sh && tauri android build --debug --apk
-tauri ios init && tauri ios build --target aarch64-sim --debug
+tauri ios init && platform/icons.sh ios && tauri ios build --target aarch64-sim --debug
 ```
+
+The icon is `app/icons/icon.png`. `init` writes Tauri's own, so `platform/icons.sh` follows it, on
+iOS by itself and on Android as part of `platform/android.sh`.
 
 CI (`.github/workflows/mobile.yml`) tests `core/` on Linux, lints it for Android and iOS, and
 builds both apps and drives them on an emulator and a simulator against scratch hubs
