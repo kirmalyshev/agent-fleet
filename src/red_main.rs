@@ -802,7 +802,7 @@ pub fn fix_named(body: &str, reds: &[Red]) -> bool {
 const FILES: usize = 300;
 
 /// What of `reds` holds the PR whose changes are `base...head` (#2254), and what to say: a line
-/// for each red it goes past. The merge and the queue ask only here. A red is gone past only when
+/// for each red it goes past, and one with the reason for each that holds (#2713). The merge and the queue ask only here. A red is gone past only when
 /// its workflow would not run on those files, before the merge or after it; all that is not known
 /// holds.
 pub async fn holding(
@@ -847,9 +847,10 @@ pub async fn holding(
         return (left, said);
     }
     match gone_past(bin, repo, base, head, &left).await {
-        Ok(past) => {
-            left.retain(|r| !past.iter().any(|(w, _)| *w == r.workflow));
-            said.extend(past.into_iter().map(|(_, line)| line));
+        Ok(judged) => {
+            let mut verdicts = judged.iter();
+            left.retain(|_| matches!(verdicts.next(), Some((false, _))));
+            said.extend(judged.into_iter().map(|(_, line)| line));
         }
         Err(e) => said.push(format!(
             "cannot tell what a red {base} concerns, so it holds: {e:#}"
@@ -876,7 +877,7 @@ async fn gone_past(
     base: &str,
     head: &str,
     reds: &[Red],
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(bool, String)>> {
     let base_ref = crate::merge::enc(base);
     let compare = format!("repos/{repo}/compare/{base_ref}...{head}");
     let jq = ".files[] | [.filename, .previous_filename] | @json";
@@ -889,40 +890,55 @@ async fn gone_past(
         files.extend(before);
     }
     let listed = out.lines().count();
-    // A PR runs its own copy of a workflow it changes, not the base's.
-    if listed == 0 || listed >= FILES || files.iter().any(|f| f.starts_with(".github/")) {
-        return Ok(Vec::new());
+    let held = |r: &Red, why: &str| {
+        let line = format!("held by the red {} (run {}): {why}", r.workflow, r.run);
+        (false, line)
+    };
+    if listed == 0 || listed >= FILES {
+        let why = format!("{listed} changed files are listed, so not all of them are known");
+        return Ok(reds.iter().map(|r| held(r, &why)).collect());
     }
     let folder = format!("repos/{repo}/contents/.github/workflows");
     let at = format!("{folder}?ref={base_ref}");
     let jq = ".[] | select(.type == \"file\") | .name";
     let out = crate::forge::github::text(bin, &["api", &at, "--jq", jq]).await?;
-    let mut texts = Vec::new();
+    let mut texts = BTreeMap::new();
     for name in out
         .lines()
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
     {
-        texts.push(workflow_file(bin, repo, base, name).await?);
+        texts.insert(name, workflow_file(bin, repo, base, name).await?);
     }
-    let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds
         .iter()
-        .filter_map(|r| {
-            let mut named = workflows.iter().filter(|w| w.0 == Some(r.workflow.as_str()));
-            // Two files of one name: which one failed is not known.
-            let (Some((_, Some(patterns))), None) = (named.next(), named.next()) else {
-                return None;
-            };
-            let reached = files
+        .map(|r| {
+            let mut named = texts
                 .iter()
-                .any(|f| patterns.iter().any(|p| filters::names(p, f)));
-            (!reached).then(|| {
-                let line = format!(
-                    "goes past the red {} (run {}): its push and pull_request paths on {base} match none of the {listed} changed files",
-                    r.workflow, r.run
-                );
-                (r.workflow.clone(), line)
-            })
+                .map(|(file, text)| (*file, filters::read(text)))
+                .filter(|(_, w)| w.0 == Some(r.workflow.as_str()));
+            // Two files of one name: which one failed is not known.
+            let (Some((_, (_, patterns))), None) = (named.next(), named.next()) else {
+                return held(r, &format!("not one workflow file on {base} has that name"));
+            };
+            // A PR runs its own copy of a workflow it changes, not the base's.
+            if let Some(f) = files.iter().find(|f| f.starts_with(".github/")) {
+                return held(r, &format!("it changes {f}"));
+            }
+            let Some(patterns) = patterns else {
+                let why = "its push and pull_request do not both have `paths` that can be read";
+                return held(r, why);
+            };
+            if let Some(f) = files
+                .iter()
+                .find(|f| patterns.iter().any(|p| filters::names(p, f)))
+            {
+                return held(r, &format!("its paths on {base} match {f}"));
+            }
+            let line = format!(
+                "goes past the red {} (run {}): its push and pull_request paths on {base} match none of the {listed} changed files",
+                r.workflow, r.run
+            );
+            (true, line)
         })
         .collect())
 }
@@ -1237,15 +1253,26 @@ mod tests {
             said[0].contains("goes past the red Phone app (run 3)"),
             "{said:?}"
         );
-        for files in [
-            &[("src/hub/phones.rs", None)][..],
-            &[("src/merge.rs", None), ("mobile/a.ts", None)],
-            &[("docs/a.ts", Some("mobile/a.ts"))],
-            &[(".github/workflows/rust.yml", None)],
-            &[],
-            &[("x", None); 300],
+        for (files, why) in [
+            (
+                &[("src/hub/phones.rs", None)][..],
+                "match src/hub/phones.rs",
+            ),
+            (
+                &[("src/merge.rs", None), ("mobile/a.ts", None)],
+                "match mobile/a.ts",
+            ),
+            (&[("docs/a.ts", Some("mobile/a.ts"))], "match mobile/a.ts"),
+            (
+                &[(".github/workflows/rust.yml", None)],
+                "it changes .github/workflows/rust.yml",
+            ),
+            (&[], "not all of them are known"),
+            (&[("x", None); 300], "not all of them are known"),
         ] {
-            assert_eq!(ask(files, "Phone app").await.0.len(), 1, "{files:?}");
+            let (holds, said) = ask(files, "Phone app").await;
+            assert_eq!(holds.len(), 1, "{files:?}");
+            assert!(said[0].contains(why), "{said:?}");
         }
         for workflow in ["Rust", "a workflow no file names"] {
             assert_eq!(ask(&[("x", None)], workflow).await.0.len(), 1, "{workflow}");

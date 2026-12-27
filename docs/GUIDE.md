@@ -1559,7 +1559,7 @@ them until it passes, however many mends follow.
 A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
-match none of its files: the merge says which.
+match none of its files: the merge says which, and for a PR it holds, why.
 A red whose workflow file was removed by a commit after the failed one, with no workflow of that name left, holds
 nothing any more: the merge says by which commit.
 A scheduled run that fails there is told to the same agents and holds nothing.
