@@ -4122,6 +4122,30 @@ mod tests {
         crate::write_script(&f.exe, &body);
     }
 
+    /// #2003: an older build is followed only when it is the very commit the machine holds, and
+    /// the number it prints (`0.1.5+main`) proves nothing.
+    #[tokio::test]
+    async fn an_older_build_is_followed_only_when_it_is_the_held_commit() {
+        let f = follow_fx();
+        let limit = Duration::from_secs(5);
+        script(&f, &f.old, 0, 0);
+        let follows = |held: Option<String>| {
+            let f = &f;
+            async move {
+                followable_with(&f.exe, Some(&f.clone), Some(&f.new), held.as_deref(), limit).await
+            }
+        };
+        follows(Some(f.old.clone())).await.unwrap();
+        for held in [None, Some(f.new.clone()), Some(f.old[..7].to_string())] {
+            let e = follows(held.clone()).await.unwrap_err();
+            assert!(matches!(e, Refusal::Definite(_)), "{held:?}: {}", e.why());
+        }
+        // The check still stands in the way of a held build that cannot run this log.
+        script(&f, &f.old, 1, 0);
+        let e = follows(Some(f.old.clone())).await.unwrap_err();
+        assert!(e.why().contains("cannot run this hub's log"), "{}", e.why());
+    }
+
     #[tokio::test]
     async fn the_new_binary_must_pass_the_check_with_the_hubs_own_arguments_to_be_followed() {
         let f = follow_fx();

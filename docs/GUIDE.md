@@ -879,9 +879,10 @@ it never goes back to an older one ([details](PROTOCOL.md#self-update)). Remove 
 rolling the machine back to a binary from before this setting: that one refuses the file.
 
 **A release is broken.** At once, with no build: rename `agent-fleet.prev` over `agent-fleet` (both
-are beside each other where it is installed) and restart the service. To go back to an earlier
-release and stay there, add the release, the full commit its tag names and the time to the
-machine's `fleet.toml`:
+are beside each other where it is installed) and restart the service. That alone does not stay: a
+`self-update` still waiting, or the next check, may build the newer program over it. So go on at
+once: to go back to an earlier release and stay there, add the release, the full commit its tag
+names and the time to the machine's `fleet.toml`:
 
 ```toml
 [update]
