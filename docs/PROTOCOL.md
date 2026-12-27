@@ -4318,7 +4318,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    it only when that commit is `origin/<base>` itself. A checkout behind by any commit (#2552:
    the gate or a script it calls may be old), on any other branch or detached gets the gate in a
    fresh detached worktree of `origin/<base>` instead, removed after the run; a file git ignores
-   in the checkout is not in it. A `merge-gate.base.*` worktree still registered there once the lock is held is
+   in the checkout is not in it. One that cannot be removed changes no verdict: the gate says
+   it, its path is noted in the git common dir (`agent-fleet-merge.left`), and each later gate
+   tries again without being stopped by it. A `merge-gate.base.*` worktree still registered there once the lock is held is
    a crashed gate's and is removed first. So is a gate script's own temporary checkout (#2348):
    a worktree of this repository beside the checkout named `merge-gate.` and six letters or
    digits (`mktemp`'s `XXXXXX`; never `merge-gate.result` or `.replay`), with nothing to lose (as

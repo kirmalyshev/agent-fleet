@@ -954,6 +954,8 @@ impl GateTree {
     /// Remove the scratch tree and, when git cannot, its administrative entry too. The entry is
     /// unique to this run, so deleting it directly is safe; `worktree prune` would keep one fresh
     /// entry for months. Err names what is left, because a leftover base tree must never be silent.
+    /// A directory left is noted in `GATE_LEFT`: without its entry no listing names it. The caller
+    /// holds `GATE_LOCK`.
     async fn cleanup(self, checkout: &Path) -> Result<(), String> {
         let Self::Scratch(path) = self else {
             return Ok(());
@@ -979,6 +981,18 @@ impl GateTree {
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
         .await;
+        if path.exists()
+            && let Ok(common) = &common
+        {
+            let note = PathBuf::from(common).join(GATE_LEFT);
+            let mut left = left_trees(&note);
+            if !left.contains(&path) {
+                left.push(path.clone());
+                if let Err(e) = write_left(&note, &left) {
+                    problems.push(format!("note it in {}: {e}", note.display()));
+                }
+            }
+        }
         match (common, path.file_name()) {
             (Ok(common), Some(leaf)) => {
                 let admin = PathBuf::from(common).join("worktrees").join(leaf);
@@ -1002,6 +1016,42 @@ impl GateTree {
             Err(problems.join("; "))
         }
     }
+}
+
+/// Beside `GATE_LOCK`: the base trees whose directory could not be removed, one path a line.
+const GATE_LEFT: &str = "agent-fleet-merge.left";
+
+fn left_trees(note: &Path) -> Vec<PathBuf> {
+    let note = std::fs::read_to_string(note).unwrap_or_default();
+    note.lines().map(PathBuf::from).collect()
+}
+
+fn write_left(note: &Path, left: &[PathBuf]) -> std::io::Result<()> {
+    let lines: String = left.iter().map(|p| format!("{}\n", p.display())).collect();
+    std::fs::write(note, lines)
+}
+
+/// Tries the noted trees again. One that still cannot be removed stays noted and stops no gate.
+/// Only a path this program made is removed: a `merge-gate.base.*` beside the checkout.
+async fn reap_left(checkout: &Path, note: &Path) {
+    let mut left = Vec::new();
+    for path in left_trees(note) {
+        let made_here = path.parent() == checkout.parent()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("merge-gate.base."));
+        if !made_here {
+            continue;
+        }
+        // lint-allow(proof): a base tree this program made and noted when it could not remove it
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        if path.exists() {
+            left.push(path);
+        }
+    }
+    // Unwritten, a removed tree stays noted: the next gate finds it gone and drops it.
+    let _ = write_left(note, &left);
 }
 
 /// The worktrees `scripts/merge-gate.sh` keeps warm beside the checkout, from merge to merge.
@@ -1041,6 +1091,13 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
         }
     }
+    let common = git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
+    reap_left(checkout, &PathBuf::from(common).join(GATE_LEFT)).await;
     gate_trees::reap_all(
         checkout,
         crate::sweep::real_probe,
@@ -1432,6 +1489,13 @@ async fn run_gate(
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
+    for left in left_trees(&update.with_file_name(GATE_LEFT)) {
+        say(format!(
+            "#{}: an earlier gate's base worktree {} still cannot be removed",
+            a.pr,
+            left.display()
+        ));
+    }
     let gate_root = tree.path(&checkout).to_path_buf();
     let script = gate_root.join(gate);
     if !script.is_file() {
@@ -1478,11 +1542,11 @@ async fn run_gate(
         Err(e) => Err(anyhow!("git rev-parse origin/{base}: {e}")),
     };
     let cleanup = tree.cleanup(&checkout).await;
-    let out = match (out, cleanup) {
+    // A gate's verdict stands whatever became of its tree.
+    let (out, left) = match (out, cleanup) {
         (Err(gate), Err(c)) => bail!("{gate:#}; base worktree cleanup: {c}"),
         (Err(gate), Ok(())) => return Err(gate),
-        (Ok(_), Err(c)) => bail!("#{}: base worktree cleanup: {c}", a.pr),
-        (Ok(out), Ok(())) => out,
+        (Ok(out), cleanup) => (out, cleanup.err()),
     };
     let said = format!(
         "{}{}",
@@ -1502,7 +1566,20 @@ async fn run_gate(
         say(said.clone());
     }
     if !out.status.success() {
-        bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
+        let left = left.map(|c| format!("; base worktree cleanup: {c}"));
+        bail!(
+            "#{}: MERGE GATE FAILED ({}){step}{}",
+            a.pr,
+            out.status,
+            left.unwrap_or_default()
+        );
+    }
+    if let Some(c) = left {
+        say(format!(
+            "#{}: the merge gate passed, and its base worktree {} is left: {c}; a later gate removes it",
+            a.pr,
+            gate_root.display()
+        ));
     }
     Ok(said)
 }
@@ -5342,6 +5419,77 @@ prefix = \"s-\"
             assert_eq!(read("gate-pwd"), "");
             assert!(!left());
         }
+    }
+
+    /// #2552: a tree that cannot be removed changes no verdict, and is not forgotten.
+    #[tokio::test]
+    async fn a_base_worktree_that_cannot_be_removed_keeps_the_verdict_and_goes_later() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root removes what permissions protect.
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let dir = &f.dir.path().canonicalize().unwrap();
+        let d = dir.display();
+        let co = dir.join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        crate::write_script(
+            &co.join("gate.sh"),
+            &format!(
+                "#!/bin/sh\n[ ! -f {d}/stuck ] || {{ mkdir -p locked/in; chmod 500 locked; pwd >> {d}/trees; }}\n[ ! -f {d}/red ]\n"
+            ),
+        );
+        git_checkout(&co);
+        sh(&co, &["checkout", "-q", "-b", "other"]);
+        let merge = async || {
+            for name in ["merged", "gated"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            f.run(H, None).await
+        };
+        let trees = || -> Vec<PathBuf> {
+            let listed = std::fs::read_to_string(dir.join("trees")).unwrap();
+            listed.lines().map(PathBuf::from).collect()
+        };
+        let note = co.join(".git").join(GATE_LEFT);
+
+        f.put("stuck", "");
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        let first = trees().remove(0);
+        assert!(first.exists());
+        let why = format!("base worktree {} is left: ", first.display());
+        assert!(said.iter().any(|l| l.contains(&why)), "{said:?}");
+        assert_eq!(left_trees(&note), [first.clone()]);
+
+        f.put("red", "");
+        let (r, _) = merge().await;
+        let e = format!("{:#}", r.unwrap_err());
+        let second = trees().remove(1);
+        assert!(e.contains("MERGE GATE FAILED"), "{e}");
+        assert!(e.contains(&second.display().to_string()), "{e}");
+        std::fs::remove_file(dir.join("red")).unwrap();
+
+        // Still unremovable: named, and no gate is stopped by them.
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        for tree in [&first, &second] {
+            let named = format!("{} still cannot be removed", tree.display());
+            assert!(said.iter().any(|l| l.contains(&named)), "{said:?}");
+        }
+
+        for tree in [&first, &second] {
+            let locked = tree.join("locked");
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert!(!first.exists() && !second.exists());
+        assert!(left_trees(&note).is_empty());
     }
 
     #[tokio::test]
