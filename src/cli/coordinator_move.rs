@@ -17,7 +17,7 @@ use crate::seat_move::{self, Notes};
 use crate::*;
 
 /// How long the command watches; the host goes on without it.
-const WATCH: Duration = Duration::from_secs(20 * 60);
+const WATCH: Duration = Duration::from_secs(40 * 60);
 /// How long the new chat waits to be seated: under the two minutes its own tool call has.
 const CLAIM_WAIT: Duration = Duration::from_secs(90);
 /// The longest `t3` may take to make or end a session.
@@ -87,14 +87,22 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     }
     println!(
         "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
-         - The chat runs with FULL ACCESS: it runs commands on this computer without asking.\n\
+         - The chat asks you before it runs a command or changes a file (T3 Code calls this \
+         Supervised), and waits for your answer, also while you are away. Two ways to stop \
+         that, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
+         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json; the fleet does \
+         not write it, and it lets the chat start agents, which ask nothing), or pick Full \
+         access in the chat, where it runs any command without asking.\n\
+         - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
+         - Right after the start, open the chat `coordinator` and approve what it asks: it is \
+         `agent-fleet` taking its place.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
          - The chat begins anew: it does not know the talk you had with the old coordinator. \
          Tasks, questions and messages stay.\n\
          - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
          - Back again: agent-fleet coordinator move --to herdr"
     );
-    print!("Type `yes` to give the chat full access and move: ");
+    print!("Type `yes` to move: ");
     std::io::stdout().flush()?;
     let mut said = String::new();
     std::io::stdin().lock().read_line(&mut said)?;
@@ -149,7 +157,14 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         Ok(left.map(|id| id.trim().to_string()))
     })
     .await?;
-    watch(&data, before, To::Chat).await
+    let (from, kind) = (seat_move::noted(&data).and_then(|n| n.pane), kind_of(&data));
+    let done = watch(&data, before, To::Chat).await;
+    match &done {
+        Ok(()) => println!("Its next commands ask you too: approve them in the chat."),
+        // It went home by itself: in a new pane.
+        Err(_) => follow(ctx, &data, from, kind).await,
+    }
+    done
 }
 
 pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
@@ -192,7 +207,7 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             At::Seated { place, thread } => {
                 println!(
                     "Archive the chat {thread} in T3 Code: it still believes it is the \
-                     coordinator, and with full access it may go on acting as one."
+                     coordinator and may go on acting as one."
                 );
                 Some(At::Returning {
                     place,
@@ -204,7 +219,39 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             seat::write(&data, &seat.advance(&seat.attempt, next)?)?;
         }
     }
-    watch(&data, before, To::Home).await
+    let (from, kind) = (seat_move::noted(&data).and_then(|n| n.pane), kind_of(&data));
+    watch(&data, before, To::Home).await?;
+    follow(ctx, &data, from, kind).await;
+    Ok(())
+}
+
+/// The program of the coordinator that is moving, as the seat names it.
+fn kind_of(data: &Path) -> Option<String> {
+    match seat::read(data) {
+        Read::Seat(Seat {
+            at:
+                At::Agreed(place)
+                | At::OldEnded(place)
+                | At::Starting { place, .. }
+                | At::Seated { place, .. }
+                | At::Returning { place, .. },
+            ..
+        }) => Some(place.program),
+        _ => None,
+    }
+}
+
+/// `setup`'s record follows the coordinator to its new pane, once it is home.
+async fn follow(ctx: &Ctx, data: &Path, from: Option<String>, kind: Option<String>) {
+    let home = matches!(
+        seat::read(data),
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. })
+    );
+    if let (true, Some(from), Some(kind)) = (home, from, kind)
+        && let Err(e) = crate::cli::onboard::follow_moved(ctx, &from, &kind).await
+    {
+        eprintln!("`agent-fleet setup --remove` will not know this coordinator: {e:#}");
+    }
 }
 
 /// What the new chat runs, first of all.
@@ -269,9 +316,24 @@ fn over(seat: &Read, to: To) -> Option<Result<()>> {
     }
 }
 
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+const APPROVE: &str = "Open the chat `coordinator` in T3 Code and approve what it asks: it is \
+    `agent-fleet` taking its place.";
+
+fn waits_for_claim(seat: &Read) -> bool {
+    matches!(
+        seat,
+        Read::Seat(Seat {
+            at: At::Starting { .. },
+            ..
+        })
+    )
+}
+
 /// Prints what the host says until the move ends.
 async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
     let began = tokio::time::Instant::now();
+    let mut asked: Option<tokio::time::Instant> = None;
     loop {
         let said = seat_move::said(data);
         if let Some(new) = said.get(printed..).filter(|s| !s.is_empty()) {
@@ -289,6 +351,13 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
             }
             return end;
         }
+        if to == To::Chat
+            && waits_for_claim(&seat)
+            && asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN)
+        {
+            asked = Some(tokio::time::Instant::now());
+            println!("{APPROVE}");
+        }
         if began.elapsed() > WATCH {
             bail!(
                 "still under way ({seat:?}): the host goes on by itself; see `agent-fleet doctor`"
@@ -298,7 +367,7 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
     }
 }
 
-/// The move is a person's: it gives a chat full access, and T3 Code itself asks nobody.
+/// The move is a person's: it lets the fleet act in their T3 Code once, and T3 Code asks nobody.
 fn person_at_a_terminal() -> Result<()> {
     let agent = ["CLAUDECODE", "AGENT_FLEET_AGENT"]
         .iter()
@@ -423,45 +492,7 @@ async fn end_session(t3: &Path, id: &str, limit: Duration) {
 }
 
 async fn mint(t3: &Path, limit: Duration) -> Result<Token> {
-    let mut command = tokio::process::Command::new(t3);
-    command
-        .args([
-            "auth",
-            "session",
-            "issue",
-            "--subject",
-            "mcp-client",
-            "--scope",
-            "orchestration:read",
-            "--json",
-        ])
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(limit, command.output())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "`t3 auth session issue` did not end in {}s: nothing was moved",
-                limit.as_secs()
-            )
-        })?
-        .with_context(|| format!("start {}", t3.display()))?;
-    if !out.status.success() {
-        bail!(
-            "`t3` gave no token: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let issued: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .context("`t3 auth session issue` did not answer with JSON")?;
-    let session = issued["sessionId"]
-        .as_str()
-        .context("`t3` named no sessionId")?
-        .to_string();
-    let Some(token) = issued["token"].as_str().map(str::to_string) else {
-        end_session(t3, &session, limit).await;
-        bail!("`t3` named no token");
-    };
+    let (session, token) = seat::issue(t3, limit, &["orchestration:read"], None).await?;
     Ok(Token { session, token })
 }
 

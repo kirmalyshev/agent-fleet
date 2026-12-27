@@ -45,6 +45,7 @@ agent-fleet ps                         # every agent: working, idle or blocked, 
 agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
+agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
@@ -697,7 +698,16 @@ days; and on the Stats tab the card **Tokens**, over the period picked there (al
 days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
 counted, never 0.
 
+Once anything has a price, the board shows it in the same three places, with a line that says the
+day of the list prices and that it is not a bill; the tokens not at list price are said on the card
+and in the task's details. A change of `[prices]` takes a restart of the hub.
+
 ### What the cleanups freed
+
+A closed agent's scratch folder that the host's sweep may remove (`[sweep]
+remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
+in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
+its last write.
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
 for both. `agent-fleet stats --disk` prints
@@ -1059,12 +1069,19 @@ all_agents_memory_percent = 85
 
 With the switch on for an agent, the file Claude Code sources before each command moves the
 command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
-agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
-command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
-does it when the service manager restarts, which ends the commands then running. A change takes
-effect within about two seconds, for agents that already run too; no agent is restarted. The merge
-gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
-`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A command
+past its tasks starts no new ones. The agent's program is not moved: it lives on, and so does it
+when the service manager restarts, which ends the commands then running. A change takes effect at
+an agent's next command, about two seconds after the change; no agent is restarted. The exception
+is an agent that was up when this build of the host arrived: Claude Code read the old text at its
+first command and pastes it before every one since, so neither switching on nor off reaches it
+until it is started again or told `/clear`. `doctor` names an agent the switch covers whose group
+no command has been in. The merge gate, named `gate`, gets the limits of one agent; a gate the
+kernel ended for memory answers `did not finish: memory limit`, which is not a failed gate, and the
+merge may be run again. A detached job (`run --detach`) ended for memory is told where a blocker
+waits on its pid: `pid N is gone: the group of the command that started it was ended for memory`,
+with the caps. The host knows it from the user journal; where that cannot be read, the word is only
+that the pid is gone.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
@@ -1463,9 +1480,18 @@ You can talk with the coordinator as a chat in the T3 Code desktop app while the
 in herdr. In a terminal, on the coordinator's computer, with the app open:
 
 ```bash
-agent-fleet coordinator move --to t3code   # asks for a yes: the chat runs with full access
+agent-fleet coordinator move --to t3code   # asks for a yes
 agent-fleet coordinator move --to herdr    # the way back
 ```
+
+**The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
+and waits for your answer, also while you are away. Right after the move, approve what it asks: it
+is `agent-fleet` taking its place; unanswered for 30 minutes, the coordinator goes back to herdr.
+To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
+["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; the fleet does not write it, and it lets
+the chat start agents, which ask nothing), or pick Full access in the chat, where it runs any
+command without asking. For the one launch of the chat the fleet may act in your T3 Code; it ends
+that right after.
 
 Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
 chat, which still believes it is the coordinator. While the app is closed nobody hands

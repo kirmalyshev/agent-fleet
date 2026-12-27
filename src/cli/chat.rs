@@ -539,13 +539,16 @@ mod tests {
     /// A fleet's data dir whose hub says its one host serves `repo`; `None`: nothing answers.
     async fn fleet(dir: &std::path::Path, repo: Option<&str>) {
         std::fs::create_dir_all(dir).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", listener.local_addr().unwrap());
         std::fs::write(dir.join("token"), "tok").unwrap();
-        std::fs::write(Paths { dir: dir.into() }.hub_file(), at).unwrap();
+        let file = Paths { dir: dir.into() }.hub_file();
         let Some(repo) = repo else {
+            // A port nothing is given: one bound and let go could go to the next fleet's hub.
+            std::fs::write(file, "http://127.0.0.1:1").unwrap();
             return;
         };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(file, at).unwrap();
         let mut state = serde_json::to_value(state::State::default()).unwrap();
         state["hosts"]["h"] = serde_json::json!({
             "disk_free": 1, "disk_total": 2, "agents": 0, "repos": [repo],

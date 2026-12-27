@@ -184,6 +184,7 @@ mod tests {
             served: Vec::new(),
             coordinator: Some("agent:h/s/coordinator".into()),
             seat: super::super::Sits::Panes,
+            app_open: true,
             findings: Vec::new(),
         }
     }

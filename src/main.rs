@@ -1269,7 +1269,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 plan.agent
             );
         }
-        Cmd::Doctor { json, apply } => {
+        Cmd::Doctor { comeback: true, .. } => {
+            let state = ctx.state_to_show().await?;
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            let report = host::would_come_back_now(
+                &ctx.paths.dir,
+                config.as_deref(),
+                &ctx.host_name(),
+                &state,
+            );
+            println!("{report}");
+        }
+        Cmd::Doctor { json, apply, .. } => {
             let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1319,6 +1330,28 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         detail: format!(
                             "no good record of how it was started ({why}): it cannot be put \
                              right or brought back"
+                        ),
+                    }),
+            );
+            // Only a program that runs the fleet's line before its commands is moved by it.
+            let moved: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    let program = a.kind.as_deref().and_then(program::Program::of);
+                    program.is_some_and(|p| p.start.command_env.is_some())
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            f.extend(
+                limits::never_held(&ctx.paths.dir, &moved)
+                    .into_iter()
+                    .map(|agent| doctor::Finding {
+                        kind: "limit",
+                        subject: agent.to_string(),
+                        detail: format!(
+                            "no command of {agent} has been in its group yet; if it has run \
+                             commands since the limits went on, start it again or /clear"
                         ),
                     }),
             );
@@ -1395,7 +1428,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
-                f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
+                let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
+                doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
+                found.extend(sweep::leftover::summed(&ctx.paths.dir).map(doctor::leftover_finding));
+                f.extend(found);
             }
             if time.allows("temp folders") {
                 let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -1802,6 +1838,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 unseat(pid);
                 bail!("the detached job's start time could not be read; it was stopped");
             };
+            limits::note_job(&ctx.paths.dir, pid, started, &actor.id);
             let body = Known::ProcessDetached(ProcessDetached {
                 host: ctx.host_name(),
                 pid,

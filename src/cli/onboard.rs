@@ -24,6 +24,8 @@ mod run;
 mod session;
 mod skill;
 mod steps;
+
+pub(crate) use steps::follow_moved;
 mod stop;
 mod units;
 
@@ -213,6 +215,8 @@ struct Fleet {
     served: Vec<String>,
     coordinator: Option<String>,
     seat: Sits,
+    /// T3 Code takes connections: asked only for a coordinator in a chat.
+    app_open: bool,
     findings: Vec<doctor::Finding>,
 }
 
@@ -304,6 +308,7 @@ fn fleet(f: &Fleet) -> Vec<Line> {
             fix("the coordinator's seat file cannot be read: see `agent-fleet doctor`")
         }
         _ if f.seat == Sits::Moving => note("the coordinator is being moved"),
+        _ if f.seat == Sits::Chat && !f.app_open => fix(crate::seat::in_chat(false)),
         (false, _) => note("the coordinator: not known while the hub does not answer"),
         (true, Some(id)) if f.seat == Sits::Chat => {
             good(format!("the coordinator sits in a chat in T3 Code ({id})"))
@@ -453,6 +458,7 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
             .into_iter()
             .collect(),
         seat: Sits::of(&ctx.paths.dir),
+        app_open: Sits::of(&ctx.paths.dir) == Sits::Chat && crate::seat::app_open(),
         coordinator: state
             .as_ref()
             .and_then(|s| s.coordinator().map(str::to_string)),
@@ -631,6 +637,7 @@ mod tests {
             served: vec!["o/r".into()],
             coordinator: Some("agent:h/s/coordinator".into()),
             seat: Sits::Panes,
+            app_open: true,
             findings: Vec::new(),
         }
     }
@@ -651,6 +658,7 @@ mod tests {
             reported: None,
             coordinator: None,
             seat: Sits::Panes,
+            app_open: true,
             hub_service: Some("systemctl --user start agent-fleet-hub".into()),
             ..up()
         });
@@ -674,6 +682,7 @@ mod tests {
             reported: Some(chrono::Duration::minutes(12)),
             coordinator: None,
             seat: Sits::Panes,
+            app_open: true,
             ..up()
         };
         let report = Report(vec![("Fleet", fleet(&f))]);
@@ -730,6 +739,7 @@ mod tests {
                 served: Vec::new(),
                 coordinator: id.map(str::to_string),
                 seat,
+                app_open: true,
                 findings: Vec::new(),
             };
             format!("{:?}", fleet(&looked).last().unwrap())

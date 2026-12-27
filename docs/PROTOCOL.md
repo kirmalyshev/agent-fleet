@@ -285,16 +285,16 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
 token. The board page is
-served with a Content-Security-Policy that allows only its own inline script, fonts from the hub alone and
-refuses framing (`frame-ancestors 'none'`). Its fonts are files of their own,
-`/board/font/<name>-<hash of the bytes>.woff2`, open like the page and sent with
-`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`,
-and the page then draws in a system font. The Goals tab is a second file, `/board/late.js`, open like the page:
-the page fetches it once a board with goals is drawn, or at once on the tab's address. Its first
-line names the build; a page of another build loads again, but not over typed text or an upload.
-The terminal code is a third file, `/board/term.js`, open like the page:
-the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
-the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
+served with a Content-Security-Policy that allows only its own files and the one inline script it
+names by hash, fonts from the hub alone, and
+refuses framing (`frame-ancestors 'none'`). Its modules are files of their own,
+`/board/app/<hash of the build>/<name>`, and its fonts
+`/board/font/<name>-<hash of the bytes>.woff2`, all open like the page and sent with
+`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`.
+A page of another build says so and offers to reload, and a font it does not get is drawn as a system
+one. A page open since before the files asks for
+`/board/late.js` or `/board/term.js`, which are `404`, and takes that as another build. A page whose script is not there loads
+again; a page that is itself a reload says so instead, so it never loops. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -800,7 +800,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state; gzip-encoded when the client accepts it. The CLI and the host ask for that unless the hub runs on their machine: its URL is written as loopback (`localhost`, `127.*`, `::1`) and the instance's own `hub.db` or its write-ahead log was written in the last 10 minutes. The near end of a tunnel has the address but no such log |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, `tokens` (absent while none are counted: `tasks`, the sums of each task sent, over the 90 days kept; `teams`, of each lead with its team over `team_days`; a sum is `output`, `input` (all three kinds), each `null` when unknown, and `partial`, why the true number is higher), the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow; `repos` in it is one `{repo, hosts, agent, waits}` for each repository a host serves: `agent` is the one on its scripts, from the function `repo sample` asks, or null; `waits` is the press of the newest `TASK` asking for them (`Set up cleanup for <owner/repo> on <host>…`), whose work has not ended and that no such agent was started since, or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself. Every `200` and `304` has `Board-Page`, the name of the page `GET /` serves now (#1963): a hash of the built page, so only a changed page changes it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, `tokens` (absent while none are counted: `tasks`, the sums of each task sent, over the 90 days kept; `teams`, of each lead with its team over `team_days`; a sum is `output`, `input` (all three kinds), each `null` when unknown, and `partial`, why the true number is higher; once anything here has a list price, `priced` (`on`, the day the price pages were read; `own`, a machine's rows among them) and each sum's `price`, in words, and `off` (`tokens`, `why`) when a part is not at list price), the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow; `repos` in it is one `{repo, hosts, agent, waits}` for each repository a host serves: `agent` is the one on its scripts, from the function `repo sample` asks, or null; `waits` is the press of the newest `TASK` asking for them (`Set up cleanup for <owner/repo> on <host>…`), whose work has not ended and that no such agent was started since, or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself. Every `200` and `304` has `Board-Page`, the name of the page `GET /` serves now (#1963): a hash of the built page, so only a changed page changes it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up, and for a "Set up cleanup" text whose repository is asked for already: a task not yet acted on, or an agent at the scripts (#1902) |
@@ -817,7 +817,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files?host=<host>` | a host says it brings attached files; its own token or the shared one |
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
-| `GET` | `/tokens?days=<n>` | the Stats card's token sums over the last `n` days (all 90 kept when absent): `from`, `to`, `total`, `models`, `days`, `leads`, `tasks`; `null` when nothing is counted |
+| `GET` | `/tokens?days=<n>` | the Stats card's token sums over the last `n` days (all 90 kept when absent): `from`, `to`, `total`, `models`, `days`, `leads`, `tasks`; `priced`, and `price` and `off` on the sums, as on `/board`; `null` when nothing is counted |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only. With `{here: true}` in the request the code is bound to the user of this connection |
 | `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `409` for a code bound to another user (it stays good), `410` for a code used, ended or unknown |
@@ -2435,6 +2435,24 @@ the host re-reads it each minute.
   it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
   filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
   checkouts' own disk.
+- Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
+  root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
+  what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
+  fleet.toml; default off) also removes those nothing keeps, each judged again right before. An
+  older binary refuses a fleet.toml with the key: set it only once every binary on the machine
+  knows it, and take it out before a rollback. A pass removes only when the pass before it is
+  recent (two sweeps, at least a day), so a jumped clock is no reason by itself. A file named
+  `keep`, also empty, in the root of a folder or of a `scratchpad` in it holds the whole folder
+  at any age. The pass says its sums, with
+  no folder named, in the host log and in `doctor`. One
+  goes only when the log knows the name; the agent is not up, not lost, no standing agent, has no
+  start record, no open spawn and no open task; no worktree of the name is there; no retire holds
+  it; no open question names a path in it; no repository in it has uncommitted changes, a stash
+  or commits on no remote; every file in it
+  lies under a folder only a tool or a test makes, and none in a `scratchpad` counts as such (one
+  list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
+  and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
+  that could be read. A rename ties the old name's folder to the living agent.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -2553,7 +2571,8 @@ the `|| true` keeps an old binary from blocking the program it hooks.
 ```
 
 **Moving the coordinator (#2227).** `agent-fleet coordinator move --to t3code` is a person's
-command at a terminal: it checks, asks for a `yes` that names full access, and writes the seat
+command at a terminal: it checks, asks for a `yes` that says what the chat asks and that the
+fleet acts in T3 Code once, and writes the seat
 `agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
 live host run the command's build, the agents are in herdr, no rotation or crash return is under
 way, and the T3 Code app runs, started outside a terminal pane: the process that listens on its
@@ -2566,8 +2585,8 @@ is the only writer of the seat from then on:
 | Seat | The host does | Next |
 | --- | --- | --- |
 | `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if T3 Code does not answer or it never rests, or, once asked, its exit dialog stays open or it rests 10 min more (a failed `/exit` call is watched like a sent one) |
-| `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
-| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
+| `old_ended` | pane closed; writes the chat's folder and a one-time word, launches the chat (see below) | `starting`; `returning` |
+| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 30 min |
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
 
 A `seated` chat is listed by the host's re-read of every 30 s, so `ps` can lack it that long. Nothing
@@ -2575,6 +2594,19 @@ that starts a coordinator goes by the list (on the way back `coordinator <progra
 host's own start, which names the move's attempt): `setup`, `coordinator <program>`, a spawn of the root,
 the return after a crash and rotation ask the seat. `setup --remove` takes nothing away until the
 coordinator is back in a pane.
+
+So a root coordinator is started by none of those while the seat is elsewhere, on this host. One
+started on **another** host is not stopped: there is no seat there, and "already up" is by id,
+which names the host. That is so without a move too; only `setup` there goes by the hub's list, and
+`doctor` names it (finding `role`, "a second root coordinator is up").
+
+**The chat asks before it acts.** It is launched with T3 Code's tool `t3_thread_launch` in
+`runtimeMode: approval-required` (`t3 thread start` has no flag for the mode and gives full
+access). The launch needs `orchestration:operate`, so the host makes a session for it alone after
+the yes, holds its token in memory only, and revokes it when the call ends, however it ends; the
+session's id is in the data dir until then, so a host that died ends it when it runs again, and the
+token ends by itself 5 min after it was made. **No call of the fleet changes a chat's mode or
+answers a request for permission**, with that token or any other.
 
 `/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
 line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
@@ -2584,7 +2616,7 @@ the log says so.
 `coordinator move --to herdr` is the way back and asks no build; it refuses while the chat is at
 work or in a question (a T3 Code that does not answer refuses nothing). `coordinator rotate` is
 refused while the seat is anything but `home`, and a chat that gives up waiting to be seated (90 s)
-takes its claim back. The host's T3 Code token reads only, and its session is revoked when the file
+takes its claim back. The host's stored T3 Code token reads only, and its session is revoked when the file
 is removed. `coordinator-move.log` in the
 data dir says what the host did; a state that stands for 45 min is a `coordinator-move` finding
 of `doctor`. Before a rollback to an older agent-fleet, move back first.
@@ -2739,8 +2771,8 @@ reads that file; absent, they change nothing.
 Rollout of the machine fleet.toml table `[prices."<model>"]` (#1721, a machine's own rows of
 `src/prices.toml`): the key `prices` is new, so a binary from before refuses a fleet.toml with the
 table. Set it only once every `agent-fleet` on the machine knows it, and remove it before a
-rollback. Read where prices are shown (`stats --tokens`); no event and no `State` field carries
-money.
+rollback. Read where prices are shown (`stats --tokens`, and the hub for `/board` and `/tokens`, at its
+start); no event and no `State` field carries money.
 
 Rollout of the machine fleet.toml table `[limits]` (#2216, the limits on agents' memory and
 tasks; docs/GUIDE.md "Limits"): the key `limits` is new, so a binary from before refuses a
@@ -4870,7 +4902,7 @@ A handshake message is at most 512 bytes. After message 4 each direction carries
 transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
 included.
 
-**What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `/board/font/<file>`, `GET /board`,
+**What a paired phone reaches** is a router of its own: `/`, `/board/app/<build>/<name>`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 and the board's read-only numbers `GET /stats`, `/flow`, `/disk`, `/did`, `/kept` and `/tokens`, each as under

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::mux::{Mux, ServerId, herdr_call, mux_gone, running_agent};
+use crate::mux::{Mux, ServerId, T3Code, T3Settings, herdr_call, mux_gone, running_agent};
 use crate::seat::{self, At, COORDINATOR, Place, Read, Seat};
 use crate::seat_move::{self, Facts, Leaving, Notes, Old, Step, say};
 
@@ -94,6 +94,8 @@ enum InPane {
     Unsure,
 }
 const START_LIMIT: Duration = Duration::from_secs(90);
+/// The launch's token ends by itself after this, should revoking it fail.
+const LAUNCH_TTL: &str = "5m";
 
 impl super::Host {
     /// One step of a move, in a task of its own: ending and starting a program take minutes.
@@ -101,6 +103,7 @@ impl super::Host {
         if !matches!(self.cfg.mux, Mux::Joined(_)) {
             return;
         }
+        self.end_left_launch();
         let Read::Seat(seat) = seat::read(&self.cfg.data_dir) else {
             return;
         };
@@ -118,6 +121,27 @@ impl super::Host {
             if let Err(e) = host.seat_step(&seat).await {
                 eprintln!("agent-fleet host: coordinator move: {e:#}");
             }
+        });
+    }
+
+    fn end_left_launch(self: &Arc<Self>) {
+        let Mux::Joined(joined) = &self.cfg.mux else {
+            return;
+        };
+        if !self.cfg.data_dir.join(seat::LAUNCH).exists() {
+            return;
+        }
+        // Not while a step runs: its own launch is still using the session.
+        let (Ok(one), Some(t3)) = (
+            self.moving.busy.clone().try_lock_owned(),
+            joined.t3_program(),
+        ) else {
+            return;
+        };
+        let data = self.cfg.data_dir.clone();
+        tokio::spawn(async move {
+            let _one = one;
+            end_launch(&data, &t3).await;
         });
     }
 
@@ -589,17 +613,19 @@ impl super::Host {
             &["--title", "coordinator"],
         )
         .await;
-        let flags = [
-            message.as_str(),
-            "--title",
-            COORDINATOR,
-            "--provider",
-            "claudeAgent",
-            "--model",
-            &notes.model,
-            "--json",
-        ];
-        run(&t3, &["thread", "start"], &folder, &flags).await
+        let launch = async |token: String| {
+            let settings = T3Settings {
+                url: place.url.clone(),
+                token_file: place.token_file.clone(),
+                project: String::new(),
+                data_dir: data.clone(),
+            };
+            let server = T3Code::new(settings, "")?.holding(token);
+            server
+                .launch_asking(&folder, COORDINATOR, &notes.model, &message)
+                .await
+        };
+        with_launch_token(data, &t3, launch).await
     }
 
     /// The coordinator where it was, started the way a person starts it, so that its start is
@@ -753,6 +779,47 @@ fn place(at: &At) -> Option<&Place> {
     }
 }
 
+/// Runs `launch` with a token that may act in T3 Code, made for it and ended right after,
+/// whatever came of it (#2227). The token is only ever in memory.
+async fn with_launch_token(
+    data: &Path,
+    t3: &Path,
+    launch: impl AsyncFnOnce(String) -> Result<()>,
+) -> Result<()> {
+    let scopes = ["orchestration:read", "orchestration:operate"];
+    let (session, token) = seat::issue(t3, START_LIMIT, &scopes, Some(LAUNCH_TTL)).await?;
+    // The id is no secret: a host that dies here ends the session when it runs again.
+    if let Err(e) = std::fs::write(data.join(seat::LAUNCH), &session) {
+        end_session(data, t3, &session).await;
+        return Err(e).context("write down the launch's session");
+    }
+    let done = launch(token).await;
+    end_launch(data, t3).await;
+    done
+}
+
+/// Ends the session a launch left.
+async fn end_launch(data: &Path, t3: &Path) {
+    let file = data.join(seat::LAUNCH);
+    let Ok(session) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    end_session(data, t3, session.trim()).await;
+    let _ = std::fs::remove_file(file);
+}
+
+async fn end_session(data: &Path, t3: &Path, session: &str) {
+    if let Err(e) = seat::revoke(t3, session, START_LIMIT).await {
+        say(
+            data,
+            &format!(
+                "the token of the launch was not revoked ({e:#}): run `t3 auth session revoke \
+                 {session}`; it ends by itself {LAUNCH_TTL} after it was made"
+            ),
+        );
+    }
+}
+
 /// `t3 <what> <folder> <more>`, from the folder's own place.
 async fn run(t3: &PathBuf, what: &[&str], folder: &Path, more: &[&str]) -> Result<()> {
     let mut command = tokio::process::Command::new(t3);
@@ -798,6 +865,79 @@ mod tests {
         };
         seat::write(data, &seat).unwrap();
         seat
+    }
+
+    /// A `t3` of the test's own, by its path: notes what it is asked; a revoke exits `revoke`.
+    fn pretend_t3(dir: &Path, revoke: u8) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("t3");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$3\" = revoke ] && exit {revoke}\n\
+             echo '{{\"sessionId\":\"new\",\"token\":\"secret\"}}'\n",
+            dir.join("asked").display()
+        );
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+
+    fn asked(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("asked")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn the_launchs_token_lives_in_memory_and_is_ended_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let t3 = pretend_t3(dir.path(), 0);
+        with_launch_token(dir.path(), &t3, async |token| {
+            assert_eq!(token, "secret");
+            for file in std::fs::read_dir(dir.path()).unwrap() {
+                let path = file.unwrap().path();
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                assert!(path == t3 || !text.contains("secret"), "{path:?} holds it");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let asked = asked(dir.path());
+        assert!(
+            asked.contains("--scope orchestration:operate --ttl 5m"),
+            "{asked}"
+        );
+        assert!(asked.ends_with("auth session revoke new\n"), "{asked}");
+        assert!(!dir.path().join(seat::LAUNCH).exists());
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_fails_ends_the_token_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let t3 = pretend_t3(dir.path(), 0);
+        let failed = with_launch_token(dir.path(), &t3, async |_| bail!("no chat")).await;
+        assert!(failed.is_err());
+        assert!(asked(dir.path()).ends_with("auth session revoke new\n"));
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_revoked_is_said_with_the_command_that_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let t3 = pretend_t3(dir.path(), 1);
+        with_launch_token(dir.path(), &t3, async |_| Ok(()))
+            .await
+            .unwrap();
+        let said = seat_move::said(dir.path());
+        assert!(said.contains("`t3 auth session revoke new`"), "{said}");
+        assert!(!said.contains("secret"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_session_a_dead_host_left_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let t3 = pretend_t3(dir.path(), 0);
+        std::fs::write(dir.path().join(seat::LAUNCH), "left\n").unwrap();
+        end_launch(dir.path(), &t3).await;
+        assert_eq!(asked(dir.path()), "auth session revoke left\n");
+        assert!(!dir.path().join(seat::LAUNCH).exists());
     }
 
     #[tokio::test]

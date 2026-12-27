@@ -176,6 +176,68 @@ pub(crate) fn lock(data_dir: &Path) -> Result<crate::lock::Held> {
     crate::lock::lock_blocking(&data_dir.join(LOCK))
 }
 
+/// The id of the session that may act, for one launch: no secret, kept until it is ended.
+pub(crate) const LAUNCH: &str = "coordinator-t3.launch";
+
+/// A token for the fleet's own calls to T3 Code with `scopes`, and the id that ends it, within
+/// `limit`. With `ttl` it ends by itself too. The token is only ever read from `t3`'s output.
+pub(crate) async fn issue(
+    t3: &Path,
+    limit: std::time::Duration,
+    scopes: &[&str],
+    ttl: Option<&str>,
+) -> Result<(String, String)> {
+    let mut command = tokio::process::Command::new(t3);
+    command.args([
+        "auth",
+        "session",
+        "issue",
+        "--subject",
+        "mcp-client",
+        "--json",
+    ]);
+    for scope in scopes {
+        command.args(["--scope", scope]);
+    }
+    if let Some(ttl) = ttl {
+        command.args(["--ttl", ttl]);
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`t3 auth session issue` did not end in {}s: nothing was moved",
+                limit.as_secs()
+            )
+        })?
+        .with_context(|| format!("start {}", t3.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`t3` gave no token: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Not the parse error: its text could hold a piece of the token.
+    let issued: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("`t3 auth session issue` did not answer with JSON"))?;
+    let session = issued["sessionId"]
+        .as_str()
+        .context("`t3` named no sessionId")?
+        .to_string();
+    let Some(token) = issued["token"].as_str().map(str::to_string) else {
+        if let Err(e) = revoke(t3, &session, limit).await {
+            eprintln!(
+                "A T3 Code session was not ended ({e:#}): `t3 auth session revoke {session}`"
+            );
+        }
+        anyhow::bail!("`t3` named no token");
+    };
+    Ok((session, token))
+}
+
 /// Ends the T3 Code session `id`, within `limit`.
 pub(crate) async fn revoke(t3: &Path, id: &str, limit: std::time::Duration) -> Result<()> {
     let mut command = tokio::process::Command::new(t3);
@@ -357,6 +419,29 @@ pub(crate) fn server() -> Result<Server> {
     let text = std::fs::read_to_string(&file)
         .context("T3 Code is not running: open it, then run this again")?;
     server_of(&text, crate::platform::listener, crate::platform::environ)
+}
+
+/// Whether the app's server takes connections.
+pub(crate) fn app_open() -> bool {
+    let file = crate::tmpdir::home().map(|h| h.join(".t3/userdata/server-runtime.json"));
+    let text = file.and_then(|f| std::fs::read_to_string(f).ok());
+    let runtime = text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let port = runtime.and_then(|r| {
+        let url = r["origin"].as_str()?;
+        url.rsplit_once(':')?.1.trim_end_matches('/').parse().ok()
+    });
+    port.and_then(crate::platform::listener).is_some()
+}
+
+/// What `setup` and `setup --check` say of a coordinator in a chat.
+pub(crate) fn in_chat(open: bool) -> String {
+    match open {
+        true => "the coordinator sits in a chat in T3 Code".into(),
+        false => format!(
+            "the coordinator sits in a chat in T3 Code, and {}",
+            crate::state::AWAY
+        ),
+    }
 }
 
 fn server_of(

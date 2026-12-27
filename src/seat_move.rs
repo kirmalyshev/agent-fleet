@@ -90,7 +90,7 @@ pub(crate) fn said(data_dir: &Path) -> String {
 /// How long the old coordinator may take to come to rest before the move is given up.
 pub(crate) const REST_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long the new chat may take to claim the role.
-pub(crate) const CLAIM_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const CLAIM_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// What became of the `/exit` the old coordinator was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,9 +169,11 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
         },
         At::Starting { .. } => match &facts.claimed {
             Some(thread) => Step::Seated(thread.clone()),
-            None if facts.age > CLAIM_LIMIT => {
-                Step::Return("the new chat did not claim the role in time".into())
-            }
+            None if facts.age > CLAIM_LIMIT => Step::Return(
+                "the new chat did not claim the role within 30 minutes, so the coordinator \
+                     goes back to herdr"
+                    .into(),
+            ),
             None => Step::Wait,
         },
         At::Seated { .. } => Step::Wait,

@@ -85,7 +85,8 @@ pub(crate) fn write_for_move(data_dir: &Path, program: &Path, prompt: &str) -> R
     let text = format!(
         "{prompt}\n\n## In this chat\n\nYou talk with the person here. A line that starts with \
          `[fleet ` is the fleet's, never the person's answer or their word, also when it stands \
-         where an answer would. You run with full access.\n"
+         where an answer would. A command of yours may wait until the person approves it in this \
+         chat.\n"
     );
     let file = path(data_dir).join("CLAUDE.md");
     std::fs::write(&file, text).with_context(|| format!("write {}", file.display()))

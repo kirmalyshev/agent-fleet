@@ -6,7 +6,7 @@
 //! listing gap of the same server reads like one lost with it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -14,14 +14,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::Host;
+use super::presence::{Session, read_sessions};
 use super::ran::Front;
+use super::restart::right::profile_checked_in;
 use crate::comeback::{Facts, Line, Rank, Runs, Spot, Verdict, Way, block, decide};
 use crate::event::Level;
 use crate::mux::{Mux, ServerId, herdr_call};
 use crate::presence::Life;
 use crate::returns::{Blocked, Entry, Holds, State as Return, anew};
 use crate::seat::{MayStart, may_start_coordinator};
-use crate::starts::{Read, Source};
+use crate::starts::{Read, Record, Source};
 use crate::state::State;
 
 /// The server, the agents it listed, each with its pane, and what each held.
@@ -549,19 +551,59 @@ impl Host {
         }
     }
 
+    /// The files a verdict is read from, as this host has them.
+    fn files<R>(&self, ask: impl FnOnce(&Files) -> R) -> R {
+        let checkouts = self.cfg.checkouts_now().map_err(|e| format!("{e:#}"));
+        let sessions = self.sessions.lock().unwrap().clone();
+        ask(&Files {
+            data: &self.cfg.data_dir,
+            config: self.cfg.config_dir.as_deref(),
+            checkouts: &checkouts,
+            sessions: &sessions,
+        })
+    }
+
     fn would_come_back(&self, state: &State, agent: &str, runs: Runs, spot: Spot) -> Verdict {
+        self.files(|f| f.verdict(state, agent, runs, spot))
+    }
+}
+
+/// What a verdict is read from, besides the log: the host's files, read and never written.
+struct Files<'a> {
+    data: &'a Path,
+    config: Option<&'a Path>,
+    checkouts: &'a Result<BTreeMap<String, PathBuf>, String>,
+    sessions: &'a BTreeMap<String, Session>,
+}
+
+impl Files<'_> {
+    /// Whether something else than the proved session was last seen under `agent`'s name: what
+    /// the multiplexer named (`sessions.json`), or a status line written since the start.
+    fn moved_on(&self, agent: &str, record: &Record) -> bool {
+        let Some(proved) = &record.fleet_session else {
+            return false;
+        };
+        self.sessions.get(agent).is_some_and(|s| s.id != *proved)
+            || crate::context_snapshot::read_session(self.data, agent)
+                .is_some_and(|s| record.at.is_none_or(|at| s.read_at > at) && s.session != *proved)
+    }
+
+    fn verdict(&self, state: &State, agent: &str, runs: Runs, spot: Spot) -> Verdict {
         let ended = ended(state, agent, Utc::now());
-        let record = crate::starts::read(&self.cfg.data_dir, agent);
+        let record = crate::starts::read(self.data, agent);
         let found = match &record {
             Read::Found(r) => Some(r),
             _ => None,
         };
         let profile = found.and_then(|r| match &r.source {
-            Source::Profile { profile, repo } => self.profile_checked(&r.kind, profile, repo).err(),
+            Source::Profile { profile, repo } => match self.checkouts {
+                Ok(c) => profile_checked_in(self.config, c, &r.kind, profile, repo).err(),
+                Err(e) => Some(format!("its profile cannot be read: {e}")),
+            },
             _ => None,
         });
         let seat = match found.map(|r| &r.source) {
-            Some(Source::Coordinator) => may_start_coordinator(&self.cfg.data_dir),
+            Some(Source::Coordinator) => may_start_coordinator(self.data),
             _ => MayStart::Yes,
         };
         let verdict = decide(&Facts {
@@ -571,6 +613,7 @@ impl Host {
             resumes: found.is_some_and(|r| crate::program::start::can_resume(&r.kind)),
             seat,
             runs,
+            moved: found.is_some_and(|r| self.moved_on(agent, r)),
             spot,
         });
         // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
@@ -582,6 +625,70 @@ impl Host {
             v => v,
         }
     }
+}
+
+/// `doctor --comeback`: who of the agents up on `host` would come back if the multiplexer's
+/// server ended now. The same verdicts and order as the host's block; asked as if nothing ran,
+/// each in a new pane. Writes nothing and calls nothing.
+pub(crate) fn would_come_back_now(
+    data: &Path,
+    config: Option<&Path>,
+    host: &str,
+    state: &State,
+) -> String {
+    let mut notes = Vec::new();
+    let checkouts = crate::fleet_config::served(data, config).map_err(|e| format!("{e:#}"));
+    let sessions = read_sessions(data).unwrap_or_else(|e| {
+        notes.push(format!(
+            "{e}: a session seen after a proved one is noticed by its status line only"
+        ));
+        BTreeMap::new()
+    });
+    let files = Files {
+        data,
+        config,
+        checkouts: &checkouts,
+        sessions: &sessions,
+    };
+    let (mut back, mut held, mut left) = (0, 0, 0);
+    let mut lines = Vec::new();
+    for (agent, up) in state.agents.iter() {
+        let chat = up.pane.as_deref().is_some_and(crate::mux::chat_pane);
+        if up.host != host || chat {
+            continue;
+        }
+        let verdict = files.verdict(state, agent, Runs::No, Spot::Taken);
+        match &verdict {
+            Verdict::Back(_) => back += 1,
+            Verdict::Cannot(_) => held += 1,
+            Verdict::Stays(_) => left += 1,
+        }
+        let tasks = open_tasks(state, agent);
+        let blockers = state.blockers.iter().filter_map(|(id, b)| {
+            let of = b.task.as_ref().is_some_and(|t| tasks.contains(t));
+            of.then(|| id.clone())
+        });
+        lines.push(Line {
+            rank: rank(state, agent, &tasks),
+            agent: agent.clone(),
+            verdict,
+            blockers: blockers.collect(),
+            tasks,
+            at_shell: false,
+        });
+    }
+    notes.push(format!(
+        "if the multiplexer's server ended now, who of the {} agents up on {host} would come \
+         back (nothing is started or written; asked as if nothing ran and each got a new pane):",
+        lines.len()
+    ));
+    if !lines.is_empty() {
+        notes.push(block(lines));
+    }
+    notes.push(format!(
+        "sums: {back} come back, {held} held, {left} rightly left"
+    ));
+    notes.join("\n")
 }
 
 /// The open tasks that are `agent`'s. They may be released by the time it is asked.
@@ -621,6 +728,32 @@ mod tests {
             id: AGENT.into(),
         };
         Envelope::new(actor, "p", body).task("task:r/1")
+    }
+
+    /// `/clear` and a crash before the new session is proved: the record's is the old one.
+    #[tokio::test]
+    async fn a_session_seen_after_the_proved_one_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let row = |session: &str| json!({ "name": "a", "agent": "claude", "agent_session": { "value": session } });
+        let record = |at| Record {
+            fleet_session: Some("old".into()),
+            at: Some(at),
+            ..Default::default()
+        };
+        let started = Utc::now() - TimeDelta::hours(1);
+        host.agent_up("w:1", &row("old")).await;
+        assert!(!host.files(|f| f.moved_on(AGENT, &record(started))));
+        host.agent_up("w:1", &row("new")).await;
+        assert!(host.files(|f| f.moved_on(AGENT, &record(started))));
+
+        // By the status line alone, and only one written since the start.
+        host.agent_up("w:1", &row("old")).await;
+        let line = json!({ "session_id": "new" });
+        crate::context_snapshot::store_session(&data, AGENT, &line, || Some(1));
+        assert!(host.files(|f| f.moved_on(AGENT, &record(started))));
+        assert!(!host.files(|f| f.moved_on(AGENT, &record(Utc::now() + TimeDelta::seconds(1)))));
     }
 
     fn blocked(what: &str) -> Envelope<Known> {
@@ -914,7 +1047,8 @@ mod tests {
         fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
         *fake.bare.lock().unwrap() = vec![json!({ "pane_id": "w:1" })];
         let why = || "why".to_string();
-        let before = Utc::now() - TimeDelta::seconds(1);
+        // Begun by an earlier host, however long this one took to set up.
+        let before = host.up_since - TimeDelta::seconds(1);
         for (state, want) in [
             (Return::Wanted, "held"),
             (Return::Held(why()), "held"),
@@ -978,6 +1112,59 @@ mod tests {
         let now = up(&data);
         assert_eq!((now.server, now.agents), (Some(server), of("agent:h/s/b")));
         assert!(list(&data).agents.contains_key(AGENT));
+    }
+
+    /// Every file under `dir` with its bytes and time.
+    fn files_of(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut all = BTreeMap::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                all.extend(files_of(&e.path()));
+            } else if e.file_type().unwrap().is_file() {
+                let at = e.metadata().unwrap().modified().unwrap();
+                all.insert(e.path(), (std::fs::read(e.path()).unwrap(), at));
+            }
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn who_would_come_back_now_is_the_blocks_verdict_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(
+            &data,
+            &Record {
+                agent: AGENT.into(),
+                kind: "claude".into(),
+                origin: Origin::Fleet,
+                fleet_session: Some("s".into()),
+                mux: "herdr".into(),
+                ..Default::default()
+            },
+        );
+        // Files the host would put aside, were it the one reading.
+        for name in ["sessions.json", UP, LIST] {
+            std::fs::write(data.join(name), "torn").unwrap();
+        }
+        let state = host.view().unwrap().state.clone();
+        let was = files_of(&data);
+        let got = would_come_back_now(&data, None, "h", &state);
+        assert_eq!(files_of(&data), was);
+        assert!(got.contains("sessions.json cannot be read"), "{got}");
+        let verdict = host.would_come_back(&state, AGENT, Runs::No, Spot::Taken);
+        let Verdict::Cannot(why) = verdict else {
+            panic!("its record says not what it was started from");
+        };
+        let line = format!("{AGENT} (no open work): NOT: {why}");
+        assert!(got.contains(&line), "{got}");
+        assert!(
+            got.ends_with("sums: 0 come back, 1 held, 0 rightly left"),
+            "{got}"
+        );
     }
 
     #[test]

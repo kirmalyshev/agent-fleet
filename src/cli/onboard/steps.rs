@@ -17,7 +17,9 @@ use super::made::{
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
-use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session, skill};
+use super::{
+    ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service, session, skill,
+};
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -29,7 +31,7 @@ use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::seat::{At, Read, Seat};
-use crate::state::State;
+use crate::state::{Spawn, State};
 use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
 
 /// What a person gives on the command line in place of an answer.
@@ -983,6 +985,51 @@ async fn pending_spawn(ctx: &Ctx, id: &str) -> Option<String> {
     open.map(|(request, _)| request.clone())
 }
 
+/// The request that started the coordinator `id`, or is about to: one a host is running now, else
+/// of those it answered ok the latest, else the latest it has not answered. One rule, so that no path takes for this fleet's
+/// own what another asked for.
+fn start_of<'a>(state: &'a State, id: &str) -> Option<(&'a String, &'a Spawn)> {
+    let of = state.spawns.iter().filter(|(_, s)| s.request.agent == id);
+    // A start under way may already be up with its role: an older ok says nothing about it.
+    let running = of.clone().filter(|(_, s)| s.start().is_some());
+    let ran = of.clone().filter(|(_, s)| s.result().is_some_and(|r| r.ok));
+    running
+        .max_by_key(|(_, s)| s.since)
+        .or_else(|| ran.max_by_key(|(_, s)| s.answered()))
+        .or_else(|| {
+            of.filter(|(_, s)| s.result().is_none())
+                .max_by_key(|(_, s)| s.since)
+        })
+}
+
+/// Whether `me` asked for the coordinator `id`.
+fn asked_by(state: &State, id: &str, me: &str) -> bool {
+    start_of(state, id).is_some_and(|(_, s)| s.by == me)
+}
+
+/// The request of a coordinator that is just starting, whoever asked for it: no host has answered
+/// it yet, or one has and the agent is not reported. A second request beside it would be refused
+/// for the name, or, once the agent is up, never answered.
+fn starting(state: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
+    if state.agents.contains_key(id) {
+        return None;
+    }
+    let of = state.spawns.iter().filter(|(_, s)| s.request.agent == id);
+    let open = of
+        .clone()
+        .find(|(_, s)| s.result().is_none() && now - s.since < crate::state::REQUEST_MAX_AGE);
+    // Answered, and neither too long ago to be on its way nor ended since.
+    let unreported = || {
+        start_of(state, id).filter(|(_, s)| {
+            s.answered().is_some_and(|at| {
+                now - at < crate::state::HOST_DOWN_AFTER
+                    && state.agents.away_since(id).is_none_or(|down| down < at)
+            })
+        })
+    };
+    open.or_else(unreported).map(|(request, _)| request.clone())
+}
+
 /// Writes down the coordinator that is up when this fleet's own `/me` asked for it: it may have
 /// come out of the queue, or of an earlier run's request, after the step that asked gave up.
 /// Without the record `--remove` would not know it for its own.
@@ -995,12 +1042,7 @@ async fn record_coordinator(ctx: &Ctx, panes: &mut Panes, program: &str, id: &st
         return Ok(());
     };
     let me = format!("agent:{}/{}/me", ctx.host_name(), panes.session);
-    let asked = state
-        .spawns
-        .values()
-        .filter(|s| s.request.agent == id && s.result().is_none_or(|r| r.ok))
-        .max_by_key(|s| s.since)
-        .is_some_and(|s| s.by == me);
+    let asked = asked_by(&state, id, &me);
     let pane = state.agents.get(id).and_then(|a| a.pane.as_deref());
     let known = panes.made.pane(Role::Coordinator).is_some_and(|made| {
         Some(made.pane.as_str()) == pane && made.program.is_some_and(Proven::alive)
@@ -1149,6 +1191,57 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     }
 }
 
+/// After the way back the coordinator runs in a pane the host opened. Where `setup` had started
+/// the one the move ended, in the pane `from`, its record names this one, so that `--remove`
+/// still takes it away.
+pub(crate) async fn follow_moved(ctx: &Ctx, from: &str, kind: &str) -> Result<()> {
+    let made = Made::load(&ctx.paths.dir)?;
+    if !made.pane(Role::Coordinator).is_some_and(|p| p.pane == from) {
+        return Ok(());
+    }
+    let Some(socket) = herdr_socket(&made.session)? else {
+        return Ok(());
+    };
+    let mux = Mux::herdr(socket);
+    let name = Program::of(kind).context("an unknown program")?.process;
+    let found = until(PROGRAM_WAIT, async || {
+        let listed = herdr_call(&mux, "agent.list", serde_json::json!({}))
+            .await
+            .ok()?;
+        let pane = (listed["agents"].as_array()?.iter())
+            .find(|a| a["name"] == crate::seat::COORDINATOR)?["pane_id"]
+            .as_str()?
+            .to_string();
+        let now = read(&mux, &pane).await.ok()??;
+        let program = child_named(&now, name)?;
+        Some(MadePane {
+            role: Role::Coordinator,
+            pane,
+            workspace: now.window.clone().unwrap_or_default(),
+            shell: now.shell,
+            program: Some(program),
+        })
+    })
+    .await;
+    if let Some(found) = found {
+        // Read again: the wait was long enough for another command to write it.
+        let mut made = Made::load(&ctx.paths.dir)?;
+        if moved(&mut made, from, found) {
+            made.save(&ctx.paths.dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts `to` in place of the coordinator recorded in the pane `from`; no other record is touched.
+fn moved(made: &mut Made, from: &str, to: MadePane) -> bool {
+    let ours = made.pane(Role::Coordinator).is_some_and(|p| p.pane == from);
+    if ours {
+        made.put(to);
+    }
+    ours
+}
+
 /// Whether the coordinator sits in a chat, so that `setup` starts none; an error while it is
 /// on its way or nobody can tell.
 fn seat_holds_it(data: &Path) -> Result<bool> {
@@ -1178,7 +1271,9 @@ fn seat_lets_remove(data: &Path) -> Result<()> {
             crate::seat::MOVED,
             crate::seat::WAY_BACK
         ),
-        Read::Unreadable(why) => bail!("{why}: nothing was taken away"),
+        Read::Unreadable(why) => {
+            bail!("{why}: nothing was taken away; see `agent-fleet doctor`")
+        }
     }
 }
 
@@ -1213,7 +1308,9 @@ async fn coordinator(
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
     // The seat before the list: a seated chat that is not listed is still the coordinator.
     if seat_holds_it(&ctx.paths.dir)? {
-        say(good("the coordinator sits in a chat in T3 Code"));
+        let open = crate::seat::app_open();
+        let line = crate::seat::in_chat(open);
+        say(if open { good(line) } else { fix(line) });
         return Ok(());
     }
     if host_started && up().await.is_some() && !panes.running(Role::Coordinator) {
@@ -1320,10 +1417,10 @@ async fn coordinator(
                     "waiting for this computer's host to start the coordinator, up to {} minutes",
                     SPAWN_WAIT.as_secs() / 60
                 )));
-                // An earlier run's request that no host has answered is still carried out: a
-                // second one beside it would be refused for the name.
-                // One that waits in the queue for the spawn limits is not asked for again either.
-                let spawned = match pending_spawn(ctx, &id).await {
+                // A coordinator that is just starting is waited for, whoever asked for it. One
+                // that waits in the queue for the spawn limits is not asked for again either.
+                let under_way = state(ctx).await.and_then(|s| starting(&s, &id, Utc::now()));
+                let spawned = match under_way {
                     Some(request) => answered(ctx, &request).await,
                     None if queued_coordinator(ctx, slug).await.is_some() => Ok(()),
                     None => run_own_within(
@@ -1353,7 +1450,8 @@ async fn coordinator(
                         "the coordinator is not started yet: {reason}. It waits in the queue"
                     )));
                 }
-                if !was && queued.is_none() {
+                let ours = state(ctx).await.is_some_and(|s| asked_by(&s, &id, &me));
+                if !was && queued.is_none() && ours {
                     let exe = Program::of(program).map_or(program, |p| p.process);
                     // A start that failed may have left no agent to wait for.
                     let wait = if spawned.is_ok() {
@@ -1994,6 +2092,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_coordinator_another_asked_for_is_waited_for_and_never_taken_for_ours() {
+        use crate::event::{
+            Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult, SpawnStarted,
+        };
+        let (id, me) = ("agent:h/s/coordinator", "agent:h/s/me");
+        let now = Utc::now();
+        let ago = |secs| now - chrono::Duration::seconds(secs);
+        let event = |by: &str, at, body| {
+            let kind = ActorKind::Agent;
+            let mut e = Envelope::new(
+                Actor {
+                    kind,
+                    id: by.into(),
+                },
+                "p",
+                body,
+            );
+            e.ts = at;
+            e
+        };
+        let request = |by: &str, at| {
+            let asked: SpawnRequested = serde_json::from_value(json!({
+                "name": "coordinator", "agent": id, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            event(by, at, Known::SpawnRequested(Box::new(asked)))
+        };
+        let theirs = request("agent:h/s/somebody", ago(20));
+        let answer = Known::SpawnResult(SpawnResult {
+            agent: id.into(),
+            ok: true,
+            pane: None,
+            worktree: None,
+            error: None,
+            branch: None,
+        });
+        let mut answer = event("host:h", ago(10), answer).re(&theirs.id);
+        answer.actor.kind = ActorKind::Host;
+        // One of ours beside it, which no host will answer once the agent is up.
+        let mine = request(me, ago(5));
+        let fold = |events: &[&Envelope<Known>]| {
+            let events: Vec<_> = events.iter().map(|e| (*e).clone().into_event()).collect();
+            State::fold(&events)
+        };
+
+        // Not answered yet, then answered and not reported: under way both times.
+        for events in [vec![&theirs], vec![&theirs, &answer]] {
+            let state = fold(&events);
+            assert_eq!(starting(&state, id, now).as_ref(), Some(&theirs.id));
+            assert!(!asked_by(&state, id, me));
+            assert!(asked_by(&state, id, "agent:h/s/somebody"));
+        }
+        // A later request of ours that nobody answered does not make theirs ours.
+        assert!(!asked_by(&fold(&[&theirs, &answer, &mine]), id, me));
+        // A host runs one now: an older ok answer of the other requester says nothing about it.
+        for (old, running) in [(me, "agent:h/s/somebody"), ("agent:h/s/somebody", me)] {
+            let old = request(old, ago(600));
+            let mut ok = answer.clone().re(&old.id);
+            ok.ts = ago(590);
+            let run = request(running, ago(20));
+            let started = Known::SpawnStarted(SpawnStarted {
+                agent: id.into(),
+                run: "r".into(),
+            });
+            let mut started = event("host:h", ago(15), started).re(&run.id);
+            started.actor.kind = ActorKind::Host;
+            let state = fold(&[&old, &ok, &run, &started]);
+            assert!(asked_by(&state, id, running), "{running}");
+        }
+        // Long after its answer and still not reported: nothing is on its way.
+        let late = now + crate::state::HOST_DOWN_AFTER;
+        assert_eq!(starting(&fold(&[&theirs, &answer]), id, late), None);
+    }
+
+    #[test]
     fn the_units_get_what_finds_the_server_and_the_unit_files() {
         let got = finds(Some("/srv/tmux".into()), Some("/srv/config".into()));
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
@@ -2072,6 +2246,26 @@ mod tests {
 #[cfg(test)]
 mod seat_tests {
     use super::*;
+
+    #[test]
+    fn the_record_follows_a_moved_coordinator_and_no_other() {
+        let pane = |pane: &str| MadePane {
+            role: Role::Coordinator,
+            pane: pane.into(),
+            workspace: String::new(),
+            shell: None,
+            program: None,
+        };
+        let at = |made: &Made| made.pane(Role::Coordinator).map(|p| p.pane.clone());
+        let mut made = Made::default();
+        assert!(!moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made), None, "setup had started none");
+        made.put(pane("w3"));
+        assert!(!moved(&mut made, "w4", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w3"), "a person's was moved");
+        assert!(moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w5"));
+    }
 
     #[test]
     fn setup_and_remove_ask_the_seat_first() {

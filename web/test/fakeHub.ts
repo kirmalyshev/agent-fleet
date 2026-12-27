@@ -1,5 +1,6 @@
 // A hub for the Inbox's browser tests: it saves a press at once, holds it until its deadline,
 // takes it back on Undo, and serves the built page under the hub's own policy (#1269). Invented data.
+import {appFile, boardPage} from './appFiles.ts';
 import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
@@ -115,13 +116,12 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     const json = (status: number, body: object, headers: Record<string, string> = {}) =>
       reply.writeHead(status, {'content-type': 'application/json', ...headers}).end(JSON.stringify(body));
     if (path === '/') {
-      const page = read('../../src/board-next.html');
+      const page = boardPage();
       return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(loads ? page.replace('__BOARD_PAGE__', loads) : page);
     }
-    if (path === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-late.js'));
     const font = fontAt(path);
     if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
-    if (path === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-term.js'));
+    if (appFile(path) !== undefined) return reply.writeHead(200, {'content-type': 'text/javascript'}).end(appFile(path));
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
     if (path === '/board') {
