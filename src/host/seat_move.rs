@@ -398,7 +398,6 @@ impl super::Host {
 
     /// Gives the move up where no coordinator may be left to hear it: the standing leads do.
     async fn no_successor(&self, seat: &Seat, why: &str) -> Result<()> {
-        self.move_to(seat, At::Home)?;
         say(
             &self.cfg.data_dir,
             &format!(
@@ -406,6 +405,8 @@ impl super::Host {
                 seat_move::NO_COORDINATOR
             ),
         );
+        // Said first: a command that sees the seat at home reads this line with it.
+        self.move_to(seat, At::Home)?;
         match self.view() {
             Ok(view) => {
                 for to in crate::rotate::failure_recipients(&view.state, true) {
