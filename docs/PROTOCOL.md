@@ -3045,7 +3045,7 @@ hands a lead over by its size. One lead is asked at a time over the whole hub: t
 one was handed over or refused, or after 1 h, the one asked longest ago first (two hosts that
 look in the same moment may each ask one). The coordinator is not asked while a lead's handover is
 open (`spawn.requested` with no result yet). Of a repository's `[coordinator]` table only
-`rotate_at_tokens` is read; another key in it says nothing and does nothing. A lead handed over less than 3 h ago, one whose handoff is open or replaced or failed
+`rotate_at_tokens` is read; another key in it is ignored. A lead handed over less than 3 h ago, one whose handoff is open or replaced or failed
 less than 6 h ago, and one a rate limit holds are left alone. The replacement keeps the replaced
 agent's domain, and when its `agent.down` does not fold in time the lead is told that work
 released by it was not checked (#1223). A lead's sub-agents are repointed by the handoff; one

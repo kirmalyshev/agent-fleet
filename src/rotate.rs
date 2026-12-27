@@ -2060,8 +2060,9 @@ fn lead_asked(state: &State, events: &[crate::event::Event], now: DateTime<Utc>)
 /// #458, #2506: the domain-lead on `host` (agent ids under `prefix`) to ask now, if any: at its
 /// `limit` in context tokens, or worn out by compactions. It is asked, never handed over by the
 /// host. One lead at a time over the whole hub (`lead_asked`), the one asked longest ago first;
-/// the same session is asked again after `RENUDGE`. A lead whose handoff is open, replaced or failed within `RENUDGE`, that was handed over
-/// within `LEAD_PAUSE`, or that a rate limit holds is left alone.
+/// the same session is asked again after `RENUDGE`. A lead whose handoff is open, replaced or
+/// failed within `RENUDGE`, that was handed over within `LEAD_PAUSE`, or that a rate limit holds
+/// is left alone.
 pub fn lead_rotations(
     state: &State,
     events: &[crate::event::Event],
