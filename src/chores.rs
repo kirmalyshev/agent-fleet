@@ -723,6 +723,15 @@ const UNHUNG: &str =
 /// A pass of each part runs this often at most (the sweep has its own interval).
 const EVERY: Duration = Duration::seconds(60);
 
+/// The last (ok, line) of each watch, by (repository, name): two repositories may name a watch
+/// alike (#2714).
+type Watched = HashMap<(String, String), (bool, String)>;
+
+/// Whether this watch read `now` the last time; `now` is kept for the next.
+fn unchanged(m: &mut Watched, repo: &str, name: &str, now: &(bool, String)) -> bool {
+    m.insert((repo.into(), name.into()), now.clone()).as_ref() == Some(now)
+}
+
 #[derive(Default)]
 pub struct Seen {
     /// Keyed by agent and session: a new incarnation inherits no counts.
@@ -739,8 +748,8 @@ pub struct Seen {
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
-    /// The last (ok, line) each watch reported, by name: only a change is written.
-    watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
+    /// The last (ok, line) each watch reported: only a change is written.
+    watched: Arc<std::sync::Mutex<Watched>>,
 }
 
 /// What may stand in an input box for one of a nudge's steps to type.
@@ -1563,9 +1572,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     let Some(now) = read_watch(&w).await else {
                         continue;
                     };
-                    if seen_w.lock().is_ok_and(|mut m| {
-                        m.insert(name.clone(), now.clone()).as_ref() == Some(&now)
-                    }) {
+                    if seen_w
+                        .lock()
+                        .is_ok_and(|mut m| unchanged(&mut m, &project, &name, &now))
+                    {
                         continue;
                     }
                     h.publish(Envelope::new(
@@ -1621,6 +1631,14 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watches_of_one_name_in_two_repositories_are_each_written_once() {
+        let (mut m, down) = (super::Watched::new(), (false, "failed".to_string()));
+        assert!(!super::unchanged(&mut m, "o/a", "n", &down));
+        assert!(!super::unchanged(&mut m, "o/b", "n", &down));
+        assert!(super::unchanged(&mut m, "o/a", "n", &down));
+    }
+
     use super::*;
 
     /// #2714: a reader of several lines gives the nudge's text and the box's text alike, and
@@ -2429,6 +2447,7 @@ mod tests {
                 disk: None,
                 repos: vec!["o/p".into()],
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,

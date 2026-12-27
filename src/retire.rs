@@ -937,6 +937,9 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let file = dir.join(format!("{}-{stamp}.patch", name.replace('/', "-")));
+    if let Some(line) = tree_line(&crate::scan::real(&wt.to_string_lossy())) {
+        patch.splice(0..0, line.into_bytes());
+    }
     std::fs::write(&file, &patch).with_context(|| format!("write {}", file.display()))?;
     // Proof it gives the work back: applied to HEAD in a scratch index, never this tree's.
     let index = dir.join(format!(".check-{stamp}.index"));
@@ -953,6 +956,122 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         bail!("the patch does not apply back to HEAD");
     }
     Ok(file)
+}
+
+/// The first line of a saved patch, naming the tree it was saved from: `git apply` skips what
+/// stands before the first `diff --git`. `None` for a path one line cannot hold.
+fn tree_line(tree: &str) -> Option<String> {
+    (!tree.contains(['\n', '\r'])).then(|| format!("agent-fleet-tree: {tree}\n"))
+}
+
+/// What an answer for a gone tree `wt` says of the work saved from it (#2714): the patches under
+/// `dir` whose first line names it, and a commits patch under one of `names`, those written since
+/// `since`. A retire cut after the removal told nobody. Never an error: what could not be looked
+/// at is said.
+fn saved_work(
+    dir: Result<PathBuf>,
+    wt: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    names: &[&str],
+) -> String {
+    // As `save_patch` resolved it, with the tree itself gone.
+    let path = Path::new(wt);
+    let tree = match (path.parent(), path.file_name()) {
+        (Some(up), Some(name)) => Path::new(&crate::scan::real(&up.to_string_lossy()))
+            .join(name)
+            .to_string_lossy()
+            .into_owned(),
+        _ => wt.to_string(),
+    };
+    let mut unread = None;
+    let found = dir.and_then(|d| patches_of(&d, &tree, since, names, &mut unread));
+    let (changes, commits) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            unread = Some(format!("{e:#}"));
+            Default::default()
+        }
+    };
+    let list = |files: &[PathBuf]| {
+        let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+        files.join(", ")
+    };
+    let mut out = String::new();
+    if !changes.is_empty() {
+        let files = list(&changes);
+        out += &format!("\nuncommitted changes saved from it: {files} (on this host)");
+    }
+    if !commits.is_empty() {
+        let files = list(&commits);
+        out += &format!("\ncommits saved under its name: {files} (on this host)");
+    }
+    if let Some(why) = unread {
+        out += &format!("\nsaved work not looked for: {why}");
+    }
+    out
+}
+
+/// `saved_work`'s two lists. Only regular `*.patch` files (no link is followed), and of one only
+/// as much of its first line as would name `tree`. A file that cannot be read is told in
+/// `unread`, the others still looked at.
+fn patches_of(
+    dir: &Path,
+    tree: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    names: &[&str],
+    unread: &mut Option<String>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    use std::io::Read;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    // Room for a clock that runs ahead of the one that wrote the spawn: a patch left out is
+    // worse than an older one named, whose time is in its name.
+    let since = since.map(|t| std::time::SystemTime::from(t - chrono::Duration::minutes(10)));
+    let line = tree_line(tree);
+    let commits_names: Vec<String> = names
+        .iter()
+        .map(|n| format!("{}-commits.patch", n.replace('/', "-")))
+        .collect();
+    let (mut changes, mut commits) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+        let file = entry.path();
+        if file.extension().is_none_or(|x| x != "patch") {
+            continue;
+        }
+        // Neither look follows a link.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                *unread = Some(format!("{}: {e}", file.display()));
+                continue;
+            }
+        };
+        if !meta.is_file() || since.is_some_and(|s| meta.modified().is_ok_and(|m| m < s)) {
+            continue;
+        }
+        if commits_names
+            .iter()
+            .any(|n| entry.file_name().as_os_str() == std::ffi::OsStr::new(n))
+        {
+            commits.push(file);
+        } else if let Some(line) = &line {
+            let mut head = Vec::new();
+            let read = std::fs::File::open(&file)
+                .and_then(|f| f.take(line.len() as u64).read_to_end(&mut head));
+            match read {
+                Ok(_) if head == line.as_bytes() => changes.push(file),
+                Ok(_) => {}
+                Err(e) => *unread = Some(format!("{}: {e}", file.display())),
+            }
+        }
+    }
+    changes.sort();
+    commits.sort();
+    Ok((changes, commits))
 }
 
 /// The `ahead` commits `rev-list HEAD --not --remotes` counts, as one `git am` patch under
@@ -1034,19 +1153,7 @@ pub async fn run_hook(
 ) -> Result<()> {
     let (mut cmd, what) = match script {
         Some(script) => {
-            if let Some(why) = script_refuses(checkout, Some(script)) {
-                return Err(Keep::problem(format!("{why}; nothing removed")).into());
-            }
-            // Again after `assess`: written since, it would go with the script's removal. A
-            // script found by its place also gets no locked tree, whichever path came here.
-            let refused = if script == REPO_RETIRE {
-                removal_refuses(wt, reviewer)
-            } else {
-                work_refuses(Path::new(wt), reviewer)
-            };
-            if let Some(why) = refused {
-                return Err(Keep::work(format!("{why}; nothing removed")).into());
-            }
+            script_may_run(checkout, wt, script, reviewer)?;
             let why = match table_or_why(crate::scan::table_wait().await) {
                 Ok(mut procs) => {
                     procs.0.retain(|pid, _| !leave.contains(pid));
@@ -1058,9 +1165,6 @@ pub async fn run_hook(
                 return Err(Keep::plain(format!("{why}; nothing removed")).into());
             }
             let (path, args) = crate::fleet_config::command_in(checkout, script);
-            if !path.is_file() {
-                bail!("retire script {script:?} is not in {}", checkout.display());
-            }
             let mut cmd = tokio::process::Command::new(&path);
             cmd.args(args).arg(wt).args(extra);
             (cmd, format!("retire script {script}"))
@@ -1107,7 +1211,7 @@ pub async fn run_hook(
             Ok(())
         });
     }
-    let out = crate::kill::limited_in_group(cmd, Duration::from_secs(5 * 60))
+    let out = crate::kill::limited_in_group(cmd, script_limit())
         .await
         .with_context(|| format!("{what} did not start or finish; nothing removed"))?;
     if !out.status.success() {
@@ -1135,8 +1239,141 @@ pub async fn run_hook(
 
 /// A repository's own retire script, used when no `retire` key applies (#1897).
 pub const REPO_RETIRE: &str = ".agent-fleet/retire.sh";
-/// The script of a removal that stays its caller's own (`hold`).
-const CALLER_HOOK: &str = ".agent-fleet/hook";
+/// The `hook` of a checkout as `caller_script` runs it, when there is no retire script.
+const CALLER_HOOK: &str = ".agent-fleet/hook retire";
+
+/// How long a repository's script may run before it, and what it started, are ended.
+const SCRIPT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own limit, so that one that hangs a script does not take five minutes.
+    pub(crate) static SCRIPT_LIMIT_HERE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn script_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = SCRIPT_LIMIT_HERE.get() {
+        return limit;
+    }
+    SCRIPT_LIMIT
+}
+
+/// What of the repository's own removes a tree for a caller's own removal (`dev clean`, the
+/// idle sweep, the TUI `x`): the script `agent-fleet retire` picks (`script_of`), else an
+/// executable `.agent-fleet/hook`, run as `hook retire`. `None`: the caller removes the tree.
+/// Err: a fleet.toml that cannot be read, so the tree is kept.
+pub fn caller_script(
+    checkout: &Path,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only a file that names a script, or cannot be read, is loaded: the machine's may list
+    // repositories and settings and nothing else.
+    let names = |t: toml::Table| match t.get("retire") {
+        Some(toml::Value::String(_)) => true,
+        Some(toml::Value::Table(t)) => t.contains_key("script"),
+        Some(_) => true,
+        None => false,
+    };
+    let may_name = |dir: &Path| match std::fs::read_to_string(dir.join("fleet.toml")) {
+        Ok(src) => src.parse::<toml::Table>().map_or(true, names),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let configured = may_name(&checkout.join(".agent-fleet")) || machine.is_some_and(may_name);
+    let cfg = configured
+        .then(|| crate::fleet_config::load_in(checkout, machine))
+        .transpose()
+        .map_err(|e| format!("{e:#}; nothing removed"))?;
+    let hooked = || {
+        std::fs::metadata(checkout.join(".agent-fleet/hook"))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    Ok(script_of(cfg.as_ref().map(|c| &c.0), checkout)
+        .map(str::to_string)
+        .or_else(|| hooked().then(|| CALLER_HOOK.to_string())))
+}
+
+/// Why a removal that stays its caller's own left the tree there.
+#[derive(Debug)]
+pub struct NotRemoved {
+    pub why: Keep,
+    /// A script ran past its limit: the repository's other trees wait for the next pass.
+    pub ran_past: bool,
+}
+
+impl From<Keep> for NotRemoved {
+    fn from(why: Keep) -> Self {
+        NotRemoved {
+            why,
+            ran_past: false,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.why.fmt(f)
+    }
+}
+
+/// What `run_hook` asks before it starts `script`, readable before a caller stops anything.
+pub fn script_may_run(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    reviewer: bool,
+) -> std::result::Result<(), Keep> {
+    if let Some(why) = script_refuses(checkout, Some(script)) {
+        return Err(Keep::problem(format!("{why}; nothing removed")));
+    }
+    // Again after `assess`: written since, it would go with the script's removal. A script
+    // found by its place also gets no locked tree, whichever path came here.
+    let refused = if script == REPO_RETIRE {
+        removal_refuses(wt, reviewer)
+    } else {
+        work_refuses(Path::new(wt), reviewer)
+    };
+    if let Some(why) = refused {
+        return Err(Keep::work(format!("{why}; nothing removed")));
+    }
+    if !crate::fleet_config::command_in(checkout, script)
+        .0
+        .is_file()
+    {
+        return Err(Keep::plain(format!(
+            "retire script {script:?} is not in {}",
+            checkout.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Runs `script` (`caller_script`) on `wt` as `agent-fleet retire` does, under the retire locks
+/// `held`. Ok only once the tree is gone; then its dev slot is freed, and the line says what
+/// could not be. The fleet removes nothing here itself.
+pub async fn run_caller_script(
+    checkout: &Path,
+    wt: &str,
+    script: &str,
+    held: &(Held, Held),
+) -> std::result::Result<Option<String>, NotRemoved> {
+    // A gone tree no longer resolves to the path its dev slot is claimed by.
+    let real = crate::scan::real(wt);
+    run_hook(checkout, wt, Some(script), &[], &held.1, false, &[])
+        .await
+        .map_err(|e| NotRemoved {
+            ran_past: e.downcast_ref::<crate::kill::TimedOut>().is_some(),
+            why: Keep::of_error(&e),
+        })?;
+    if Path::new(wt).try_exists().ok() != Some(false) {
+        return Err(Keep::plain(format!("tree still on disk after its removal: {wt}")).into());
+    }
+    Ok(crate::dev::release(Path::new(&real))
+        .err()
+        .map(|e| format!("dev slot not freed yet: {e:#}")))
+}
 
 /// The script that retires a tree of `checkout`: the `retire` key that applies, else the
 /// checkout's own `REPO_RETIRE` as soon as one is in sight. `run_hook` proves that one before it
@@ -3099,13 +3336,13 @@ async fn guarded_leaving(
 
 /// For a removal that stays its caller's own (the TUI `x`, `dev clean`, the pre-spawn stale
 /// sweep): the retire locks, held while the caller removes `wt`, once `assess` finds no real
-/// uncommitted change. `Ok(None)`: the tree is already gone. `hook`: the caller's own script
-/// judges the tree, as a `retire` script does for `read`. Err is the line to show (#120).
+/// uncommitted change. `Ok(None)`: the tree is already gone. `script` (`caller_script`) judges
+/// the tree as it does for `read`. Err is the line to show (#120).
 pub async fn hold(
     checkout: &Path,
     wt: &str,
     base: &str,
-    hook: bool,
+    script: Option<&str>,
     wait: Duration,
 ) -> std::result::Result<Option<(Held, Held)>, String> {
     let tree = Path::new(wt);
@@ -3115,7 +3352,7 @@ pub async fn hold(
     let patches = PathBuf::new(); // unused: no decision is made here
     let plan = Plan {
         checkout,
-        script: hook.then_some(CALLER_HOOK),
+        script,
         base,
         patches: &patches,
         decide_cmd: "agent-fleet retire --worktree <path>",
@@ -3970,7 +4207,16 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => gone_done(&wt, &clean.stopped),
+        Outcome::Gone => gone_done(
+            &wt,
+            &clean.stopped,
+            &saved_work(
+                Ok(patches.clone()),
+                &wt,
+                Some(sp.since),
+                &names_of(&wt, Some(sp)),
+            ),
+        ),
         Outcome::Refused(why) => Done {
             ok: false,
             outcome: RetireOutcome::Refused,
@@ -4010,19 +4256,59 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     for (id, _) in &superseded {
         notes.extend(stop_detached(h.state, h.host, id).await);
     }
-    Ok(gone_done(wt, &notes.join("; ")))
+    let saved = saved_work(
+        patches_of_spawn(h),
+        wt,
+        Some(h.sp.since),
+        &names_of(wt, Some(h.sp)),
+    );
+    Ok(gone_done(wt, &notes.join("; "), &saved))
+}
+
+/// Where this retire's `stash` writes, for an answer that stashes nothing.
+fn patches_of_spawn(h: &Here<'_>) -> Result<PathBuf> {
+    let repo = &h.sp.request.repo;
+    let registered = h
+        .machine
+        .as_deref()
+        .map(crate::fleet_config::registered)
+        .transpose()?
+        .and_then(|mut r| r.remove(repo));
+    let checkout = checkout_for(repo, registered, h.cwd_checkout.clone())?;
+    // None at all is no error here: `--worktree` stashes without one too.
+    let named = |d: &Path| d.join("fleet.toml").exists();
+    let cfg = if named(&checkout.join(".agent-fleet")) || h.machine.as_deref().is_some_and(named) {
+        Some(crate::fleet_config::load_in(&checkout, h.machine.as_deref())?.0)
+    } else {
+        None
+    };
+    let home = crate::tmpdir::home();
+    let patches = cfg.as_ref().and_then(|c| c.retire_patches.as_deref());
+    patches_dir(patches, home.as_deref(), h.data_dir)
+}
+
+/// The names a sweep may have saved `wt`'s commits under: its directory's and its branch's.
+fn names_of<'a>(wt: &'a str, sp: Option<&'a crate::state::Spawn>) -> Vec<&'a str> {
+    let dir = Path::new(wt).file_name().and_then(|n| n.to_str());
+    let branch = sp.map(|s| {
+        let answered = s.result().and_then(|r| r.branch.as_deref());
+        answered.unwrap_or(&s.request.branch)
+    });
+    dir.into_iter()
+        .chain(branch.filter(|b| !b.is_empty()))
+        .collect()
 }
 
 /// The tree was already gone. `notes` says what stopping the agent's jobs came to: the fold
 /// drops its keeps on this answer, so a process left running must be named here.
-fn gone_done(wt: &str, notes: &str) -> Done {
+fn gone_done(wt: &str, notes: &str, saved: &str) -> Done {
     let tail = match notes {
         "" => String::new(),
         n => format!(" ({n})"),
     };
     done(
         RetireOutcome::Gone,
-        format!("{wt} was already retired{tail}"),
+        format!("{wt} was already retired{tail}{saved}"),
     )
 }
 
@@ -4702,7 +4988,10 @@ async fn try_path(
             close_unrecorded(u, sock, h.wt).await?;
             notes = stop_detached(h.state, h.host, &u.agent).await;
         }
-        return Ok(gone_done(h.wt, &notes.join("; ")));
+        // No repository to ask where its `stash` writes: the default place is looked in.
+        let patches = patches_dir(None, None, h.data_dir);
+        let saved = saved_work(patches, h.wt, None, &names_of(h.wt, None));
+        return Ok(gone_done(h.wt, &notes.join("; "), &saved));
     }
     // A refusal with an `up` agent still retires the agent — the pane closes and the answer
     // names the tree it left and why (#903); `--worktree` keeps the plain refusal. A
@@ -5118,7 +5407,10 @@ async fn try_path(
             RetireOutcome::Kept,
             format!("kept {wt}: decided keep, nothing removed"),
         ),
-        Outcome::Gone => gone_done(&wt, &clean.stopped),
+        Outcome::Gone => {
+            let saved = saved_work(Ok(patches.clone()), &wt, None, &names_of(&wt, None));
+            gone_done(&wt, &clean.stopped, &saved)
+        }
         Outcome::Refused(why) => done(RetireOutcome::Refused, why.to_string()),
     })
 }
@@ -5367,11 +5659,34 @@ mod tests {
         );
         let wt = f.wt.to_str().unwrap();
         let wait = std::time::Duration::from_secs(5);
-        let why = hold(&f.co, wt, "origin/main", true, wait)
+        let why = hold(&f.co, wt, "origin/main", Some(CALLER_HOOK), wait)
             .await
             .err()
             .unwrap();
         assert!(why.contains("commits on no branch"), "{why}");
+    }
+
+    /// #2034: a machine file that names no script needs to be no whole config; one that cannot
+    /// be read keeps the trees.
+    #[test]
+    fn a_callers_script_is_asked_only_of_a_file_that_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, machine) = (dir.path().join("repo"), dir.path().join("machine"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        let file = machine.join("fleet.toml");
+        for src in [
+            "[repos]\n",
+            "[repos]\n[retire]\nby_agents = true\n",
+            "[retire]\ntranscripts = \"delete\"\n",
+        ] {
+            std::fs::write(&file, src).unwrap();
+            assert_eq!(caller_script(&repo, Some(&machine)), Ok(None), "{src}");
+        }
+        // A folder under the name: no file to read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(caller_script(&repo, Some(&machine)).is_err());
     }
 
     /// #2631: what a retire takes from memory is no freed disk, to this hub or an older one,
@@ -6799,6 +7114,46 @@ mod tests {
         let (sock, _) = herdr_replying(f.co.parent().unwrap(), reply);
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+    }
+
+    /// #2714: a retire cut after the removal told nobody where the work went.
+    #[tokio::test]
+    async fn a_gone_answer_names_the_work_saved_from_that_tree() {
+        let f = fx();
+        let (s, sp) = spawned_in(&f, "agent:h/s/t-1");
+        let origin = ["remote", "add", "origin", "git@github.com:o/r.git"];
+        sh(&f.co, &origin);
+        std::fs::write(f.wt.join("new.txt"), "new\n").unwrap();
+        std::fs::write(f.wt.join("new.bin"), [0u8, 159, 1]).unwrap();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let go_on = || None;
+        let here = here_with(&f, &s, &sp, sock, &go_on);
+        let dir = patches_of_spawn(&here).unwrap();
+        let found = vec![];
+        let saved = save_patch(&f.wt, &dir, "t-1", &found).unwrap();
+        // A link and another tree's patch are not named.
+        std::os::unix::fs::symlink(&saved, dir.join("link.patch")).unwrap();
+        std::fs::write(dir.join("other.patch"), "agent-fleet-tree: /elsewhere\n").unwrap();
+        // It still applies, the untracked file and the binary one with it.
+        let patch = saved.to_string_lossy().into_owned();
+        sh(&f.co, &["apply", "--check", &patch]);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let d = run_here(&here).await;
+        assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
+        let named = format!("saved from it: {patch} (on this host)");
+        assert!(d.text.ends_with(&named), "{}", d.text);
+    }
+
+    #[test]
+    fn a_patches_folder_that_cannot_be_listed_is_said_not_failed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let said = saved_work(Ok(file.path().into()), "/w/t", None, &[]);
+        assert!(
+            said.starts_with("\nsaved work not looked for: list "),
+            "{said}"
+        );
+        assert_eq!(saved_work(Ok("/w/none".into()), "/w/t", None, &[]), "");
+        assert_eq!(tree_line("/w/a\nb"), None);
     }
 
     #[tokio::test]

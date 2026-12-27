@@ -1246,6 +1246,49 @@ pub fn bun_findings(
         .collect()
 }
 
+/// A hold is loud from the first day (#2003): the machine takes nothing newer until it is let go.
+/// `runs` is the commit the host reports: a hold it has not reached is not said as reached.
+fn held_finding(
+    host: &str,
+    hold: &crate::event::HeldRelease,
+    runs: Option<&str>,
+    now: DateTime<Utc>,
+) -> Finding {
+    let release = &hold.release;
+    let commit = crate::update::short(Some(&hold.commit));
+    let since = ago(now, hold.since);
+    let detail = if runs == Some(hold.commit.as_str()) {
+        format!("held at release {release} ({commit}) since {since} ago: it takes no other")
+    } else {
+        let runs = crate::update::short(runs);
+        format!(
+            "is to be held at release {release} ({commit}) since {since} ago, but runs {runs}: not taken yet; the reason is in the host's log"
+        )
+    };
+    finding(
+        "update",
+        format!("host:{host}"),
+        format!("{detail}; take `hold` out of [update] in its fleet.toml to let go"),
+    )
+}
+
+/// This machine's own hold, read from its fleet.toml: its host does not report it yet. An
+/// unreadable table is told by the host's failed update.
+pub fn hold_findings(
+    s: &State,
+    host: &str,
+    dir: &std::path::Path,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    let known = s.hosts.get(host);
+    if known.is_some_and(|h| h.held.is_some()) {
+        return None;
+    }
+    let hold = crate::fleet_config::update_config(dir).ok()?.hold?;
+    let runs = known.and_then(|h| h.commit.as_deref());
+    Some(held_finding(host, &hold, runs, now))
+}
+
 /// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
 /// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
 /// machine, and still report within the half hour a change already waits before it wakes.
@@ -2464,6 +2507,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if !host_live(h.ts, now) {
             continue;
         }
+        if let Some(hold) = &h.held {
+            out.push(held_finding(name, hold, h.commit.as_deref(), now));
+        }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
         {
@@ -3115,7 +3161,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         out.push(finding(
             "watch",
             format!("host:{}", w.host),
-            format!("{} {} ago: {}", w.name, ago(now, w.ts), w.line),
+            format!("{} ({}) {} ago: {}", w.name, w.repo, ago(now, w.ts), w.line),
         ));
     }
     // A pane agent no `spawn` made (started by hand): nothing retires or caps it. Listed once
@@ -3393,6 +3439,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: Some(old),
@@ -3434,6 +3481,65 @@ mod tests {
         assert_eq!(with(&|h| h.ts = now - HOST_LIVE - Duration::seconds(1)), 0);
         assert_eq!(with(&|h| h.mux_down = Some("down".into())), 0);
         assert_eq!(with(&|h| h.away = Some("away".into())), 0);
+    }
+
+    /// #2003: a hold not reached is not said as reached, from the report and from the file.
+    #[test]
+    fn a_hold_says_whether_the_host_runs_what_it_holds() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let commit = "a".repeat(40);
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "[update]\nhold = {{ release = \"0.1.5\", commit = \"{commit}\", since = \"2026-12-04T11:00:00Z\" }}\n"
+        );
+        std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+        let hold = crate::fleet_config::update_config(dir.path()).unwrap().hold;
+        for (runs, words) in [
+            (Some(commit.clone()), "held at release 0.1.5 (aaaaaaa)"),
+            (
+                Some("b".repeat(40)),
+                "but runs bbbbbbb: not taken yet; the reason is in the host's log",
+            ),
+            (None, "but runs unknown: not taken yet"),
+        ] {
+            let mut host = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                away: None,
+                no_check: None,
+                claude_untrusted: None,
+                commit: runs,
+                behind_since: None,
+                held: None,
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                heavy: None,
+                homebrew: false,
+                ts: now,
+                started: None,
+                programs: Vec::new(),
+            };
+            let mut s = State::default();
+            s.hosts.insert("h".into(), host.clone());
+            let file = hold_findings(&s, "h", dir.path(), now).unwrap().detail;
+            assert!(file.contains(words), "{file}");
+            host.held = hold.clone();
+            s.hosts.insert("h".into(), host);
+            assert_eq!(hold_findings(&s, "h", dir.path(), now), None);
+            let reported = findings(&s, now);
+            let reported = reported.iter().find(|f| f.subject == "host:h").unwrap();
+            assert_eq!(reported.detail, file);
+        }
     }
 
     #[test]
@@ -4529,6 +4635,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4643,6 +4750,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4727,6 +4835,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4795,6 +4904,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -4880,6 +4990,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -4946,6 +5057,7 @@ mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -5591,6 +5703,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5674,6 +5787,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -5763,6 +5877,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -7341,6 +7456,7 @@ mod tests {
                 "h:refresh".into(),
                 crate::state::Watch {
                     host: "h".into(),
+                    repo: "o/r".into(),
                     name: "refresh".into(),
                     ok,
                     line: "refused: dirty tree".into(),
@@ -7470,6 +7586,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,

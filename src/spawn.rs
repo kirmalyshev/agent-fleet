@@ -272,7 +272,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
     // through the prune and the branch delete; a refusal keeps the tree (#120).
     let mut _held = None;
     if let Some(p) = &stale {
-        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        match crate::retire::hold(checkout, p, "origin/main", None, crate::retire::HOST_WAIT).await
         {
             Ok(h) => _held = h,
             Err(why) => {
@@ -3327,6 +3327,7 @@ pub(crate) mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,

@@ -29,6 +29,8 @@ pub(crate) struct Moving {
     /// The last reason said for holding `/exit` back.
     held_back: std::sync::Mutex<String>,
     home_empty: Held,
+    /// A chat was just seated: the panes are read at once, not at the next slow re-read.
+    pub(super) seated: tokio::sync::Notify,
 }
 
 /// Counted for one move: another attempt starts from none.
@@ -612,6 +614,7 @@ impl super::Host {
                         return Ok(());
                     }
                     seat::write(data, &now.advance(&seat.attempt, at)?)?;
+                    self.moving.seated.notify_one();
                 }
                 now => bail!("the seat changed under this step: {now:?}"),
             }
@@ -1393,6 +1396,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #2707: no event announces a chat, so the host is told to read its panes at once.
+    #[tokio::test]
+    async fn a_seated_chat_is_looked_for_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let starting = At::Starting {
+            place: place(),
+            word: "w".into(),
+        };
+        let seat = seat_at(dir.path(), starting);
+        let claim = json!({ "attempt": seat.attempt, "thread": "t" });
+        std::fs::write(dir.path().join("coordinator-claim.json"), claim.to_string()).unwrap();
+        host.seat_chat(&seat, "t".into()).unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(1), host.moving.seated.notified());
+        told.await.expect("told");
     }
 
     #[tokio::test]

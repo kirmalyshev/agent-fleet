@@ -1489,8 +1489,14 @@ impl Host {
         // One bad line or one failed lookup is logged and skipped.
         loop {
             let line = tokio::select! {
-                l = sub.next_line() => match l? { Some(l) => l, None => break },
-                _ = slow.tick() => {
+                l = sub.next_line() => match l? { Some(l) => Some(l), None => break },
+                _ = slow.tick() => None,
+                // A chat that was seated is announced by no event (#2707).
+                _ = self.moving.seated.notified() => None,
+            };
+            let line = match line {
+                Some(line) => line,
+                None => {
                     let before: HashMap<String, u64> = {
                         let r = self.panes.read();
                         let ids: Vec<String> = r.ids().cloned().collect();
@@ -1505,7 +1511,8 @@ impl Host {
                         }
                         // One failed re-read skips a tick; the subscription stays.
                         Err(e) => {
-                            let what = "The regular re-read of herdr's panes failed. It is tried again.";
+                            let what =
+                                "The regular re-read of herdr's panes failed. It is tried again.";
                             self.failed(Counted::Herdr, "pane re-read", what);
                             eprintln!("agent-fleet host: slow re-read: {e:#}; next tick");
                             continue;

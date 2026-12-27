@@ -1975,6 +1975,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "HostError": {
           "additionalProperties": false,
           "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
@@ -2086,6 +2109,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release its `[update] hold` keeps it at (#2003). Nothing writes it yet."
             },
             "homebrew": {
               "description": "`true`: the host's binary was installed with Homebrew, which alone updates it (#1834).\nAbsent from every other host.",
@@ -2325,6 +2359,25 @@
           ],
           "type": "object"
         },
+        "JournalNoted": {
+          "additionalProperties": false,
+          "description": "One line of the journal (#2656): read off the log, never folded, and it rings nobody.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
         "KillRefused": {
           "additionalProperties": false,
           "description": "`agent-fleet kill` refused to signal `pid` on `host`.",
@@ -2527,7 +2580,7 @@
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
           "properties": {
             "commit": {
-              "description": "The merge commit on the base branch, when `gh` reported it.",
+              "description": "The merge commit on the base branch, or the head where none is named; absent for a PR\nclosed without a merge.",
               "type": [
                 "string",
                 "null"
@@ -4554,6 +4607,20 @@
           "required": [
             "title"
           ],
+          "type": "object"
+        },
+        "TaskDue": {
+          "additionalProperties": false,
+          "description": "When the envelope's task is due (#2656); none: no longer. Written with a zone, any one, and\nkept in UTC.",
+          "properties": {
+            "due": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "TaskGoalSet": {
@@ -7275,6 +7342,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/TaskDue"
+            },
+            "type": {
+              "const": "task.due",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/JournalNoted"
+            },
+            "type": {
+              "const": "journal.noted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/AnswerMarked"
             },
             "type": {
@@ -8646,6 +8745,33 @@
           ],
           "type": "object"
         },
+        "Due": {
+          "description": "A due time, the `task.due` that set it, and whom it has rung.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "rung": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rung"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "set": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "set"
+          ],
+          "type": "object"
+        },
         "EarlyQueueEvent": {
           "description": "A `re`-linked event held for a `spawn.queued` that has not folded yet; `actor` and `at`\nare its envelope's, so the writer check and the replay order match the log.",
           "properties": {
@@ -9577,6 +9703,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "Hog": {
           "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
@@ -9711,6 +9860,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release it holds, as its last `host.health` said (#2003)."
             },
             "homebrew": {
               "description": "Its last `host.health` said its binary was installed with Homebrew (#1834).",
@@ -13937,6 +14097,29 @@
             }
           ]
         },
+        "Rung": {
+          "description": "The newest day past due that was rung for, and who heard it then.",
+          "properties": {
+            "day": {
+              "description": "Whole days of 24 hours past the due time.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "heard": {
+              "description": "`<recipient> <assignment>` of each ring of that day.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "day",
+            "heard"
+          ],
+          "type": "object"
+        },
         "Said": {
           "properties": {
             "at": {
@@ -14713,6 +14896,17 @@
                 "null"
               ]
             },
+            "due": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Due"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When it is due (#2656). It outlives the task's end: a reopened one is due as before."
+            },
             "expect": {
               "anyOf": [
                 {
@@ -14743,6 +14937,13 @@
               "type": "array"
             },
             "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "let_go": {
+              "description": "The assignment a `task.unassigned` ended, for as long as it is the newest: an owner\nthat gave the task up, not one that only went down.",
               "type": [
                 "string",
                 "null"
@@ -15702,6 +15903,11 @@
             },
             "ok": {
               "type": "boolean"
+            },
+            "repo": {
+              "default": "",
+              "description": "The repository whose `[chores.watch]` names it: the report's `project`.",
+              "type": "string"
             },
             "ts": {
               "format": "date-time",
@@ -16698,7 +16904,7 @@
             "$ref": "#/$defs/Watch"
           },
           "default": {},
-          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.",
           "type": "object"
         },
         "withdrawn": {

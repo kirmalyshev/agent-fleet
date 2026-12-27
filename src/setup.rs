@@ -617,6 +617,72 @@ fn with_no_forge(src: &str, slug: &str) -> Result<String> {
     Ok(new)
 }
 
+/// `slug`'s entry of a server, if there is one.
+pub fn server_entry(
+    cfg_dir: &Path,
+    slug: &str,
+) -> Result<Option<crate::fleet_config::ForgeServer>> {
+    for kind in ["onedev", "gitlab"] {
+        let entries = crate::fleet_config::forge_entries(cfg_dir, kind)?;
+        let found = entries
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(slug));
+        if let Some((_, entry)) = found {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses when the entry `slug` has says something else than `server`.
+fn same_entry(cfg_dir: &Path, slug: &str, server: &OnServer) -> Result<()> {
+    let same = server_entry(cfg_dir, slug)?.is_some_and(|e| {
+        e.kind == server.kind
+            && e.url.as_deref() == Some(server.url.as_str())
+            && (server.required_jobs.is_empty()
+                || e.required_jobs.as_ref() == Some(&server.required_jobs))
+    });
+    if !same {
+        bail!(
+            "[forge.\"{slug}\"] of {} says something else, and it is not written over: edit its kind, url and required_jobs there",
+            cfg_dir.join("fleet.toml").display()
+        );
+    }
+    Ok(())
+}
+
+/// `src` with `[forge."<slug>"]` naming `server`, the token's file under `cfg_dir`, whose folder
+/// is made for this user alone.
+fn with_server(cfg_dir: &Path, src: &str, slug: &str, server: &OnServer) -> Result<String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let file = std::path::absolute(crate::forge::connect::token_file(cfg_dir, &server.url)?)?;
+    let folder = file.parent().context("a token file with no folder")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .with_context(|| format!("make {}", folder.display()))?;
+    let text = |s: &str| toml::Value::String(s.into()).to_string();
+    let at = file
+        .to_str()
+        .context("the config folder is not valid UTF-8")?;
+    let mut new = format!(
+        "{}\n\n[forge.{}]\nkind = {}\nurl = {}\ntoken_file = {}\n",
+        src.trim_end(),
+        text(slug),
+        text(&server.kind),
+        text(&server.url),
+        text(at),
+    );
+    if !server.required_jobs.is_empty() {
+        let jobs: Vec<String> = server.required_jobs.iter().map(|j| text(j)).collect();
+        new.push_str(&format!("required_jobs = [{}]\n", jobs.join(", ")));
+    }
+    toml::from_str::<toml::Table>(&new)
+        .with_context(|| format!("write {slug}'s entry under [forge] by hand"))?;
+    Ok(new)
+}
+
 /// `src` without `slug`'s `[forge]` table: its header and the keys under it. Comments stay.
 fn without_forge(src: &str, slug: &str) -> Result<String> {
     let named = |line: &str| {
@@ -658,6 +724,26 @@ fn without_forge(src: &str, slug: &str) -> Result<String> {
 /// branches for `slug`'s issues. `no_forge` connects an `origin` of no known forge and writes
 /// `[forge."<slug>"]` saying so. Returns the checkout and whether the file changed.
 pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(PathBuf, bool)> {
+    add_on(cfg_dir, slug, dir, no_forge, None)
+}
+
+/// A server of one's own that a repository is on, as `repo add` was told.
+#[derive(PartialEq)]
+pub struct OnServer {
+    pub kind: String,
+    pub url: String,
+    pub required_jobs: Vec<String>,
+}
+
+/// [`add`], with `server` written as `slug`'s `[forge]` entry. An entry that is there is never
+/// written over: the same one again is no change, another is refused.
+pub fn add_on(
+    cfg_dir: &Path,
+    slug: &str,
+    dir: &Path,
+    no_forge: bool,
+    server: Option<&OnServer>,
+) -> Result<(PathBuf, bool)> {
     check_slug(slug)?;
     let Some(top) = toplevel(dir) else {
         bail!(
@@ -672,7 +758,25 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(Pa
         .find(|(name, _)| name.eq_ignore_ascii_case(slug));
     let elsewhere = said.as_ref().is_some_and(|(_, kind)| kind != "github");
     let mut mark = false;
+    if let Some(server) = server {
+        if let Some(o) = crate::fleet_config::slug_of(&top) {
+            bail!(
+                "{}'s origin is on GitHub ({o}): connect it without --forge",
+                top.display()
+            );
+        }
+        if !has_origin(&top) {
+            bail!(
+                "{} has no origin remote; spawn needs one to fetch and push",
+                top.display()
+            );
+        }
+        if said.is_some() {
+            same_entry(cfg_dir, slug, server)?;
+        }
+    }
     match crate::fleet_config::slug_of(&top) {
+        _ if server.is_some() => {}
         _ if elsewhere && has_origin(&top) => {}
         Some(o) if o.eq_ignore_ascii_case(slug) && !no_forge => {}
         Some(o) if o.eq_ignore_ascii_case(slug) => bail!(
@@ -689,7 +793,7 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(Pa
         ),
         None if no_forge && said.is_none() => mark = true,
         None => bail!(
-            "{} has no GitHub origin remote. The fleet knows no other forge yet (GitHub Enterprise, OneDev, GitLab, Gitea and Forgejo are not built). `--no-forge` on `repo add` or `setup` connects it with none, only git: no pull requests, issues or checks",
+            "{} has no GitHub origin remote. Say what holds it: `agent-fleet repo add {slug} <checkout> --forge gitlab|onedev --url https://<server>/<project>`, or `--no-forge` on `repo add` or `setup` for only git: no pull requests, issues or checks",
             top.display()
         ),
     }
@@ -698,6 +802,12 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(Pa
     let mut new = set_repo(&src, slug, Some(&top)).with_context(|| format!("{}", p.display()))?;
     if mark {
         new = with_no_forge(&new, slug).with_context(|| format!("{}", p.display()))?;
+    }
+    if let Some(server) = server
+        && said.is_none()
+    {
+        new =
+            with_server(cfg_dir, &new, slug, server).with_context(|| format!("{}", p.display()))?;
     }
     if new == src {
         return Ok((top, false));
