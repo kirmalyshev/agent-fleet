@@ -135,7 +135,7 @@ function Panel({mark, group, close}: {mark: Mark; group: string; close: () => vo
         <Text weight="bold" wordBreak="break-word">{mark.title}</Text>
         <Text color="secondary">{`${dayName(mark.day, false)} · ${group}`}</Text>
         <HStack hAlign="between">
-          {mark.url ? <Link href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
+          {mark.url ? <Link hasUnderline style={{display: 'inline-flex', alignItems: 'center', minHeight: 44}} href={mark.url} {...(mark.url.startsWith('#') ? null : {target: '_blank', rel: 'noreferrer'})}>Open</Link> : <span />}
           <Button label="Close" variant="ghost" size="sm" onClick={close} />
         </HStack>
       </VStack>
