@@ -1324,7 +1324,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     if *json {
                         println!("{}", serde_json::to_string_pretty(&missing)?);
                     } else if !missing.is_empty() {
-                        print!("{}", ui::doctor(&missing));
+                        print!("{}", ui::doctor(&missing, &[]));
                     }
                     return Err(e);
                 }
@@ -1691,7 +1691,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}{}", ui::doctor(&f), ui::heavy(&state, now));
+                print!(
+                    "{}{}",
+                    ui::doctor(&f, &doctor::shared_files(&state)),
+                    ui::heavy(&state, now)
+                );
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,
