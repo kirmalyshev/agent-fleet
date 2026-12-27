@@ -2475,7 +2475,9 @@ the host re-reads it each minute.
   that could be read. A rename ties the old name's folder to the living agent.
 - Untagged images (#2473), on every host whose daemon is local, with no key: a due sweep
   removes each image of `docker image ls --filter dangling=true` that no container (`ps -a`)
-  uses, that was made over 24 h ago, whose comment is `buildkit.dockerfile.v0` and that has no
+  uses, that was made over 24 h ago and has been listed at every sweep for 24 h
+  (`docker-untagged.json` in the host's data dir; unreadable, unwritable or a clock that went
+  back: none goes), whose comment is `buildkit.dockerfile.v0` and that has no
   tag and no digest, with `docker image rm --no-prune` and no `-f`. The other old ones are
   kept lines with their size. Containers that cannot be read: none goes. Freed is the change of
   `docker system df`'s image total.

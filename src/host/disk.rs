@@ -1201,7 +1201,7 @@ impl Host {
                 crate::sweep::sweep_chrome_scoped(cache, probe, &mut trep).await;
             }
             // Old untagged images a build left, on every host with Docker (#2473).
-            crate::sweep::images::sweep(&mut trep).await;
+            crate::sweep::images::sweep(&self.cfg.data_dir, &mut trep).await;
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
                     // Asked: no free-space limit on the caches (#226); Docker keeps its own.

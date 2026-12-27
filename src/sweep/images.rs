@@ -2,13 +2,61 @@
 //! no proof that an image can be made again (`docker commit` leaves no tag either), so each one
 //! that goes is proved on its own; the rest stay and are reported with their size.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::{Keep, Report, docker_run, docker_size, local_daemon};
 
-/// The age under which an image stays: one that a build of this moment is still making is
-/// younger than this.
+/// How long an image must have been seen untagged, and have been made, before it goes.
 const YOUNG: TimeDelta = TimeDelta::hours(24);
+
+/// Since when each untagged image was seen, in the host's data dir. An image's own `Created`
+/// does not say when it came to be: a build wholly from the cache makes a new image with the
+/// old one's.
+const SEEN: &str = "docker-untagged.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Seen {
+    /// When the last look was.
+    looked: DateTime<Utc>,
+    since: BTreeMap<String, DateTime<Utc>>,
+}
+
+/// Notes that `listed` are untagged at `now`, and answers since when each was; an image not
+/// listed leaves the record. `Err`: what the record says cannot be relied on, so none goes; the
+/// next look starts from `now`.
+fn note(
+    dir: &Path,
+    listed: &[String],
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+    let at = dir.join(SEEN);
+    let had = match std::fs::read(&at) {
+        Ok(b) => serde_json::from_slice::<Seen>(&b).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Seen::default()),
+        Err(e) => Err(e.to_string()),
+    };
+    let had = had.and_then(|s| {
+        let back = s.looked > now || s.since.values().any(|&t| t > now);
+        (!back).then_some(s).ok_or("the clock went back".into())
+    });
+    let since = |id: &String| {
+        let first = had.as_ref().ok().and_then(|s| s.since.get(id));
+        (id.clone(), first.copied().unwrap_or(now))
+    };
+    let seen = Seen {
+        looked: now,
+        since: listed.iter().map(since).collect(),
+    };
+    serde_json::to_vec(&seen)
+        .map_err(std::io::Error::from)
+        .and_then(|b| std::fs::write(&at, b))
+        .map_err(|e| format!("{SEEN}: {e}"))?;
+    had.map_err(|e| format!("{SEEN}: {e}"))?;
+    Ok(seen.since)
+}
 
 /// The comment BuildKit writes on an image it builds. `docker commit` does not carry it over.
 const BUILT: &str = "buildkit.dockerfile.v0";
@@ -32,15 +80,15 @@ impl Image {
     }
 }
 
-/// Removes this machine's untagged images that a build made over a day ago and that no
-/// container, running or stopped, uses.
-pub async fn sweep(rep: &mut Report) {
+/// Removes this machine's untagged images that a build made, that no container, running or
+/// stopped, uses, and that have been seen untagged for a day (`dir` holds since when).
+pub async fn sweep(dir: &Path, rep: &mut Report) {
     // A test's sweep never removes a real image.
     if cfg!(test) {
         return;
     }
     let host = std::env::var("DOCKER_HOST").ok();
-    sweep_with("docker", host.as_deref(), Utc::now(), rep).await;
+    sweep_with("docker", host.as_deref(), Utc::now(), dir, rep).await;
 }
 
 /// `docker` with `args`: what it printed. `Ok(None)`: no docker, or no daemon that runs.
@@ -102,7 +150,13 @@ async fn taken(docker: &str) -> Option<u64> {
 }
 
 /// `sweep` with the `docker` to run, its `DOCKER_HOST` and the time.
-async fn sweep_with(docker: &str, docker_host: Option<&str>, now: DateTime<Utc>, rep: &mut Report) {
+async fn sweep_with(
+    docker: &str,
+    docker_host: Option<&str>,
+    now: DateTime<Utc>,
+    dir: &Path,
+    rep: &mut Report,
+) {
     if !local_daemon(docker, docker_host).await {
         return;
     }
@@ -111,12 +165,17 @@ async fn sweep_with(docker: &str, docker_host: Option<&str>, now: DateTime<Utc>,
         // Which images a container uses is not known: none goes.
         Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
     };
+    let since = match note(dir, &images, now) {
+        Ok(s) => s,
+        Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
+    };
     let name = |id: &str| {
         let hex = id.trim_start_matches("sha256:");
         format!("docker image {}", hex.get(..12).unwrap_or(hex))
     };
     let mut go = Vec::new();
-    for id in images.iter().filter(|i| !used.contains(i)) {
+    let waited = |id: &&String| since.get(*id).is_some_and(|&t| now - t >= YOUNG);
+    for id in images.iter().filter(|i| !used.contains(i)).filter(waited) {
         // One that cannot be read, or is gone by now, stays.
         let Ok(Some(json)) = said(docker, &["image", "inspect", id]).await else {
             continue;
@@ -194,6 +253,7 @@ mod tests {
         image("d", "", old, "[]");
         image("e", &built, old, "[\"x@sha256:00\"]");
         image("f", "\"Comment\":\"a person's note\",", old, "[]");
+        std::fs::write(root.join("listed"), "a\nb\nc\nd\ne\nf\n").unwrap();
         let bin = root.join("docker");
         let r = root.display();
         crate::write_script(
@@ -201,7 +261,7 @@ mod tests {
             &format!(
                 "#!/bin/sh\ncase \"$1 $2\" in\n\
                  'context inspect') echo unix:///var/run/docker.sock ;;\n\
-                 'image ls') printf 'a\\nb\\nc\\nd\\ne\\nf\\n' ;;\n\
+                 'image ls') command cat '{r}/listed' ;;\n\
                  'ps -aq') [ -e '{r}/no-ps' ] && {{ echo boom >&2; exit 1; }}; echo box ;;\n\
                  'container inspect') echo b ;;\n\
                  'image inspect') command cat '{r}'/\"$3\" ;;\n\
@@ -218,11 +278,23 @@ mod tests {
         "2026-02-01T12:00:00Z".parse().unwrap()
     }
 
+    /// All of the fake's images, seen untagged a week before `now`.
+    fn seen_long_ago(dir: &Path) {
+        let all = ["a", "b", "c", "d", "e", "f"].map(str::to_string);
+        note(dir, &all, now() - TimeDelta::days(7)).unwrap();
+    }
+
+    fn calls(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("calls")).unwrap_or_default()
+    }
+
     #[tokio::test]
     async fn only_an_old_unused_build_output_goes_and_never_with_its_parent() {
         let dir = tempfile::tempdir().unwrap();
         let mut rep = Report::default();
-        sweep_with(&fake(dir.path()), None, now(), &mut rep).await;
+        let bin = fake(dir.path());
+        seen_long_ago(dir.path());
+        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
         assert_eq!(
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
             "image rm --no-prune a\n"
@@ -244,12 +316,82 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake(dir.path());
         let mut rep = Report::default();
-        sweep_with(&bin, Some("tcp://build-box:2375"), now(), &mut rep).await;
+        sweep_with(
+            &bin,
+            Some("tcp://build-box:2375"),
+            now(),
+            dir.path(),
+            &mut rep,
+        )
+        .await;
         assert!(rep.empty(), "{rep:?}");
         std::fs::write(dir.path().join("no-ps"), "").unwrap();
-        sweep_with(&bin, None, now(), &mut rep).await;
+        seen_long_ago(dir.path());
+        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
         assert!(!dir.path().join("calls").exists());
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
         assert!(rep.kept[0].2.to_string().contains("boom"), "{rep:?}");
+    }
+
+    /// An image's own age says nothing: a build from the cache makes a new one with an old one.
+    #[tokio::test]
+    async fn an_image_goes_a_day_after_it_was_first_seen_untagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake(dir.path());
+        let mut rep = Report::default();
+        let sweep = async |at: DateTime<Utc>, rep: &mut Report| {
+            sweep_with(&bin, None, at, dir.path(), rep).await
+        };
+        sweep(now(), &mut rep).await;
+        sweep(now() + TimeDelta::hours(23), &mut rep).await;
+        assert_eq!(calls(dir.path()), "", "{rep:?}");
+        sweep(now() + TimeDelta::hours(24), &mut rep).await;
+        // `c`, made an hour before the first look, is a day old by then too.
+        assert_eq!(
+            calls(dir.path()),
+            "image rm --no-prune a\nimage rm --no-prune c\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_that_was_gone_in_between_starts_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake(dir.path());
+        let listed = dir.path().join("listed");
+        let mut rep = Report::default();
+        let sweep = async |hours, rep: &mut Report| {
+            let at = now() + TimeDelta::hours(hours);
+            sweep_with(&bin, None, at, dir.path(), rep).await
+        };
+        sweep(0, &mut rep).await;
+        std::fs::write(&listed, "").unwrap();
+        sweep(3, &mut rep).await;
+        std::fs::write(&listed, "a\n").unwrap();
+        sweep(25, &mut rep).await;
+        assert_eq!(calls(dir.path()), "", "{rep:?}");
+        sweep(49, &mut rep).await;
+        assert_eq!(calls(dir.path()), "image rm --no-prune a\n");
+    }
+
+    #[tokio::test]
+    async fn without_a_record_to_rely_on_nothing_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake(dir.path());
+        let record = dir.path().join(SEEN);
+        let mut rep = Report::default();
+        // Damaged; then written by a clock ahead of this one.
+        std::fs::write(&record, "{").unwrap();
+        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        std::fs::remove_file(&record).unwrap();
+        seen_long_ago(dir.path());
+        let all = ["a".to_string()];
+        note(dir.path(), &all, now() + TimeDelta::hours(1)).unwrap();
+        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        // Cannot be written.
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        assert_eq!(calls(dir.path()), "");
+        assert_eq!(rep.kept.len(), 3, "{rep:?}");
     }
 }
