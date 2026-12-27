@@ -57,9 +57,10 @@ impl Host {
                 continue;
             };
             // Started again since (an `agent.up` after the request), or given work of its own
-            // since the ok: it is no longer the session that was replaced.
+            // since the ok: it is no longer the session that was replaced. `worked` is when it
+            // was last seen working: one that asked for its own handoff is in that turn still.
             let again = old.life.as_str() > id.as_str();
-            let at_work = old.worked.is_some_and(|w| w > ok)
+            let at_work = old.worked.is_some_and(|w| w > ok + FINISH_HOLDS)
                 || state.told.get(&r.agent).is_some_and(|t| *t > ok)
                 || state
                     .tasks

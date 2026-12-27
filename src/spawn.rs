@@ -7712,7 +7712,13 @@ profile = "devin"
     /// closes the replaced pane, once, and leaves alone one that got work since.
     #[tokio::test]
     async fn a_handoff_nobody_finished_is_finished_by_a_later_pass_once() {
-        for at_work in [false, true] {
+        // What is true of the old one since the ok, and whether it is still finished.
+        for (since, finished) in [
+            ("nothing", true),
+            ("seen working 20 s after", true),
+            ("seen working 150 s after", false),
+            ("told", false),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let got = json!({"result": {"agent":
                 {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
@@ -7745,14 +7751,19 @@ profile = "devin"
                 host.replica.lock().unwrap().append(&e).unwrap();
             }
             let mut state = host.client.state().await.unwrap();
-            if at_work {
-                state.told.insert(old.into(), chrono::Utc::now());
+            let ok = chrono::Utc::now() - chrono::Duration::minutes(3);
+            let seen = |secs| Some(ok + chrono::Duration::seconds(secs));
+            match since {
+                "told" => drop(state.told.insert(old.into(), chrono::Utc::now())),
+                "seen working 20 s after" => state.agents.get_mut(old).unwrap().worked = seen(20),
+                "seen working 150 s after" => state.agents.get_mut(old).unwrap().worked = seen(150),
+                _ => {}
             }
             down_once_closed(&host, &stub, old);
             host.successions(&state, &mut HashMap::new()).await;
             host.successions(&state, &mut HashMap::new()).await;
             let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
-            assert_eq!(closes, usize::from(!at_work), "{:?}", stub.calls());
+            assert_eq!(closes, usize::from(finished), "{since}: {:?}", stub.calls());
         }
     }
 
