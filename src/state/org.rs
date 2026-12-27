@@ -941,7 +941,7 @@ mod tests {
                 host: "h".into(),
                 kind: None,
                 state: AgentState::Idle,
-                pane: None,
+                pane: Some(name.into()),
             })
         };
         let root = |name: &str| {
