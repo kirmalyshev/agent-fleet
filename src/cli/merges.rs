@@ -131,14 +131,15 @@ fn review_post_outcome(
 /// The batch's rebuild of a PR left behind. A hub that does not answer is said and no more: what
 /// has merged stays a merge that went through.
 async fn rebuild(
-    ctx: &Ctx,
     setup: &merge::stack::Setup<'_>,
     next: &[merge::stack::Candidate],
     say: &(dyn Fn(String) + Sync),
 ) {
-    match ctx.state().await {
-        Ok(state) => merge::stack::rebuild_next(setup, &state, next, say).await,
-        Err(e) => say(format!("nothing rebuilt: no state of the fleet: {e:#}")),
+    // The hub's own answer, never the local replica: a READY taken back or a STOP since must be
+    // seen.
+    match (setup.hub_now)().await {
+        Some(state) => merge::stack::rebuild_next(setup, &state, next, say).await,
+        None => say("nothing rebuilt: the hub did not answer".into()),
     }
 }
 
@@ -496,7 +497,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         return Ok(());
     }
     if after.is_none() && !next.is_empty() {
-        rebuild(ctx, &setup, &next, &say).await;
+        rebuild(&setup, &next, &say).await;
     }
     match members.as_slice() {
         [] => Ok(()),
@@ -504,7 +505,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
         [one] => {
             merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
             if after == Some(one.pr) && !next.is_empty() {
-                rebuild(ctx, &setup, &next, &say).await;
+                rebuild(&setup, &next, &say).await;
             }
             Ok(())
         }
@@ -520,7 +521,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             if let Some(first) = after
                 && ran.merged.contains(&first)
             {
-                rebuild(ctx, &setup, &next, &say).await;
+                rebuild(&setup, &next, &say).await;
             }
             if !ran.broke.is_empty() {
                 std::process::exit(1);
