@@ -1536,9 +1536,6 @@ pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 /// A Rust worktree's `target/` this big is worth a `cargo clean` (#303).
 pub const TARGET_MAX: u64 = 5 << 30;
 
-/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
-/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
-/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 /// Whether `id` is one the fleet asks to rotate: the coordinator or a domain-lead.
 fn rotates(s: &State, id: &str) -> bool {
     s.coordinator() == Some(id)
@@ -1587,6 +1584,9 @@ pub fn unmet_limit_findings(s: &State, limit: &dyn Fn(&str) -> u64) -> Vec<Findi
         .collect()
 }
 
+/// `target`: each worktree on `host` whose `target/` holds more than `max` bytes (apparent
+/// size: a hard-linked object counts once per link), with `cargo clean -p <crate>` as the
+/// hint: it drops the crate's own build products, the part that grows, and keeps its deps.
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
