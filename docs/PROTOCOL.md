@@ -2483,7 +2483,8 @@ the host re-reads it each minute.
   kept lines with their size. Containers that cannot be read: none goes. Freed is the change of
   `docker system df`'s image total. Without the key none goes, `docker-untagged.json` is kept
   all the same, and at most once in 24 h one kept line gives how many would go, the sum of
-  their sizes and the key.
+  their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
+  record that cannot be read or written makes no line.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as

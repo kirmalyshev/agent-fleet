@@ -629,7 +629,8 @@ makes a new image with an old one. It never forces a removal, never
 takes an image's parents with it, and touches no tagged image and no volume. Any other old
 untagged image (one from `docker commit` or the classic builder) stays and is reported with its
 size. Without the key nothing is removed, the 24 hours are counted all the same, and at most
-once a day the report says in one line how many would go, their size and the key.
+once a day the report says in one line how many would go, their size at most and the key; and
+what cannot be read or written is then not reported.
 
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still

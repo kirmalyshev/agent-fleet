@@ -169,14 +169,21 @@ async fn sweep_with(
     if !local_daemon(docker, docker_host).await {
         return;
     }
+    // Without the key nobody asked for any of this: what cannot be read or written is no news,
+    // as on a machine where this user may not talk to Docker. Nothing goes either way.
+    let failed = |why: String, rep: &mut Report| {
+        if remove {
+            rep.keep("docker images", 0, Keep::output(why));
+        }
+    };
     let (images, used) = match listed(docker).await {
         Ok(l) => l,
         // Which images a container uses is not known: none goes.
-        Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
+        Err(why) => return failed(why, rep),
     };
     let mut seen = match note(dir, &images, now) {
         Ok(s) => s,
-        Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
+        Err(why) => return failed(why, rep),
     };
     let name = |id: &str| {
         let hex = id.trim_start_matches("sha256:");
@@ -211,16 +218,18 @@ async fn sweep_with(
         return;
     }
     if !remove {
-        // The one line, at most once a day; not written down, not said.
+        // The one line, at most once a day.
         if seen.said.is_none_or(|t| now - t >= SAID_EVERY) {
             seen.said = Some(now);
-            if let Err(why) = write(dir, &seen) {
-                return rep.keep("docker images", 0, Keep::output(why));
+            // Not written down, not said: it would be said again at the next sweep.
+            if write(dir, &seen).is_err() {
+                return;
             }
             let why = format!(
-                "{} untagged images a build left would go; [sweep] docker_untagged = true in \
-                 the machine's fleet.toml lets them",
-                go.len()
+                "{} untagged images a build left would go, up to {:.1} GB (they share layers); \
+                 [sweep] docker_untagged = true in the machine's fleet.toml lets them",
+                go.len(),
+                size as f64 / 1e9
             );
             rep.keep("docker images", size, Keep::plain(why));
         }
@@ -442,7 +451,11 @@ mod tests {
             (line[0].0.as_str(), line[0].1),
             ("docker images", 400_000_000)
         );
-        assert!(line[0].2.to_string().starts_with("2 untagged"), "{line:?}");
+        let said = line[0].2.to_string();
+        assert!(
+            said.starts_with("2 untagged") && said.contains("up to 0.4 GB"),
+            "{line:?}"
+        );
         assert!(
             line[0].2.to_string().contains("docker_untagged"),
             "{line:?}"
@@ -456,5 +469,19 @@ mod tests {
             calls(dir.path()),
             "image rm --no-prune a\nimage rm --no-prune c\n"
         );
+    }
+
+    /// A machine where this user may not talk to Docker, with the key off.
+    #[tokio::test]
+    async fn without_the_key_a_failure_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake(dir.path());
+        std::fs::remove_file(dir.path().join("listed")).unwrap();
+        let mut rep = Report::default();
+        sweep_with(&bin, None, now(), dir.path(), false, &mut rep).await;
+        assert!(rep.empty(), "{rep:?}");
+        // With the key on, the same is said.
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
     }
 }
