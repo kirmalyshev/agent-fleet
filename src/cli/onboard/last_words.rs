@@ -87,14 +87,19 @@ fn error(screen: &str, typed: &str) -> Option<Vec<String>> {
 fn clean(line: &str, home: &str, host: &str) -> String {
     let mut line = line.to_string();
     if home.len() > 1 {
-        line = line.replace(home, "~");
+        line = names(&line, home, "~");
     }
     line = hosts_of_urls(&line);
+    // A Mac's name has a dot (`box.local`): the whole of it first, then what is before the dot.
+    if !host.is_empty() {
+        line = names(&line, host, "<this computer>");
+    }
+    let short = host.split('.').next().unwrap_or_default();
     line = words(
         &line,
         |c| c.is_ascii_alphanumeric() || "-_".contains(c),
         |word| {
-            if !host.is_empty() && word.eq_ignore_ascii_case(host) {
+            if !short.is_empty() && word.eq_ignore_ascii_case(short) {
                 return Some("<this computer>".into());
             }
             let key = word.len() >= 32 && word.chars().any(|c| c.is_ascii_digit());
@@ -117,6 +122,28 @@ fn clean(line: &str, home: &str, host: &str) -> String {
             (!ip.is_loopback()).then(|| format!("<address>{port}{rest}"))
         },
     )
+}
+
+/// `line` with `name` replaced by `new`, whatever its case, where the name ends there: a folder
+/// `/home/jo` is not in `/home/john`.
+fn names(line: &str, name: &str, new: &str) -> String {
+    // ASCII only: every byte keeps its place.
+    let (low, name) = (line.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let (mut out, mut done) = (String::new(), 0);
+    for (at, found) in low.match_indices(&name) {
+        let mut next = line[at + found.len()..].chars();
+        let goes_on = match next.next() {
+            Some('.') => next.next().is_some_and(char::is_alphanumeric),
+            c => c.is_some_and(|c| c.is_alphanumeric() || "-_".contains(c)),
+        };
+        if !goes_on {
+            out.push_str(&line[done..at]);
+            out.push_str(new);
+            done = at + found.len();
+        }
+    }
+    out.push_str(&line[done..]);
+    out
 }
 
 /// `line` with each run of `of` characters replaced where `new` says so.
@@ -269,6 +296,14 @@ mod tests {
              http://<address>:7710/state http://127.0.0.1:7710/ token <key>."
         );
         assert_eq!(clean("at 19:05:02: bad", "", ""), "at 19:05:02: bad");
+        assert_eq!(
+            clean("on Box.Local, box and boxes.", "", "box.local"),
+            "on <this computer>, <this computer> and boxes."
+        );
+        assert_eq!(
+            clean("/home/john/x /home/jo/x in /home/jo.", "/home/jo", ""),
+            "/home/john/x ~/x in ~."
+        );
     }
 
     #[test]
