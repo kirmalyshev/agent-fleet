@@ -1318,6 +1318,23 @@ impl Client {
         }
     }
 
+    /// `GET /decisions` (#2509): the decisions that hold and match. An error from a hub that
+    /// has no such route, or while it reads its book.
+    pub async fn decisions(
+        &self,
+        sought: &crate::state::decisions::search::Sought<'_>,
+    ) -> Result<Vec<crate::state::decisions::search::Found>> {
+        let mut query = vec![("q", sought.words.to_string())];
+        query.extend(sought.task.map(|t| ("task", t.to_string())));
+        query.extend(sought.asker.map(|a| ("asker", a.to_string())));
+        query.extend(sought.all.then(|| ("all", "true".to_string())));
+        let limit = Duration::from_secs(10);
+        let res = self
+            .get_with("/decisions", limit, |_, r| r.query(&query))
+            .await?;
+        Ok(res.json().await?)
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }

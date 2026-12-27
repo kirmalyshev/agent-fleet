@@ -533,9 +533,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         now: bool,
     },
-    /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
-    /// without answering it.
+    /// Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it.
+    ///
+    /// The asker withdraws its own card once it is answered elsewhere: `ask withdraw <id>
+    /// --reason <why> --answer <what was said>`. `ls` lists the open asks, `show` prints one with
+    /// its choices. Before it raises, `ask` shows the earlier answers of the task and of like
+    /// words, and refuses a repeat without `--new-fact`.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
@@ -553,6 +556,11 @@ pub(crate) enum Cmd {
         /// repeatable. The operator's answer reaches its asker too.
         #[arg(long)]
         passes: Vec<String>,
+        /// What changed since this was asked or decided. It gets past the refusal of a second
+        /// card on the task within an hour, or of a question already answered, and past the
+        /// lead after an "already decided"; the card shows it.
+        #[arg(long = "new-fact", value_name = "WHAT CHANGED")]
+        new_fact: Option<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -597,6 +605,15 @@ pub(crate) enum Cmd {
         /// [default: the task's issue].
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
+    },
+    /// Search what was decided: answered cards, what was written down from a chat, notes. Every
+    /// word has to match; only what still holds is shown. Look here before you ask.
+    Decisions {
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads

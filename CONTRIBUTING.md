@@ -115,6 +115,8 @@ installers goes there.
 | `src/state/goals.rs` | The reducer's goals (#2130): the tables of a goal's phase, its lead and an asked change, its versions, who may change the words, `task.goal` and `task.looked`, and what other contexts tell goals (`goals_hear`). |
 | `src/state/goals/marks.rs` | What is worked out about goals: a task's place in the numbers, what waits for the person, tasks not looked at, and the marks (nobody, gone, does not move, a lead with no goal). |
 | `src/state/decisions.rs` | The decisions of a log (#2130), a `Book` folded beside `State` and not kept in it: answered questions and notes, their two tables, and which decision holds. |
+| `src/state/decisions/search.rs` | The word search of the book (#2509), for `decisions` and `ask`'s look-back, and when two questions are the same one. |
+| `src/state/repeats.rs` | A question asked again (#2509): a card the task had within the hour, an answer that says only "already decided", and the follow-up after one. |
 | `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
 | `src/state/load.rs` | What waits on each lead (#2009): a direct report's `READY`, `PLAN`, question, blocker or card until a reply settles it (`GO`, `CHANGES`, `ANSWER`, `MERGED`, the lead's verdict, a merge, a closed card; a verdict or a merge finds it by the implementer or by the `ref`), without the time the report worked; what waits on the operator is left out. And the areas each lead's trees change. |
@@ -201,7 +203,8 @@ installers goes there.
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
-| `src/forge/gitlab.rs` | A GitLab server over its REST API: reads only, the token from its file, to that server alone. |
+| `src/forge/gitlab.rs` | A GitLab server over its REST API: the list, one merge request (`gitlab/pulls.rs`) and in `gitlab/writes.rs` a merge request and a comment; the token from its file, to that server alone. |
+| `src/forge/remote.rs` | The server a repository's entry names, of either kind: what a caller asks of either. |
 | `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
 | `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
@@ -229,6 +232,7 @@ installers goes there.
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
+| `src/sweep/proof.rs` | The proof that a repository an agent leaves behind holds nothing its connected checkout or remote does not (#2567): the scratch dirs moved aside, what a retire and doctor say of them. |
 | `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
 | `src/merge/gate_trees.rs` | The removal of a gate script's own `merge-gate.XXXXXX` checkouts that nothing uses (#2348). |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
@@ -239,6 +243,7 @@ installers goes there.
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
+| `src/tmpdir/repos.rs` | The repositories in a scratch dir, read from their config alone, and the move aside of a dir holding one that could be somebody's work (#2567). |
 | `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. `src/tokens/codex.rs` reads Codex's files, `src/tokens/billing.rs` keeps and sums what a price needs. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |
@@ -321,7 +326,7 @@ installers goes there.
 | `src/cleared.rs` | What one cleanup removed, by repository and kind, as measured where it was removed: the `disk.freed` records. |
 | `src/files.rs` | The files the operator attaches (#1713): the kinds taken, the `[file "name" af:<ulid>.<ext>]` reference a text carries and its swap for a local path, a copy's bring, and the 7-day cleanup. Hub side `src/hub/files.rs`, host side `src/host/files.rs`. |
 | `src/tokens.rs`, `src/tokens/report.rs` | the tokens each task costs (#1721): a host counts them from the Claude transcripts into `tokens.used`; `report.rs` is `stats --tokens` |
-| `src/did.rs` | `stats --did` and `GET /did` (#2008): PRs merged and sent back, READY to merged, the questions to leads and to the operator; pure, a tally that only grows. `src/did/waiting.rs`: the time lost waiting, and for whom. |
+| `src/did.rs` | `stats --did` and `GET /did` (#2008): PRs merged and sent back, READY to merged, the questions to leads and to the operator; pure, a tally that only grows. `src/did/waiting.rs`: the time lost waiting, and for whom. `src/did/field.rs`: the rows `GET /did/field` gives the Stats page (#2573), with titles and question texts. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review and for merge, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
 | `build.rs` | Embeds the commit the binary is built from. |
