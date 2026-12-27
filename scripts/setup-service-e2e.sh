@@ -454,6 +454,34 @@ for broken in agent-fleet-hub agent-fleet-host; do
   user "rm .config/systemd/user/$broken.service.d/fail.conf && systemctl --user daemon-reload"
 done
 
+echo "== a spawn asked for while the hub is being proved is not cut off"
+user "cd repo && setsid -f sh -c 'agent-fleet setup --service --agreed services </dev/null >../move.log 2>&1'"
+for _ in $(seq 300); do [ "$(at)" = hub_moving ] && break; sleep 0.2; done
+[ "$(at)" = hub_moving ] || fail "the move never reached hub_moving: $(at)"
+for _ in $(seq 30); do
+  user "cd repo && agent-fleet spawn o/r --title 'During the move' --as $coordinator </dev/null" >"$out" 2>&1 && break
+  sleep 1
+done
+for _ in $(seq 400); do
+  case $(at) in services) break ;; panes) fail "the move went back: $(user '/usr/bin/cat move.log')" ;; esac
+  sleep 1
+done
+[ "$(at)" = services ] || fail "the move did not end: $(at): $(user '/usr/bin/cat move.log')"
+for _ in $(seq 120); do user 'agent-fleet ps' | grep -q during-the-move && break; sleep 1; done
+windows | grep -qi during || { cat "$out"; user 'agent-fleet ps'; fail "the spawn was lost"; }
+
+echo "== --remove after a move leaves no tmux server"
+# `--remove` takes nothing while an agent other than the coordinator runs.
+for agent in $(user 'agent-fleet ps' | grep -o '^agent:[^ ]*' | grep -v '/coordinator$'); do
+  user "agent-fleet retire ${agent##*/} --as $coordinator </dev/null" >"$out" 2>&1 ||
+    { cat "$out"; fail "${agent##*/} was not retired"; }
+done
+for _ in $(seq 120); do
+  user 'agent-fleet ps' | grep '^agent:' | grep -qv '/coordinator ' || break
+  sleep 1
+done
+remove_with_yes
+
 fi
 
 if [ $group = back ]; then
@@ -544,5 +572,23 @@ cat "$out"
 for unit in $units; do
   user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
 done
+
+echo "== a move cut off, a restart and the way back: lingering stays, nobody signed in"
+root loginctl disable-linger u
+user 'cd repo && agent-fleet setup </dev/null' >"$out" 2>&1 || { cat "$out"; fail "setup in panes failed"; }
+killed_at --service hub_moving
+docker restart "$name" >/dev/null
+up
+for _ in $(seq 60); do user 'systemctl --user is-active -q agent-fleet-tmux' && break; sleep 1; done
+user 'cd repo && agent-fleet setup --no-service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the way back failed"; }
+[ "$(at)" = panes ] || fail "the record says $(at)"
+grep -q "lingering stays on" "$out" || { cat "$out"; fail "it was not said that lingering stays"; }
+user 'loginctl show-user u -p Linger --value' | grep -qx yes || fail "lingering was turned off"
+user 'cd repo && agent-fleet setup </dev/null' >"$out" 2>&1 || { cat "$out"; fail "setup failed"; }
+was=$(server)
+sleep 30
+[ "$(server)" = "$was" ] || fail "the server did not stay: $(server)"
+windows | grep -qi coordinator || fail "the coordinator is gone: $(windows)"
 fi
 echo "setup-service-e2e $group: ok"

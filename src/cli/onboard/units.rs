@@ -293,15 +293,19 @@ fn loginctl(args: &[&str]) -> Option<std::process::Output> {
     kill::limited_sync(c, LIMIT).ok()
 }
 
+/// Whether this user's services start with the computer now, as the computer says.
+pub(super) fn lingers() -> bool {
+    loginctl(&["show-user", &user(), "-p", "Linger", "--value"])
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+}
+
 /// Has this user's services start with the computer. `false`: the computer refused, and the line
 /// says what a person types.
 pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
-    let user = user();
-    let on = loginctl(&["show-user", &user, "-p", "Linger", "--value"])
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
-    if on {
+    if lingers() {
         return Ok(true);
     }
+    let user = user();
     // On record before it is done, so that the way back knows whose it is.
     run::change_services(data_dir, |s| s.linger = true)?;
     if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
@@ -316,12 +320,18 @@ pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
     Ok(false)
 }
 
-/// Turns lingering off again, when the record says this setup turned it on.
-pub(super) fn unlinger(data_dir: &Path, say: impl Fn(Line)) -> Result<()> {
+/// Turns lingering off again, when the record says this setup turned it on. Never while tmux's
+/// server runs in its unit: it is in the user's service manager then, which without lingering
+/// ends at the last sign-out, and every agent with it.
+pub(super) fn unlinger(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Result<()> {
     if !run::services(data_dir)?.linger {
         return Ok(());
     }
     let user = user();
+    if let Some(line) = holds_lingering(instance) {
+        say(note(line));
+        return Ok(());
+    }
     if loginctl(&["disable-linger", &user]).is_some_and(|o| o.status.success()) {
         run::change_services(data_dir, |s| s.linger = false)?;
     } else {
@@ -330,6 +340,16 @@ pub(super) fn unlinger(data_dir: &Path, say: impl Fn(Line)) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Why lingering has to stay, if it does. systemd keeps a running unit whose file is gone.
+pub(super) fn holds_lingering(instance: &str) -> Option<String> {
+    main_pid(&service_unit::name(instance, "tmux"))?;
+    Some(format!(
+        "lingering stays on: tmux's server, with your agents, runs in your service manager, which \
+         would end with your last sign-out. Once they have ended: `loginctl disable-linger {}`",
+        user()
+    ))
 }
 
 /// The process systemd runs for `name` now.

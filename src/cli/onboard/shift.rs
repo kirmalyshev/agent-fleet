@@ -58,6 +58,9 @@ pub(super) struct Consent {
     pub units: BTreeMap<String, String>,
     /// The processes to be ended.
     pub processes: Vec<(Role, Proven)>,
+    /// The move on this yes turned lingering on: the way back of a failed one turns it off.
+    #[serde(default)]
+    pub lingered: bool,
 }
 
 impl Consent {
@@ -171,6 +174,7 @@ mod tests {
             (Role::Hub, Proven { pid, started })
         };
         let of = |text: &str, pids: &[u32]| Consent {
+            lingered: false,
             units: [("hub".to_string(), text.to_string())].into(),
             processes: pids.iter().copied().map(process).collect(),
         };

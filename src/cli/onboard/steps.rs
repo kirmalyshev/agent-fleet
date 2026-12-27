@@ -2350,8 +2350,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         .filter(|p| p.role != Role::Coordinator)
         .any(|p| kept.contains(&p.role) || p.program.is_some_and(Proven::alive));
     if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && ended)
-        && made.tmux.is_some()
-        && run::services(&ctx.paths.dir)?.units.is_empty()
+        && let Some(server) = made.tmux
+        // A server the unit runs ends with the unit's stop. One from the panes does not,
+        // whether or not a unit is on record.
+        && units::main_pid(&crate::service_unit::name(&ctx.cli.instance, "tmux")) != Some(server.pid)
         && tmux_server(mux).await == made.tmux
     {
         herdr_call(mux, "server.end_when_empty", json!({})).await?;

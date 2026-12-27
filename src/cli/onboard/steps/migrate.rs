@@ -41,6 +41,8 @@ fn proof() -> Duration {
 }
 /// How long a program has to end after it was interrupted.
 const END_WAIT: Duration = Duration::from_secs(60);
+/// How long the host's move waits for a spawn or other work that began since the yes.
+const WORK_WAIT: Duration = Duration::from_secs(300);
 /// How long a command that asks what a service could read has.
 const READ_WAIT: Duration = Duration::from_secs(30);
 
@@ -94,6 +96,8 @@ pub(super) async fn run(
         At::Services if answers.no_service => {
             moving.no_open_work(at).await?;
             moving.agree(at, answers, person).await?;
+            // Asked again: the person takes their time over a question, and the agents work on.
+            moving.no_open_work(at).await?;
             moving.enter(At::GoingBack { why: Back::Asked })?;
             moving.back(Back::Asked).await
         }
@@ -114,6 +118,9 @@ pub(super) async fn run(
                 moving.no_open_work(at).await?;
             }
             moving.agree(at, answers, person).await?;
+            if matches!(at, At::Panes | At::Written | At::HubMoved) {
+                moving.no_open_work(at).await?;
+            }
             let Err(failed) = moving.forward(at).await else {
                 return Ok(());
             };
@@ -291,7 +298,7 @@ impl<'a> Move<'a> {
             false => Ask {
                 consent: &consent,
                 panes: &panes,
-                linger: !run::services(data)?.linger,
+                linger: !units::lingers(),
                 differs: &differs,
                 terminal: &terminal,
                 unreadable: &unreadable,
@@ -369,6 +376,9 @@ impl<'a> Move<'a> {
             if let Some(tmux) = &self.tmux {
                 units::start(&data, &instance, tmux)?;
                 say(good("tmux's server is a service"));
+            }
+            if !units::lingers() {
+                run::note_lingered(&data)?;
             }
             units::linger(&data, say)?;
             self.enter(At::HubMoving)?;
@@ -523,7 +533,36 @@ impl<'a> Move<'a> {
         Ok(running)
     }
 
+    /// Before the host in its pane is interrupted, which would cut off what it has on its way:
+    /// waits for that to end, and fails when it does not.
+    async fn work_ends(&self) -> Result<()> {
+        if self.in_pane(Role::Host).await?.is_none() {
+            return Ok(());
+        }
+        let host = self.ctx.host_name();
+        let mut open = vec!["not known, the hub does not answer".to_string()];
+        let mut said = false;
+        let ended = until(WORK_WAIT, async || {
+            open = open_work(&state(self.ctx).await?, &host);
+            if !open.is_empty() && !said {
+                said = true;
+                say(note(format!(
+                    "waiting for what is on its way: {}",
+                    open.join(", ")
+                )));
+            }
+            open.is_empty().then_some(())
+        })
+        .await;
+        if ended.is_none() {
+            bail!("something is still on its way: {}", open.join(", "));
+        }
+        Ok(())
+    }
+
     async fn move_host(&mut self) -> Result<()> {
+        // A gap of a moment stays between this look and the interrupt.
+        self.work_ends().await?;
         let agents = self.agents_running().await?;
         self.end_in_pane(Role::Host).await?;
         let name = service_unit::name(&self.ctx.cli.instance, "host");
@@ -648,15 +687,19 @@ impl<'a> Move<'a> {
         if self.kind == MuxKind::Tmux {
             units::retire(&data, &instance, "tmux")?;
         }
-        if why == Back::Failed {
-            units::unlinger(&data, say)?;
+        // Only what this move turned on: an earlier one's, or the person's own, stays.
+        if why == Back::Failed && run::consent(&data)?.is_some_and(|said| said.lingered) {
+            units::unlinger(&data, &instance, say)?;
         }
         self.enter(At::Panes)?;
-        if why == Back::Asked && run::services(&data)?.linger {
-            println!(
-                "Your services still start with the computer: `loginctl disable-linger` turns \
-                 it off."
-            );
+        if why == Back::Asked && units::lingers() {
+            match units::holds_lingering(&instance) {
+                Some(line) => say(note(line)),
+                None => println!(
+                    "Your services still start with the computer: `loginctl disable-linger` \
+                     turns it off."
+                ),
+            }
         }
         Ok(())
     }
@@ -858,8 +901,10 @@ impl Ask<'_> {
         }
         if !self.differs.is_empty() || !self.terminal.is_empty() {
             lines.push(
-                "  nothing is needed unless the fleet relies on one; to give it to a service: \
-                 `systemctl --user edit <its unit>`, `[Service]`, `Environment=NAME=value`"
+                "  nothing is needed unless the fleet relies on one; to give it to a service, \
+                 after the move: `systemctl --user edit <its unit>`, `[Service]`, \
+                 `Environment=NAME=value`, then `systemctl --user restart <its unit>` (no agent \
+                 ends with it)"
                     .to_string(),
             );
         }
@@ -913,6 +958,7 @@ mod tests {
     fn the_question_names_everything_the_move_does() {
         let started = chrono::DateTime::from_timestamp(1, 0).unwrap();
         let consent = Consent {
+            lingered: false,
             units: [("agent-fleet-hub.service".to_string(), String::new())].into(),
             processes: vec![(Role::Hub, Proven { pid: 7, started })],
         };

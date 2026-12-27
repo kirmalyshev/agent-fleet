@@ -130,13 +130,16 @@ With it, all of their services start with the computer too. The coordinator does
 itself: after a restart `agent-fleet setup` is still needed. The services run under their user's
 service manager: if it ends (memory running out can end it), they all stay down until the person runs
 `sudo systemctl start user@$(id -u)` or restarts the computer. Say all that before they answer. After
-their yes, add `--service --agreed services` to the setup command of step 2. With herdr the agents do
+their yes, for a new fleet, add `--service --agreed services` to the setup command of step 2. With herdr the agents do
 not come back whole yet: one that herdr brings back runs without the fleet's settings.
 
-A fleet that `setup` started in panes can be moved: the same command names what it will stop, close
-and turn on, and asks for that yes. No agent is ended or started again. If it says that a service
-cannot read a repository, tell them, and only on their word add `--agreed unreadable` too.
-`agent-fleet setup --no-service` moves the hub and the host back into panes.
+A fleet that `setup` started in panes can be moved, and no agent is ended or started again. For a
+fleet that runs, do not pass `--agreed` at first: run `agent-fleet setup --service`, which changes
+nothing and lists what it would stop, close and turn on. Tell the person that list, and only after
+their yes run `agent-fleet setup --service --agreed services`. If it says that a service cannot read a
+repository, tell them, and only on their word add `--agreed unreadable` too. The way back into panes
+is the same in two steps: `agent-fleet setup --no-service`, then, after their yes,
+`agent-fleet setup --no-service --agreed services`.
 
 ## A second fleet, or a fleet with a name
 

@@ -373,8 +373,21 @@ pub(super) fn consent(data_dir: &Path) -> Result<Option<Consent>> {
     Ok(Record::load(data_dir)?.consent)
 }
 
-pub(super) fn say_yes(data_dir: &Path, consent: Consent) -> Result<()> {
-    Record::change(data_dir, |r| r.consent = Some(consent))
+pub(super) fn say_yes(data_dir: &Path, mut consent: Consent) -> Result<()> {
+    Record::change(data_dir, |r| {
+        // A new yes to a move on its way keeps what the move already did.
+        consent.lingered |= r.consent.as_ref().is_some_and(|said| said.lingered);
+        r.consent = Some(consent)
+    })
+}
+
+/// Marks the move on its way as the one that turns lingering on.
+pub(super) fn note_lingered(data_dir: &Path) -> Result<()> {
+    Record::change(data_dir, |r| {
+        if let Some(consent) = &mut r.consent {
+            consent.lingered = true;
+        }
+    })
 }
 
 pub(super) fn services(data_dir: &Path) -> Result<Services> {
