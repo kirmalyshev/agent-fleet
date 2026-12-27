@@ -818,6 +818,16 @@ fn mb(kb: u64) -> String {
     format!("{:.0} MB", kb as f64 / 1024.0)
 }
 
+/// `mb` of what lies at `path`, which may cost memory rather than disk (#2631).
+fn mb_at(path: &std::path::Path, kb: u64) -> String {
+    let of = if crate::sweep::lies_in_memory(path) {
+        " of memory"
+    } else {
+        ""
+    };
+    format!("{}{of}", mb(kb))
+}
+
 /// Adds to each `tmp` line what the host's last list of leftover scratch says keeps the dir.
 pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<String, String>) {
     for f in found {
@@ -897,7 +907,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
                 } else {
                     "; no agent up".into()
                 };
-                let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
+                let size = mb_at(&ae.path(), b / 1024);
+                let detail = format!("{size} in {}{up}", ae.path().display());
                 out.push(finding("tmp", &id, detail));
             }
         }
@@ -999,7 +1010,7 @@ pub async fn scratchpad_findings(
             format!(
                 "{secrets}{}{}; {owner}",
                 if exact { "" } else { "at least " },
-                mb(b / 1024)
+                mb_at(&pad, b / 1024)
             ),
         ));
     }
@@ -3265,6 +3276,7 @@ mod tests {
             succeeds: false,
             scanned_at: Some(old),
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             with_cleanup: Vec::new(),
             session: String::new(),
@@ -4399,6 +4411,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -4487,6 +4500,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
@@ -4569,6 +4583,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now,
             started: None,
@@ -4635,6 +4650,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
@@ -4718,6 +4734,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now - reported_ago,
             started: None,
@@ -4782,6 +4799,7 @@ mod tests {
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
@@ -5401,6 +5419,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -5482,6 +5501,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
@@ -5569,6 +5589,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,
@@ -7264,6 +7285,7 @@ mod tests {
                 succeeds: false,
                 scanned_at: None,
                 heavy_running: None,
+                heavy: None,
                 homebrew: false,
                 ts: now,
                 started: None,

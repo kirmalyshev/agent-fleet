@@ -403,11 +403,12 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
 }
 
 /// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
-pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
+/// `from`: the sender as `State::sender` names it.
+pub fn mail_line(id: &str, from: &str, m: &crate::state::Msg) -> String {
     format!(
         "{}  [fleet {}→{}] {} {}: {} (ack {id})",
         m.since.format("%Y-%m-%d %H:%M:%SZ"),
-        crate::agent_id::short(&m.from),
+        from,
         crate::agent_id::short(&m.to),
         m.kind,
         m.reference,
@@ -437,6 +438,17 @@ pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
     let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
     let (_, tail) = line.rsplit_once(mark)?;
     tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text`, an input box's with no white space, is a doorbell of a tell `known` and
+/// nothing else: one whose Enter did not land. Words before or after it are a person's.
+pub(crate) fn our_ring(text: &str, known: impl Fn(&str) -> bool) -> bool {
+    let tail = text.strip_suffix(";runagent-fleetread)");
+    let tail = tail.or_else(|| text.strip_suffix(')'));
+    text.starts_with("[fleet")
+        && tail
+            .and_then(|t| t.rsplit_once("(ack"))
+            .is_some_and(|(_, id)| known(id))
 }
 
 /// Whether `text` names the tell `id` as a printed tell (`mail_line`) ends.

@@ -12,7 +12,11 @@ export type Seat = {
   /** Why there is no terminal for it, if there is none. */
   reason: string | null;
   /** What a person runs about it, in order: for an agent of another machine. */
-  commands?: Command[];
+  commands?: (Command & {says?: string})[];
+  /** What turning those commands on exposes, said after them. */
+  price?: string;
+  /** It runs on another computer than the hub: its terminal is read only (#2500). */
+  remote?: boolean;
 };
 
 /** One entry of the picker: the coordinator's, or one lead's. It outlives who fills it. */
@@ -110,9 +114,11 @@ export const paneUrl = (page: {protocol: string; host: string}, agent: string) =
   `${page.protocol === 'https:' ? 'wss' : 'ws'}://${page.host}/board/pane?agent=${encodeURIComponent(agent)}`;
 
 /** One socket's state. */
-export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string} | {state: 'lost'};
+export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string; isFinal?: boolean} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string};
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string; isFinal?: boolean} | {type: 'machine'; why: string; isTyping: boolean} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'scrolled'; isBack: boolean} | {type: 'newline'; text: string}
+  /** Another computer's clock, each second, on a view that types there: a key says the newest it had. */
+  | {type: 'beat'; at: number};
 
 /** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
@@ -123,9 +129,13 @@ export function heard(text: string): Heard | null {
   if (m.type === 'newline') return {type: m.type, text: m.text};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
   if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
+  if (m.type === 'beat') return typeof m.at === 'number' ? {type: m.type, at: m.at} : null;
   if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true})};
   if (m.type === 'scrolled') return {type: m.type, isBack: m.back === true};
-  if (m.type === 'gone') return {type: m.type, why: m.reason};
+  if (m.type === 'gone') return {type: m.type, why: m.reason, ...(m.final && {isFinal: true})};
+  // About a pane of another computer: why nothing is typed there, and then, once it says so, that
+  // typing goes there.
+  if (m.type === 'machine') return {type: m.type, why: m.why ?? '', isTyping: m.typing === true};
   return null;
 }
 

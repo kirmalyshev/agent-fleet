@@ -487,6 +487,9 @@ impl Host {
         let Some(plain) = plain else {
             return refuse("its screen cannot be read");
         };
+        if crate::program::screen::session_list(Some(kind), &plain) {
+            return refuse("its pane shows the program's list of sessions");
+        }
         if crate::stuck::background_shell(&plain) {
             return refuse("a background shell of it still runs; a restart would stop it");
         }
@@ -1756,6 +1759,7 @@ mod tests {
 
     fn roomy() -> crate::heavy::Measure {
         crate::heavy::Measure {
+            cores: 16,
             load_per_core: 0.0,
             memory_free: Some(64 << 30),
             memory_total: 64 << 30,

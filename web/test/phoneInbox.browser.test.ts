@@ -77,7 +77,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       assert.equal(await page.locator('[data-give-task]').count(), 0);
       assert.ok((await box(page.getByRole('button', {name: 'Start new'}))).height >= 44);
       assert.match((await row(page, 'first').locator('xpath=ancestor::li').innerText()), /pricing-page-and-plan-comparison-lead · blocks work/);
-      assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1 + 1, 'three working, "2 more", the stuck one, the bar');
+      assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1, 'three working, "2 more", the stuck one');
       await page.getByRole('link', {name: '2 more'}).waitFor();
       await page.getByText('silent: nothing for 50 minutes').waitFor();
       // Working, needs you and stuck each have their shape (#1465), and each is said in a word.

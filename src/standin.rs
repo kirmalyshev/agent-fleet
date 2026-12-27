@@ -3,7 +3,14 @@
 //! whether it is proven to be one agent's own leftover. Everything is read from the processes
 //! themselves, never taken from a name, and what cannot be read proves nothing. Linux only: the
 //! program file is not reported elsewhere, so everything stays refused there.
+//!
+//! A trial (#2571) is the same with a real agent program, whose file is not in the scratch. Only
+//! `kill` asks for it (`Owner::trial`), and it takes more: the program works in the scratch,
+//! the caller started the server, nobody is attached to it, and no agent of the fleet has that
+//! conversation.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -20,6 +27,18 @@ pub struct Owner<'a> {
     scratch: Vec<String>,
     /// The worktrees assigned to it, resolved.
     trees: Vec<String>,
+    /// What a real agent program on a trial server is proven by; `None`: none is.
+    trial: Option<Trial>,
+}
+
+/// What `kill` knows beyond the processes, for a trial (#2571).
+pub struct Trial {
+    /// The caller's agent process.
+    pub caller: u32,
+    /// The host's data folder: its record of each agent's conversation, up or resting.
+    pub data: PathBuf,
+    /// The session a process says it runs.
+    pub session_of: fn(u32) -> Result<Option<String>, String>,
 }
 
 impl<'a> Owner<'a> {
@@ -54,7 +73,13 @@ impl<'a> Owner<'a> {
             state,
             scratch,
             trees,
+            trial: None,
         }
+    }
+
+    pub fn trial(mut self, trial: Trial) -> Self {
+        self.trial = Some(trial);
+        self
     }
 
     /// Whether the marks in `pid`'s environment allow it to be this agent's. None are needed.
@@ -89,6 +114,8 @@ pub struct Tree {
     pub server: u32,
     /// Children before their parents: the order to signal them in.
     pub members: Vec<Member>,
+    /// Holds a real agent program, proven as a trial.
+    pub trial: bool,
 }
 
 /// The paths of the unix sockets `pid` listens on.
@@ -126,56 +153,169 @@ fn is_tmux(pid: u32) -> bool {
         .is_some_and(|(exe, _)| std::path::Path::new(&exe).file_name() == Some("tmux".as_ref()))
 }
 
+/// How long a server has to say who is attached: a stopped one would keep `kill` for ever.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether somebody is attached to the server on `socket`, asked of the server itself. `None`:
+/// it did not say.
+fn attached(socket: &str) -> Option<bool> {
+    let mut ask = std::process::Command::new("tmux");
+    ask.args(["-S", socket, "list-clients"]).env_remove("TMUX");
+    let out = crate::kill::limited_sync(ask, ASK_WAIT).ok()?;
+    out.status.success().then_some(!out.stdout.is_empty())
+}
+
+/// Why `pid`, a real agent program on `server`, is no trial of `owner`'s; `Ok` when it is.
+fn trial_of(
+    procs: &Procs,
+    pid: u32,
+    server: u32,
+    socket: &str,
+    owner: &Owner<'_>,
+) -> Result<(), String> {
+    let Some(trial) = &owner.trial else {
+        return Err("its program file is not in your scratch folder".into());
+    };
+    let cwd = procs.0.get(&pid).and_then(|p| p.cwd.as_deref());
+    let cwd = cwd.ok_or("its working directory cannot be read")?;
+    if !owner.scratch.iter().any(|d| inside(cwd, d)) {
+        return Err("its working directory is not in your scratch folder".into());
+    }
+    let started = |p: u32| procs.0.get(&p).and_then(|x| x.started);
+    // The server's own job mark: `own_job` never counts a multiplexer, which nothing signals.
+    let job = crate::scan::env_mark(server).and_then(|m| m.agent);
+    let mine = job.as_deref() == Some(owner.agent)
+        || crate::kill::from_own_pane(server, trial.caller, &crate::scan::env_mark, &started);
+    if !mine {
+        return Err(
+            "no record that you started the server: it carries neither your job mark nor your \
+             pane's with a later start"
+                .into(),
+        );
+    }
+    // No record is nothing read (#902): an agent of this host has one there. The host's own
+    // reader takes a missing file for no agent yet.
+    let record = trial.data.join(crate::transcripts::SESSIONS);
+    if !record.is_file() {
+        return Err(
+            "which conversations the fleet's agents have cannot be read: there is no record of \
+             them here"
+                .into(),
+        );
+    }
+    // Read at each asking, so an agent that took it up meanwhile counts.
+    let taken: HashSet<String> = crate::transcripts::read_sessions(&trial.data)
+        .map_err(|e| format!("which conversations the fleet's agents have cannot be read: {e}"))?
+        .into_values()
+        .map(|s| s.id)
+        .collect();
+    let args = crate::scan::args_of(pid)?.ok_or("its command line cannot be read")?;
+    let held = (trial.session_of)(pid)?;
+    let mut named = args.split([' ', '=']).chain(held.as_deref());
+    if named.any(|id| taken.contains(id)) {
+        return Err("an agent of the fleet has that conversation".into());
+    }
+    match attached(socket) {
+        Some(false) => Ok(()),
+        Some(true) => Err("somebody is attached to its server".into()),
+        None => Err("its server did not say whether somebody is attached".into()),
+    }
+}
+
 /// The tree of the tmux server `server`, when all of it is proven `owner`'s: the server listens
 /// only inside the owner's scratch; every process has its cwd in the scratch or an assigned
 /// worktree, a readable environment with no other agent's mark, and a program file that is not
-/// deleted; and each one `named` like an agent program runs a file in the scratch, under that
-/// server by its own `TMUX`. One process that fails refuses all.
+/// deleted; and each one `named` like an agent program runs under that server by its own `TMUX`,
+/// from a file in the scratch or as a proven trial. One process that fails refuses all, with why.
 fn prove(
     procs: &Procs,
     server: u32,
     owner: &Owner<'_>,
     named: &dyn Fn(u32) -> bool,
-) -> Option<Tree> {
+) -> Result<Tree, String> {
     let own = |path: &str| owner.scratch.iter().any(|d| inside(path, d));
-    if owner.scratch.is_empty() || !is_tmux(server) {
-        return None;
+    if owner.scratch.is_empty() {
+        return Err("you have no scratch folder here".into());
     }
-    let sockets = listening(server)?;
+    if !is_tmux(server) {
+        return Err("its multiplexer is not tmux".into());
+    }
+    let sockets = listening(server).ok_or("the server's sockets cannot be read")?;
     if sockets.is_empty() || !sockets.iter().all(|s| own(s)) {
-        return None;
+        return Err("the server listens on a socket outside your scratch folder".into());
     }
     let mut members = Vec::new();
+    let mut trial = false;
     for pid in procs.tree(server).into_iter().rev() {
-        let p = procs.0.get(&pid)?;
+        let p = procs
+            .0
+            .get(&pid)
+            .ok_or("a process under the server is unread")?;
         if p.zombie {
             continue;
         }
-        let proven = || -> Option<DateTime<Utc>> {
-            let (exe, deleted) = crate::scan::exe_of(pid)?;
-            let cwd = p.cwd.as_deref()?;
+        let mut proven = || -> Result<DateTime<Utc>, String> {
+            let why = |w: &str| format!("pid {pid}: {w}");
+            let (exe, deleted) =
+                crate::scan::exe_of(pid).ok_or_else(|| why("its program file cannot be read"))?;
+            let cwd = p.cwd.as_deref();
+            let cwd = cwd.ok_or_else(|| why("its working directory cannot be read"))?;
             let placed = own(cwd) || owner.trees.iter().any(|t| inside(cwd, t));
-            if deleted || !placed || !owner.marks_allow(pid)? {
-                return None;
+            if deleted {
+                return Err(why("its program file is deleted"));
+            }
+            if !placed {
+                return Err(why("its working directory is not yours"));
+            }
+            if !owner.marks_allow(pid).unwrap_or(false) {
+                return Err(why(
+                    "its environment names another agent, or cannot be read",
+                ));
             }
             if named(pid) {
-                let tmux = crate::scan::env_value(pid, "TMUX")?;
+                let tmux = crate::scan::env_value(pid, "TMUX")
+                    .ok_or_else(|| why("it does not say which server it runs under"))?;
                 let mut tmux = tmux.split(',');
-                let socket = real(tmux.next()?);
-                if !own(&exe) || !sockets.contains(&socket) || tmux.next()?.parse() != Ok(server) {
-                    return None;
+                let socket = real(tmux.next().unwrap_or_default());
+                if !sockets.contains(&socket)
+                    || tmux.next().and_then(|p| p.parse().ok()) != Some(server)
+                {
+                    return Err(why("it runs under another server by its own word"));
+                }
+                if !own(&exe) {
+                    trial_of(procs, pid, server, &socket, owner).map_err(|e| why(&e))?;
+                    trial = true;
                 }
             }
-            p.started
+            p.started.ok_or_else(|| why("its start cannot be read"))
         };
         match proven() {
-            Some(started) => members.push(Member { pid, started }),
+            Ok(started) => members.push(Member { pid, started }),
             // Gone since the table was read: there is nothing left to judge.
-            None if !crate::scan::alive(pid) => {}
-            None => return None,
+            Err(_) if !crate::scan::alive(pid) => {}
+            Err(why) => return Err(why),
         }
     }
-    Some(Tree { server, members })
+    Ok(Tree {
+        server,
+        members,
+        trial,
+    })
+}
+
+/// The tmux servers `pid` is or runs under, the nearest first.
+fn servers_of(procs: &Procs, pid: u32) -> Vec<u32> {
+    let mut at = pid;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while at > 1 && seen.insert(at) {
+        if is_tmux(at) {
+            out.push(at);
+        }
+        let Some(p) = procs.0.get(&at) else { break };
+        at = p.ppid;
+    }
+    out
 }
 
 /// The proven tree that holds `pid`.
@@ -185,17 +325,19 @@ pub fn holding(
     owner: &Owner<'_>,
     named: &dyn Fn(u32) -> bool,
 ) -> Option<Tree> {
-    let mut at = pid;
-    let mut seen = std::collections::HashSet::new();
-    while at > 1 && seen.insert(at) {
-        if is_tmux(at)
-            && let Some(tree) = prove(procs, at, owner, named)
-        {
-            return Some(tree);
-        }
-        at = procs.0.get(&at)?.ppid;
-    }
-    None
+    let mut servers = servers_of(procs, pid).into_iter();
+    servers.find_map(|s| prove(procs, s, owner, named).ok())
+}
+
+/// Why no tree holding `pid` is proven, for a `pid` on a multiplexer of its own.
+pub fn why_not(
+    procs: &Procs,
+    pid: u32,
+    owner: &Owner<'_>,
+    named: &dyn Fn(u32) -> bool,
+) -> Option<String> {
+    let server = *servers_of(procs, pid).first()?;
+    prove(procs, server, owner, named).err()
 }
 
 /// Every proven tree of `owner`'s.
@@ -207,14 +349,14 @@ pub fn all(procs: &Procs, owner: &Owner<'_>, named: &dyn Fn(u32) -> bool) -> Vec
     servers.sort_unstable();
     servers
         .into_iter()
-        .filter_map(|s| prove(procs, s, owner, named))
+        .filter_map(|s| prove(procs, s, owner, named).ok())
         .collect()
 }
 
 /// Read again right before a signal: `member` is still the same process of a tree of `server`
 /// that is still proven.
 pub fn still(server: u32, member: Member, owner: &Owner<'_>, named: &dyn Fn(u32) -> bool) -> bool {
-    prove(&Procs::read(), server, owner, named).is_some_and(|t| t.members.contains(&member))
+    prove(&Procs::read(), server, owner, named).is_ok_and(|t| t.members.contains(&member))
 }
 
 /// Ends `tree`: TERM, then KILL what is left after `grace`, each signal only while `still`
@@ -328,6 +470,16 @@ pub(crate) mod stage {
     /// `scratch` is the folder the stand-in's program goes in; `linked` leaves that program a
     /// link to the system's shell, and `outside` puts the server's socket elsewhere.
     pub fn stage(scratch: Option<PathBuf>, linked: bool, outside: bool) -> Stage {
+        stage_with(scratch, linked, outside, &[])
+    }
+
+    /// `stage`, the server started with `env` too.
+    pub fn stage_with(
+        scratch: Option<PathBuf>,
+        linked: bool,
+        outside: bool,
+        env: &[(&str, &str)],
+    ) -> Stage {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         // Given a scratch folder, the server works inside it.
@@ -357,7 +509,17 @@ pub(crate) mod stage {
         watch.tmux(&socket);
         watch.folder(&root);
         let run = format!("exec '{}' '{}'", program.display(), script.display());
-        tmux(&socket, &tree, &["new-session", "-d", "-s", "s", &run]);
+        let out = Command::new("tmux")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(env.iter().copied())
+            .current_dir(&tree)
+            .arg("-S")
+            .arg(&socket)
+            .args(["-f", "/dev/null", "new-session", "-d", "-s", "s", &run])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
         let server: u32 = tmux(&socket, &tree, &["display", "-p", "#{pid}"])
             .parse()
             .unwrap();
@@ -382,7 +544,7 @@ pub(crate) mod stage {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::stage::{ME, Stage, has_tmux, stage, tmux, until};
+    use super::stage::{ME, Stage, has_tmux, stage, stage_with, tmux, until};
     use super::*;
 
     fn owner<'a>(s: &Stage, state: &'a State) -> Owner<'a> {
@@ -392,6 +554,7 @@ mod tests {
             state,
             scratch: vec![s.scratch.display().to_string()],
             trees: vec![s.tree.display().to_string()],
+            trial: None,
         }
     }
 
@@ -502,5 +665,141 @@ mod tests {
         assert!(proven(&s, &at("agent:h/s/other")).is_none());
         // The maker's own pane is what a stand-in started from its shell carries.
         assert!(proven(&s, &at(ME)).is_some());
+    }
+
+    /// A trial as #2571 had it: the program's file is not in the scratch. Its server carries the
+    /// mark `job`, works in the scratch and, unless `outside`, listens there.
+    fn trial(job: &str, outside: bool) -> (tempfile::TempDir, Stage) {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().to_path_buf();
+        let env = [("AGENT_FLEET_JOB", job)];
+        (dir, stage_with(Some(scratch), true, outside, &env))
+    }
+
+    fn asks(s: &Stage, taken: &[&str], held: fn(u32) -> Result<Option<String>, String>) -> String {
+        let state = State::default();
+        let data = tempfile::tempdir().unwrap();
+        save(data.path(), taken);
+        let owner = owner(s, &state).trial(Trial {
+            caller: std::process::id(),
+            data: data.path().to_path_buf(),
+            session_of: held,
+        });
+        judged(s, &Procs::read(), &owner)
+    }
+
+    /// The host's record, an agent for each conversation of `taken`.
+    fn save(data: &std::path::Path, taken: &[&str]) {
+        let all: serde_json::Map<String, serde_json::Value> = taken
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let session = serde_json::json!({"id": id, "kind": "x"});
+                (format!("agent:h/s/{i}"), session)
+            })
+            .collect();
+        let text = serde_json::to_string(&all).unwrap();
+        std::fs::write(data.join(crate::transcripts::SESSIONS), text).unwrap();
+    }
+
+    fn judged(s: &Stage, procs: &Procs, owner: &Owner<'_>) -> String {
+        let names = crate::kill::names().unwrap();
+        let named = |p: u32| crate::kill::is_agent_program(&names, p);
+        why_not(procs, s.stand_in, owner, &named).unwrap_or_default()
+    }
+
+    const NO_RECORD: fn(u32) -> Result<Option<String>, String> = |_| Ok(None);
+
+    #[test]
+    fn a_trial_on_the_agents_own_server_is_proven_and_each_proof_is_needed() {
+        if !has_tmux() {
+            return;
+        }
+        let (_dir, s) = trial(ME, false);
+        assert_eq!(asks(&s, &["other"], NO_RECORD), "", "every proof holds");
+        // `retire` asks for no trial.
+        assert!(proven(&s, &State::default()).is_none());
+
+        let why = asks(&s, &["held-one"], |_| Ok(Some("held-one".into())));
+        assert!(why.contains("has that conversation"), "{why}");
+        let why = asks(&s, &[], |_| Err("its session record cannot be read".into()));
+        assert!(why.contains("session record"), "{why}");
+
+        let state = State::default();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(crate::transcripts::SESSIONS), "{").unwrap();
+        let unread = owner(&s, &state).trial(Trial {
+            caller: std::process::id(),
+            data: data.path().to_path_buf(),
+            session_of: NO_RECORD,
+        });
+        let why = judged(&s, &Procs::read(), &unread);
+        assert!(why.contains("sessions.json"), "{why}");
+
+        let empty = tempfile::tempdir().unwrap();
+        let none = owner(&s, &state).trial(Trial {
+            caller: std::process::id(),
+            data: empty.path().to_path_buf(),
+            session_of: NO_RECORD,
+        });
+        let why = judged(&s, &Procs::read(), &none);
+        assert!(why.contains("there is no record"), "{why}");
+
+        let mut procs = Procs::read();
+        procs.0.get_mut(&s.stand_in).unwrap().cwd = None;
+        let why = judged(&s, &procs, &owner(&s, &state));
+        assert!(why.contains("working directory cannot be read"), "{why}");
+
+        let mut client = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&s.socket)
+            .args(["-C", "attach", "-t", "s"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        until(|| (!tmux(&s.socket, &s.tree, &["list-clients"]).is_empty()).then_some(()));
+        let why = asks(&s, &[], NO_RECORD);
+        drop(client.stdin.take());
+        client.wait().unwrap();
+        assert!(why.contains("somebody is attached"), "{why}");
+    }
+
+    /// A server that takes the question and never answers: not proven, and `kill` comes back.
+    #[test]
+    fn a_server_that_does_not_answer_counts_as_did_not_say() {
+        if !has_tmux() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("t.sock");
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let asked = Instant::now();
+        assert_eq!(attached(socket.to_str().unwrap()), None);
+        assert!(asked.elapsed() < ASK_WAIT * 3, "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn a_trial_not_started_by_the_agent_or_placed_elsewhere_is_refused() {
+        if !has_tmux() {
+            return;
+        }
+        let (_dir, s) = trial("agent:h/s/nobody-else", false);
+        let why = asks(&s, &[], NO_RECORD);
+        // Another agent's job mark refuses before the start is asked for.
+        assert!(why.contains("names another agent"), "{why}");
+
+        let (_dir, s) = trial("", false);
+        let why = asks(&s, &[], NO_RECORD);
+        assert!(why.contains("no record that you started"), "{why}");
+
+        let (_dir, s) = trial(ME, true);
+        let why = asks(&s, &[], NO_RECORD);
+        assert!(why.contains("socket outside"), "{why}");
+
+        // In the agent's worktree, which a scripted stand-in may use, and not its scratch.
+        let s = stage_with(None, true, false, &[("AGENT_FLEET_JOB", ME)]);
+        let why = asks(&s, &[], NO_RECORD);
+        assert!(why.contains("not in your scratch folder"), "{why}");
     }
 }

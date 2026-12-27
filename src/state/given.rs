@@ -861,6 +861,7 @@ mod tests {
             "task.ordered",
             "task.goal",
             "task.record",
+            "red.dismissed",
             "task.looked",
             "answer.marked",
             "decision.noted",
