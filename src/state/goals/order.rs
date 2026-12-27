@@ -10,7 +10,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Place {
     pub id: String,
-    /// The person put it there: only the person moves it again.
+    /// The person put it there: only the person moves it again, or anything above it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person: bool,
 }
@@ -28,7 +28,7 @@ fn moved(
         return Err(format!("{id} has no place in this order"));
     }
     if !person && order.iter().any(|p| p.id == id && p.person) {
-        return Err(format!("the person placed {id}: only the person moves it"));
+        return Err(format!("{id}: the person placed it; ask them"));
     }
     let mut out: Vec<Place> = order.iter().filter(|p| p.id != id).cloned().collect();
     let mut at = out.len();
@@ -59,7 +59,31 @@ fn moved(
             person,
         },
     );
+    if !person && let Some((over, lifted)) = crossed(order, &out, all) {
+        return Err(format!(
+            "{over}: the person placed it; ask them (the move would put {lifted} above it)"
+        ));
+    }
     Ok(out)
+}
+
+/// The order as it reads: the placed ones, then the rest of `all` as it stands.
+fn standing<'a>(order: &'a [Place], all: &[&'a str]) -> Vec<&'a str> {
+    let placed = |x: &&str| order.iter().any(|p| p.id == *x);
+    let rest = all.iter().copied().filter(|x| !placed(x));
+    order.iter().map(|p| p.id.as_str()).chain(rest).collect()
+}
+
+/// The first one the person placed that `new` would have something above which `old` has below
+/// it, and that something.
+fn crossed(old: &[Place], new: &[Place], all: &[&str]) -> Option<(String, String)> {
+    let (was, is) = (standing(old, all), standing(new, all));
+    old.iter().filter(|p| p.person).find_map(|p| {
+        let above = |order: &[&str]| order.iter().take_while(|x| **x != p.id).count();
+        let before = &was[..above(&was)];
+        let lifted = is[..above(&is)].iter().find(|x| !before.contains(x))?;
+        Some((p.id.clone(), lifted.to_string()))
+    })
 }
 
 /// A move the fold takes: the new order, and the goal whose tasks it orders (none: the goals').

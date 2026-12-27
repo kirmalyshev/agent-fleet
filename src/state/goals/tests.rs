@@ -1382,17 +1382,52 @@ fn a_move_before_an_unplaced_goal_places_those_ahead_of_it_where_they_stand() {
 }
 
 #[test]
-fn what_the_person_placed_only_the_person_moves() {
+fn an_agent_moves_nothing_from_below_what_the_person_placed_to_above_it() {
+    // The person put A before B: A* B, then C and D unplaced.
     let mut l = Log::with_four_goals();
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    l.by(ROOT, ordered("goal:b", None));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b"]);
+    // A itself, B over A, an unplaced one over A, and one that would place neighbours.
+    l.no_move(ROOT, ordered("goal:a", None), None);
+    l.no_move(ROOT, ordered("goal:b", Some("goal:a")), None);
+    l.no_move(ROOT, ordered("goal:d", Some("goal:a")), None);
+    let e = l.event(ROOT, ordered("goal:d", Some("goal:a")), None, None);
+    let why = l.s.refuses_order(&e).unwrap();
+    assert!(
+        why.starts_with("goal:a: the person placed it; ask them"),
+        "{why}"
+    );
+    // Below A it is free, placing neighbours too.
+    l.by(ROOT, ordered("goal:d", Some("goal:b")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:d", "goal:b"]);
+    l.by(ROOT, ordered("goal:b", Some("goal:d")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b", "goal:d"]);
+}
+
+#[test]
+fn an_agent_is_free_among_what_stands_above_the_persons_places() {
+    let mut l = Log::with_four_goals();
+    l.by(ROOT, ordered("goal:a", None));
+    l.by(ROOT, ordered("goal:b", None));
     l.by(PERSON, ordered("goal:c", None));
-    l.no_move(ROOT, ordered("goal:c", Some("goal:a")), None);
-    l.no_move(ROOT, ordered("goal:c", None), None);
-    // The coordinator places the rest around it, on either side.
-    l.by(ROOT, ordered("goal:a", Some("goal:c")));
+    l.by(ROOT, ordered("goal:b", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b", "goal:a", "goal:c*"]);
+    // And from above it to below.
     l.by(ROOT, ordered("goal:b", None));
     assert_eq!(places(&l.s.goal_order), ["goal:a", "goal:c*", "goal:b"]);
-    l.by(PERSON, ordered("goal:c", None));
-    assert_eq!(places(&l.s.goal_order), ["goal:a", "goal:b", "goal:c*"]);
+}
+
+#[test]
+fn the_person_makes_every_move_an_agent_may_not() {
+    let mut l = Log::with_four_goals();
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    l.by(PERSON, ordered("goal:b", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b*", "goal:a*"]);
+    l.by(PERSON, ordered("goal:d", Some("goal:a")));
+    assert_eq!(places(&l.s.goal_order), ["goal:b*", "goal:d*", "goal:a*"]);
+    l.by(PERSON, ordered("goal:a", Some("goal:b")));
+    assert_eq!(places(&l.s.goal_order), ["goal:a*", "goal:b*", "goal:d*"]);
 }
 
 #[test]
