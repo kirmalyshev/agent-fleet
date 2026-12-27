@@ -63,13 +63,8 @@ fn wake_of<'a>(s: &'a State, id: &str) -> Option<(DateTime<Utc>, &'a str)> {
     s.tasks
         .iter()
         .filter(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
-        .flat_map(|(tid, _)| {
-            s.blockers
-                .values()
-                .filter(move |b| b.task.as_deref() == Some(tid))
-        })
         // An answered question holds nothing, whatever its wake time (#1225).
-        .filter(|b| !s.blocker_answered(id, b))
+        .flat_map(|(tid, _)| s.holding(tid).map(|(_, b)| b))
         .filter_map(|b| b.wake_at.map(|w| (w, b.what.as_str())))
         .min()
 }

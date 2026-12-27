@@ -1554,7 +1554,8 @@ impl State {
             }),
             quotas: self.quotas.clone(),
             tasks,
-            blockers: self.blockers.clone(),
+            // The page calls a task blocked by what it gets here (#2714).
+            blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
