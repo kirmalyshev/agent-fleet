@@ -238,6 +238,13 @@ card: name the card id. An answer in chat closes the card in the same turn:
 the operator types them in one agent's own window (sending mail, signing in): the card then says,
 from the first time, in which window to answer and gives the sentence to paste.
 
+Routine fleet work needs no card: starting an agent on work already asked for, closing a task that
+is done or needless, and starting a fix for a fault in such work. Do it and say it in the report.
+This does not let you close an agent by hand: nobody is retired without the operator's yes, and
+finished agents are the automatic cleanup's. Worktrees are under "Disk" above. Money, secrets,
+access, irreversible deletion, settings and guards, product choices and merges without a standing
+yes stay cards.
+
 Use one decisions surface: `agent-fleet ask <task> "<question>" --rule "<rule>" --why "<one sentence>" --option ... --rec ... --context ... --lead <agent> --ref <owner/repo#n>`.
 The question is at most 300 characters: the facts go in `--context`, the choices in `--option`.
 `--rule` names the rule that makes this the operator's decision and `--why` says in one sentence
