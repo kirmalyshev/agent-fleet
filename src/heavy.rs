@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
+use crate::event::{HeavyJob, HeavyQueue};
+
 /// The resource name the queue reports as, on disk and on the wire.
 pub const HEAVY: &str = "heavy";
 /// The env var an admitted job's processes carry: its running mark's token (`inside`).
@@ -68,6 +70,8 @@ pub struct Rule {
     pub max_load_per_core: f64,
     /// Bytes the machine must still have available for a job to be admitted.
     pub min_memory_free: u64,
+    /// On battery under this charge, in percent, no job is admitted at all (#2472).
+    pub min_battery: u8,
     /// `[heavy] update_last`: a host's self-update waits behind every job (`builds_last`).
     pub update_last: bool,
 }
@@ -114,6 +118,9 @@ pub struct Measure {
     pub swap_counts: bool,
     /// The platform's answer: `memory_pressed`.
     pub pressed: bool,
+    /// The charge in percent while the machine runs on its battery; `None` on AC, or where the
+    /// platform cannot say.
+    pub on_battery: Option<u8>,
 }
 
 impl Measure {
@@ -130,6 +137,11 @@ impl Measure {
         self.pressed
             || self.memory_free.is_some_and(|f| f < rule.min_memory_free)
             || (swap_full && little)
+    }
+
+    /// The charge, when it holds every job.
+    fn battery_low(&self, rule: &Rule) -> Option<u8> {
+        self.on_battery.filter(|&c| c < rule.min_battery)
     }
 
     fn gap(&self) -> i64 {
@@ -156,6 +168,14 @@ impl Measure {
 
     /// Why a waiter that was not admitted waits, for its own stderr.
     fn why(&self, rule: &Rule) -> String {
+        if let Some(charge) = self.battery_low(rule) {
+            return format!(
+                "it waits for power: on battery at {charge}%; it starts on AC, or at {}% and \
+                 above ([heavy] min_battery_percent = 0 in the machine's fleet.toml turns this \
+                 off)",
+                rule.min_battery
+            );
+        }
         if !self.under_floor(rule) {
             return "it waits its turn: another heavy job runs or an older waiter is ahead".into();
         }
@@ -206,6 +226,54 @@ pub(crate) fn settle_secs(m: &Measure) -> i64 {
     m.gap()
 }
 
+/// How long one answer about the battery serves every waiter of the machine.
+const POWER_EVERY_S: i64 = 30;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PowerSeen {
+    at: i64,
+    on_battery: Option<u8>,
+}
+
+/// The charge while the machine runs on its battery, kept in `file` for `POWER_EVERY_S`: each
+/// waiter is a process of its own, and on macOS asking starts another program. An answer that
+/// could not be had is kept too, and reads as on AC.
+fn on_battery(
+    file: &Path,
+    now: i64,
+    ask: impl Fn() -> Option<crate::platform::Power>,
+) -> Option<u8> {
+    let kept = std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PowerSeen>(&b).ok())
+        .filter(|s| (s.at..s.at + POWER_EVERY_S).contains(&now));
+    if let Some(seen) = kept {
+        return seen.on_battery;
+    }
+    let seen = PowerSeen {
+        at: now,
+        on_battery: ask().filter(|p| p.on_battery).map(|p| p.percent),
+    };
+    // Not kept: the next look asks again.
+    if let Ok(b) = serde_json::to_vec(&seen) {
+        let _ = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(file, b));
+    }
+    seen.on_battery
+}
+
+fn power_now() -> Option<u8> {
+    // A test's queue is never held by the battery of the machine it runs on.
+    if cfg!(test) {
+        return None;
+    }
+    let dirs = directories::BaseDirs::new()?;
+    let file = dirs.cache_dir().join("agent-fleet").join("power.json");
+    on_battery(&file, Utc::now().timestamp(), crate::platform::power)
+}
+
 /// The machine read for one admission check (`crate::stats::machine_usage`).
 pub fn measure() -> Measure {
     let m = crate::stats::machine_usage();
@@ -221,6 +289,7 @@ pub fn measure() -> Measure {
         swap_total: m.swap_total,
         swap_counts: crate::platform::full_swap_is_a_shortage(),
         pressed: crate::platform::memory_pressed(),
+        on_battery: power_now(),
     }
 }
 
@@ -282,6 +351,22 @@ pub(crate) struct Waiter<'a> {
     pub overdue: bool,
 }
 
+/// What a waiter has said of its wait: once, and once more when the battery comes to hold it.
+#[derive(Default)]
+struct Said {
+    any: bool,
+    battery: bool,
+}
+
+impl Said {
+    fn again(&mut self, battery: bool) -> bool {
+        let new = !self.any || (battery && !self.battery);
+        self.any = true;
+        self.battery |= battery;
+        new
+    }
+}
+
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
 /// job and name its pid — inside the same locked pass, so the grant and the seat cannot come
 /// apart. Returns the running pid `register` gave; `heavy/running/` and the `heavy` resource
@@ -303,17 +388,24 @@ pub fn admit(
         passed: Default::default(),
         overdue: false,
     };
-    let mut told = false;
+    let mut told = Said::default();
+    // What the last pass read: the line below says no more than that pass saw.
+    let seen = std::cell::Cell::new(None);
+    let read = || {
+        let m = measure();
+        seen.set(Some(m));
+        m
+    };
     loop {
-        if let Some(job) = take(root, rule, &me, measure, register, &Utc::now)? {
+        if let Some(job) = take(root, rule, &me, &read, register, &Utc::now)? {
             return Ok(job);
         }
-        if !std::mem::replace(&mut told, true) {
+        if told.again(seen.get().is_some_and(|m| m.battery_low(rule).is_some())) {
             eprintln!(
                 "agent-fleet: {scope} queues for machine room: {}. Run this in the background: a \
                  foreground command may be cut off while it waits (its place is kept {} minutes \
                  for the same command from the same tree)",
-                measure().why(rule),
+                seen.get().unwrap_or_else(measure).why(rule),
                 PLACE_KEPT_S / 60
             );
         }
@@ -346,6 +438,7 @@ pub(crate) fn take(
         let m = measure();
         let quiet = running(root).is_empty()
             && tickets(root).iter().all(Ticket::is_build)
+            && m.battery_low(rule).is_none()
             && !m.under_floor(rule)
             && rule.build_fits(&m);
         if !quiet {
@@ -360,6 +453,11 @@ pub(crate) fn take(
         waiting = tickets(root);
     }
     let m = measure();
+    // No release by waiting here: a job that started could end with the battery.
+    if m.battery_low(rule).is_some() {
+        me.passed.set(None);
+        return Ok(None);
+    }
     let low = m.under_floor(rule);
     let run = running(root);
     // The machine as it will read once the jobs just started show (#2224).
@@ -724,39 +822,173 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
         let scope = t.scope.as_deref().unwrap_or("?");
         out.push(format!("waiting {} pid {}: {scope}", age(t.at), t.pid));
     }
+    out.push(if waiting.is_empty() {
+        format!("{} running, nothing waits", run.len())
+    } else {
+        held(root, rule, m, &run, &waiting, now)
+    });
+    Ok(out)
+}
+
+/// Why the oldest waiter does not start: memory, the load ceiling or the gap between starts.
+fn held(
+    root: &Path,
+    rule: &Rule,
+    m: &Measure,
+    run: &[Job],
+    waiting: &[Ticket],
+    now: i64,
+) -> String {
     let gap = last_admission(root)
         .filter(|t| *t <= now)
         .map_or(0, |t| QUEUE_GAP_S - (now - t));
-    let fresh = fresh(&run, now);
+    let fresh = fresh(run, now);
     let then = m.with(fresh);
     let counted = match fresh {
         0 => String::new(),
         n => format!(", {n} just started counted in"),
     };
-    let held = !rule.build_fits(&then);
-    let (_, ceiling) = next(root, rule, then.load_per_core, &waiting, now, held);
-    out.push(if waiting.is_empty() {
-        format!("{} running, nothing waits", run.len())
-    } else if m.under_floor(rule) {
-        format!("next is held by memory: {}", m.why(rule))
+    let (_, ceiling) = next(
+        root,
+        rule,
+        then.load_per_core,
+        waiting,
+        now,
+        !rule.build_fits(&then),
+    );
+    if m.under_floor(rule) {
+        let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64);
+        let free = m.memory_free.map_or("an unknown amount".into(), gib);
+        let why = if m.memory_free.is_some_and(|f| f < rule.min_memory_free) {
+            format!("{} or more needed", gib(rule.min_memory_free))
+        } else if m.pressed {
+            "and the system says memory is short".into()
+        } else {
+            let full = (m.swap_used * 100).checked_div(m.swap_total).unwrap_or(0);
+            format!("swap {full}% full")
+        };
+        format!("The next one starts when more memory is free: {free} free now, {why}.")
     } else if !run.iter().all(Job::is_build) && then.load_per_core >= ceiling {
         let whose = if ceiling > rule.max_load_per_core {
-            " (the merge gate's)"
+            " (the merge gate's higher limit)"
         } else {
             ""
         };
         format!(
-            "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}{counted}",
+            "The next one starts when the machine is less busy: load {:.2} a core now{counted}, \
+             under {ceiling:.2} needed{whose}.",
             then.load_per_core
         )
-    } else if !run.is_empty() && !room_for_one(rule, m, &run, now) {
-        format!("next is held by memory{counted}")
+    } else if !run.is_empty() && !room_for_one(rule, m, run, now) {
+        format!("The next one starts when more memory is free{counted}.")
     } else if !run.is_empty() && gap > 0 {
-        format!("next is held by the gap between starts: {gap} s left")
+        format!("The next one starts in {gap} s: jobs start some seconds apart.")
     } else {
-        "nothing holds the next one: it goes at its next look".to_string()
-    });
-    Ok(out)
+        "The next one starts within seconds.".to_string()
+    }
+}
+
+/// What of a command line may be shown and logged (#2598): the program and, for one known to have
+/// them, its subcommand. Nothing else, as an argument may carry a token or a home path.
+pub(crate) fn harmless(scope: &str) -> String {
+    const WITH_SUBCOMMAND: [&str; 11] = [
+        "agent-fleet",
+        "bun",
+        "cargo",
+        "docker",
+        "git",
+        "go",
+        "make",
+        "npm",
+        "pnpm",
+        "uv",
+        "yarn",
+    ];
+    let plain = |w: &&str| {
+        w.len() <= 20
+            && w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars()
+                .all(|c| c.is_ascii_lowercase() || c == '-' || c == ':')
+    };
+    let mut words = scope.split_whitespace();
+    let first = words.next().unwrap_or("?");
+    // Behind an assignment or `env` a quoted value's words cannot be told from a program's.
+    if first.contains('=') || first.ends_with("env") {
+        return "env".into();
+    }
+    let program = first.rsplit('/').next().unwrap_or(first);
+    let mut out = program.to_string();
+    if WITH_SUBCOMMAND.contains(&program)
+        && let Some(sub) = words.next().filter(plain)
+    {
+        out = format!("{out} {sub}");
+        let runs_scripts = matches!(program, "bun" | "npm" | "pnpm" | "yarn") && sub == "run";
+        if let Some(script) = words.next().filter(|w| runs_scripts && plain(w)) {
+            out = format!("{out} {script}");
+        }
+    }
+    out
+}
+
+/// How many running jobs a report names, as it goes into the log every minute; the count is
+/// `HostHealth.heavy_running`.
+const REPORTED_RUNNING: usize = 20;
+
+/// The queue for the host's report (#2598): the oldest running jobs and, when any waits, what
+/// holds the next one. It only reads. `None` when a file of it cannot be read: a part would be a
+/// wrong count. `measure` is asked only when a job waits.
+pub fn queue(
+    root: &Path,
+    rule: &Rule,
+    measure: impl FnOnce() -> Measure,
+    now: i64,
+) -> Option<HeavyQueue> {
+    readable(&dir(root).join("running"))?;
+    let tickets_read = readable(&waiting_dir(root))?;
+    let mut run = jobs(root);
+    run.sort_by_key(|j| (j.admitted, j.pid));
+    let running = run
+        .iter()
+        .take(REPORTED_RUNNING)
+        .map(|j| HeavyJob {
+            pid: j.pid,
+            since: DateTime::from_timestamp(j.admitted, 0).unwrap_or_default(),
+            cwd: j.cwd.clone(),
+            scope: j.scope.as_deref().map(harmless),
+        })
+        .collect::<Vec<_>>();
+    // A dead waiter's ticket stays until the next prune.
+    let dead: Vec<u32> = tickets_read
+        .iter()
+        .filter_map(|p| seat(p))
+        .filter(|(pid, started, id)| crate::scan::gone(*pid, *started, id.as_deref()))
+        .map(|(pid, ..)| pid)
+        .collect();
+    let mut waiting = tickets(root);
+    waiting.retain(|t| !dead.contains(&t.pid));
+    let next = (!waiting.is_empty()).then(|| held(root, rule, &measure(), &run, &waiting, now));
+    Some(HeavyQueue { running, next })
+}
+
+/// The files of `d`, when every one can be read; `None` says a count of them would be wrong. A
+/// missing dir or file is no job: the dir goes with its last one.
+fn readable(d: &Path) -> Option<Vec<PathBuf>> {
+    let listed = match std::fs::read_dir(d) {
+        Ok(listed) => listed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut out = Vec::new();
+    for file in listed {
+        let path = file.ok()?.path();
+        match std::fs::read(&path) {
+            Ok(_) => out.push(path),
+            // It ended between the listing and here.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Whether `token` — this process's `AGENT_FLEET_HEAVY` — names a live running job: then
@@ -828,7 +1060,8 @@ fn prune(root: &Path, now: i64) {
         }
     }
     for p in entries(&waiting_dir(root)) {
-        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
+        if seat(&p).is_none_or(|(pid, started, id)| crate::scan::gone(pid, started, id.as_deref()))
+        {
             // Counted from the waiter's last look, not from this pass: with nobody else
             // queued, this pass may come hours after it ended.
             let seen = mtime_secs(&p).filter(|t| now - t < PLACE_KEPT_S);
@@ -840,7 +1073,8 @@ fn prune(root: &Path, now: i64) {
     }
     let rdir = dir(root).join("running");
     for p in entries(&rdir) {
-        if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
+        if seat(&p).is_none_or(|(pid, started, id)| crate::scan::gone(pid, started, id.as_deref()))
+        {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -884,33 +1118,16 @@ fn seat(p: &Path) -> Option<(u32, Option<i64>, Option<String>)> {
     Some((pid, started, line(p, 6).filter(|s| !s.is_empty())))
 }
 
-/// `pid`'s start as `<boot id> <ticks since boot>`, which a stepped clock leaves alone; `None`
-/// off Linux.
-fn boot_identity(pid: u32) -> Option<String> {
-    let start = crate::platform::boot_start(pid)?;
-    Some(format!("{} {}", start.boot_id, start.ticks))
-}
-
-/// A pid that is gone, or whose process start moved on (a reused pid), is a dead mark. The
-/// boot identity decides where the mark has one: the start as a time of day moves with the clock.
-fn gone(pid: u32, started: Option<i64>, identity: Option<&str>) -> bool {
-    if !crate::scan::alive(pid) {
-        return true;
-    }
-    if let (Some(was), Some(now)) = (identity, boot_identity(pid)) {
-        return was != now;
-    }
-    matches!(
-        (started, crate::scan::started_of(pid)),
-        (Some(was), Some(now)) if was != now.timestamp()
-    )
-}
-
 struct Ticket {
     pid: u32,
     at: i64,
     gate: bool,
     scope: Option<String>,
+}
+
+/// How many wait for the machine.
+pub(crate) fn waiting(root: &Path) -> usize {
+    tickets(root).len()
 }
 
 impl Ticket {
@@ -984,33 +1201,20 @@ fn running(root: &Path) -> Vec<Job> {
 /// the recorded start, the proof `prune` goes by. It only reads. `None` when the marks cannot be
 /// read, which is not the same as none running.
 pub fn running_count(root: &Path) -> Option<u32> {
-    // The dir goes with its last job, so a missing one is no job.
-    let marks = match std::fs::read_dir(dir(root).join("running")) {
-        Ok(marks) => marks,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
-        Err(_) => return None,
-    };
-    let mut n = 0;
-    for mark in marks {
-        let path = mark.ok()?.path();
-        match std::fs::read(&path) {
-            Ok(_) => {}
-            // Its job ended between the listing and here.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        }
-        if seat(&path).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref())) {
-            n += 1;
-        }
-    }
-    Some(n)
+    let alive = readable(&dir(root).join("running"))?
+        .iter()
+        .filter_map(|p| seat(p))
+        .filter(|(pid, started, id)| !crate::scan::gone(*pid, *started, id.as_deref()))
+        .count();
+    Some(alive as u32)
 }
 
 /// The jobs that run now, by the proof `running_count` goes by. It only reads.
 pub fn jobs(root: &Path) -> Vec<Job> {
     let alive = |pid: &u32| {
         let mark = dir(root).join("running").join(pid.to_string());
-        seat(&mark).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref()))
+        seat(&mark)
+            .is_some_and(|(pid, started, id)| !crate::scan::gone(pid, started, id.as_deref()))
     };
     running(root)
         .into_iter()
@@ -1031,7 +1235,7 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
             one_line(scope),
             one_line(cwd),
             started(pid),
-            boot_identity(pid).unwrap_or_default()
+            crate::scan::boot_identity(pid).unwrap_or_default()
         ),
     )?;
     stamp(&t, at.timestamp());
@@ -1057,7 +1261,7 @@ fn mark(pid: u32, scope: &str, cwd: &str, admitted: DateTime<Utc>, token: &str) 
         started(pid),
         admitted.timestamp(),
         one_line(token),
-        boot_identity(pid).unwrap_or_default()
+        crate::scan::boot_identity(pid).unwrap_or_default()
     )
 }
 
@@ -1162,6 +1366,85 @@ mod tests {
         DateTime::from_timestamp(s, 0).unwrap()
     }
 
+    /// #2598: the host's report of the queue: every running job, its command line cut, what
+    /// holds the oldest waiter, and no field at all when a file cannot be read.
+    #[test]
+    fn the_report_names_every_job_and_says_nothing_when_a_file_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let unasked = || -> Measure { panic!("nothing waits: the machine is not measured") };
+        let empty = queue(root, &rule(), unasked, 100).unwrap();
+        assert_eq!(empty, HeavyQueue::default());
+
+        let marks = dir(root).join("running");
+        std::fs::create_dir_all(&marks).unwrap();
+        let jobs: Vec<Sleeper> = (0..7).map(|_| Sleeper::new()).collect();
+        let long = "cargo test --token=s3cret /home/u/x";
+        let cwd = "/home/u/.herdr/worktrees/agent-fleet/s-1234";
+        for (n, job) in jobs.iter().enumerate() {
+            let m = mark(job.pid(), long, cwd, at(50 - n as i64), "t");
+            std::fs::write(marks.join(job.pid().to_string()), m).unwrap();
+        }
+        let q = queue(root, &rule(), unasked, 100).unwrap();
+        assert_eq!(q.running.len(), 7);
+        assert_eq!(q.running[0].pid, jobs[6].pid(), "oldest first");
+        assert_eq!(q.running[0].scope.as_deref(), Some("cargo test"));
+        let said = serde_json::to_string(&q).unwrap();
+        assert!(!said.contains("s3cret"), "{said}");
+        // What a report grows by with seven jobs: said in #2598's PR.
+        let bytes = serde_json::to_string(&q).unwrap().len();
+        assert!(bytes < 2000, "{bytes} bytes");
+
+        let waiter = Sleeper::new();
+        enqueue(root, waiter.pid(), "cargo test", cwd, at(60)).unwrap();
+        let floor = Rule {
+            min_memory_free: 1,
+            ..rule()
+        };
+        let q = queue(root, &floor, short_of_memory, 100).unwrap();
+        let next = q.next.unwrap();
+        assert!(next.contains("when more memory is free"), "{next}");
+
+        // A mark that cannot be read: a directory in its place.
+        std::fs::create_dir(marks.join("1")).unwrap();
+        assert_eq!(queue(root, &rule(), unasked, 100), None);
+    }
+
+    #[test]
+    fn a_command_line_is_shown_without_its_arguments() {
+        for (line, shown) in [
+            ("cargo test --bin x -- token", "cargo test"),
+            ("bun run build --key s3cret", "bun run build"),
+            ("cargo run s3cret", "cargo run"),
+            ("/home/u/bin/deploy s3cret", "deploy"),
+            ("sh -c TOKEN=s3cret make", "sh"),
+            ("env A=one two cargo test", "env"),
+            ("TOKEN=s3cret cargo test", "env"),
+            ("git https://u:s3cret@host/r", "git"),
+            ("cargo s3cret", "cargo"),
+        ] {
+            assert_eq!(harmless(line), shown, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_report_names_the_twenty_oldest_jobs_of_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let marks = dir(root).join("running");
+        std::fs::create_dir_all(&marks).unwrap();
+        let jobs: Vec<Sleeper> = (0..21).map(|_| Sleeper::new()).collect();
+        for (n, job) in jobs.iter().enumerate() {
+            let m = mark(job.pid(), "cargo test", "/w", at(50 - n as i64), "t");
+            std::fs::write(marks.join(job.pid().to_string()), m).unwrap();
+        }
+        let q = queue(root, &rule(), calm, 100).unwrap();
+        assert_eq!(q.running.len(), 20);
+        assert_eq!(q.running[0].pid, jobs[20].pid(), "oldest first");
+        assert!(q.running.iter().all(|j| j.pid != jobs[0].pid()), "youngest");
+        assert_eq!(running_count(root), Some(21));
+    }
+
     #[test]
     fn running_count_counts_live_marks_only_and_removes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1201,6 +1484,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 0,
+            min_battery: 30,
         }
     }
 
@@ -1214,6 +1498,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1227,6 +1512,7 @@ mod tests {
             swap_total: 0,
             swap_counts: true,
             pressed: false,
+            on_battery: None,
         }
     }
 
@@ -1271,12 +1557,14 @@ mod tests {
         update_last: false,
         max_load_per_core: 0.0,
         min_memory_free: 1,
+        min_battery: 30,
     };
 
     /// A machine where jobs overlap, so a build waits by age and may go beside one.
     const OVERLAPPING: Rule = Rule {
         max_load_per_core: 0.5,
         min_memory_free: 1,
+        min_battery: 30,
         update_last: false,
     };
 
@@ -1673,7 +1961,7 @@ mod tests {
             std::fs::remove_file(dir(root).join("running").join(jobs[i].pid().to_string())).unwrap()
         };
         let said = |l: f64, s: i64| list(root, &rule(), &load(l), s).unwrap().pop().unwrap();
-        assert!(said(3.0, 1100).contains("ceiling 3.00 (the merge gate's)"));
+        assert!(said(3.0, 1100).contains("under 3.00 needed (the merge gate's higher limit)"));
         assert!(!pass(root, &w[1], GATE, &jobs[1], load(3.0), 1100));
         assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), 1100));
         assert!(pass(root, &w[1], GATE, &jobs[1], load(2.5), 1100));
@@ -1686,7 +1974,7 @@ mod tests {
         // Fifteen minutes in the queue: now the gates wait for it, and it for the load.
         let late = 1000 + RELEASE_AFTER_S;
         let held = said(2.5, late);
-        assert!(held.ends_with("ceiling 2.00"), "{held}");
+        assert!(held.ends_with("under 2.00 needed."), "{held}");
         assert!(!pass(root, &w[3], GATE, &jobs[3], load(2.5), late));
         assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), late));
         assert!(!pass(
@@ -1719,15 +2007,19 @@ mod tests {
             lines[1],
             format!("waiting 1m10s pid {}: cargo clippy", b.pid())
         );
-        assert!(lines[2].starts_with("nothing holds"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("The next one starts within"),
+            "{lines:?}"
+        );
         let soon = list(root, &rule(), &calm(), 201).unwrap();
-        assert!(soon[2].contains("gap between starts: 2 s left"), "{soon:?}");
-        assert!(said(busy())[2].contains("held by load"));
+        assert!(soon[2].contains("starts in 2 s:"), "{soon:?}");
+        assert!(said(busy())[2].contains("less busy"));
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
-        assert!(said(low)[2].contains("held by memory"));
+        assert!(said(low)[2].contains("more memory is free"));
     }
 
     /// #2374: the host's next try may stand behind a merge gate for long.
@@ -1761,6 +2053,7 @@ mod tests {
             enqueue(root, younger.pid(), "b", "/w", at(150)).unwrap();
             let low = Measure {
                 pressed: true,
+                on_battery: None,
                 ..calm()
             };
             // Its last look, long after it queued: the five minutes count from here.
@@ -1802,6 +2095,7 @@ mod tests {
         cut.stop();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         let pid = job.pid();
@@ -1823,6 +2117,7 @@ mod tests {
         enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(200)).unwrap();
         let low = Measure {
             pressed: true,
+            on_battery: None,
             ..calm()
         };
         assert!(!pass(root, &gate, "agent-fleet merge x", &job, low, 300));
@@ -1836,6 +2131,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rule = Rule {
+            min_battery: 30,
             update_last: false,
             max_load_per_core: 1.5,
             min_memory_free: crate::fleet_config::disk_floor_bytes(
@@ -2000,6 +2296,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 100,
+            min_battery: 30,
         };
         let short = || Measure {
             memory_free: Some(99),
@@ -2046,6 +2343,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 10,
+            min_battery: 30,
         };
         let full = |free| Measure {
             memory_free: Some(free),
@@ -2079,6 +2377,7 @@ mod tests {
         // The system's own word counts whatever is free.
         let pressed = Measure {
             pressed: true,
+            on_battery: None,
             ..mac(80)
         };
         assert!(pressed.under_floor(&floor));
@@ -2161,11 +2460,15 @@ mod tests {
     #[test]
     fn a_stepped_clock_does_not_take_a_live_job_for_dead() {
         let job = Sleeper::new();
-        let id = boot_identity(job.pid()).unwrap();
-        assert!(!gone(job.pid(), Some(1), Some(&id)));
-        assert!(gone(job.pid(), Some(1), Some("another-boot 1")));
+        let id = crate::scan::boot_identity(job.pid()).unwrap();
+        assert!(!crate::scan::gone(job.pid(), Some(1), Some(&id)));
+        assert!(crate::scan::gone(
+            job.pid(),
+            Some(1),
+            Some("another-boot 1")
+        ));
         assert!(
-            gone(job.pid(), Some(1), None),
+            crate::scan::gone(job.pid(), Some(1), None),
             "an older mark has only the time"
         );
     }
@@ -2195,6 +2498,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         assert_eq!(
             take(
@@ -2228,6 +2532,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 2.0,
             min_memory_free: 1_000_000_000,
+            min_battery: 30,
         };
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
         let j1 = Sleeper::new();
@@ -2472,6 +2777,7 @@ mod tests {
             update_last: false,
             max_load_per_core: 0.0,
             min_memory_free: 0,
+            min_battery: 30,
         };
         let (a, b) = (Sleeper::new(), Sleeper::new());
         let (pa, pb) = (a.pid(), b.pid());
@@ -2624,5 +2930,75 @@ mod tests {
         let long = vec!["x".repeat(300)];
         assert_eq!(scope(&long).chars().count(), 200);
         assert_eq!(scope(&["a\nb".into()]), "a b");
+    }
+
+    /// #2472: on a low battery nothing starts, also not by waiting long or as a self-update's
+    /// build; on AC, unread, or charged enough, the queue is as it was.
+    #[test]
+    fn a_low_battery_holds_every_job_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = Sleeper::new();
+        let at_charge = |on_battery| Measure {
+            on_battery,
+            ..calm()
+        };
+        let low = at_charge(Some(29));
+        assert!(!looks(root, &job, "cargo test", false, low, 100));
+        assert!(!looks(
+            root,
+            &job,
+            "cargo test",
+            false,
+            low,
+            100 + RELEASE_AFTER_S
+        ));
+        assert!(low.why(&rule()).contains("min_battery_percent = 0"));
+        // Only the queue asks the battery: an agent's return after a crash does not.
+        assert!(room(&rule(), &at_charge(Some(5))).is_ok());
+        for fine in [None, Some(30), Some(80)] {
+            assert!(at_charge(fine).battery_low(&rule()).is_none(), "{fine:?}");
+        }
+        let off = Rule {
+            min_battery: 0,
+            ..rule()
+        };
+        assert!(at_charge(Some(1)).battery_low(&off).is_none());
+        let build = Sleeper::new();
+        let other = tempfile::tempdir().unwrap();
+        assert!(ONE_AT_A_TIME.builds_last());
+        assert!(!looks(other.path(), &build, BUILD_SCOPE, false, low, 100));
+        assert!(looks(other.path(), &build, BUILD_SCOPE, false, calm(), 200));
+    }
+
+    #[test]
+    fn the_battery_is_asked_once_for_all_in_half_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fleet/power.json");
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(crate::platform::Power {
+                on_battery: true,
+                percent: 12,
+            })
+        };
+        for now in [100, 110, 129] {
+            assert_eq!(on_battery(&file, now, ask), Some(12));
+        }
+        assert_eq!(asked.get(), 1);
+        assert_eq!(on_battery(&file, 130, ask), Some(12));
+        assert_eq!(asked.get(), 2);
+        // One that cannot be read is on AC, and is not asked again at once either.
+        assert_eq!(on_battery(&file, 200, || None), None);
+        assert_eq!(on_battery(&file, 201, ask), None);
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_waiter_speaks_again_only_when_the_battery_comes_to_hold_it() {
+        let mut said = Said::default();
+        let spoke = [false, false, true, true, false, true].map(|b| said.again(b));
+        assert_eq!(spoke, [true, false, true, false, false, false]);
     }
 }

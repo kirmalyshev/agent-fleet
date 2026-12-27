@@ -124,6 +124,48 @@ pub struct Task {
     /// What the forge last said of its record (#2573); none yet is `open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<crate::event::TaskRecord>,
+    /// When it is due (#2656). It outlives the task's end: a reopened one is due as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<Due>,
+    /// The assignment a `task.unassigned` ended, for as long as it is the newest: an owner
+    /// that gave the task up, not one that only went down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub let_go: Option<String>,
+}
+
+/// A due time, the `task.due` that set it, and whom it has rung.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Due {
+    pub at: DateTime<Utc>,
+    pub set: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<Rung>,
+}
+
+/// The newest day past due that was rung for, and who heard it then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Rung {
+    /// Whole days of 24 hours past the due time.
+    pub day: i64,
+    /// `<recipient> <assignment>` of each ring of that day.
+    pub heard: BTreeSet<String>,
+}
+
+/// One ring a due task asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DueRing {
+    pub task: String,
+    pub project: String,
+    pub to: String,
+    pub text: String,
+}
+
+/// Whether a due task's ring can go to an agent.
+enum Hears {
+    Yes(String),
+    /// Away for a moment: a restart, a comeback, a start not answered yet.
+    Wait,
+    No,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -171,9 +213,19 @@ impl Serialize for Task {
         if let Some(record) = &self.record {
             out.serialize_entry("record", record)?;
         }
+        if let Some(due) = &self.due {
+            out.serialize_entry("due", due)?;
+        }
+        if let Some(let_go) = &self.let_go {
+            out.serialize_entry("let_go", let_go)?;
+        }
         out.serialize_entry("state", &self.state())?;
         out.end()
     }
+}
+
+fn heard_as(to: &str, t: &Task) -> String {
+    format!("{to} {}", t.attempt().unwrap_or_default())
 }
 
 /// Appended to a refusal for a missing `re`: the writer is a build from before task attempts (#606).
@@ -273,6 +325,10 @@ struct TaskJson {
     created_by: Option<String>,
     #[serde(default)]
     record: Option<crate::event::TaskRecord>,
+    #[serde(default)]
+    due: Option<Due>,
+    #[serde(default)]
+    let_go: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -300,6 +356,8 @@ impl<'de> Deserialize<'de> for Task {
             goal: t.goal,
             created_by: t.created_by,
             record: t.record,
+            due: t.due,
+            let_go: t.let_go,
         })
     }
 }
@@ -353,6 +411,16 @@ impl Task {
             TaskPhase::Orphaned { released_at, .. } => Some(*released_at),
             _ => None,
         }
+    }
+
+    /// Who held it last: also once it was given back (#2576), when no phase names an owner and
+    /// `before` alone does.
+    fn last_held(&self) -> Option<&str> {
+        let given_back = || match self.phase {
+            TaskPhase::Queued => self.before.as_ref().map(|b| b.agent.as_str()),
+            _ => None,
+        };
+        self.owner_or_last_owner().or_else(given_back)
     }
 
     /// The owner while the task is open, or the owner it finished with. This is the view the
@@ -488,6 +556,8 @@ pub(crate) fn task_for_test(
         goal: None,
         created_by: None,
         record: None,
+        due: None,
+        let_go: None,
     }
 }
 
@@ -592,12 +662,121 @@ impl State {
         text
     }
 
+    /// The rings open tasks past their due time ask for at `now` (#2656): one for each whole
+    /// day of 24 hours since the due time, to the owner, else the task's lead, else the
+    /// coordinator, whoever of them is an agent in the fleet tree. One that is away for a moment
+    /// is waited for. Who has heard a day is not asked again.
+    pub fn due_rings(&self, now: DateTime<Utc>) -> Vec<DueRing> {
+        let mut out = Vec::new();
+        for (tid, t) in &self.tasks {
+            let Some(due) = &t.due else { continue };
+            if t.state().is_terminal() || now < due.at {
+                continue;
+            }
+            let owner = match &t.phase {
+                TaskPhase::Owned { owner, .. } => Some(owner),
+                TaskPhase::Orphaned {
+                    last_owner,
+                    assignment,
+                    ..
+                } if t.let_go.as_ref() != Some(assignment) => Some(last_owner),
+                _ => None,
+            };
+            let mut to = None;
+            let mut wait = false;
+            for id in [owner, t.lead.as_ref()].into_iter().flatten() {
+                match self.hears(id, now) {
+                    Hears::Yes(id) => to = Some(id),
+                    Hears::Wait => wait = true,
+                    Hears::No => continue,
+                }
+                break;
+            }
+            if wait {
+                continue;
+            }
+            let Some(to) = to.or_else(|| self.coordinator().map(str::to_string)) else {
+                continue;
+            };
+            let day = (now - due.at).num_days();
+            let heard = due.rung.as_ref().is_some_and(|r| {
+                day < r.day || day == r.day && r.heard.contains(&heard_as(&to, t))
+            });
+            if heard {
+                continue;
+            }
+            let mut text = format!(
+                "due since {}: {}",
+                due.at.format("%Y-%m-%dT%H:%MZ"),
+                t.title
+            );
+            if let Some((_, b)) = self.holding(tid).next() {
+                text += &format!(" (blocked: {})", b.what);
+            }
+            text += &format!(". Ended: agent-fleet task done {tid}");
+            out.push(DueRing {
+                task: tid.clone(),
+                project: t.project.clone(),
+                to,
+                text,
+            });
+        }
+        out
+    }
+
+    fn hears(&self, id: &str, now: DateTime<Utc>) -> Hears {
+        use crate::presence::Life;
+        let id = self.current(id);
+        match self.life(id, now) {
+            Life::Up | Life::Retiring if !self.outside_tree(id) => Hears::Yes(id.to_string()),
+            Life::Requested { .. } | Life::Down { .. } => Hears::Wait,
+            Life::Unknown if crate::state::find_spawn(self, id).is_some() => Hears::Wait,
+            _ => Hears::No,
+        }
+    }
+
+    /// The hub's ring of a due task, as the log holds it: who heard which day.
+    pub(super) fn note_due_ring(&mut self, task: &str, to: &str, at: DateTime<Utc>) {
+        let Some(t) = self.tasks.get_mut(task) else {
+            return;
+        };
+        let heard = heard_as(to, t);
+        let Some(due) = t.due.as_mut().filter(|d| d.at <= at) else {
+            return;
+        };
+        let day = (at - due.at).num_days();
+        let rung = due.rung.get_or_insert_with(|| Rung {
+            day,
+            heard: BTreeSet::new(),
+        });
+        if day > rung.day {
+            rung.day = day;
+            rung.heard.clear();
+        }
+        if day == rung.day {
+            rung.heard.insert(heard);
+        }
+    }
+
     /// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-    /// recipient) is answered once the lead told it something since; that is no hold.
+    /// recipient) is answered once its lead chain told it something since; that is no hold. A
+    /// letter of anybody else answers nothing.
     pub(crate) fn blocker_answered(&self, id: &str, b: &Blocker) -> bool {
         b.by == id
             && b.owner.as_deref().is_some_and(|o| self.is_lead_of(o, id))
-            && self.told.get(id).is_some_and(|t| *t > b.since)
+            && self.lead_told.get(id).is_some_and(|t| *t > b.since)
+    }
+
+    /// The open blockers that hold `task`, by their ids: not a question its lead has answered.
+    /// The one rule of "blocked by a blocker" for `doctor`, the goals, the board and the rest
+    /// (#2714); a task is also blocked while a dependency is unfinished.
+    pub(crate) fn holding<'a>(
+        &'a self,
+        task: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a Blocker)> {
+        (self.blockers.iter()).filter(move |(_, b)| {
+            b.task.as_deref() == Some(task) && !self.blocker_answered(&b.by, b)
+        })
     }
 
     /// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the
@@ -645,17 +824,14 @@ impl State {
                 }
                 let asked = self.asks.values().filter_map(|a| a.open()).any(|a| {
                     // A question addressed to an agent (#1750) is not one a person holds.
-                    a.addressee.is_none()
+                    self.asked_of(a).is_none()
                         && a.task.as_deref() == Some(id)
                         && (a.by == root || Some(a.by.as_str()) == owner)
                 });
                 let led = owner
                     .filter(|o| *o != root)
                     .is_some_and(|o| lead_up(o) || self.chain(o).into_iter().any(lead_up));
-                let blocked = self.blockers.values().any(|b| {
-                    b.task.as_deref() == Some(id)
-                        && !owner.is_some_and(|o| self.blocker_answered(o, b))
-                });
+                let blocked = self.holding(id).next().is_some();
                 let dep = t
                     .blocked_by
                     .iter()
@@ -702,7 +878,7 @@ impl State {
             .roles
             .get(agent)
             .is_some_and(|r| r.level == crate::event::Level::Implementer);
-        let owns = self.tasks.get(task).and_then(|t| t.owner_or_last_owner()) == Some(agent);
+        let owns = self.tasks.get(task).and_then(|t| t.last_held()) == Some(agent);
         let lead = self.chain(agent).contains(&by)
             || self
                 .roles
@@ -1281,6 +1457,8 @@ impl State {
             goal: None,
             created_by: None,
             record: None,
+            due: None,
+            let_go: None,
         })
     }
 }
@@ -1330,13 +1508,16 @@ impl State {
                     {
                         let given = self.gives_tasks(&e.actor, &d.agent);
                         let t = self.task_mut(id, &e.project, ts);
-                        let last = t.owner_or_last_owner().map(str::to_string);
+                        let last = t.last_held().map(str::to_string);
                         t.before = match (last, t.before.take()) {
                             // It took the task itself, and is now given it.
-                            (Some(last), was) if last == d.agent => was.map(|b| OwnedBefore {
-                                given: b.given || given,
-                                ..b
-                            }),
+                            // Not from itself: once given back, `was` names it.
+                            (Some(last), was) if last == d.agent => {
+                                was.filter(|b| b.agent != last).map(|b| OwnedBefore {
+                                    given: b.given || given,
+                                    ..b
+                                })
+                            }
                             (Some(agent), _) => Some(OwnedBefore { agent, given }),
                             (None, _) => None,
                         };
@@ -1367,7 +1548,21 @@ impl State {
                     {
                         let t = self.task_mut(id, &e.project, ts);
                         let before_state = t.state();
+                        // #2576: given back, it still says whom it is taken over from.
+                        if let (TaskPhase::Queued, TaskPhase::Orphaned { last_owner, .. }) =
+                            (&next, &t.phase)
+                        {
+                            t.before = Some(OwnedBefore {
+                                agent: last_owner.clone(),
+                                given: false,
+                            });
+                        }
                         if next != t.phase {
+                            if matches!(k, Known::TaskUnassigned(_))
+                                && let TaskPhase::Orphaned { assignment, .. } = &next
+                            {
+                                t.let_go = Some(assignment.clone());
+                            }
                             t.phase = next;
                             if t.state() != before_state {
                                 t.since = ts;
@@ -1391,6 +1586,20 @@ impl State {
                     && d.may_follow(t.record.as_ref())
                 {
                     t.record = Some(d.clone());
+                }
+            }
+            Known::TaskDue(d) => {
+                // Whoever may say which goal a task hangs on may say when it is due.
+                let may = |t: &Task| self.may_set_goal(&e.actor, t);
+                let id = e.task.as_deref().unwrap_or_default();
+                if self.tasks.get(id).is_some_and(may)
+                    && let Some(t) = self.tasks.get_mut(id)
+                {
+                    t.due = d.due.map(|at| Due {
+                        at,
+                        set: e.id.clone(),
+                        rung: None,
+                    });
                 }
             }
             Known::DepRemoved(d) => {
@@ -4163,5 +4372,270 @@ mod tests {
         }
         assert!(s.tasks.contains_key("task:app/7"));
         assert!(s.tasks.contains_key("task:default/7"));
+    }
+
+    /// A lead, a peer and `a` under it, which put a question about `task:p/1` to the lead; then a
+    /// letter from `by`.
+    fn answered_by(by: &str) -> State {
+        let (lead, peer, a) = ("agent:h/s/lead", "agent:h/s/peer", "agent:h/s/a");
+        let mut s = State::default();
+        let mut at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let mut put = |s: &mut State, by: &str, kind: &str, data: serde_json::Value| {
+            at += chrono::Duration::minutes(1);
+            let actor = by.split(':').next().unwrap();
+            let e = serde_json::json!({"id": crate::event::new_id(), "v": 1, "ts": at,
+                "actor": {"kind": actor, "id": by}, "project": "p", "type": kind, "data": data});
+            // A letter names no task.
+            let mut e = e;
+            if kind.starts_with("task.") || kind == "blocker.raised" {
+                e["task"] = serde_json::json!("task:p/1");
+            }
+            s.apply(&serde_json::from_value(e).unwrap());
+        };
+        for (agent, level, above) in [
+            (lead, "domain-lead", None),
+            (peer, "implementer", Some(lead)),
+            (a, "implementer", Some(lead)),
+        ] {
+            let up = serde_json::json!({"agent": agent, "host": "h", "state": "idle"});
+            put(&mut s, "host:h", "agent.up", up);
+            let role = serde_json::json!({"agent": agent, "level": level, "lead": above});
+            put(&mut s, "host:h", "agent.role", role);
+        }
+        let work = serde_json::json!({"agent": a});
+        put(&mut s, lead, "task.assigned", work);
+        let asked = serde_json::json!({"what": "which one?", "owner": lead});
+        put(&mut s, a, "blocker.raised", asked);
+        let letter = serde_json::json!({"to": a, "kind": "FYI", "ref": "x", "text": "t"});
+        put(&mut s, by, "msg.sent", letter);
+        s
+    }
+
+    /// #2714: only the lead chain's letter answers a question put to the lead.
+    #[test]
+    fn only_the_lead_chain_answers_a_blocked_question() {
+        let held = |by| answered_by(by).holding("task:p/1").count();
+        assert_eq!(held("agent:h/s/peer"), 1, "a peer's letter is no answer");
+        assert_eq!(held("agent:h/s/lead"), 0, "its lead's is");
+    }
+
+    /// #2714: an answered question blocks nothing anywhere: not the goals' numbers, not the board.
+    #[test]
+    fn an_answered_question_blocks_neither_the_goals_nor_the_board() {
+        for (by, blocked) in [("agent:h/s/peer", true), ("agent:h/s/lead", false)] {
+            let s = answered_by(by);
+            let row = s.task_row("task:p/1", &s.tasks["task:p/1"]);
+            assert_eq!(
+                row == Some(crate::state::TaskRow::Blocked),
+                blocked,
+                "goals: {row:?}"
+            );
+            let shown = s.board_projection(chrono::DateTime::UNIX_EPOCH, false);
+            assert_eq!(!shown.blockers.is_empty(), blocked, "board");
+        }
+    }
+
+    const ROOT: &str = "agent:h/s/root";
+    const LEAD: &str = "agent:h/s/lead";
+    const OWNER: &str = "agent:other/s/own";
+
+    fn due_ev(at: Option<&str>) -> Event {
+        due_by(LEAD, at)
+    }
+
+    fn due_by(actor: &str, at: Option<&str>) -> Event {
+        let data = match at {
+            Some(at) => serde_json::json!({ "due": at }),
+            None => serde_json::json!({}),
+        };
+        let d: TaskDue = serde_json::from_value(data).unwrap();
+        from(actor, Known::TaskDue(d)).task("task:p/1").into_event()
+    }
+
+    /// Due `ago` before now.
+    fn due_since(s: &mut State, ago: chrono::Duration) {
+        s.apply(&due_ev(Some(&(Utc::now() - ago).to_rfc3339())));
+    }
+
+    fn down(s: &mut State, agent: &str) {
+        let down = AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        };
+        s.apply(&ev(ActorKind::Host, Known::AgentDown(down)).into_event());
+    }
+
+    fn when(t: &str) -> DateTime<Utc> {
+        t.parse().unwrap()
+    }
+
+    /// A fleet with a coordinator, a lead under it, and `task:p/1` that the lead's agent owns.
+    fn fleet() -> State {
+        use crate::state::tests::role_led;
+        let mut s = State::default();
+        for id in [ROOT, LEAD, OWNER] {
+            s.apply(&up_ev(id));
+        }
+        s.apply(&role(ROOT, Level::RootCoordinator));
+        s.apply(&role_led(LEAD, Level::DomainLead, Some(ROOT)));
+        s.apply(&role_led(OWNER, Level::Implementer, Some(LEAD)));
+        let title = TaskCreated {
+            title: "renew".into(),
+            url: None,
+        };
+        s.apply(&agent_ev(Known::TaskCreated(title)).into_event());
+        let to = TaskAssigned {
+            agent: OWNER.into(),
+            lead: Some(LEAD.into()),
+            expect: None,
+        };
+        s.apply(
+            &from(LEAD, Known::TaskAssigned(to))
+                .task("task:p/1")
+                .into_event(),
+        );
+        s
+    }
+
+    fn heard(s: &State, now: DateTime<Utc>) -> Vec<String> {
+        s.due_rings(now).into_iter().map(|r| r.to).collect()
+    }
+
+    /// #2656: a due time given with any zone is kept in UTC, and one with no zone is no event.
+    #[test]
+    fn a_due_time_needs_a_zone_and_is_kept_in_utc() {
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T05:00:00+02:00")));
+        let due = s.tasks["task:p/1"].due.clone().unwrap();
+        assert_eq!(due.at, when("2026-03-02T03:00:00Z"));
+        let zoneless = serde_json::json!({ "due": "2026-03-02T05:00:00" });
+        assert!(serde_json::from_value::<TaskDue>(zoneless).is_err());
+        s.apply(&due_ev(None));
+        assert_eq!(s.tasks["task:p/1"].due, None);
+    }
+
+    /// A state saved before loads, and a task with no due time is written as it always was.
+    #[test]
+    fn a_task_without_a_due_time_reads_and_writes_as_before() {
+        let s = fleet();
+        let written = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        assert!(written.get("due").is_none());
+        let back: Task = serde_json::from_value(written).unwrap();
+        assert_eq!(back.due, None);
+        let mut s = fleet();
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        let t = &s.tasks["task:p/1"];
+        let back: Task = serde_json::from_value(serde_json::to_value(t).unwrap()).unwrap();
+        assert_eq!(back.due, t.due);
+    }
+
+    #[test]
+    fn a_due_task_rings_its_owner_once_for_each_whole_day_past_due() {
+        let mut s = fleet();
+        assert!(
+            heard(&s, when("2030-01-01T00:00:00Z")).is_empty(),
+            "no due time"
+        );
+        s.apply(&due_ev(Some("2026-03-02T03:00:00Z")));
+        assert!(heard(&s, when("2026-03-02T02:59:59Z")).is_empty());
+        let rung = |s: &mut State, at: &str| s.note_due_ring("task:p/1", OWNER, when(at));
+        assert_eq!(heard(&s, when("2026-03-02T03:00:00Z")), [OWNER]);
+        rung(&mut s, "2026-03-02T04:00:00Z");
+        assert!(
+            heard(&s, when("2026-03-03T02:59:59Z")).is_empty(),
+            "one day, one ring"
+        );
+        // A clock stepped back over the due time itself, and forward again.
+        assert!(heard(&s, when("2026-03-02T02:00:00Z")).is_empty());
+        assert!(heard(&s, when("2026-03-02T03:30:00Z")).is_empty());
+        assert_eq!(heard(&s, when("2026-03-03T03:00:00Z")), [OWNER]);
+        // After an outage: one ring, for the day it is.
+        rung(&mut s, "2026-03-09T12:00:00Z");
+        assert!(heard(&s, when("2026-03-04T12:00:00Z")).is_empty());
+        assert!(heard(&s, when("2026-03-10T02:00:00Z")).is_empty());
+        assert_eq!(heard(&s, when("2026-03-10T03:00:00Z")), [OWNER]);
+    }
+
+    #[test]
+    fn only_who_may_set_a_tasks_goal_sets_its_due_time() {
+        let mut s = fleet();
+        let stranger = "agent:h/s/stranger";
+        s.apply(&up_ev(stranger));
+        s.apply(&due_by(stranger, Some("2026-03-02T03:00:00Z")));
+        assert_eq!(s.tasks["task:p/1"].due, None);
+        for actor in [OWNER, LEAD, ROOT] {
+            s.apply(&due_by(actor, None));
+            s.apply(&due_by(actor, Some("2026-03-02T03:00:00Z")));
+            assert!(s.tasks["task:p/1"].due.is_some(), "{actor}");
+        }
+    }
+
+    #[test]
+    fn an_owner_away_for_a_moment_is_waited_for_and_a_gone_one_is_the_leads() {
+        let mut s = fleet();
+        due_since(&mut s, chrono::Duration::days(3));
+        assert_eq!(heard(&s, Utc::now()), [OWNER]);
+        down(&mut s, OWNER);
+        assert!(heard(&s, Utc::now()).is_empty(), "a restart rings nobody");
+        // Started again after the day's due time: its own, though the down released the task.
+        s.apply(&up_ev(OWNER));
+        assert_eq!(heard(&s, Utc::now()), [OWNER]);
+        down(&mut s, OWNER);
+        let later = Utc::now() + chrono::Duration::hours(2);
+        assert_eq!(heard(&s, later), [LEAD]);
+        // No lead either: the coordinator.
+        down(&mut s, LEAD);
+        assert_eq!(heard(&s, later), [ROOT]);
+    }
+
+    #[test]
+    fn a_task_given_up_or_owned_by_a_person_is_the_leads() {
+        let mut s = fleet();
+        due_since(&mut s, chrono::Duration::days(3));
+        let release = TaskUnassigned { reason: None };
+        let mut e = from(OWNER, Known::TaskUnassigned(release)).task("task:p/1");
+        e.re = s.tasks["task:p/1"].attempt().map(str::to_string);
+        s.apply(&e.into_event());
+        assert!(s.tasks["task:p/1"].let_go.is_some());
+        assert_eq!(heard(&s, Utc::now()), [LEAD]);
+        s.tasks.get_mut("task:p/1").unwrap().phase = TaskPhase::Owned {
+            owner: "human:op".into(),
+            assignment: "a".into(),
+            assigned_at: Utc::now(),
+            sub: OpenTaskState::Working,
+        };
+        assert_eq!(heard(&s, Utc::now()), [LEAD]);
+    }
+
+    #[test]
+    fn a_blocked_task_still_rings_and_an_ended_one_is_silent() {
+        let mut s = fleet();
+        due_since(&mut s, chrono::Duration::days(3));
+        let blocker = BlockerRaised {
+            what: "the key".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+        };
+        s.apply(
+            &from(OWNER, Known::BlockerRaised(blocker))
+                .task("task:p/1")
+                .into_event(),
+        );
+        let ring = &s.due_rings(Utc::now())[0];
+        assert!(ring.text.contains("(blocked: the key)"), "{}", ring.text);
+        let due = s.tasks["task:p/1"].due.clone();
+        let done = TaskStateChanged {
+            state: TaskState::Completed,
+            reason: None,
+        };
+        let mut e = from(OWNER, Known::TaskState(done)).task("task:p/1");
+        e.re = s.tasks["task:p/1"].attempt().map(str::to_string);
+        s.apply(&e.into_event());
+        assert!(heard(&s, Utc::now()).is_empty());
+        assert_eq!(s.tasks["task:p/1"].due, due, "it outlives the end");
     }
 }

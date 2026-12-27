@@ -31,11 +31,30 @@ export type GoalsBoard = {
   waiting: InboxWait[];
   /** "New goals, written by a lead". */
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
-  /** "Written down as said by you", until cleared or struck out. */
-  noted: {id: string; words: string; project: string; goal?: GoalName; by: string; said: 'chat' | 'start'; at: string}[];
+  /** "What you told your leads": the ones the person has not seen, newest first. */
+  noted: Note[];
+  /** How many "All notes" lists. */
+  notedAll: number;
 };
 
 export type GoalName = {id: string; text: string};
+/** What an agent wrote down as said by the person. */
+export type Note = {
+  id: string;
+  words: string;
+  project: string;
+  goal?: GoalName;
+  by: string;
+  said: 'chat' | 'start';
+  at: string;
+  question?: string;
+  task?: {id: string; title?: string; url?: string};
+  /** The strike that stands, which "Undo" names. */
+  struck?: string;
+  canUndo: boolean;
+};
+/** `GET /board/goals/notes`. */
+export type Notes = {notes: Note[]};
 /** From the agent's presence. `gone` decides: the name grey, the tag, nobody answers. `goneSince`
  *  only adds how long, and a lead can be gone with no known date. */
 export type Lead = {agent: string; gone?: true; goneSince?: string};
@@ -99,6 +118,7 @@ export const GOAL_PATHS = {
   decisions: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}`,
   /** "23 more questions were answered by leads": asked only on "Show them". */
   byLeads: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}&who=leads`,
+  notes: '/board/goals/notes',
   noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
   reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
 } as const;
@@ -234,7 +254,11 @@ export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500,
 /** 200. `said` 'coordinator': "The coordinator was asked", after a give without a lead. */
 /** `held` and `until` answer a press with `hold`: the hub writes it at `until`, unless it is
  *  taken back first. */
-export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string; until?: string};
+export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string;
+  /** Of a strike: the id "Undo" names. */
+  strike?: string; until?: string;
+  /** Of a press on a decision, or of `tell`: whom the hub told. */
+  told?: string[]};
 
 export type GoalPress = {press: string} & (
   | {do: 'accept'; goal: string; version: number}
@@ -255,7 +279,9 @@ export type GoalPress = {press: string} & (
   | {do: 'reopen'; goal: string}
   | {do: 'strike'; note: string}
   | {do: 'undo'; strike: string}
-  | {do: 'clear'; note: string}
+  | {do: 'seen'; notes: string[]}
+  /** What is right in place of a struck note. */
+  | {do: 'tell'; note: string; words: string}
   | {do: 'is-decision'; answer: string}
   /** "Put under a goal"; no `goal`: take it off. */
   | {do: 'task'; task: string; goal?: string}

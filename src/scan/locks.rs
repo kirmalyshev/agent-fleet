@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
-use super::{Procs, alive, line, mtime, started_of};
+use super::{Proc, Procs, alive, inside, line, mtime, real, started_of};
+use crate::platform::started_beside_files;
 
 /// A lock as the host reads it: who holds it and who queues for it, oldest first.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -76,31 +77,81 @@ impl Seat {
     }
 }
 
-/// A lock directory, held while it exists. The holder's seat names the live pid of
-/// `owner`, else of `pid` — a dead `owner` is no holder while the `pid` file's process
-/// lives. `cwd` and `scope` files describe the holder. Waiters are files in
-/// `<dir>.waiting/`, named `<unix seconds>.<pid>`, with the pid, scope and cwd on their
-/// first three lines and, when written, the process start on the fourth. A waiter whose
-/// process is gone, or is not the one that started then, does not count.
+/// What a lock's file says of the process now under the pid it names. A reused pid is another
+/// process: `Stranger`. Doubt has a word of its own: it holds the lock and stops nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Ours,
+    Stranger,
+    Unknown,
+}
+
+/// How long after the file a process has to have started to be somebody else for certain.
+const REUSED_AFTER: TimeDelta = TimeDelta::seconds(2);
+
+/// How a process's start is read, to set beside the time of a file.
+type StartOf<'a> = &'a dyn Fn(u32) -> Option<DateTime<Utc>>;
+
+/// A process that started after the file that names its pid was written did not write it.
+/// ponytail: a file keeps the clock of when it was written, so after the wall clock goes back
+/// a stranger that starts within that step can read as `Ours`. A file from the future shows
+/// the step while it lasts.
+fn claim_by_time(
+    started: Option<DateTime<Utc>>,
+    written: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Claim {
+    match (started, written) {
+        (Some(started), Some(written)) if written <= now => {
+            if started <= written {
+                Claim::Ours
+            } else if started - written > REUSED_AFTER {
+                Claim::Stranger
+            } else {
+                Claim::Unknown
+            }
+        }
+        _ => Claim::Unknown,
+    }
+}
+
+/// The start a `running/<pid>` mark (the heavy queue's layout) recorded pins the attempt, to
+/// the second. `None` with no mark.
+fn claim_by_mark(dir: &Path, pid: u32) -> Option<Claim> {
+    let was = line(&dir.join("running").join(pid.to_string()), 3)?;
+    let was: i64 = was.parse().ok()?;
+    Some(match started_of(pid) {
+        Some(now) if now.timestamp() == was => Claim::Ours,
+        Some(_) => Claim::Stranger,
+        None => Claim::Unknown,
+    })
+}
+
+/// `name` is the file in `dir` that names `pid`. A mark decides alone.
+fn claim(dir: &Path, name: &str, pid: u32, started: StartOf) -> Claim {
+    claim_by_mark(dir, pid)
+        .unwrap_or_else(|| claim_by_time(started(pid), mtime(&dir.join(name)), Utc::now()))
+}
+
+/// A lock directory, held while it exists. The holder's seat names the live pid of `owner`,
+/// else of `pid`: a dead `owner` is no holder while the `pid` file's process lives, and a
+/// process that started after the file was written (`Claim`) is none either. `cwd` and `scope`
+/// files describe the holder. Waiters are files in `<dir>.waiting/`, named
+/// `<unix seconds>.<pid>`, with the pid, scope and cwd on their first three lines and, when
+/// written, the process start on the fourth. A waiter whose process is gone, or is not the one
+/// that started then, does not count.
 pub fn read_lock(dir: &Path) -> Lock {
+    read_lock_with(dir, &started_beside_files)
+}
+
+fn read_lock_with(dir: &Path, started: StartOf) -> Lock {
     let file = |name: &str| dir.join(name);
     let pid_in = |name: &str| line(&file(name), 0).and_then(|l| l.parse::<u32>().ok());
-    // A pid alone proves little once it can be reused: the holder counts only while the
-    // same process holds it — a `running/<pid>` mark (the heavy queue's layout) records the
-    // process start and pins it; a lock with no mark falls back to aliveness.
-    let holds = |pid: u32| {
-        alive(pid)
-            && !matches!(
-                (
-                    line(&dir.join("running").join(pid.to_string()), 3)
-                        .and_then(|s| s.parse::<i64>().ok()),
-                    started_of(pid)
-                ),
-                (Some(was), Some(now)) if was != now.timestamp()
-            )
-    };
+    // A pid alone proves little once it can be reused.
+    let holds =
+        |name: &str, pid: u32| alive(pid) && claim(dir, name, pid, started) != Claim::Stranger;
     let (owner, pid) = (pid_in("owner"), pid_in("pid"));
-    let holder = if owner.is_some_and(holds) {
+    let holder = if owner.is_some_and(|p| holds("owner", p)) {
         let pid = owner.unwrap_or(0);
         Some(Seat::Holding {
             pid,
@@ -109,7 +160,7 @@ pub fn read_lock(dir: &Path) -> Lock {
             scope: line(&file("scope"), 0),
             since: mtime(&file("owner")).unwrap_or_else(Utc::now),
         })
-    } else if pid.is_some_and(holds) {
+    } else if pid.is_some_and(|p| holds("pid", p)) {
         let pid = pid.unwrap_or(0);
         Some(Seat::Holding {
             pid,
@@ -153,39 +204,94 @@ pub fn read_lock(dir: &Path) -> Lock {
     Lock { holder, waiting }
 }
 
+/// The time of the newest of the lock's own files. `None` where one that is there does not
+/// tell its time.
+fn newest_file(dir: &Path) -> Option<DateTime<Utc>> {
+    let mut newest = None;
+    for name in ["owner", "pid", "pgid"] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(m) => newest = newest.max(Some(m.modified().ok()?.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    newest
+}
+
+/// Whether the living process under the owner's pid may be stopped past: a stranger only if it
+/// started after every file of the lock. A clock that stepped forward between two of them
+/// moves the owner's start past the older one, and not past one written since.
+fn claim_on_owner(dir: &Path, owner: u32, started: StartOf) -> Claim {
+    claim_by_mark(dir, owner)
+        .unwrap_or_else(|| claim_by_time(started(owner), newest_file(dir), Utc::now()))
+}
+
 /// The pids orphaned under a held lock: the recorded `pid` holder alive under init while
-/// `owner` names a dead process — nobody's pane could have started it — plus every member
-/// of the lock's recorded `pgid` group whose ancestry reaches init or a proved pid, and
-/// everything still parented into a proved pid. The tool list does not apply, and neither
-/// does an age or device check: an owner that exits normally releases the lock first, so
-/// a member of its group under a still-held lock is an orphan by definition. No `pgid`
-/// file, or a member still parented by a live process outside the group, proves nothing
-/// beyond the holder.
+/// `owner` names a dead process — nobody's pane could have started it — plus everything still
+/// parented into a proved pid, and the members of the lock's recorded `pgid` group under init.
+/// The host stops what this names, so each step needs proof. The holder is the process its
+/// file names (`Claim::Ours`), and the group is the recorded one: the holder is in it now, or
+/// its leader lives and is the one the `pgid` file names. The system gives a group's number to
+/// nobody else while a member lives, but with neither a reused number looks the same; then a
+/// member is taken only if it runs in the lock's work folder. The tool list does not apply,
+/// and neither does an age or device check: an owner that exits normally releases the lock
+/// first.
 pub fn lock_orphan(dir: &Path, procs: &Procs) -> Vec<u32> {
+    let home = std::env::var("HOME").ok();
+    lock_orphan_with(dir, procs, &started_beside_files, home.as_deref())
+}
+
+/// The folder the lock's `cwd` file names, resolved. `None` with none, or where it tells too
+/// little apart: a relative path, `/`, a home folder or a folder above one.
+fn work_folder(dir: &Path, home: Option<&str>) -> Option<String> {
+    let folder = real(&line(&dir.join("cwd"), 0)?);
+    let home = real(home?);
+    let (at, home) = (Path::new(&folder), Path::new(&home));
+    let broad = !at.is_absolute()
+        || at.parent().is_none()
+        || home.starts_with(at)
+        || at.parent() == home.parent()
+        || at == Path::new("/root");
+    (!broad).then_some(folder)
+}
+
+fn lock_orphan_with(dir: &Path, procs: &Procs, started: StartOf, home: Option<&str>) -> Vec<u32> {
     let pid_in = |name: &str| line(&dir.join(name), 0).and_then(|l| l.parse::<u32>().ok());
     let mut out = Vec::new();
     let Some(owner) = pid_in("owner") else {
         return out;
     };
-    if alive(owner) {
+    if alive(owner) && claim_on_owner(dir, owner, started) != Claim::Stranger {
         return out;
     }
     let Some(pid) = pid_in("pid") else {
         return out;
     };
-    if procs.0.get(&pid).is_none_or(|p| p.ppid != 1) {
+    if procs.0.get(&pid).is_none_or(|p| p.ppid != 1)
+        || claim(dir, "pid", pid, started) != Claim::Ours
+    {
         return out;
     }
     let mut proved: HashSet<u32> = [pid].into_iter().collect();
     let group = pid_in("pgid");
+    let recorded = group.is_some_and(|g| {
+        let in_it = |p: u32| procs.0.get(&p).is_some_and(|p| p.pgid == Some(g));
+        in_it(pid) || (in_it(g) && claim(dir, "pgid", g, started) == Claim::Ours)
+    });
+    let folder = work_folder(dir, home);
+    let works_there = |p: &Proc| {
+        let at = p.cwd.as_deref().map(real);
+        at.zip(folder.as_deref())
+            .is_some_and(|(at, folder)| inside(&at, folder))
+    };
     loop {
         let new: Vec<u32> = procs
             .0
             .iter()
             .filter(|(k, p)| {
+                let member = p.ppid == 1 && group.is_some_and(|g| p.pgid == Some(g));
                 !proved.contains(*k)
-                    && (proved.contains(&p.ppid)
-                        || (p.ppid == 1 && group.is_some_and(|g| p.pgid == Some(g))))
+                    && (proved.contains(&p.ppid) || (member && (recorded || works_there(p))))
             })
             .map(|(&k, _)| k)
             .collect();
@@ -202,10 +308,15 @@ pub fn lock_orphan(dir: &Path, procs: &Procs) -> Vec<u32> {
 /// Free a lock whose recorded `owner` and `pid` are both named and neither still holds it
 /// (dead, or a reused pid by its `running` mark): the files that make it held go, then the
 /// directory if nothing else is in it. A lock with a live holder, or without both pids
-/// recorded, is left alone. True when the directory is gone.
+/// recorded, is left alone. A file's time is no ground to delete on: a clock that stepped
+/// forward would make a live holder a stranger. True when the directory is gone.
 pub fn release_dead(dir: &Path) -> bool {
     let pid_in = |name: &str| line(&dir.join(name), 0).and_then(|l| l.parse::<u32>().ok());
-    if pid_in("owner").is_none() || pid_in("pid").is_none() || read_lock(dir).holder.is_some() {
+    let (Some(owner), Some(pid)) = (pid_in("owner"), pid_in("pid")) else {
+        return false;
+    };
+    let holds = |pid| alive(pid) && claim_by_mark(dir, pid) != Some(Claim::Stranger);
+    if holds(owner) || holds(pid) {
         return false;
     }
     for f in ["owner", "pid", "pgid", "cwd", "scope"] {
@@ -535,6 +646,111 @@ mod tests {
         );
     }
 
+    const HOME: Option<&str> = Some("/home/u");
+
+    /// Every process is older than the files of a test.
+    fn older(_: u32) -> Option<DateTime<Utc>> {
+        DateTime::from_timestamp(1, 0)
+    }
+
+    /// Every process started an hour after the files of a test: a reused pid.
+    fn newer(_: u32) -> Option<DateTime<Utc>> {
+        Some(Utc::now() + TimeDelta::hours(1))
+    }
+
+    #[test]
+    fn a_start_beside_a_file_is_ours_a_strangers_or_unknown() {
+        let at = |s: i64| DateTime::from_timestamp(s, 0);
+        let now = at(1000).unwrap();
+        for (started, written, want) in [
+            (at(100), at(100), Claim::Ours),
+            (at(50), at(100), Claim::Ours),
+            (at(101), at(100), Claim::Unknown),
+            (at(103), at(100), Claim::Stranger),
+            (None, at(100), Claim::Unknown),
+            (at(50), None, Claim::Unknown),
+            // Written after now: the clock went back.
+            (at(50), at(1001), Claim::Unknown),
+        ] {
+            assert_eq!(
+                claim_by_time(started, written, now),
+                want,
+                "{started:?} {written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stranger_under_a_reused_pid_is_neither_holder_nor_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sim.lock");
+        std::fs::create_dir(&dir).unwrap();
+        let me = std::process::id();
+        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
+        std::fs::write(dir.join("pid"), format!("{me}\n")).unwrap();
+        let t = procs(&[(me, 1, me, "sh")]);
+        assert_eq!(
+            lock_orphan_with(&dir, &t, &older, HOME),
+            vec![me],
+            "the true holder"
+        );
+        assert!(read_lock_with(&dir, &older).holder.is_some());
+        assert!(lock_orphan_with(&dir, &t, &newer, HOME).is_empty());
+        assert_eq!(read_lock_with(&dir, &newer).holder, None);
+        // A start nobody read: held, and nobody is stopped.
+        let unread: StartOf = &|_| None;
+        assert!(lock_orphan_with(&dir, &t, unread, HOME).is_empty());
+        assert!(read_lock_with(&dir, unread).holder.is_some());
+        assert!(!release_dead(&dir), "a live pid is not deleted on a time");
+        // A stranger under the owner's pid: the owner is dead.
+        std::fs::write(dir.join("owner"), format!("{me}\n")).unwrap();
+        std::fs::write(dir.join("pid"), "27634\n").unwrap();
+        let holder = procs(&[(27634, 1, 27634, "sh")]);
+        let reused = |p: u32| if p == me { newer(p) } else { older(p) };
+        assert_eq!(lock_orphan_with(&dir, &holder, &reused, HOME), vec![27634]);
+    }
+
+    /// The clock stepped forward between the two files: the living owner reads as started
+    /// after its own file, and not after the one written since.
+    #[test]
+    fn a_living_owner_newer_than_its_own_file_alone_stops_nobody() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sim.lock");
+        std::fs::create_dir(&dir).unwrap();
+        let me = std::process::id();
+        std::fs::write(dir.join("owner"), format!("{me}\n")).unwrap();
+        std::fs::write(dir.join("pid"), "27634\n").unwrap();
+        let ago = |s| Utc::now() - TimeDelta::seconds(s);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("owner"))
+            .unwrap()
+            .set_modified(ago(3600).into())
+            .unwrap();
+        let t = procs(&[(27634, 1, 27634, "sh")]);
+        let between = ago(1800);
+        let started = |p: u32| if p == me { Some(between) } else { older(p) };
+        assert!(lock_orphan_with(&dir, &t, &started, HOME).is_empty());
+    }
+
+    /// The reader of this system sets a real process before and after a file it wrote.
+    #[cfg(unix)]
+    #[test]
+    fn the_start_this_system_tells_is_before_a_file_written_after_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("pid");
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(&file, "x").unwrap();
+        let claim = claim_by_time(started_beside_files(sleeper.id()), mtime(&file), Utc::now());
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(claim, Claim::Ours);
+    }
+
     #[test]
     fn a_dead_lock_owner_with_a_reparented_holder_is_an_orphan() {
         // 15 Nov: the shard (pid 27634, `sh scripts/e2e.sh`) held the sim lock while its
@@ -550,16 +766,25 @@ mod tests {
         ]);
         std::fs::write(dir.join("owner"), "999999999\n").unwrap();
         std::fs::write(dir.join("pid"), "27634\n").unwrap();
-        assert_eq!(lock_orphan(&dir, &t), vec![27634]);
+        assert_eq!(lock_orphan_with(&dir, &t, &older, HOME), vec![27634]);
         // A live owner holds the lock — nothing to prove.
         std::fs::write(dir.join("owner"), format!("{me}\n")).unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "owner alive");
+        assert!(
+            lock_orphan_with(&dir, &t, &older, HOME).is_empty(),
+            "owner alive"
+        );
         // A dead holder is no orphan; a holder still under a live parent is not.
         std::fs::write(dir.join("owner"), "999999999\n").unwrap();
         std::fs::write(dir.join("pid"), "888888888\n").unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "holder gone too");
+        assert!(
+            lock_orphan_with(&dir, &t, &older, HOME).is_empty(),
+            "holder gone too"
+        );
         std::fs::write(dir.join("pid"), "2\n").unwrap();
-        assert!(lock_orphan(&dir, &t).is_empty(), "holder still parented");
+        assert!(
+            lock_orphan_with(&dir, &t, &older, HOME).is_empty(),
+            "holder still parented"
+        );
     }
 
     #[test]
@@ -580,8 +805,71 @@ mod tests {
         std::fs::write(dir.join("owner"), "999999999\n").unwrap();
         std::fs::write(dir.join("pid"), "48607\n").unwrap();
         // No `pgid` file: nothing beyond the holder is proved.
-        assert_eq!(lock_orphan(&dir, &t), vec![48607]);
+        std::fs::write(dir.join("cwd"), "/w/tree\n").unwrap();
+        let mut t = t;
+        for (pid, at) in [
+            (48607, "/w/tree"),
+            (65813, "/w/tree/app"),
+            (70000, "/w/tree"),
+        ] {
+            t.0.get_mut(&pid).unwrap().cwd = Some(at.into());
+        }
+        assert_eq!(lock_orphan_with(&dir, &t, &older, HOME), vec![48607]);
         std::fs::write(dir.join("pgid"), "45872\n").unwrap();
-        assert_eq!(lock_orphan(&dir, &t), vec![48607, 65813, 67397]);
+        // The group's leader is gone and the holder is in another: the driver goes by the
+        // folder it runs in, and its child with it.
+        assert_eq!(
+            lock_orphan_with(&dir, &t, &older, HOME),
+            vec![48607, 65813, 67397]
+        );
+        // A reused number of a group would not run there.
+        t.0.get_mut(&65813).unwrap().cwd = Some("/w/tree-2".into());
+        assert_eq!(lock_orphan_with(&dir, &t, &older, HOME), vec![48607]);
+        t.0.get_mut(&65813).unwrap().cwd = None;
+        assert_eq!(lock_orphan_with(&dir, &t, &older, HOME), vec![48607]);
+        // A folder that tells too little apart takes nobody, and so does no `cwd` file.
+        for broad in ["/", "/home", "/home/u", "/home/other", "w/tree"] {
+            std::fs::write(dir.join("cwd"), format!("{broad}\n")).unwrap();
+            t.0.get_mut(&65813).unwrap().cwd = Some(format!("{broad}/app"));
+            assert_eq!(
+                lock_orphan_with(&dir, &t, &older, HOME),
+                vec![48607],
+                "{broad}"
+            );
+        }
+        std::fs::remove_file(dir.join("cwd")).unwrap();
+        t.0.get_mut(&65813).unwrap().cwd = Some("/w/tree".into());
+        assert_eq!(lock_orphan_with(&dir, &t, &older, HOME), vec![48607]);
+    }
+
+    /// With no work folder, the recorded group is followed only when it is proved the lock's.
+    #[test]
+    fn a_recorded_group_is_followed_when_the_holder_or_its_leader_proves_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sim.lock");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("owner"), "999999999\n").unwrap();
+        std::fs::write(dir.join("pid"), "48607\n").unwrap();
+        std::fs::write(dir.join("pgid"), "45872\n").unwrap();
+        // Its leader lives and is the one the file names.
+        let led = procs(&[
+            (48607, 1, 48607, "sh"),
+            (45872, 1, 45872, "sh"),
+            (65813, 1, 45872, "java"),
+            (67397, 65813, 45872, "xcodebuild"),
+        ]);
+        assert_eq!(
+            lock_orphan_with(&dir, &led, &older, HOME),
+            vec![45872, 48607, 65813, 67397]
+        );
+        let reused = |p: u32| if p == 45872 { newer(p) } else { older(p) };
+        assert_eq!(lock_orphan_with(&dir, &led, &reused, HOME), vec![48607]);
+        // The holder is in the recorded group itself.
+        std::fs::write(dir.join("pgid"), "48607\n").unwrap();
+        let held = procs(&[(48607, 1, 48607, "sh"), (65813, 1, 48607, "java")]);
+        assert_eq!(
+            lock_orphan_with(&dir, &held, &older, HOME),
+            vec![48607, 65813]
+        );
     }
 }

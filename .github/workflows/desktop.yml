@@ -13,6 +13,7 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/desktop.yml'
       - 'scripts/sign/**'
+      - 'scripts/apt-install.sh'
   pull_request:
     branches: [ "main" ]
     # As for a push, and the board's page, which a test of the app reads: that job alone runs
@@ -25,6 +26,7 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/desktop.yml'
       - 'scripts/sign/**'
+      - 'scripts/apt-install.sh'
     # `labeled`: so that adding `mac` starts the run that has the macOS bundle.
     types: [opened, synchronize, reopened, labeled]
   # On a release tag (#2003), by `release-build.yml`: the installers of its commit.
@@ -60,10 +62,9 @@ jobs:
       run: ../scripts/desktop-skip.sh linux
     - name: WebKitGTK and what Tauri links
       if: steps.change.outputs.skip != 'true'
-      timeout-minutes: 5
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      # Three tries of 150 s to download, then the install.
+      timeout-minutes: 10
+      run: ../scripts/apt-install.sh libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
     - name: Format
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
@@ -100,10 +101,9 @@ jobs:
       run: ../scripts/desktop-skip.sh bundle-linux
     - name: WebKitGTK, and what the bundlers use
       if: steps.change.outputs.skip != 'true'
-      timeout-minutes: 5
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf xdg-utils
+      # Three tries of 150 s to download, then the install.
+      timeout-minutes: 10
+      run: ../scripts/apt-install.sh libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf xdg-utils
     - name: Build the agent-fleet it carries
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 20
@@ -167,6 +167,16 @@ jobs:
       timeout-minutes: 20
       shell: bash
       run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
+    # Only a Mac writes these: the shown name, on the same file name and id.
+    - name: The app's name
+      timeout-minutes: 1
+      run: |
+        contents=target/"$TARGET"/release/bundle/macos/agent-fleet.app/Contents
+        value() { plutil -extract "$1" raw "$contents/Info.plist"; }
+        [ "$(value CFBundleDisplayName)" = agent-fleet ]
+        [ "$(value LSHasLocalizedDisplayName)" = true ]
+        [ "$(value CFBundleIdentifier)" = io.github.kirmalyshev.agent-fleet ]
+        grep -qF "CFBundleDisplayName = \"$(cat name)\";" "$contents/Resources/en.lproj/InfoPlist.strings"
     # The signing kit, as far as a self-made certificate takes it.
     - name: Sign it, as a dry run
       timeout-minutes: 10

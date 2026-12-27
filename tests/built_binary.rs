@@ -514,8 +514,16 @@ fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_f
 
 /// One HTTP exchange with the hub: (status line, body).
 fn http(addr: &str, method: &str, token: &str, body: &str) -> (String, String) {
-    use std::io::{Read, Write};
     let path = if method == "GET" { "state" } else { "events" };
+    exchange(addr, method, path, token, body)
+}
+
+fn post(addr: &str, path: &str, token: &str, body: &str) -> (String, String) {
+    exchange(addr, "POST", path, token, body)
+}
+
+fn exchange(addr: &str, method: &str, path: &str, token: &str, body: &str) -> (String, String) {
+    use std::io::{Read, Write};
     let mut c = std::net::TcpStream::connect(addr).unwrap();
     write!(
         c,
@@ -561,6 +569,8 @@ enum Case {
     Unheard,
     OtherHost,
     OtherHostRefused,
+    /// The card goes the whole way through the hub, not into its db.
+    Card,
 }
 
 fn local_retire(case: Case) {
@@ -597,14 +607,44 @@ fn local_retire(case: Case) {
         &format!(r#"{{"agent":"{agent}","ok":true}}"#),
         &format!(r#""re":"{req}","#),
     );
-    let db = h.join("hub.db");
-    log(
-        &db,
-        &[
-            (req, "spawn.requested", &spawn),
-            (res, "spawn.result", &spawned),
-        ],
+    // The person's yes an agent needs (#2674): the card `ask retire` raises, pressed.
+    let card = "01J0000000000000000000000Q";
+    let asked = row(
+        card,
+        "ask.raised",
+        "agent:h/s/me",
+        &format!(
+            r#"{{"question":"Retire {agent}?","options":["yes","no"],"cause":"retire:{agent}"}}"#
+        ),
+        "",
     );
+    let pressed = "01J0000000000000000000000J";
+    let yes = row(
+        pressed,
+        "ask.answered",
+        "human:board",
+        r#"{"answer":"yes","approve":false,"msg":"01J0000000000000000000000K"}"#,
+        &format!(r#""re":"{card}","#),
+    );
+    let db = h.join("hub.db");
+    // The board shows a card of an agent with a role only.
+    let role = "01J0000000000000000000000M";
+    let declared = row(
+        role,
+        "agent.role",
+        "agent:h/s/me",
+        r#"{"agent":"agent:h/s/me","level":"domain-lead"}"#,
+        "",
+    );
+    let rows: [(&str, &str, &str); 5] = [
+        (req, "spawn.requested", &spawn),
+        (res, "spawn.result", &spawned),
+        (role, "agent.role", &declared),
+        (card, "ask.raised", &asked),
+        (pressed, "ask.answered", &yes),
+    ];
+    // The card of the whole way is raised through the hub instead.
+    log(&db, &rows[..if case == Case::Card { 3 } else { 5 }]);
     if host_heard {
         let health = row(
             "01J0000000000000000000000F",
@@ -668,7 +708,43 @@ fn local_retire(case: Case) {
         all.extend(args);
         spawn_bin(&all)
     };
-    let mut cli = cli_of(&[if far { agent } else { "t-1" }]);
+    let name = if far { agent } else { "t-1" };
+    let mut raised = None;
+    if case == Case::Card {
+        let ask = |_| {
+            let mut all = vec!["--hub", &url, "--token-file", token.to_str().unwrap()];
+            all.extend(["--host-name", caller, "--as", "agent:h/s/me"]);
+            all.extend(["ask", "retire", agent, "its seat is needed"]);
+            let out = spawn_bin(&all).wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let first = ask(1);
+        // `ask` prints the event it wrote, then its own line.
+        let id = first.split("asked: ").nth(1).unwrap();
+        let id = id.split(';').next().unwrap().to_string();
+        let again = ask(2);
+        assert!(
+            again.starts_with(&format!("already asked: {id};")),
+            "{again}"
+        );
+        let press = format!(r#"{{"ask":"{id}","answer":"yes","approve":false}}"#);
+        let pressed = post(&addr, "board/answer", shared.trim(), &press);
+        assert!(pressed.0.contains("200"), "{pressed:?}");
+        raised = Some(id);
+    }
+    let card = raised.as_deref().unwrap_or(card);
+    if matches!(case, Case::Local | Case::Card) {
+        let out = cli_of(&[name]).wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("only with the person's yes"), "{err}");
+        let state = http(&addr, "GET", shared.trim(), "").1;
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let none = state["retires"].as_object().is_none_or(|r| r.is_empty());
+        assert!(none, "a refusal writes nothing: {state}");
+    }
+    let mut cli = cli_of(&[name, "--card", card]);
     if !host_heard {
         let out = cli.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
@@ -3433,4 +3509,54 @@ fn a_ready_and_a_verdict_on_onedev_are_taken_only_at_the_head_of_now() {
     }
     let (ok, said) = run("lead", &["merge", "team/app", "--batch"]);
     assert!(!ok && said.contains("/team/app/~pulls"), "{said}");
+}
+
+/// #2674 end to end: an agent asks, the person presses `yes` on the board, and the card lets
+/// one retire through. Every write goes through the hub, which refuses what it would.
+#[test]
+fn an_agent_retires_with_a_card_it_raised_and_the_person_answered() {
+    local_retire(Case::Card);
+}
+
+/// #2674: the tree nobody is up in, with unsaved work: an agent does not delete it.
+#[test]
+fn an_agent_does_not_delete_the_unsaved_work_of_a_tree_nobody_is_in() {
+    let home = tempfile::tempdir().unwrap();
+    let (repo, tree) = (home.path().join("repo"), home.path().join("tree"));
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "work",
+        tree.to_str().unwrap(),
+    ]);
+    let unsaved = tree.join("unsaved");
+    std::fs::write(&unsaved, "work").unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "retire",
+            "--worktree",
+            tree.to_str().unwrap(),
+            "--decide=delete",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("a person's own command"), "{err}");
+    assert!(unsaved.exists(), "{err}");
 }

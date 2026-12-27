@@ -1,6 +1,7 @@
 # The desktop app
 
-The board in a window of its own, on macOS, Linux and Windows (Tauri 2, #1845). Nothing is
+The board in a window of its own, on macOS, Linux and Windows (Tauri 2, #1845). On macOS and
+Linux, look for **Agent Fleet**; on Windows, for `agent-fleet`. Nothing is
 released yet: build it here, or take the unsigned installers a `Desktop app` run of CI keeps for
 7 days (`.deb` and AppImage, a Windows setup; the `.dmg` for Apple silicon only on a release
 and on a PR with the label `mac`).
@@ -62,3 +63,10 @@ address and the ssh destination in `connection.json` in its config folder, and n
 The window shows only the connect screen and that hub; other links open in your browser. The
 hub's page can call nothing in the app. A plain `http://` address on another machine sends the
 token unencrypted, as a browser does: use ssh or HTTPS.
+
+## Its name
+
+The name people read is the one line of [name](name). The files keep `agent-fleet` (`productName`): the `.app`, the
+packages and the Windows install folder, so that an update replaces the installed app. On Windows
+the Start menu and the list of installed apps take their name from `productName` too, and still
+read `agent-fleet`.

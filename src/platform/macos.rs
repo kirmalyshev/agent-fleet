@@ -9,8 +9,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::tools::{
-    launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
-    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
+    launchd_units, lsof_cwd, lsof_stdin, output, output_within, parse_lstart, parse_pmset,
+    parse_ps, parse_swapusage, parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Held, Memory, Proc, Services};
 
@@ -49,6 +49,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: false,
     unpacked_debuginfo: true,
     published_only: true,
+    download: if cfg!(target_arch = "aarch64") {
+        Some("agent-fleet-aarch64-apple-darwin")
+    } else {
+        None
+    },
     maxrss_unit: 1,
     oom_score: None,
     lower_shell: Some(super::REPLACE_SHELL),
@@ -130,6 +135,11 @@ pub fn started(pid: u32) -> Option<DateTime<Utc>> {
     parse_lstart(String::from_utf8_lossy(&out.stdout).trim())
 }
 
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // Kept as the clock read at the start, to the microsecond.
+    started_exact(pid)
+}
+
 /// Only for a process of the same user: `ps` may read any.
 pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     // SAFETY: `proc_pidinfo` writes at most `want` bytes into `info`, plain integers.
@@ -198,6 +208,14 @@ pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
 pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     let tty = std::path::PathBuf::from(lsof_stdin(pid)?);
     tty.to_str()?.starts_with("/dev/tty").then_some(tty)
+}
+
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
+pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
+    None
 }
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
@@ -432,6 +450,25 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
         mode,
         AtFlags::SYMLINK_NOFOLLOW,
     )?)
+}
+
+/// The process of this user that listens on the TCP `port` of this machine, as `lsof` says.
+pub fn listener(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-t", "-sTCP:LISTEN", &format!("-iTCP:{port}")])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn power() -> Option<crate::platform::Power> {
+    let within = std::time::Duration::from_secs(5);
+    output_within("pmset", &["-g", "batt"], within).and_then(|s| parse_pmset(&s))
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ pub(super) const CODEX: Program = Program {
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    typed: None,
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
@@ -34,6 +35,7 @@ pub(super) const CODEX: Program = Program {
         input_box: prompt_glyph_shows,
         typed: Some(typed),
         box_closed: false,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

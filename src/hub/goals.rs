@@ -34,7 +34,11 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
+    /// The ones the person has not seen on the goals page.
     noted: Vec<decisions::NotedLine>,
+    /// How many "All notes" lists.
+    #[serde(rename = "notedAll")]
+    noted_all: usize,
     /// Why the decisions cannot be read; absent else, also while they are being read.
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
@@ -338,9 +342,10 @@ fn pull(reference: &str) -> Option<Pull> {
 }
 
 impl GoalsBoard {
-    /// The Inbox without the notes the operator cleared.
-    pub(super) fn without_noted(&mut self, cleared: &BTreeSet<String>) {
-        self.noted.retain(|n| !cleared.contains(&n.id));
+    /// Without the notes the person saw.
+    pub(super) fn without_noted(&mut self, seen: &BTreeSet<String>) {
+        self.noted
+            .retain(|n| !n.is_struck() && !seen.contains(&n.id));
     }
 }
 
@@ -422,6 +427,7 @@ pub(super) fn board(
         }
     }
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
+    let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
     GoalsBoard {
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
@@ -432,7 +438,8 @@ pub(super) fn board(
         counts,
         waiting,
         fresh,
-        noted: book.map_or_else(Vec::new, |b| decisions::noted(state, b)),
+        noted_all: noted.len(),
+        noted,
     }
 }
 
@@ -1048,11 +1055,7 @@ fn why_blocked(state: &State, id: &str, task: &Task) -> Option<String> {
     if task.state() == TaskState::Failed {
         return Some("failed".into());
     }
-    let blocker = state
-        .blockers
-        .values()
-        .find(|b| b.task.as_deref() == Some(id));
-    if let Some(b) = blocker {
+    if let Some((_, b)) = state.holding(id).next() {
         return Some(b.what.clone());
     }
     task.blocked_by.iter().find_map(|on| {

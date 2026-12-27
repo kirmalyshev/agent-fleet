@@ -68,6 +68,14 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `work`, for a person who stays: `None` when they went elsewhere while it ran. It runs to its
+/// end all the same, so what it kept is kept.
+pub async fn unless_left<T>(way: &Mutex<Way>, work: impl Future<Output = T>) -> Option<T> {
+    let turn = lock(way).ask();
+    let done = work.await;
+    lock(way).holds(turn).then_some(done)
+}
+
 /// Opens a board: `probe` asks the hub, `make` clears the web view and makes the forwarder and
 /// its origin, `go` loads it. `open` holds the forwarder of the last board; it is replaced only
 /// by a call that still holds once it has the lock, and `stale` is the answer to the others.
@@ -184,6 +192,28 @@ mod tests {
         assert_eq!(two.await.unwrap(), Err("stale"));
         assert_eq!(*app.open.lock().await, Some("a"));
         assert_eq!(*lock(&app.made), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn work_the_person_left_ends_and_is_not_answered() {
+        let app = Arc::new(App::default());
+        let (finish, finished) = oneshot::channel();
+        let working = tokio::spawn({
+            let app = app.clone();
+            async move {
+                unless_left(&app.way, async {
+                    finished.await.ok();
+                    lock(&app.made).push("paired");
+                })
+                .await
+            }
+        });
+        settle().await;
+        lock(&app.way).cancel();
+        finish.send(()).ok();
+        assert_eq!(working.await.unwrap(), None);
+        assert_eq!(*lock(&app.made), ["paired"]);
+        assert_eq!(unless_left(&app.way, async { 1 }).await, Some(1));
     }
 
     #[tokio::test]

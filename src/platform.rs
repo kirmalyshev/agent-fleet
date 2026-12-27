@@ -135,6 +135,8 @@ pub(crate) struct Facts {
     /// Whether a host takes only a commit CI published a build of (#1751): CI publishes once
     /// every check is green, the macOS one too, so no Mac runs code no Mac has tested.
     pub published_only: bool,
+    /// The name of this machine's program on a release, when one is published for it (#2374).
+    pub download: Option<&'static str>,
     /// Where a shell writes how early the kernel is to take it when memory runs out, as that
     /// shell names the file; what it starts inherits the number. `None`: no such thing here.
     pub oom_score: Option<&'static str>,
@@ -205,6 +207,10 @@ pub(crate) use os::processes;
 /// tells.
 pub(crate) use os::{started, started_exact};
 
+/// When `pid` started, on the clock as it reads now and fine enough to set beside a file's
+/// time: `started_exact` may be a second early where the boot time is kept in whole seconds.
+pub(crate) use os::started_beside_files;
+
 /// `pid`'s start as a stepped clock leaves it alone.
 pub(crate) use os::boot_start;
 
@@ -215,6 +221,16 @@ pub(crate) use os::full_swap_is_a_shortage;
 /// Whether the system itself says right now that memory is short. No where it says no such
 /// thing, or cannot be asked.
 pub(crate) use os::memory_pressed;
+
+/// The battery of a machine that has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Power {
+    pub on_battery: bool,
+    pub percent: u8,
+}
+
+/// `None`: no battery, or the system does not say. Both read as on AC.
+pub(crate) use os::power;
 
 /// One look at `pid`, for the price of a small file: `None` also where there is no such file.
 pub(crate) use os::glance;
@@ -233,6 +249,23 @@ pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
+
+/// The user `pid` runs as; `None` when it cannot be told, and everywhere but Linux.
+pub(crate) use os::owner;
+
+/// A unix socket a process listens on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listening {
+    /// As it was bound, also once the file is gone.
+    pub path: String,
+    /// The other sockets of that path: each connection to it, taken or still waiting.
+    pub connected: usize,
+}
+
+/// Who listens on a TCP port of this machine.
+pub(crate) use os::listener;
+/// The unix sockets `pid` listens on, as the kernel says; `None` where it does not say.
+pub(crate) use os::listening;
 
 /// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
 /// read, and on macOS, which reports neither.
@@ -637,6 +670,42 @@ pub(crate) mod running {
 }
 
 #[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn pmset_says_the_charge_and_the_source() {
+        let pmset = |source: &str, battery: &str| {
+            format!(
+                "Now drawing from '{source} Power'\n -InternalBattery-0 (id=4587619)\t{battery} \
+                 present: true\n"
+            )
+        };
+        let read = |s: String| tools::parse_pmset(&s).map(|p| (p.on_battery, p.percent));
+        let discharging = pmset("Battery", "19%; discharging; 0:40 remaining");
+        assert_eq!(read(discharging), Some((true, 19)));
+        let unknown = pmset("Battery", "55%; discharging; (no estimate)");
+        assert_eq!(read(unknown), Some((true, 55)));
+        let charging = pmset("AC", "71%; charging; 1:02 remaining");
+        assert_eq!(read(charging), Some((false, 71)));
+        let charged = pmset("AC", "100%; charged; 0:00 remaining");
+        assert_eq!(read(charged), Some((false, 100)));
+        let held = pmset("AC", "80%; AC attached; not charging");
+        assert_eq!(read(held), Some((false, 80)));
+        assert_eq!(read("Now drawing from 'AC Power'\n".into()), None);
+        assert_eq!(read(String::new()), None);
+    }
+
+    #[test]
+    fn a_program_that_hangs_says_nothing() {
+        let within = std::time::Duration::from_millis(200);
+        assert_eq!(tools::output_within("sleep", &["30"], within), None);
+        let said = tools::output_within("echo", &["x"], within);
+        assert_eq!(said.as_deref(), Some("x\n"));
+    }
+}
+
+#[cfg(test)]
 mod terminal_tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -749,5 +818,56 @@ mod terminal_tests {
             classify_net_error(&Error::new(ErrorKind::HostUnreachable, "no route to host")),
             NetError::Other
         );
+    }
+}
+
+/// What the move of the coordinator (#2227) asks the real system.
+#[cfg(test)]
+mod listen_tests {
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_listener_of_a_port_is_found_and_a_free_port_has_none() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(super::listener(port), Some(std::process::id()));
+        drop(held);
+        assert_eq!(super::listener(port), None);
+    }
+
+    /// Not a test: the child the next one reads. The test binary, since macOS shows nobody the
+    /// environment of the system's own programs.
+    #[test]
+    #[ignore = "started by the_environment_of_a_child_shows_its_pane_mark"]
+    fn a_child_that_waits() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_environment_of_a_child_shows_its_pane_mark() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::listen_tests::a_child_that_waits",
+                "--ignored",
+            ])
+            .env("TMUX_PANE", "%9")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // `spawn` can return before the new program's environment is in place.
+        let marked = || {
+            super::environ(child.id())
+                .is_some_and(|env| env.split(|b| *b == 0).any(|e| e == b"TMUX_PANE=%9"))
+        };
+        let began = std::time::Instant::now();
+        let mut seen = marked();
+        while !seen && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            seen = marked();
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen, "its environment shows the mark");
     }
 }

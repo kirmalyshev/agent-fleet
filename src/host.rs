@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
 mod presence;
@@ -42,8 +43,10 @@ mod quota;
 mod ran;
 mod restart;
 mod retire;
+mod seat_move;
 mod starts;
 mod succession;
+pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 
 pub(crate) use delivery::*;
@@ -231,6 +234,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// The step of a coordinator's move that runs (#2227).
+    moving: seat_move::Moving,
     /// Blockers whose job's end is being asked about, so that none is resolved twice.
     asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
@@ -278,6 +283,8 @@ pub(crate) struct Host {
     pub(crate) open_heads: Mutex<OpenHeads>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
+    /// The handoffs a pass has finished, or tried to, since this process began: each once.
+    pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -326,6 +333,11 @@ pub(crate) struct Host {
     /// Failed spawn answers this process owes, keyed by request: the retry state every reject
     /// writer checks before publishing again.
     pub(crate) rejects: Mutex<crate::rejects::Rejects>,
+    /// What told the session of an agent being replaced apart, before its replacement started
+    /// (`ended::in_the_way`), by its id.
+    pub(crate) noted: Mutex<HashMap<String, crate::ended::Held>>,
+    /// Handoffs whose old pane was left up, and when each was last tried (`spawn.rs`).
+    pub(crate) kept_panes: Mutex<HashMap<String, Option<Instant>>>,
     /// Requests whose failure notices this process already sent, so an answer retry does not
     /// ring the requester or lead again.
     pub(crate) reject_rings: Mutex<HashSet<String>>,
@@ -677,6 +689,11 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
+    /// The lock every typing into a pane takes (`typing`), for code outside this module.
+    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.typing.lock().await
+    }
+
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
@@ -687,6 +704,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            moving: Default::default(),
             asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
@@ -734,6 +752,7 @@ impl Host {
                 crate::worktree::open_heads
             })),
             pr_looked: Default::default(),
+            handoffs_tried: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
@@ -756,6 +775,8 @@ impl Host {
             folded: Default::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
+            noted: Mutex::default(),
+            kept_panes: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
             adopt_waits: Mutex::default(),
@@ -1308,6 +1329,7 @@ impl Host {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -1470,6 +1492,7 @@ impl Host {
                 }),
                 repos,
                 numbers_apart,
+                held: None,
                 claude_untrusted,
                 stats: Some(self.stats()),
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -1483,8 +1506,7 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
-                // Written once every reader has it (#2598).
-                heavy: None,
+                heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -2716,6 +2738,7 @@ impl Host {
         let Some(base) = crate::tmpdir::base() else {
             return;
         };
+        crate::retire::mux_left::stop(view.clone(), host, &self.cfg.session, &base, procs).await;
         let fleet = scan::Fleet::of(state, host, &self.cfg.session, &[]);
         let paths = procs.0.iter().flat_map(|(&pid, p)| {
             let cwd = p.cwd.clone().filter(|_| p.deleted);
@@ -3629,6 +3652,19 @@ const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// minute, and a slow pass under load is tolerated; a hung loop still ends the host.
 const QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
 
+/// The machine's heavy queue, for the report (#2598); `None` without `[heavy]`, or when its
+/// files cannot be read.
+async fn heavy_queue(root: Option<PathBuf>) -> Option<crate::event::HeavyQueue> {
+    let root = root?;
+    let read = tokio::task::spawn_blocking(move || {
+        let config = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+        let rule = crate::fleet_config::heavy_config(&config).ok()??;
+        let now = Utc::now().timestamp();
+        crate::heavy::queue(&root, &rule, crate::heavy::measure, now)
+    });
+    read.await.ok()?
+}
+
 /// Pending while the host reports: `first` with no `host.health` since start, or `quiet` since
 /// the last one written (`at`), and it returns what the health loop waits on, so `run` exits
 /// non-zero and the supervisor restarts it. A host that hung silently after a self-update
@@ -4295,6 +4331,8 @@ pub(crate) mod tests {
     pub(super) struct FakeHerdr {
         status: Mutex<String>,
         pub(super) prompts: Mutex<Vec<String>>,
+        /// The `(target, text)` of each `agent.prompt`.
+        pub(super) prompted: Mutex<Vec<(String, String)>>,
         /// The `target` of each `agent.read`.
         pub(super) reads: Mutex<Vec<String>>,
         /// How long `agent.read` and `pane.process_info` take to answer, in ms.
@@ -4341,6 +4379,8 @@ pub(crate) mod tests {
         pub(super) left: Mutex<bool>,
         /// `agent.get` fails, as when herdr cannot read the pane.
         pub(super) blind: Mutex<bool>,
+        /// `agent.get` finds no agent: a shell that names none.
+        pub(super) no_agent: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
         /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
@@ -4400,6 +4440,18 @@ pub(crate) mod tests {
                             .await
                             .unwrap();
                         }
+                        "agent.get" if *fake.no_agent.lock().unwrap() => {
+                            wr.write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": "fleet", "error": {
+                                        "code": "agent_not_found", "message": "no agent" } })
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
                         "agent.get" if *fake.left.lock().unwrap() => {
                             wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
                                 .await
@@ -4441,6 +4493,11 @@ pub(crate) mod tests {
                             if *fake.echo.lock().unwrap() {
                                 fake.screen.lock().unwrap().push_str(&format!("\n> {text}"));
                             }
+                            let to = req["params"]["target"].as_str().unwrap_or_default();
+                            fake.prompted
+                                .lock()
+                                .unwrap()
+                                .push((to.into(), text.clone()));
                             fake.prompts.lock().unwrap().push(text);
                             if *fake.hangup.lock().unwrap() {
                                 return;
@@ -5030,6 +5087,14 @@ pub(crate) mod tests {
             domain: None,
         });
         tests::put(&host, actor(&root), role);
+        // An asker with a role: its question is the person's, and the coordinator is shown it.
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: "agent:h/s/dev".into(),
+            level: Some(crate::event::Level::ImplementationLead),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor("agent:h/s/dev"), role);
         let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
         let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
         tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
@@ -6128,6 +6193,7 @@ pub(crate) mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     stats: None,
                     commit: None,

@@ -974,6 +974,7 @@ pub async fn finish(
             steps: None,
             folder: None,
             tells: None,
+            data: None,
         },
     )
     .await
@@ -989,6 +990,8 @@ pub struct FinishWatch<'a> {
     pub folder: Option<Folder<'a>>,
     /// The fleet's tells by id: a doorbell of one left unsent in the box is the fleet's own.
     pub tells: Option<&'a std::collections::BTreeSet<String>>,
+    /// The data folder, where the old session is noted until it is proved ended (#2409).
+    pub data: Option<&'a Path>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1203,6 +1206,11 @@ async fn leave(
     }
 }
 
+/// Whether the exit dialog is what `pane` shows: its session is still there.
+pub(crate) async fn exit_dialog_open(sock: &Mux, pane: &str) -> bool {
+    matches!(screen(sock, pane).await, Ok(t) if exit_dialog(&t))
+}
+
 /// A rotation that failed after the old session left: `pane` is at its shell with no
 /// coordinator, and nobody holds the role to read a tell about it.
 #[derive(Debug)]
@@ -1240,6 +1248,61 @@ pub fn failure_recipients(s: &State, at_shell: bool) -> Vec<String> {
     out
 }
 
+/// Ends the session at rest in `pane` for good, as the first half of a swap: `/exit`, its
+/// dialog answered, and nothing left to wait for past the exit wait.
+pub(crate) async fn ask_exit(sock: &Mux, pane: &str) -> Result<()> {
+    herdr_call(
+        sock,
+        "agent.prompt",
+        json!({ "target": pane, "text": "/exit" }),
+    )
+    .await
+    .context("ask it to /exit")?;
+    Ok(())
+}
+
+/// The waits of [`await_exit`] and [`end_moved`]: a turn or an exit is waited for once.
+fn once() -> Waits {
+    let (exit, retry) = match cfg!(test) {
+        true => (Duration::from_millis(300), Duration::from_millis(50)),
+        false => (Duration::from_secs(5 * 60), WAITS.retry),
+    };
+    Waits {
+        exit,
+        retry,
+        gone: Duration::ZERO,
+        ..WAITS
+    }
+}
+
+/// Waits for the session in `pane`, asked to `/exit`, to leave, and answers its exit dialog.
+/// What had to be left of it comes back; [`AtShell`]: it ended, and the pane still shows its
+/// list of sessions.
+pub(crate) async fn await_exit(
+    sock: &Mux,
+    pane: &str,
+    kind: &str,
+    held: Option<&Held>,
+) -> Result<Vec<String>> {
+    leave(sock, pane, kind, held, &once(), None, None).await
+}
+
+/// Ends the session of `held` that the program moved to the background, its pane only viewing
+/// it, and closes the program's list there; [`AtShell`] as of [`await_exit`].
+pub(crate) async fn end_moved(sock: &Mux, pane: &str, held: &Held) -> Result<Vec<String>> {
+    let w = once();
+    let left = ended::finish_off(held, false, w.exit, w.retry).await?;
+    close_list(sock, pane, &w).await?;
+    Ok(left)
+}
+
+/// Ends what is left of `held` once its pane is at the shell, and proves that nothing holds the
+/// conversation.
+pub(crate) async fn end_left(held: &Held) -> Result<Vec<String>> {
+    let w = once();
+    ended::finish_off(held, true, w.exit, w.retry).await
+}
+
 async fn swap(
     sock: &Mux,
     pane: &str,
@@ -1253,7 +1316,24 @@ async fn swap(
         steps,
         folder,
         tells,
+        data,
     } = watch;
+    // Noted while the pane surely holds it: it may be moved to the background during the wait
+    // below, and then the pane tells no session at all (#2409). The capture after the wait is
+    // the one that decides and says why it failed.
+    let early = match data {
+        Some(data) => ended::capture(sock, pane)
+            .await
+            .ok()
+            .flatten()
+            .map(|h| (data, h)),
+        None => None,
+    };
+    if let Some((data, held)) = &early {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -1287,9 +1367,10 @@ async fn swap(
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
     // A list of sessions has no input box: nothing is typed there, so there is none to clear.
-    let listed = screen(sock, pane)
-        .await
-        .is_ok_and(|t| session_list(Some(&kind), &t));
+    let shown = screen(sock, pane).await.with_context(|| {
+        format!("read {pane} before /exit; the old session was not told to exit and is still the coordinator")
+    })?;
+    let listed = session_list(Some(&kind), &shown);
     // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
     if !listed {
         clear_box(sock, pane, &kind, tells)
@@ -1301,6 +1382,12 @@ async fn swap(
         "tell the old session apart before /exit; it was not told to exit and is still the \
          coordinator",
     )?;
+    // Noted before anything could leave its end unproved: this process may die at any step.
+    if let (Some(data), Some(held)) = (data, &held) {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
     if held.is_none() {
@@ -1321,6 +1408,11 @@ async fn swap(
              typed there and the old session was not told to exit. Open the coordinator's \
              session there (enter), or close the list, then rotate again"
         );
+    }
+    // Before `/exit`: an earlier coordinator that this rotation cannot end would leave its
+    // successor refused (#2409).
+    if let Some(why) = data.and_then(|d| ended::unproved::refusal_beside(d, held.as_ref())) {
+        bail!("{why}; the old session was not told to exit and is still the coordinator");
     }
     match held.as_ref().filter(|_| moved) {
         Some(held) => {
@@ -1391,6 +1483,13 @@ async fn swap(
     // Those waits can take minutes, and a session may have begun meanwhile: look once more.
     left.extend(still_ended(held.as_ref(), pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
+    // The last look before the start: the old one is proved ended. A note of an earlier moment
+    // that is another session stays, for the gates to ask.
+    if let (Some(data), Some(held)) = (data, &held)
+        && let Err(e) = ended::unproved::remove(data, held)
+    {
+        eprintln!("agent-fleet: rotate: {e:#}");
+    }
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
     for try_n in 1..=START_TRIES {
@@ -2695,6 +2794,7 @@ mod tests {
                 steps: Some(&step_tx),
                 folder: None,
                 tells: None,
+                data: None,
             },
         )
         .await
@@ -3004,6 +3104,8 @@ mod tests {
         answered: Mutex<bool>,
         /// The program's list of sessions is on the screen.
         list: bool,
+        /// Screen reads that fail before herdr answers one.
+        unreadable: Mutex<usize>,
         /// What stands unsent in the input box until an `enter`.
         boxed: Mutex<Option<String>>,
         /// `agent.send_keys`, in order.
@@ -3110,6 +3212,11 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
+            let mut unreadable = self.unreadable.lock().unwrap();
+            if *unreadable > 0 {
+                *unreadable -= 1;
+                return json!({ "error": { "code": "busy", "message": "try again" } });
+            }
             let rule = "─".repeat(20);
             let boxed = self.boxed.lock().unwrap().clone();
             if self.list {
@@ -3180,6 +3287,26 @@ mod tests {
             format!("{why:#}").contains("list of its sessions"),
             "{why:#}"
         );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    /// Nothing can be said of a screen that was not read, the list least of all.
+    #[tokio::test]
+    async fn nothing_is_typed_while_the_screen_cannot_be_read() {
+        let pane = Pane {
+            unreadable: Mutex::new(1),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{why:#}").contains("before /exit"), "{why:#}");
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert!(fake.keys.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);
@@ -3735,9 +3862,51 @@ mod tests {
         assert_eq!(starts(d.path()), 0);
     }
 
+    #[tokio::test]
+    async fn no_session_is_told_to_exit_beside_a_note_the_rotation_cannot_end() {
+        let data = tempfile::tempdir().unwrap();
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        // Of a program that keeps no records: whether it runs stays not known.
+        let other = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: Utc::now(),
+            session: "other".into(),
+            folder: data.path().into(),
+            folder_set: None,
+            program: data.path().join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data.path(), &other).unwrap();
+        let watch = FinishWatch {
+            data: Some(data.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap_err();
+
+        let why = format!("{why:#}");
+        assert!(why.contains("was not told to exit"), "{why}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
     /// The waits between the proof and the start take minutes: a session may begin meanwhile.
     #[tokio::test]
     async fn a_session_that_begins_after_the_proof_stops_the_start() {
+        after_the_proof(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_that_proves_the_old_one_ended_keeps_no_note_of_it() {
+        after_the_proof(false).await;
+    }
+
+    async fn after_the_proof(begins: bool) {
         // Both carry the pane's name. `read` ends by itself when its pipe closes.
         let dir = tempfile::tempdir().unwrap();
         let records = dir.path().join("claude");
@@ -3774,7 +3943,7 @@ mod tests {
         let roster = records.join("daemon/roster.json");
         tokio::spawn(async move {
             while let Some((step, done)) = steps.recv().await {
-                if step == Step::OldGone {
+                if step == Step::OldGone && begins {
                     let worker = json!({ "sessionId": "late", "replPid": late_pid,
                         "startedAt": Utc::now().timestamp_millis(),
                         "dispatch": { "source": "shell" } });
@@ -3788,13 +3957,21 @@ mod tests {
         });
         let watch = FinishWatch {
             steps: Some(&tx),
+            data: Some(dir.path()),
             ..FinishWatch::default()
         };
         let backup = rotating_path(d.path());
 
-        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
-            .await
-            .unwrap_err();
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let noted = crate::ended::unproved::path(dir.path()).exists();
+        if !begins {
+            done.unwrap();
+            assert!(!noted, "taken off before the start");
+            drop(late);
+            return;
+        }
+        assert!(noted, "a later start is to ask");
+        let why = done.unwrap_err();
 
         assert!(why.is::<AtShell>(), "{why:#}");
         assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");

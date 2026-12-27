@@ -279,6 +279,11 @@ pub struct MergeConfig {
     /// the key comes out.
     #[serde(default)]
     pub label_checks: Vec<LabelCheck>,
+    /// The workflows, by the name GitHub shows, whose push runs of a merge `merge --batch` cancels
+    /// once it has merged over it (#2696). Off when empty: elsewhere a push run may be a deploy.
+    /// Set it only once every machine that merges runs a binary that knows the key, as above.
+    #[serde(default)]
+    pub ends_older_runs: Vec<String>,
     /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
     /// in place of the machine-wide keys. A repository's file refuses it.
     #[serde(default)]
@@ -482,6 +487,10 @@ pub struct RetireTable {
     /// with its worktree on retire, and the disk sweep takes their leftovers.
     #[serde(default)]
     pub transcripts: Transcripts,
+    /// An agent may retire another without the person's card (#2674); the machine's file alone
+    /// says it, and every binary on a machine must know the key before it is set.
+    #[serde(default)]
+    pub by_agents: bool,
 }
 
 /// `[retire] transcripts`: whether a retire and the disk sweep remove Claude Code's

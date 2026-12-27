@@ -15,7 +15,7 @@ use super::procfs::{
     parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
     stat_zombie, unless_own,
 };
-use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+use super::{BootStart, Facts, Glance, Memory, Power, Proc, Services};
 
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
@@ -28,6 +28,11 @@ pub(super) const FACTS: Facts = Facts {
     service_stops_all: true,
     unpacked_debuginfo: false,
     published_only: false,
+    download: if cfg!(target_arch = "x86_64") {
+        Some("agent-fleet-x86_64-unknown-linux-gnu")
+    } else {
+        None
+    },
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
     lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),
@@ -166,6 +171,17 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     )
 }
 
+pub fn started_beside_files(pid: u32) -> Option<DateTime<Utc>> {
+    // The age since boot, both sides in the kernel's own units, taken from the clock of now.
+    let up: f64 = text("/proc/uptime")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let age = up - start_ticks(pid)? as f64 / clock_tick() as f64;
+    Some(Utc::now() - chrono::Duration::milliseconds((age.max(0.0) * 1000.0) as i64))
+}
+
 pub fn memory_pressed() -> bool {
     false
 }
@@ -211,6 +227,47 @@ pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
 /// When that terminal was last read from, which is when something was last typed into it.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
     std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The user `pid` runs as, `None` when it cannot be told.
+pub fn owner(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|m| m.uid())
+}
+
+pub(crate) fn listening(pid: u32) -> Option<Vec<super::Listening>> {
+    let held: HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .filter_map(|fd| {
+            let to = std::fs::read_link(fd.ok()?.path()).ok()?;
+            let inode = to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(inode.to_string())
+        })
+        .collect();
+    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    Some(listening_in(&table, &held))
+}
+
+/// `listening` of `/proc/net/unix` as `table`, for a process holding the sockets `held`.
+fn listening_in(table: &str, held: &HashSet<String>) -> Vec<super::Listening> {
+    // `Num RefCount Protocol Flags Type St Inode Path`; flags `00010000` listen.
+    let rows: Vec<(bool, &str, String)> = table
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 8).then(|| (f[3] == "00010000", f[6], f[7..].join(" ")))
+        })
+        .collect();
+    let mine = |r: &&(bool, &str, String)| r.0 && held.contains(r.1);
+    rows.iter()
+        .filter(mine)
+        .map(|(_, _, path)| super::Listening {
+            path: path.clone(),
+            connected: rows.iter().filter(|r| r.2 == *path && !mine(r)).count(),
+        })
+        .collect()
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
@@ -655,6 +712,34 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
 }
 
+/// The process of this user that listens on the TCP `port` of this machine.
+pub fn listener(port: u16) -> Option<u32> {
+    let tables = ["/proc/net/tcp", "/proc/net/tcp6"];
+    let sockets: std::collections::HashSet<String> = tables
+        .iter()
+        .filter_map(|t| std::fs::read_to_string(t).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .filter_map(|l| {
+                    // `sl local rem st tx:rx tr:tm retrnsmt uid timeout inode`; `0A` listens.
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    let at = f.get(1)?.rsplit_once(':')?.1;
+                    (u16::from_str_radix(at, 16) == Ok(port) && f.get(3) == Some(&"0A"))
+                        .then(|| format!("socket:[{}]", f.get(9).copied().unwrap_or_default()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
+        let pid: u32 = p.file_name().to_str()?.parse().ok()?;
+        let held = std::fs::read_dir(p.path().join("fd")).ok()?.flatten();
+        held.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|to| to.to_str().is_some_and(|to| sockets.contains(to)))
+            .then_some(pid)
+    })
+}
+
 #[cfg(test)]
 mod peer_tests {
     #[test]
@@ -691,5 +776,116 @@ mod group_tests {
         ] {
             assert!(!of(&format!("{user}{other}")), "{other}");
         }
+    }
+}
+
+pub fn power() -> Option<Power> {
+    power_in(Path::new("/sys/class/power_supply"))
+}
+
+/// The machine's own battery under `dir`: a mouse's, a headset's or a phone's says `scope`
+/// `Device`. On battery while one discharges and no supply is online: a weak charger lets a
+/// plugged machine discharge. The lowest charge counts where there are two.
+fn power_in(dir: &Path) -> Option<Power> {
+    let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
+    let own: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !read(p, "scope").is_ok_and(|s| s == "Device"))
+        .collect();
+    let plugged = own.iter().any(|p| {
+        read(p, "type").is_ok_and(|t| t != "Battery") && read(p, "online").is_ok_and(|o| o == "1")
+    });
+    let batteries: Vec<(bool, u8)> = own
+        .iter()
+        .filter(|p| read(p, "type").is_ok_and(|t| t == "Battery"))
+        .filter_map(|p| {
+            let percent = read(p, "capacity").ok()?.parse().ok()?;
+            Some((read(p, "status").ok()? == "Discharging", percent))
+        })
+        .collect();
+    Some(Power {
+        on_battery: !plugged && batteries.iter().any(|b| b.0),
+        percent: batteries.iter().map(|b| b.1).min()?,
+    })
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn the_machines_own_battery_is_read_and_no_peripherals() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            for (f, v) in files {
+                std::fs::write(p.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        supply("AC", &[("type", "Mains"), ("online", "0")]);
+        supply(
+            "mouse",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("capacity", "3"),
+                ("status", "Discharging"),
+            ],
+        );
+        assert_eq!(power_in(dir.path()), None, "a desktop");
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "41"),
+                ("status", "Discharging"),
+            ],
+        );
+        let on = Power {
+            on_battery: true,
+            percent: 41,
+        };
+        assert_eq!(power_in(dir.path()), Some(on));
+        std::fs::write(dir.path().join("AC/online"), "1\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery, "a weak charger");
+        std::fs::write(dir.path().join("AC/online"), "0\n").unwrap();
+        std::fs::write(dir.path().join("BAT0/status"), "Charging\n").unwrap();
+        assert!(!power_in(dir.path()).unwrap().on_battery);
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    #[test]
+    fn a_listening_socket_is_told_with_its_connections_also_after_its_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("s.sock");
+        let path = at.to_str().unwrap().to_string();
+        let server = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let seen = || {
+            let all = super::listening(std::process::id()).unwrap();
+            all.into_iter()
+                .find(|l| l.path == path)
+                .map(|l| l.connected)
+        };
+        assert_eq!(seen(), Some(0));
+        let client = std::os::unix::net::UnixStream::connect(&at).unwrap();
+        assert_eq!(seen(), Some(1), "a connection still waiting to be taken");
+        let taken = server.accept().unwrap();
+        assert_eq!(seen(), Some(1));
+        std::fs::remove_file(&at).unwrap();
+        assert_eq!(seen(), Some(1));
+        drop((client, taken));
+        // A child another test has just forked holds a copy until it execs.
+        for _ in 0..100 {
+            if seen() == Some(0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(seen(), Some(0));
     }
 }

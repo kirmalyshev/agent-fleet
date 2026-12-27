@@ -739,6 +739,13 @@
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether `answer` holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1111,6 +1118,13 @@
             "said": {
               "description": "`chat`, or the id of the Start new text.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether it holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "words": {
               "type": "string"
@@ -1715,6 +1729,25 @@
           ],
           "type": "object"
         },
+        "GoalOrdered": {
+          "additionalProperties": false,
+          "description": "`goal.ordered`: put `goal` before `before`, or last of the placed goals.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
         "GoalOutcome": {
           "enum": [
             "reached",
@@ -1956,6 +1989,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "HostError": {
           "additionalProperties": false,
           "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
@@ -2057,7 +2113,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).\nNo host writes it yet: the hub and every host must read it first."
+              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598);\nabsent from an older host, one with no `[heavy]` section, or one that could not read it."
             },
             "heavy_running": {
               "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",
@@ -2067,6 +2123,17 @@
                 "integer",
                 "null"
               ]
+            },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release its `[update] hold` keeps it at (#2003). Nothing writes it yet."
             },
             "homebrew": {
               "description": "`true`: the host's binary was installed with Homebrew, which alone updates it (#1834).\nAbsent from every other host.",
@@ -2306,6 +2373,25 @@
           ],
           "type": "object"
         },
+        "JournalNoted": {
+          "additionalProperties": false,
+          "description": "One line of the journal (#2656): read off the log, never folded, and it rings nobody.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
         "KillRefused": {
           "additionalProperties": false,
           "description": "`agent-fleet kill` refused to signal `pid` on `host`.",
@@ -2468,6 +2554,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+            },
             "swap_total": {
               "default": 0,
               "format": "uint64",
@@ -2497,7 +2594,7 @@
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
           "properties": {
             "commit": {
-              "description": "The merge commit on the base branch, when `gh` reported it.",
+              "description": "The merge commit on the base branch, or the head where none is named; absent for a PR\nclosed without a merge.",
               "type": [
                 "string",
                 "null"
@@ -2857,6 +2954,25 @@
           ],
           "type": "object"
         },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
+          ],
+          "type": "object"
+        },
         "PrChecks": {
           "enum": [
             "pending",
@@ -2941,7 +3057,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -3956,6 +4072,32 @@
           ],
           "type": "object"
         },
+        "SaidKept": {
+          "additionalProperties": false,
+          "description": "Words said in the pane of the agent that writes this (#2509), passwords and tokens masked\nbefore they leave the machine. The hub keeps `text` in a table of its own, so that it can be\nforgotten, and stores the event without it.",
+          "properties": {
+            "chars": {
+              "description": "The length of the masked text, in characters.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "speaker": {
+              "$ref": "#/$defs/Speaker"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "speaker",
+            "chars"
+          ],
+          "type": "object"
+        },
         "SpawnQueued": {
           "additionalProperties": false,
           "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
@@ -4219,6 +4361,21 @@
           ],
           "type": "object"
         },
+        "Speaker": {
+          "description": "Who spoke the words of a `said.kept`.",
+          "oneOf": [
+            {
+              "const": "person",
+              "description": "What a person typed in the agent's pane.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "The agent's answer to it.",
+              "type": "string"
+            }
+          ]
+        },
         "StuckCause": {
           "description": "Why an agent is stuck, as its host reads it off the screen.",
           "oneOf": [
@@ -4466,6 +4623,20 @@
           ],
           "type": "object"
         },
+        "TaskDue": {
+          "additionalProperties": false,
+          "description": "When the envelope's task is due (#2656); none: no longer. Written with a zone, any one, and\nkept in UTC.",
+          "properties": {
+            "due": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskGoalSet": {
           "additionalProperties": false,
           "description": "`task.goal`: the envelope's task hangs on `goal`, or on none.",
@@ -4502,9 +4673,22 @@
           ],
           "type": "object"
         },
+        "TaskOrdered": {
+          "additionalProperties": false,
+          "description": "`task.ordered`: the same for the envelope's task, among the tasks of its goal.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
@@ -7092,6 +7276,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/GoalOrdered"
+            },
+            "type": {
+              "const": "goal.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskOrdered"
+            },
+            "type": {
+              "const": "task.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/TaskGoalSet"
             },
             "type": {
@@ -7140,6 +7356,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/TaskDue"
+            },
+            "type": {
+              "const": "task.due",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/JournalNoted"
+            },
+            "type": {
+              "const": "journal.noted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/AnswerMarked"
             },
             "type": {
@@ -7170,7 +7418,7 @@
           "type": "object"
         },
         {
-          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "description": "One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.",
           "properties": {
             "data": {
               "$ref": "#/$defs/RedDismissed"
@@ -7209,6 +7457,22 @@
             },
             "type": {
               "const": "decision.restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SaidKept"
+            },
+            "type": {
+              "const": "said.kept",
               "type": "string"
             }
           },
@@ -8495,6 +8759,33 @@
           ],
           "type": "object"
         },
+        "Due": {
+          "description": "A due time, the `task.due` that set it, and whom it has rung.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "rung": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rung"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "set": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "set"
+          ],
+          "type": "object"
+        },
         "EarlyQueueEvent": {
           "description": "A `re`-linked event held for a `spawn.queued` that has not folded yet; `actor` and `at`\nare its envelope's, so the writer check and the replay order match the log.",
           "properties": {
@@ -8987,6 +9278,13 @@
               "format": "date-time",
               "type": "string"
             },
+            "order": {
+              "description": "The placed ones of its open tasks, the first first (#2576).",
+              "items": {
+                "$ref": "#/$defs/Place"
+              },
+              "type": "array"
+            },
             "phase": {
               "$ref": "#/$defs/GoalPhase"
             },
@@ -9419,6 +9717,29 @@
           ],
           "type": "object"
         },
+        "HeldRelease": {
+          "additionalProperties": false,
+          "description": "A release a machine holds: `[update] hold` in its fleet.toml, and `host.health.held`.",
+          "properties": {
+            "commit": {
+              "description": "What the release's tag named when the hold was made: a tag moved since is refused.",
+              "type": "string"
+            },
+            "release": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "release",
+            "commit",
+            "since"
+          ],
+          "type": "object"
+        },
         "Hog": {
           "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
@@ -9554,6 +9875,17 @@
                 "null"
               ]
             },
+            "held": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeldRelease"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The release it holds, as its last `host.health` said (#2003)."
+            },
             "homebrew": {
               "description": "Its last `host.health` said its binary was installed with Homebrew (#1834).",
               "type": "boolean"
@@ -9571,6 +9903,13 @@
             },
             "mux_down": {
               "description": "Why no agent can start there: its last report lists the multiplexer as not reached\n(#1644). Only where a spawn goes reads it; the host is otherwise up.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "no_check": {
+              "description": "What stands in that host's update, as it says it: nothing proved to take (#2696), or it\nbuilds where it would download (#2374).",
               "type": [
                 "string",
                 "null"
@@ -9635,6 +9974,37 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HubRuns": {
+          "description": "The hub runs another program than the host of its own machine (#2507).",
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that has the hub's node name.",
+              "type": "string"
+            },
+            "host_commit": {
+              "type": "string"
+            },
+            "older": {
+              "description": "The hub's clone shows `host_commit` built on `commit`; else only that they differ.",
+              "type": "boolean"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "commit",
+            "host_commit",
+            "older",
+            "since"
           ],
           "type": "object"
         },
@@ -10469,6 +10839,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
             },
             "swap_total": {
               "default": 0,
@@ -11794,6 +12175,41 @@
             }
           ]
         },
+        "Place": {
+          "description": "One placed goal or task.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "person": {
+              "description": "The person put it there: only the person moves it, or anything past it.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
+          ],
+          "type": "object"
+        },
         "PrChecks": {
           "enum": [
             "pending",
@@ -11968,7 +12384,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -13048,6 +13464,13 @@
             "by": {
               "type": "string"
             },
+            "card": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "phase": {
               "anyOf": [
                 {
@@ -13687,6 +14110,29 @@
               "type": "object"
             }
           ]
+        },
+        "Rung": {
+          "description": "The newest day past due that was rung for, and who heard it then.",
+          "properties": {
+            "day": {
+              "description": "Whole days of 24 hours past the due time.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "heard": {
+              "description": "`<recipient> <assignment>` of each ring of that day.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "day",
+            "heard"
+          ],
+          "type": "object"
         },
         "Said": {
           "properties": {
@@ -14464,6 +14910,17 @@
                 "null"
               ]
             },
+            "due": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Due"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When it is due (#2656). It outlives the task's end: a reopened one is due as before."
+            },
             "expect": {
               "anyOf": [
                 {
@@ -14494,6 +14951,13 @@
               "type": "array"
             },
             "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "let_go": {
+              "description": "The assignment a `task.unassigned` ended, for as long as it is the newest: an owner\nthat gave the task up, not one that only went down.",
               "type": [
                 "string",
                 "null"
@@ -14719,7 +15183,7 @@
         },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
@@ -15454,6 +15918,11 @@
             "ok": {
               "type": "boolean"
             },
+            "repo": {
+              "default": "",
+              "description": "The repository whose `[chores.watch]` names it: the report's `project`.",
+              "type": "string"
+            },
             "ts": {
               "format": "date-time",
               "type": "string"
@@ -15916,6 +16385,13 @@
           "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
         },
+        "goal_order": {
+          "description": "The placed goals, the first first: one order for the whole hub (#2576).",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "type": "array"
+        },
         "goals": {
           "additionalProperties": {
             "$ref": "#/$defs/Goal"
@@ -15974,6 +16450,17 @@
             "$ref": "#/$defs/Host"
           },
           "type": "object"
+        },
+        "hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubRuns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Put beside the state by the hub that answers it; no event carries it, no fold reads it."
         },
         "hung": {
           "additionalProperties": {
@@ -16049,6 +16536,14 @@
             "waits": []
           },
           "description": "What waits on each lead, and where its reports' trees change files (#2009)."
+        },
+        "lead_told": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` from the agent's own lead chain, or the coordinator where it has no\nlead: what answers a question it put to its lead (#2714).",
+          "type": "object"
         },
         "left_pane": {
           "additionalProperties": {
@@ -16431,7 +16926,7 @@
             "$ref": "#/$defs/Watch"
           },
           "default": {},
-          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.",
           "type": "object"
         },
         "withdrawn": {

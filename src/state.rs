@@ -42,6 +42,7 @@ pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
+pub(crate) use retire_hand::{YES, retire_question};
 
 mod asks;
 mod batches;
@@ -66,6 +67,7 @@ mod proofs;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
+mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
@@ -88,10 +90,25 @@ pub use tokens::TokenEntry;
 pub use tokens::{Above, Billing, OffList};
 pub use tokens::{TOKEN_DAYS, TokenCount};
 
+/// The hub runs another program than the host of its own machine (#2507).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HubRuns {
+    /// The host that has the hub's node name.
+    pub host: String,
+    pub commit: String,
+    pub host_commit: String,
+    /// The hub's clone shows `host_commit` built on `commit`; else only that they differ.
+    pub older: bool,
+    pub since: DateTime<Utc>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
+    /// Put beside the state by the hub that answers it; no event carries it, no fold reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<HubRuns>,
     pub hosts: BTreeMap<String, Host>,
     /// The repositories, in lower case, whose issues and pull requests are numbered apart
     /// ([`State::numbers_apart`]).
@@ -141,6 +158,10 @@ pub struct State {
     /// `auto_retire` waits for a fresh report. Gone when its life ends.
     #[serde(default)]
     pub told: BTreeMap<String, DateTime<Utc>>,
+    /// The part of `told` from the agent's own lead chain, or the coordinator where it has no
+    /// lead: what answers a question it put to its lead (#2714).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lead_told: BTreeMap<String, DateTime<Utc>>,
     /// The first `READY` each up agent sent in this incarnation: what it delivered. One
     /// implementer, one PR: the hub assigns an implementer that delivered no other task (#457).
     /// Gone when its life ends.
@@ -194,7 +215,7 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
-    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
     /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
@@ -394,6 +415,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The placed goals, the first first: one order for the whole hub (#2576).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_order: Vec<Place>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -451,6 +475,10 @@ pub struct Host {
     /// (#2227): a sentence for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away: Option<String>,
+    /// What stands in that host's update, as it says it: nothing proved to take (#2696), or it
+    /// builds where it would download (#2374).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_check: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -464,6 +492,9 @@ pub struct Host {
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
+    /// The release it holds, as its last `host.health` said (#2003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::event::HeldRelease>,
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
@@ -506,6 +537,8 @@ pub struct KnownProgram {
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
 pub const MUX_SUBJECT: &str = "presence";
+/// The kind of the `HostStats.recent` entry saying what stands in that host's update.
+pub const NO_CHECK: &str = "download";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
 
@@ -528,6 +561,15 @@ pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordina
 fn away(d: &crate::event::HostHealth) -> Option<String> {
     let recent = &d.stats.as_ref()?.recent;
     let e = recent.iter().find(|e| e.kind == AWAY_KIND)?;
+    Some(e.text.clone())
+}
+
+/// `Host.no_check` of one report: its entry of that kind that has not recovered.
+fn no_check(d: &crate::event::HostHealth) -> Option<String> {
+    let recent = &d.stats.as_ref()?.recent;
+    let e = recent
+        .iter()
+        .find(|e| e.kind == NO_CHECK && e.recovered_at.is_none())?;
     Some(e.text.clone())
 }
 
@@ -1133,6 +1175,9 @@ pub struct RefusedPane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Watch {
     pub host: String,
+    /// The repository whose `[chores.watch]` names it: the report's `project`.
+    #[serde(default)]
+    pub repo: String,
     pub name: String,
     pub ok: bool,
     pub line: String,
@@ -1518,7 +1563,8 @@ impl State {
             }),
             quotas: self.quotas.clone(),
             tasks,
-            blockers: self.blockers.clone(),
+            // The page calls a task blocked by what it gets here (#2714).
+            blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
             asks: cloned_entries(&self.asks, |_, a| a.open().is_some()),
             mail: cloned_entries(&self.mail, |_, m| m.queued()),
             worktrees: self.worktrees.clone(),
@@ -1605,6 +1651,7 @@ impl State {
         self.idle.remove(agent);
         self.reports.remove(agent);
         self.told.remove(agent);
+        self.lead_told.remove(agent);
         self.delivered.remove(agent);
         self.compactions.remove(agent);
         self.resets.remove(agent);
@@ -2209,9 +2256,10 @@ impl State {
             // Only the named host's own report counts: another host cannot clear or forge it.
             Known::WatchReported(d) if e.actor.id == format!("host:{}", d.host) => {
                 self.watches.insert(
-                    format!("{}:{}", d.host, d.name),
+                    format!("{}:{}:{}", d.host, e.project, d.name),
                     Watch {
                         host: d.host.clone(),
+                        repo: e.project.clone(),
                         name: d.name.clone(),
                         ok: d.ok,
                         line: d.line.clone(),
@@ -2406,6 +2454,7 @@ impl State {
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
                 let mux_down = mux_down(d, &e.project);
                 let away = away(d);
+                let no_check = no_check(d);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2442,9 +2491,11 @@ impl State {
                         repos,
                         mux_down,
                         away,
+                        no_check,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
+                        held: d.held.clone(),
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
@@ -2499,13 +2550,21 @@ impl State {
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
             | Known::Handoff(_)
-            | Known::TaskRecord(_) => self.fold_tasks(e, k),
+            | Known::TaskRecord(_)
+            | Known::TaskDue(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Hub
+                    && d.kind == STILL_WAITING
+                    && e.re.is_none()
+                    && let Some(task) = &e.task
+                {
+                    self.note_due_ring(task, &d.to, ts);
+                }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                 }
@@ -2527,6 +2586,11 @@ impl State {
                     // A group letter is new work only from its lead.
                     && (d.group.is_none() || self.is_lead_of(&e.actor.id, &to))
                 {
+                    if self.is_lead_of(&e.actor.id, &to)
+                        || self.chain(&to).contains(&e.actor.id.as_str())
+                    {
+                        self.lead_told.insert(to.clone(), ts);
+                    }
                     self.told.insert(to, ts);
                 }
                 // A queue's `SPAWN-FAILED` tell (`re` = the entry, from its host) is what marks
@@ -2984,9 +3048,14 @@ impl State {
             | Known::GoalClosed(_)
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
-            | Known::TaskLooked(_) => self.fold_goals(e, k),
-            // Decisions would grow the state for ever: `decisions::Book` reads them off the log.
-            Known::AnswerMarked(_)
+            | Known::TaskLooked(_)
+            | Known::GoalOrdered(_)
+            | Known::TaskOrdered(_) => self.fold_goals(e, k),
+            // Decisions and what was said would grow the state for ever: they are read off the
+            // log.
+            Known::SaidKept(_)
+            | Known::JournalNoted(_)
+            | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
             | Known::DecisionRestored(_) => {}
@@ -3109,10 +3178,11 @@ impl State {
                     break 'ask;
                 }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());
-                self.retires.insert(
-                    e.id.clone(),
-                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life),
-                );
+                let mut asked =
+                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life);
+                // `re` also carries other things; a card only when it is a retire's (#2674).
+                asked.card = e.re.clone().filter(|re| self.is_retire_card(re, &d.agent));
+                self.retires.insert(e.id.clone(), asked);
             }
             Known::RetireResult(d) => {
                 let release =
@@ -3261,6 +3331,7 @@ impl State {
         self.follow_given(e, k);
         self.ci_told(e, k);
         self.mark_finished(k, e.ts);
+        self.tidy_orders();
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -6255,9 +6326,25 @@ mod tests {
         let evs = vec![report("h", false), report("g", true), report("g", false)];
         let s = State::fold(&evs);
         assert_eq!(s.watches.len(), 1, "{:?}", s.watches);
-        assert!(!s.watches["h:n"].ok);
+        assert!(s.watches.values().all(|w| !w.ok));
         let s = State::fold(&[report("h", false), report("h", true)]);
-        assert!(s.watches["h:n"].ok, "the latest own report wins");
+        assert!(
+            s.watches.values().all(|w| w.ok),
+            "the latest own report wins"
+        );
+        // #2714: one name in two repositories is two watches.
+        let in_repo = |repo: &str, ok: bool| {
+            let mut e = report("h", ok);
+            e.project = repo.into();
+            e
+        };
+        let s = State::fold(&[in_repo("o/a", false), in_repo("o/b", true)]);
+        let seen: Vec<_> = s
+            .watches
+            .values()
+            .map(|w| (w.repo.as_str(), w.ok))
+            .collect();
+        assert_eq!(seen, [("o/a", false), ("o/b", true)]);
     }
 
     #[test]
@@ -6898,6 +6985,7 @@ mod tests {
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
                     numbers_apart: None,
+                    held: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7119,6 +7207,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7426,6 +7515,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7483,6 +7573,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7545,6 +7636,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7572,9 +7664,11 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -7653,6 +7747,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7710,6 +7805,7 @@ mod tests {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
             numbers_apart: None,
+            held: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,

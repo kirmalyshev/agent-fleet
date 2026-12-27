@@ -32,6 +32,8 @@ export const openPanel = (panel: 'menu' | 'help') => opener?.(panel);
 function focusOf(target: EventTarget | null): Focus {
   const element = target instanceof Element ? target : null;
   if (element?.closest('.xterm')) return 'terminal';
+  // The place of a terminal that went (`Panes.tsx`): what is typed there is not the page's keys.
+  if (element?.matches('[data-keeps-keys]')) return 'field';
   // A dialog's own keys, Esc among them, come before anything under it.
   if (document.querySelector('dialog[open]')) return 'dialog';
   // A dialog on its way out still holds the focus: the key is the page's already.

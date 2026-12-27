@@ -3,6 +3,7 @@
 //! `coordinator tick` (wake the coordinator only on change).
 
 use crate::*;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
@@ -79,13 +80,22 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     repo,
                     dir: co,
                     no_forge,
+                    forge,
+                    url,
+                    required_jobs,
                 },
         } => {
             let co = match co {
                 Some(d) => d.clone(),
                 None => std::env::current_dir()?,
             };
-            let (top, changed) = setup::add(&dir, repo, &co, *no_forge)?;
+            let asked = on_server(&dir, repo, &co, *no_forge, forge, url, required_jobs)?;
+            let no_forge = *no_forge || asked == OnForge::None;
+            let server = match &asked {
+                OnForge::Server(s) => Some(s),
+                _ => None,
+            };
+            let (top, changed) = setup::add_on(&dir, repo, &co, no_forge, server)?;
             let what = if changed {
                 "connected"
             } else {
@@ -110,6 +120,17 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
             print!("scripts:\n{}", crate::repo_scripts::report(&scripts));
+            // The server is asked at once, as `doctor` asks it.
+            if let Some(entry) = setup::server_entry(&dir, repo)? {
+                let found = crate::forge::entry_findings(repo, entry).await;
+                for (broken, _, what) in &found {
+                    let mark = if *broken { "! " } else { "" };
+                    println!("{mark}{what}");
+                }
+                if found.iter().any(|(broken, ..)| *broken) {
+                    bail!("{repo} is connected, and something is still to do: see the ! line");
+                }
+            }
         }
         Cmd::Coordinator { program, pane, .. } => {
             let prompt = setup::coordinator_prompt(&dir)?;
@@ -120,6 +141,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            let attempt = std::env::var(crate::seat::ATTEMPT_ENV).ok();
+            let data = crate::client::Paths::resolve(instance)?.dir;
+            crate::seat::refuse_start_by_command(&data, attempt.as_deref())?;
             if let Some(why) = root_elsewhere(cli).await {
                 bail!("{why}");
             }
@@ -515,6 +539,43 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
     }
 }
 
+/// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
+/// under the move.
+fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
+    use crate::seat::MayStart;
+    match crate::seat::may_start_coordinator(data_dir) {
+        // A rotation replaces the coordinator and ends the old one with its own proof: it is how
+        // one that went to the background is ended, so a note of it does not stop it (#2409).
+        MayStart::Yes | MayStart::Unproved(_) => Ok(()),
+        MayStart::No | MayStart::Unreadable(_) => {
+            bail!("the coordinator is being moved, or sits in a chat: not rotating")
+        }
+    }
+}
+
+/// `coordinator forget`: a person's word that no earlier coordinator runs (#2409). An agent
+/// could start a second one with it, so it takes a terminal and a typed yes.
+pub(crate) fn forget(data_dir: &std::path::Path) -> Result<()> {
+    crate::cli::coordinator_move::person_at_a_terminal()?;
+    let Some(why) = crate::ended::unproved::refusal(data_dir) else {
+        println!("nothing stands in the way of a coordinator: nothing was taken off");
+        return Ok(());
+    };
+    println!("{why}");
+    println!(
+        "\nTake the record off only where no earlier coordinator runs: a second one beside it \
+         would answer for the fleet twice. Type yes:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "yes" {
+        bail!("nothing was taken off");
+    }
+    crate::ended::unproved::forget(data_dir)?;
+    println!("taken off: a coordinator may be started again");
+    Ok(())
+}
+
 /// The checks and the first state-write of the detached finish child. Everything here happens
 /// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
 /// the caller reports it as a tell instead.
@@ -573,6 +634,10 @@ async fn rotation_start(
         handover: handover.clone(),
         pane: pane.to_string(),
     };
+    // Under the seat's lock: a move's first write reads the rotation under it too, so that
+    // one of the two is always seen by the other.
+    let _held = crate::seat::lock(&ctx.paths.dir)?;
+    refuse_while_moved(&ctx.paths.dir)?;
     if let Err(e) = rotate::update_rotation(dir, &start).await {
         bail!("the rotation state refused this attempt: {e:#}");
     }
@@ -708,7 +773,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::state::Limits::default(),
         Err(e) => return Err(e).context("read fleet.toml"),
     };
-    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
+    let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits, chrono::Utc::now());
     // #456: what each open PR looks like, for the log; only a changed one is written.
     let mut observed = (Vec::new(), Vec::new());
     // #848: the agents whose PR's checks ended while they wait.
@@ -1222,6 +1287,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             None => std::env::current_dir().unwrap_or_default(),
         };
         let start_args = argv.clone();
+        let data = ctx.paths.dir.clone();
         let swap = async move {
             let done = rotate::finish_watched(
                 &sock,
@@ -1234,6 +1300,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
                     tells: Some(&tells),
+                    data: Some(&data),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),
@@ -1367,6 +1434,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         report(reason, to, true, at_shell).await;
         return Err(e);
     }
+    refuse_while_moved(&ctx.paths.dir)?;
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
     rotate::name_of(&me.id, &pane)?;
@@ -1586,6 +1654,31 @@ mod tests {
             id: c.into(),
         };
         (ctx, me, seed, server, session)
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_is_moved_is_not_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, _seed, _server, _) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        std::fs::create_dir_all(&ctx.paths.dir).unwrap();
+        let seat = crate::seat::Seat::begin(crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "http://127.0.0.1:1".into(),
+            token_file: "t".into(),
+        });
+        crate::seat::write(&ctx.paths.dir, &seat).unwrap();
+        let refused = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing")).await;
+        let Err(e) = refused else {
+            panic!("refused");
+        };
+        let said = format!("{e:#}");
+        assert!(said.contains("being moved"), "{said}");
+        let now = rotate::read_rotation(&cfg).await.unwrap();
+        assert_eq!(now.last_attempt(), 0, "no rotation was recorded");
     }
 
     /// A rotation reader that recovers a dead finish child puts that failure on the fleet
@@ -2168,4 +2261,75 @@ mod tests {
         }
         assert!(s.unread().is_empty() && s.mail["ask"].ended().is_some());
     }
+}
+
+/// What `repo add` was told, or asked, of where the repository is.
+#[derive(PartialEq)]
+enum OnForge {
+    /// Nothing said: `origin` or the settings say it.
+    Unsaid,
+    None,
+    Server(setup::OnServer),
+}
+
+/// From the flags; on a terminal, what they did not say is asked, and only for an `origin` that
+/// is not on GitHub and has no entry. Nothing asks for the token.
+fn on_server(
+    dir: &std::path::Path,
+    repo: &str,
+    checkout: &std::path::Path,
+    no_forge: bool,
+    forge: &Option<String>,
+    url: &Option<String>,
+    required_jobs: &[String],
+) -> Result<OnForge> {
+    let person = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let kind = match forge {
+        Some(kind) => kind.clone(),
+        None if !no_forge && person && setup::unknown_forge(dir, repo, checkout) => {
+            println!("This origin is not on GitHub.");
+            ask("Which server holds it (gitlab, onedev, none)", "")?
+        }
+        None => return Ok(OnForge::Unsaid),
+    };
+    match kind.as_str() {
+        "none" => return Ok(OnForge::None),
+        "gitlab" | "onedev" => {}
+        other => bail!("{other:?} is not gitlab, onedev or none"),
+    }
+    let offered =
+        crate::forge::origin(checkout).and_then(|o| crate::forge::connect::offered_url(&o));
+    let url = match url {
+        Some(url) => url.clone(),
+        None if person => ask("The project's address", offered.as_deref().unwrap_or(""))?,
+        None => bail!(
+            "--forge {kind} needs the project's address: `agent-fleet repo add {repo} {} --forge {kind} --url {}`",
+            checkout.display(),
+            offered.as_deref().unwrap_or("https://<server>/<project>")
+        ),
+    };
+    let mut required_jobs = required_jobs.to_vec();
+    if required_jobs.is_empty() && person && forge.is_none() {
+        let said = ask(
+            "The jobs a merge needs green, separated by commas (none: nothing is merged)",
+            "",
+        )?;
+        let jobs = said.split(',').map(str::trim).filter(|j| !j.is_empty());
+        required_jobs = jobs.map(str::to_string).collect();
+    }
+    Ok(OnForge::Server(setup::OnServer {
+        kind,
+        url,
+        required_jobs,
+    }))
+}
+
+fn ask(question: &str, default: &str) -> Result<String> {
+    use std::io::Write as _;
+    print!("{question} [{default}]: ");
+    std::io::stdout().flush()?;
+    let mut said = String::new();
+    std::io::stdin().read_line(&mut said)?;
+    let said = said.trim();
+    Ok(if said.is_empty() { default } else { said }.to_string())
 }

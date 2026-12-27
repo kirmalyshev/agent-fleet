@@ -16,13 +16,16 @@ use serde_json::json;
 
 use crate::agent_id::short;
 use crate::event::{
-    AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
+    AgentState, BlockerResolved, Envelope, Known, MsgSent, RecordState, TaskRecord, TaskState,
+    TaskStateChanged,
 };
 use crate::fleet_config::{NudgeCfg, QueueCfg, SweepCfg, WatchCfg};
+use crate::forge::Told;
 use crate::host::Host;
-use crate::mux::herdr_call;
+use crate::mux::{NotTaken, herdr_call};
 use crate::state::State;
 pub(crate) use crate::state::{Record, record_of};
+use crate::stuck::InBox;
 
 const WATCH_LINE: usize = 300;
 
@@ -482,11 +485,17 @@ pub enum Act {
     Continue,
     /// Two escapes, then the continue: the spinner has not moved for `HUNG`.
     Unhang,
+    /// The words an earlier Escape cleared, held back then: only the resend.
+    Resend(String),
+    /// The resend is given up: the lead is told that words may be lost.
+    Lost,
 }
 
 /// Plain Enters tried against an unsent prompt before its text is re-sent once.
 pub const ENTER_TRIES: u32 = 2;
 const ENTER_EVERY: Duration = Duration::seconds(55);
+/// Passes that try a resend an Escape left owed, before the lead hears of it.
+const RESEND_TRIES: u32 = 5;
 const CONTINUE_EVERY: Duration = Duration::minutes(5);
 const BLOCKED_EVERY: Duration = Duration::minutes(10);
 const HUNG: Duration = Duration::minutes(15);
@@ -503,6 +512,12 @@ enum Nudge {
         last: Option<DateTime<Utc>>,
         blocked: Option<DateTime<Utc>>,
     },
+    /// An Escape went out and the text it cleared has not: kept here alone, never logged.
+    Resend {
+        text: String,
+        tries: u32,
+        last: DateTime<Utc>,
+    },
     /// Parked until `due`, then one continue and another park.
     RateLimited {
         due: DateTime<Utc>,
@@ -515,6 +530,21 @@ enum Nudge {
 /// Where `sight` moves `from` at `now`, and what to type. The caller keeps `from` when the
 /// typing fails.
 fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
+    // Words owed come first, whatever the screen shows now: it no longer holds them.
+    if let Nudge::Resend { text, tries, last } = from {
+        if now - *last < ENTER_EVERY {
+            return (from.clone(), None);
+        }
+        if *tries >= RESEND_TRIES {
+            return (Nudge::Clear, Some(Act::Lost));
+        }
+        let to = Nudge::Resend {
+            text: text.clone(),
+            tries: tries + 1,
+            last: now,
+        };
+        return (to, Some(Act::Resend(text.clone())));
+    }
     match sight {
         None => (Nudge::Clear, None),
         Some(Sight::Unsent { text, busy }) => match from {
@@ -583,6 +613,54 @@ fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge,
     }
 }
 
+/// Where `from` moves once the words `text`, cleared by an Escape, were tried: held back they
+/// are owed, sent they are done with, and unknown they are given up. True: tell the lead.
+fn after_resend(from: Nudge, text: &str, step: Step, now: DateTime<Utc>) -> (Nudge, bool) {
+    let owed = matches!(from, Nudge::Resend { .. });
+    match step {
+        Step::Unknown => (Nudge::Clear, true),
+        Step::Sent if owed => (Nudge::Clear, false),
+        Step::Held if !owed => {
+            let to = Nudge::Resend {
+                text: text.to_string(),
+                tries: 0,
+                last: now,
+            };
+            (to, false)
+        }
+        Step::Sent | Step::Held => (from, false),
+    }
+}
+
+/// Said without the words: they may be a person's own, and a tell is logged.
+const LOST: &str = "a message that stood in its box could not be sent again after an Escape; \
+                    it may still stand there or be lost: look at the box first; who wrote it is \
+                    not known";
+
+/// One `BLOCKED` tell about `id` to its lead.
+async fn tell_lead(host: &Host, s: &State, id: &str, text: String) {
+    if let Some(to) = crate::doctor::escalate(s, id) {
+        host.publish(host.presence(Known::MsgSent(MsgSent {
+            to: to.to_string(),
+            kind: "BLOCKED".into(),
+            reference: short(id).to_string(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+}
+
+/// What may stand in the box for the line that follows an Escape: nothing, and for a program
+/// with no reader whatever stood there before it.
+fn after_escape<'a>(kind: &str, text: &'a str) -> Expect<'a> {
+    match crate::program::screen::box_reader(kind) {
+        true => Expect::Empty,
+        false => Expect::Unsent(text),
+    }
+}
+
 /// One agent's nudge state across passes.
 #[derive(Debug, Default)]
 pub struct Nudger {
@@ -645,6 +723,15 @@ const UNHUNG: &str =
 /// A pass of each part runs this often at most (the sweep has its own interval).
 const EVERY: Duration = Duration::seconds(60);
 
+/// The last (ok, line) of each watch, by (repository, name): two repositories may name a watch
+/// alike (#2714).
+type Watched = HashMap<(String, String), (bool, String)>;
+
+/// Whether this watch read `now` the last time; `now` is kept for the next.
+fn unchanged(m: &mut Watched, repo: &str, name: &str, now: &(bool, String)) -> bool {
+    m.insert((repo.into(), name.into()), now.clone()).as_ref() == Some(now)
+}
+
 #[derive(Default)]
 pub struct Seen {
     /// Keyed by agent and session: a new incarnation inherits no counts.
@@ -656,31 +743,106 @@ pub struct Seen {
     /// Held by the records check while it runs: a hung `gh` must not stack passes — or hold
     /// the host's loop, which is why the pass runs detached like the sweep.
     checking: Arc<std::sync::atomic::AtomicBool>,
+    /// The closed tasks the records check asked about.
+    lately: Arc<Lately>,
     /// Each queue file's slots, the working copy: the file beside it only restores them after
     /// a restart, so a failed write loses no cooldown.
     slots: HashMap<PathBuf, Slots>,
-    /// The last (ok, line) each watch reported, by name: only a change is written.
-    watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
+    /// The last (ok, line) each watch reported: only a change is written.
+    watched: Arc<std::sync::Mutex<Watched>>,
 }
 
-async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
-    herdr_call(
-        &host.cfg.mux,
-        "agent.send_keys",
-        json!({ "target": pane, "keys": ks }),
-    )
-    .await
-    .is_ok()
+/// What may stand in an input box for one of a nudge's steps to type.
+enum Expect<'a> {
+    /// The unsent text the nudge saw; empty when it could not read it.
+    Unsent(&'a str),
+    /// Nothing.
+    Empty,
+    /// An Escape for a hung program: only what is seen there stops it, a hung one may show no
+    /// box at all.
+    Hung,
 }
 
-async fn prompt(host: &Host, pane: &str, text: &str) -> bool {
-    herdr_call(
-        &host.cfg.mux,
-        "agent.prompt",
-        json!({ "target": pane, "text": text }),
-    )
-    .await
-    .is_ok()
+impl Expect<'_> {
+    /// `seen`: what `in_box` says forbids typing; `None` when the box could not be read.
+    /// `reader`: whether this program's box can be read for this question at all.
+    fn met(&self, reader: bool, seen: Option<Option<InBox>>) -> bool {
+        if !reader {
+            // No look to go by: the step goes as before, over anything but the list of
+            // sessions. A new line still waits for a read that worked.
+            return !matches!(seen, Some(Some(InBox::SessionList)))
+                && (!matches!(self, Expect::Empty) || seen.is_some());
+        }
+        match (self, seen) {
+            (Expect::Hung, None) => true,
+            (_, None) => false,
+            (Expect::Hung | Expect::Empty, Some(None)) => true,
+            (Expect::Unsent(saw), Some(None)) => saw.is_empty(),
+            (Expect::Unsent(saw), Some(Some(InBox::Text(held)))) => {
+                let saw: String = saw.split_whitespace().collect();
+                // Devin's reader says `queued` for messages whose words it cannot show.
+                held == saw || saw.is_empty() && held == "queued"
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The longest one read, or one typing, holds the typing lock: there is one for the host, and a
+/// dead pane must not hold up every ring.
+const UNDER_LOCK: Wait = Wait::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// How one step of a nudge ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing reached the pane.
+    Held,
+    Sent,
+    /// Given up on, or failed after it was asked: it may still be typed.
+    Unknown,
+}
+
+/// One step of a nudge: under the typing lock, one last look at the box and then `method`.
+async fn typed_step(
+    host: &Host,
+    pane: &str,
+    kind: &str,
+    expect: Expect<'_>,
+    method: &str,
+    mut params: serde_json::Value,
+) -> Step {
+    let _typing = host.typing_lock().await;
+    if host.restart_holds(pane) {
+        return Step::Held;
+    }
+    let look = crate::stuck::in_box(&host.cfg.mux, pane, kind);
+    let seen = tokio::time::timeout(UNDER_LOCK, look).await;
+    let reader = match expect {
+        Expect::Hung => crate::program::screen::box_tells_text(kind),
+        _ => crate::program::screen::box_reader(kind),
+    };
+    if !expect.met(reader, seen.ok().and_then(Result::ok)) {
+        return Step::Held;
+    }
+    params["target"] = json!(pane);
+    let call = herdr_call(&host.cfg.mux, method, params);
+    match tokio::time::timeout(UNDER_LOCK, call).await {
+        Ok(Ok(_)) => Step::Sent,
+        // Certainly not acted on: never sent, or refused.
+        Ok(Err(e)) if e.is::<NotTaken>() => Step::Held,
+        _ => Step::Unknown,
+    }
+}
+
+async fn keys(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, ks: &[&str]) -> Step {
+    let params = json!({ "keys": ks });
+    typed_step(host, pane, kind, expect, "agent.send_keys", params).await
+}
+
+async fn prompt(host: &Host, pane: &str, kind: &str, expect: Expect<'_>, text: &str) -> Step {
+    crate::typed::note(&host.cfg.data_dir, text);
+    let params = json!({ "text": text });
+    typed_step(host, pane, kind, expect, "agent.prompt", params).await
 }
 
 /// Whether `id` waits for something the fleet can see: an open blocker or dependency, a
@@ -737,7 +899,7 @@ pub(crate) async fn nudge(
             .entry((id.clone(), a.session.clone()))
             .or_default();
         n.working = a.state == AgentState::Working;
-        let before = n.nudge.clone();
+        let (before, spin) = (n.nudge.clone(), n.spin);
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
@@ -747,47 +909,85 @@ pub(crate) async fn nudge(
         }
         let name = short(id);
         let p = pane.as_str();
+        let kind = a.kind.as_deref().unwrap_or_default();
+        // Whether anything went, or may have gone, into the pane: from then on it is a try.
+        let mut pressed = false;
+        let mut went = |step: Step| {
+            pressed |= step != Step::Held;
+            step == Step::Sent
+        };
+        // The words an Escape cleared, and how their resend ended.
+        let mut cleared = None;
         let ok = match &act {
-            Act::Enter => keys(host, p, &["enter"]).await,
+            Act::Enter => {
+                let saw = match &n.nudge {
+                    Nudge::Unsent { text, .. } => text.as_str(),
+                    _ => "",
+                };
+                went(keys(host, p, kind, Expect::Unsent(saw), &["enter"]).await)
+            }
             Act::EscResend(t) => {
-                keys(host, p, &["escape"]).await && {
+                let escape = keys(host, p, kind, Expect::Unsent(t), &["escape"]).await;
+                let escaped = went(escape);
+                let mut resend = Step::Held;
+                if escaped {
                     tokio::time::sleep(Wait::from_secs(1)).await;
-                    prompt(host, p, t).await
+                    resend = prompt(host, p, kind, after_escape(kind, t), t).await;
                 }
+                if escape != Step::Held {
+                    cleared = Some((t, resend));
+                }
+                escaped && went(resend)
             }
-            Act::Continue => {
-                let kind = a.kind.as_deref().unwrap_or_default();
-                matches!(crate::stuck::in_box(&host.cfg.mux, p, kind).await, Ok(None))
-                    && prompt(host, p, CONTINUE).await
+            Act::Resend(t) => {
+                let resend = prompt(host, p, kind, after_escape(kind, t), t).await;
+                cleared = Some((t, resend));
+                went(resend)
             }
+            Act::Continue => went(prompt(host, p, kind, Expect::Empty, CONTINUE).await),
             Act::Unhang => {
-                let k = keys(host, p, &["escape"]).await;
-                tokio::time::sleep(Wait::from_millis(400)).await;
-                let k = keys(host, p, &["escape"]).await && k;
-                tokio::time::sleep(Wait::from_secs(3)).await;
-                k && prompt(host, p, UNHUNG).await
+                went(keys(host, p, kind, Expect::Hung, &["escape"]).await) && {
+                    tokio::time::sleep(Wait::from_millis(400)).await;
+                    went(keys(host, p, kind, Expect::Hung, &["escape"]).await) && {
+                        tokio::time::sleep(Wait::from_secs(3)).await;
+                        went(prompt(host, p, kind, Expect::Empty, UNHUNG).await)
+                    }
+                }
             }
             Act::Blocked(why) => {
-                if let Some(to) = crate::doctor::escalate(s, id) {
-                    host.publish(host.presence(Known::MsgSent(MsgSent {
-                        to: to.to_string(),
-                        kind: "BLOCKED".into(),
-                        reference: name.to_string(),
-                        text: format!("{name}: {why}; nothing sent. Clear it by hand."),
-                        closes: Vec::new(),
-                        group: None,
-                    })))
-                    .await;
-                }
+                let text = format!("{name}: {why}; nothing sent. Clear it by hand.");
+                tell_lead(host, s, id, text).await;
+                true
+            }
+            Act::Lost => {
+                tell_lead(host, s, id, format!("{name}: {LOST}")).await;
                 true
             }
         };
-        // Nothing was typed: the next pass tries the same step again.
-        if !ok {
+        // Nothing was typed: the step was not tried, and the next pass takes it again. After a
+        // key it counts, or a box that keeps its text through Escape would never reach a lead.
+        // A resend held back counts too: its tries are bounded.
+        if !ok && !pressed && !matches!(act, Act::Resend(_)) {
             n.nudge = before;
+            if act == Act::Unhang {
+                n.spin = spin;
+            }
         }
+        if let Some((text, resend)) = cleared {
+            let (to, lost) = after_resend(std::mem::take(&mut n.nudge), text, resend, now);
+            n.nudge = to;
+            if lost {
+                tell_lead(host, s, id, format!("{name}: {LOST}")).await;
+            }
+        }
+        // A resend's words may be a person's own: not for the log.
+        let step = match &act {
+            Act::EscResend(_) => "EscResend".to_string(),
+            Act::Resend(_) => "Resend".to_string(),
+            other => format!("{other:?}"),
+        };
         eprintln!(
-            "agent-fleet host: nudge {name}: {act:?}{}",
+            "agent-fleet host: nudge {name}: {step}{}",
             if ok { "" } else { " FAILED" }
         );
     }
@@ -1019,18 +1219,69 @@ fn fyi_recipients(s: &State, owner: Option<&str>, lead: Option<&str>) -> BTreeSe
         .collect()
 }
 
+/// The `task.record` a task is owed for what the forge told, or none: only a change is written.
+/// Open is what a task with no record reads as, so it is written only over an end, dated when
+/// it was asked for, the forge giving no date. An end with no date of the forge is not written.
+fn record_owed(
+    told: Told,
+    stands: Option<&TaskRecord>,
+    asked: DateTime<Utc>,
+) -> Option<TaskRecord> {
+    let at = match told.state {
+        RecordState::Open => {
+            stands.filter(|s| s.state != RecordState::Open)?;
+            asked
+        }
+        _ => told.at?,
+    };
+    let new = TaskRecord {
+        state: told.state,
+        at,
+    };
+    (new.may_follow(stands) && stands != Some(&new)).then_some(new)
+}
+
+/// When the records check last asked about each closed task. A restart forgets, and asks again.
+type Lately = std::sync::Mutex<HashMap<String, Asked>>;
+
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    at: DateTime<Utc>,
+    /// The forge did not answer for this record, or gave its end no readable date.
+    unread: bool,
+}
+
+/// The `free` closed tasks to ask about now: the never asked first, the newest closed first,
+/// then the one asked longest ago. One that could not be read waits a day.
+fn in_line<T>(
+    mut closed: Vec<(T, DateTime<Utc>, Option<Asked>)>,
+    now: DateTime<Utc>,
+    free: usize,
+) -> Vec<T> {
+    closed.retain(|(_, _, a)| !a.is_some_and(|a| a.unread && now - a.at < Duration::days(1)));
+    closed.sort_by_key(|(_, since, a)| (a.map(|a| a.at), std::cmp::Reverse(*since)));
+    closed.into_iter().take(free).map(|c| c.0).collect()
+}
+
 /// The pass that makes GitHub the record: for every open task of a repository this host
 /// serves, ask what the issue or pull request ended as and write `task.state` for it — a
 /// completed issue or merged pull request completes the task, any other close cancels it.
-/// The write names the current attempt, so a task reassigned meanwhile is left alone. A
+/// What the record itself says goes first, as `task.record`. Both are written only while the
+/// task still has the link that was asked about. The end names the current attempt, so a task
+/// reassigned meanwhile is left alone. A
 /// task the hub would refuse the close of is left untouched — its blockers and people
 /// hear of an end that stands, never of a write that failed.
+///
+/// A query holds [`crate::forge::RECORDS_A_QUERY`] records; what the open tasks leave free is
+/// filled with closed tasks whose record has no end, which get a `task.record` and nothing
+/// else. No query is sent for them alone.
 async fn close_ended(
     host: &Arc<Host>,
     s: &State,
     checkouts: &BTreeMap<String, PathBuf>,
     gh: &str,
     now: DateTime<Utc>,
+    lately: &Lately,
 ) {
     let mut by_repo: BTreeMap<String, Vec<(&String, &crate::state::Task, Record)>> =
         BTreeMap::new();
@@ -1054,7 +1305,24 @@ async fn close_ended(
     // (task id, project, end state, owner, lead) of every task this pass ended.
     type Ended = (String, String, TaskState, Option<String>, Option<String>);
     let mut ended: Vec<Ended> = Vec::new();
-    for (repo, want) in by_repo {
+    for (repo, mut want) in by_repo {
+        let free = want.len().next_multiple_of(crate::forge::RECORDS_A_QUERY) - want.len();
+        let asked = lately.lock().map(|m| m.clone()).unwrap_or_default();
+        let closed = s
+            .tasks
+            .iter()
+            .filter(|(_, t)| {
+                t.state().is_terminal()
+                    && t.record
+                        .as_ref()
+                        .is_none_or(|r| r.state == RecordState::Open)
+            })
+            .filter_map(|(id, t)| {
+                let rec = record_of(id, t.url.as_deref(), checkouts)?;
+                (rec.repo == repo).then(|| ((id, t, rec), t.since, asked.get(id).copied()))
+            })
+            .collect();
+        want.extend(in_line(closed, now, free));
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
         let got = match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(g) => g,
@@ -1063,8 +1331,49 @@ async fn close_ended(
                 continue;
             }
         };
+        if let Ok(mut m) = lately.lock() {
+            for (id, t, rec) in &want {
+                if t.state().is_terminal() {
+                    let unread = got
+                        .get(&rec.n)
+                        .is_none_or(|told| told.task_end().is_some() && told.at.is_none());
+                    m.insert((*id).clone(), Asked { at: now, unread });
+                }
+            }
+        }
+        // A task's link may have changed while the forge was asked: the answer is then about
+        // another record. The hub is read again only where there is something to write.
+        let writes = want.iter().any(|(_, t, rec)| {
+            got.get(&rec.n).is_some_and(|told| {
+                (!t.state().is_terminal() && told.task_end().is_some())
+                    || record_owed(*told, t.record.as_ref(), now).is_some()
+            })
+        });
+        if !writes {
+            continue;
+        }
+        let fresh = match host.client.state().await {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("agent-fleet host: tasks: {e:#}");
+                continue;
+            }
+        };
         for (id, t, rec) in want {
-            let Some(state) = got.get(&rec.n).copied() else {
+            let Some(told) = got.get(&rec.n).copied() else {
+                continue;
+            };
+            let Some(task) = fresh.tasks.get(id) else {
+                continue;
+            };
+            if record_of(id, task.url.as_deref(), checkouts) != Some(rec) {
+                continue;
+            }
+            if let Some(record) = record_owed(told, task.record.as_ref(), now) {
+                let e = Envelope::new(host.actor(), t.project.clone(), Known::TaskRecord(record));
+                host.publish(e.task(id.clone())).await;
+            }
+            let Some(state) = told.task_end().filter(|_| !t.state().is_terminal()) else {
                 continue;
             };
             let mut e = Envelope::new(
@@ -1206,8 +1515,9 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
         let gh = crate::forge::program();
+        let lately = seen.lately.clone();
         tokio::spawn(async move {
-            close_ended(&h, &s2, &co, &gh, now).await;
+            close_ended(&h, &s2, &co, &gh, now, &lately).await;
             flag.store(false, Ordering::SeqCst);
         });
     }
@@ -1263,9 +1573,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     let Some(now) = read_watch(&w).await else {
                         continue;
                     };
-                    if seen_w.lock().is_ok_and(|mut m| {
-                        m.insert(name.clone(), now.clone()).as_ref() == Some(&now)
-                    }) {
+                    if seen_w
+                        .lock()
+                        .is_ok_and(|mut m| unchanged(&mut m, &project, &name, &now))
+                    {
                         continue;
                     }
                     h.publish(Envelope::new(
@@ -1321,7 +1632,84 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watches_of_one_name_in_two_repositories_are_each_written_once() {
+        let (mut m, down) = (super::Watched::new(), (false, "failed".to_string()));
+        assert!(!super::unchanged(&mut m, "o/a", "n", &down));
+        assert!(!super::unchanged(&mut m, "o/b", "n", &down));
+        assert!(super::unchanged(&mut m, "o/a", "n", &down));
+    }
+
     use super::*;
+
+    /// #2714: a reader of several lines gives the nudge's text and the box's text alike, and
+    /// a program with no reader, or one that reads placeholders, is not held by what it says.
+    #[test]
+    fn a_nudge_compares_both_readers_and_knows_a_program_without_one() {
+        use crate::program::screen;
+        let rule = "─".repeat(14);
+        let shown = format!(
+            "{rule}\n❭ fix the bug\n  and then the test\n{rule}\nSWE · Context: 1 / 2 tokens\n"
+        );
+        let saw = screen::queued_text(&shown).unwrap();
+        let held = screen::box_text("devin", &format!("\u{1b}[0m{shown}")).unwrap();
+        assert!(Expect::Unsent(&saw).met(true, Some(Some(InBox::Text(held)))));
+
+        assert!(!screen::box_reader("cursor") && screen::box_reader("agy"));
+        assert!(!screen::box_tells_text("agy") && screen::box_tells_text("claude"));
+        assert!(Expect::Unsent("fix it").met(false, Some(None)));
+        assert!(Expect::Hung.met(false, Some(Some(InBox::Text("placeholder".into())))));
+        assert!(!Expect::Hung.met(false, Some(Some(InBox::SessionList))));
+        assert!(!Expect::Empty.met(false, None));
+    }
+
+    /// #2714: words an Escape cleared are owed until sent, for `RESEND_TRIES` passes.
+    #[test]
+    fn a_held_resend_is_owed_and_bounded() {
+        let t = |m| Utc::now() + Duration::minutes(m);
+        let (mut at, lost) = after_resend(Nudge::Clear, "fix it", Step::Held, t(0));
+        assert!(!lost);
+        for m in 1..=i64::from(RESEND_TRIES) {
+            let (to, act) = next_nudge(&at, None, t(m));
+            assert_eq!(act, Some(Act::Resend("fix it".into())));
+            at = after_resend(to, "fix it", Step::Held, t(m)).0;
+        }
+        let (to, act) = next_nudge(&at, None, t(10));
+        assert_eq!((to, act), (Nudge::Clear, Some(Act::Lost)));
+        let sent = after_resend(at.clone(), "fix it", Step::Sent, t(10));
+        assert_eq!(sent, (Nudge::Clear, false));
+        assert_eq!(
+            after_resend(at, "fix it", Step::Unknown, t(10)),
+            (Nudge::Clear, true)
+        );
+    }
+
+    #[test]
+    fn a_nudge_types_only_over_what_it_expects_in_the_box() {
+        let held = |t: &str| Some(Some(InBox::Text(t.into())));
+        let list = || Some(Some(InBox::SessionList));
+        let saw = Expect::Unsent("fix the bug");
+        assert!(saw.met(true, held("fixthebug")));
+        for other in [
+            held("fixthebugnow"),
+            held("queued"),
+            Some(None),
+            list(),
+            None,
+        ] {
+            assert!(!saw.met(true, other));
+        }
+        let unread = Expect::Unsent("");
+        assert!(unread.met(true, Some(None)) && unread.met(true, held("queued")));
+        assert!(!unread.met(true, held("half")) && !unread.met(true, None));
+        assert!(Expect::Empty.met(true, Some(None)));
+        for other in [held("x"), list(), None] {
+            assert!(!Expect::Empty.met(true, other));
+        }
+        // A hung program may show no box: only what is seen there stops its Escape.
+        assert!(Expect::Hung.met(true, None) && Expect::Hung.met(true, Some(None)));
+        assert!(!Expect::Hung.met(true, held("x")) && !Expect::Hung.met(true, list()));
+    }
 
     #[test]
     fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {
@@ -2019,9 +2407,19 @@ mod tests {
         assert!(!ends_repo(&s, "d", "o/r", now), "does not serve it");
     }
 
-    /// The check end to end: three closed records give each recipient one summary.
-    #[tokio::test]
-    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
+    struct Ending {
+        dir: tempfile::TempDir,
+        seed: crate::client::Client,
+        server: tokio::task::JoinHandle<()>,
+        host: Arc<Host>,
+        checkouts: BTreeMap<String, PathBuf>,
+    }
+
+    const AGENT: &str = "agent:h/s/w";
+    const LEAD: &str = "agent:h/s/lead";
+
+    /// A real hub with `task:p/1` to `3` of `o/p` assigned, the first blocked, and its host.
+    async fn three_tasks() -> Ending {
         use crate::event::{AgentUp, BlockerRaised, HostHealth, TaskAssigned};
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2037,8 +2435,7 @@ mod tests {
             kind,
             id: id.into(),
         };
-        let agent = "agent:h/s/w";
-        let lead = "agent:h/s/lead";
+        let (agent, lead) = (AGENT, LEAD);
         seed.write(&Envelope::new(
             actor("host:h", crate::event::ActorKind::Host),
             "p",
@@ -2051,6 +2448,7 @@ mod tests {
                 disk: None,
                 repos: vec!["o/p".into()],
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -2115,16 +2513,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let gh = dir.path().join("gh");
-        crate::write_script(
-            &gh,
-            concat!(
-                "#!/bin/sh\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r1\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r2\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"}}}}'\n"
-            ),
-        );
         let cfg = crate::host::Config {
             host: "h".into(),
             session: "s".into(),
@@ -2147,21 +2535,59 @@ mod tests {
             crate::client::Client::new(&base, "tok".into(), dir.path().join("hspool")),
             crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
         ));
-        let s = seed.state().await.unwrap();
         let checkouts = BTreeMap::from([("o/p".to_string(), dir.path().to_path_buf())]);
-        close_ended(&host, &s, &checkouts, gh.to_str().unwrap(), Utc::now()).await;
-        let s = seed.state().await.unwrap();
+        Ending {
+            dir,
+            seed,
+            server,
+            host,
+            checkouts,
+        }
+    }
+
+    impl Ending {
+        /// One pass over `s`, the forge answering `nodes` for the three records.
+        async fn pass(&self, s: &State, nodes: [&str; 3]) -> State {
+            let gh = self.dir.path().join("gh");
+            let [a, b, c] = nodes;
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\nprintf '%s' '{{\"data\":{{\"repository\":{{\"r0\":{a},\"r1\":{b},\"r2\":{c}}}}}}}'\n"
+                ),
+            );
+            let gh = gh.to_str().unwrap();
+            let lately = Lately::default();
+            close_ended(&self.host, s, &self.checkouts, gh, Utc::now(), &lately).await;
+            self.seed.state().await.unwrap()
+        }
+    }
+
+    const DONE: &str =
+        r#"{"issueState":"CLOSED","stateReason":"COMPLETED","closedAt":"2026-03-02T10:00:00Z"}"#;
+
+    /// The check end to end: three closed records give each recipient one summary.
+    #[tokio::test]
+    async fn phase_two_fyi_three_ended_tasks_send_one_summary_per_recipient() {
+        let e = three_tasks().await;
+        let s = e.seed.state().await.unwrap();
+        let s = e.pass(&s, [DONE; 3]).await;
         for n in 1..=3 {
+            let task = &s.tasks[&format!("task:p/{n}")];
+            assert_eq!(task.state(), TaskState::Completed);
             assert_eq!(
-                s.tasks[&format!("task:p/{n}")].state(),
-                TaskState::Completed
+                task.record,
+                Some(TaskRecord {
+                    state: RecordState::Completed,
+                    at: "2026-03-02T10:00:00Z".parse().unwrap(),
+                })
             );
         }
         assert!(s.blockers.is_empty(), "its open blocker resolved");
         let told: BTreeSet<&str> = s.msgs().values().map(|m| m.to.as_str()).collect();
         assert_eq!(
             told,
-            BTreeSet::from([agent, lead]),
+            BTreeSet::from([AGENT, LEAD]),
             "the owner and its lead heard the end once"
         );
         assert_eq!(s.msgs().len(), 2, "one summary per recipient");
@@ -2170,7 +2596,122 @@ mod tests {
                 assert!(m.text.contains(&format!("task:p/{n}")), "{}", m.text);
             }
         }
-        server.abort();
+        e.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_record_is_written_only_for_the_link_that_was_asked_about() {
+        let e = three_tasks().await;
+        let mut s = e.seed.state().await.unwrap();
+        // The pass saw another link on the first task than the hub has now.
+        s.tasks.get_mut("task:p/1").unwrap().url = Some("https://github.com/o/p/issues/9".into());
+        let open = r#"{"issueState":"OPEN","stateReason":null,"closedAt":null}"#;
+        // The third is not answered for.
+        let s = e.pass(&s, [DONE, open, "null"]).await;
+        for n in 1..=3 {
+            let task = &s.tasks[&format!("task:p/{n}")];
+            assert!(!task.state().is_terminal(), "{n}");
+            assert_eq!(task.record, None, "{n}");
+        }
+        assert_eq!(s.blockers.len(), 1);
+        e.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_task_its_agent_closed_gets_a_record_and_nothing_else() {
+        let e = three_tasks().await;
+        let s = e.seed.state().await.unwrap();
+        let close = Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: AGENT.into(),
+            },
+            "p",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Canceled,
+                reason: None,
+            }),
+        )
+        .task("task:p/3")
+        .re(s.tasks["task:p/3"].attempt().unwrap());
+        e.seed.write_exclusive(&close).await.unwrap();
+        let s = e.seed.state().await.unwrap();
+        let open = r#"{"issueState":"OPEN","stateReason":null,"closedAt":null}"#;
+        // The closed one is asked in the slot the two open ones leave free.
+        let s = e.pass(&s, [open, open, DONE]).await;
+        let task = &s.tasks["task:p/3"];
+        assert_eq!(
+            task.record.as_ref().map(|r| r.state),
+            Some(RecordState::Completed)
+        );
+        assert_eq!(task.state(), TaskState::Canceled);
+        assert_eq!(s.blockers.len(), 1);
+        assert!(s.msgs().is_empty(), "no end to tell of");
+        e.server.abort();
+    }
+
+    #[test]
+    fn closed_tasks_take_their_turn() {
+        let asked = |at, unread| Some(Asked { at: t(at), unread });
+        let closed = vec![
+            ("old", t(1), None),
+            ("asked lately", t(9), asked(200, false)),
+            ("new", t(5), None),
+            ("asked long ago", t(2), asked(100, false)),
+            ("unread", t(8), asked(100, true)),
+        ];
+        assert_eq!(
+            in_line(closed.clone(), t(300), 9),
+            ["new", "old", "asked long ago", "asked lately"]
+        );
+        assert_eq!(in_line(closed.clone(), t(300), 2), ["new", "old"]);
+        assert_eq!(in_line(closed.clone(), t(300), 0), [""; 0]);
+        let next_day = t(100) + Duration::days(1);
+        assert_eq!(
+            in_line(closed, next_day, 9),
+            ["new", "old", "unread", "asked long ago", "asked lately"]
+        );
+    }
+
+    #[test]
+    fn only_a_change_of_the_record_is_written() {
+        use RecordState::{Completed, NotPlanned, Open};
+        let told = |state, at: Option<i64>| Told {
+            state,
+            at: at.map(t),
+        };
+        let rec = |state, at| TaskRecord { state, at: t(at) };
+        let asked = t(100);
+        let owed = |told, stands: Option<TaskRecord>| record_owed(told, stands.as_ref(), asked);
+        assert_eq!(owed(told(Open, None), None), None, "none reads as open");
+        assert_eq!(
+            owed(told(Completed, Some(5)), None),
+            Some(rec(Completed, 5))
+        );
+        assert_eq!(
+            owed(told(Completed, Some(5)), Some(rec(Completed, 5))),
+            None
+        );
+        assert_eq!(
+            owed(told(Completed, Some(9)), Some(rec(Completed, 5))),
+            Some(rec(Completed, 9)),
+            "closed again after a reopening nobody saw"
+        );
+        assert_eq!(
+            owed(told(NotPlanned, Some(5)), Some(rec(Completed, 5))),
+            Some(rec(NotPlanned, 5))
+        );
+        assert_eq!(
+            owed(told(Completed, Some(3)), Some(rec(Open, 5))),
+            None,
+            "older"
+        );
+        assert_eq!(
+            owed(told(Open, None), Some(rec(Completed, 5))),
+            Some(rec(Open, 100))
+        );
+        assert_eq!(owed(told(Open, None), Some(rec(Open, 5))), None);
+        assert_eq!(owed(told(Completed, None), None), None, "no date to read");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -29,6 +29,7 @@ mod pane;
 mod programs;
 
 mod routing;
+mod unfinished;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
@@ -36,6 +37,7 @@ use programs::*;
 pub(crate) use routing::*;
 
 use crate::brief::*;
+use crate::ended::NotProved;
 use crate::fleet_config::*;
 use crate::git::text as git;
 use crate::lean::*;
@@ -45,6 +47,7 @@ use crate::program::start::{At, Setup, claude_setup, setup_of};
 use crate::rejects::*;
 use crate::retire::retire_in;
 
+use crate::handoff::{Handoff as Held, NameMove};
 use crate::handoff::{
     fresh_handoff_path, handed_tree_problem, handoff_attempts, handoff_moves, handoff_tell_result,
     name_pending_tell, scanned_tree,
@@ -271,7 +274,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
     // through the prune and the branch delete; a refusal keeps the tree (#120).
     let mut _held = None;
     if let Some(p) = &stale {
-        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        match crate::retire::hold(checkout, p, "origin/main", None, crate::retire::HOST_WAIT).await
         {
             Ok(h) => _held = h,
             Err(why) => {
@@ -1639,13 +1642,11 @@ async fn close_replaced(host: &Host, old: &Spawn, live: Option<&str>) -> bool {
     // newcomer. The workspace id is not in the spawn result; herdr still knows it by pane.
     // Only a positive name match closes (the rule `retire::close_leftover` follows): herdr
     // reuses pane ids, so an unreadable pane, or one naming no agent, may be a newcomer's.
-    // A succession cut off after its pane rename leaves the pane under a `-prev` name while the
-    // records still say `agent` (#1356): that is the replaced agent too.
-    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
-    let its = |n: &str| n == name || crate::state::is_prev_of(&format!("{base}/{n}"), agent);
     let workspace = match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
         Ok(info) => match info["agent"]["name"].as_str() {
-            Some(n) if its(n) => info["agent"]["workspace_id"].as_str().map(str::to_string),
+            Some(n) if goes_by(agent, n) => {
+                info["agent"]["workspace_id"].as_str().map(str::to_string)
+            }
             other => {
                 let holds = other.unwrap_or("no agent");
                 eprintln!("agent-fleet host: pane {pane} holds {holds} now, not {agent}");
@@ -2113,6 +2114,53 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             return;
         }
     }
+    // A replacement is not started where its predecessor could not be ended (#2506): refused
+    // now it costs nothing, and the handoff can be asked again.
+    if let Some(pane) = replaced_pane(host, state, r)
+        && let Some(old) = r.replaces.as_deref().map(|x| state.replaced_agent(x))
+    {
+        match crate::ended::in_the_way(&host.cfg.mux, pane).await {
+            Ok(held) => {
+                let mut noted = host.noted.lock().unwrap();
+                match held {
+                    Some(held) => noted.insert(old.to_string(), held),
+                    None => noted.remove(old),
+                };
+            }
+            // Records nobody can read hold only a name that goes over: two would lead.
+            Err(no) if matches!(no, NotProved::Stands(_)) || name_goes_over(state, r) => {
+                let why = format!("the agent it replaces could not be ended: {:#}", no.why());
+                reject(host, id, sp, &why, state).await;
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    // The one rule for every start of the root: none while it sits in a chat or is on its way.
+    if r.level == Some(Level::RootCoordinator) {
+        let why = match crate::seat::may_start_coordinator(&host.cfg.data_dir) {
+            crate::seat::MayStart::Yes => None,
+            crate::seat::MayStart::No => Some(crate::seat::MOVED.to_string()),
+            crate::seat::MayStart::Unreadable(why) => Some(why),
+            crate::seat::MayStart::Unproved(why) => {
+                // Nobody may be there to start another: the standing leads hear it, too.
+                for to in crate::rotate::failure_recipients(state, true) {
+                    let text = format!("spawn of the coordinator refused: {why}");
+                    if !host
+                        .tell_ref(to, "BLOCKED", "coordinator-unproved", text)
+                        .await
+                    {
+                        eprintln!("agent-fleet host: spawn {id}: the leads were not told");
+                    }
+                }
+                Some(why)
+            }
+        };
+        if let Some(why) = why {
+            reject(host, id, sp, &why, state).await;
+            return;
+        }
+    }
     let mut made = Made::default();
     match run_spawn(host, id, r, &mut made, state).await {
         Ok(done) => {
@@ -2153,6 +2201,122 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
         }
     }
+}
+
+/// The pane of the agent `r` replaces, where a session of it may be moved out of it.
+fn replaced_pane<'a>(host: &Host, state: &'a State, r: &SpawnRequested) -> Option<&'a str> {
+    let old = state.replaced_agent(r.replaces.as_deref()?);
+    let here = r.session == host.cfg.session;
+    host.movable_pane(state.agents.get(old).filter(|_| here)?)
+}
+
+/// How long a handoff waits for a session the program moved out of the old pane to end its turn.
+const MOVED_TURN: Duration = Duration::from_secs(60);
+
+// A test whose old session never ends shortens the wait, as `SHORT_DOWN_POLL` does.
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_MOVED_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn moved_turn() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_MOVED_TURN.get() {
+        return short;
+    }
+    MOVED_TURN
+}
+
+/// What a handoff's report says when the old agent's pane was left up: [`crate::ended`] could
+/// not prove that nothing of it runs on.
+fn may_run_on(why: &str) -> String {
+    format!(
+        " The old agent's pane was left open: a session of it may run on outside it, and would \
+         go on beside the replacement ({why}). See `claude agents`, end the session with `claude \
+         stop <id>`; the host then closes the pane itself."
+    )
+}
+
+/// What a handoff's report says of a plain agent whose old session was closed without proof.
+fn not_proved(why: &str) -> String {
+    format!(" That nothing of the old agent runs on was not proved: {why}. See `claude agents`.")
+}
+
+/// How long a kept pane waits before its end is asked about again.
+const KEPT_AGAIN: Duration = Duration::from_secs(300);
+
+/// Closes each pane a handoff left up whose session is proved ended by now. Which those are is
+/// kept in this process alone: after a restart the old pane stays until `retire --pane-only`.
+pub(crate) async fn close_kept(host: &Host, state: &State) {
+    let due: Vec<String> = host
+        .kept_panes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, tried)| tried.is_none_or(|t| t.elapsed() >= KEPT_AGAIN))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in due {
+        let old = state
+            .spawns
+            .get(&id)
+            .and_then(|sp| sp.request.replaces.as_deref())
+            .and_then(|r| state.replacement_target(r))
+            .map(|(_, old)| old);
+        let gone = match old {
+            None => true,
+            // The name goes first: it is taken from the old pane.
+            Some(old)
+                if matches!(
+                    old.handoff,
+                    Held::Replaced {
+                        name: NameMove::Due,
+                        ..
+                    }
+                ) =>
+            {
+                false
+            }
+            Some(old) => match old.result().and_then(|r| r.pane.as_deref()) {
+                None => true,
+                // A newcomer's pane under the same id: nothing in it is the replaced agent's.
+                Some(pane) if held_by_another(host, &old.request.agent, pane).await => true,
+                Some(pane) => {
+                    host.end_noted(&old.request.agent, pane, Duration::ZERO)
+                        .await
+                        .is_ok()
+                        && close_replaced(host, old, None).await
+                }
+            },
+        };
+        let mut kept = host.kept_panes.lock().unwrap();
+        match gone {
+            true => kept.remove(&id),
+            false => kept.insert(id, Some(Instant::now())),
+        };
+    }
+}
+
+/// Whether `pane` answers for someone who is not `agent`.
+async fn held_by_another(host: &Host, agent: &str, pane: &str) -> bool {
+    let asked = herdr_call(&host.cfg.mux, "agent.get", json!({ "target": pane })).await;
+    asked.is_ok_and(|info| {
+        !info["agent"]["name"]
+            .as_str()
+            .is_some_and(|n| goes_by(agent, n))
+    })
+}
+
+/// Whether a pane named `n` is `agent`'s. A succession cut off after its pane rename leaves it
+/// under a `-prev` name while the records still say `agent` (#1356).
+fn goes_by(agent: &str, n: &str) -> bool {
+    let (base, name) = agent.rsplit_once('/').unwrap_or(("", agent));
+    n == name || crate::state::is_prev_of(&format!("{base}/{n}"), agent)
+}
+
+/// Whether a name goes over with this replacement: the coordinator's, a lead's, or one the
+/// request takes.
+fn name_goes_over(state: &State, r: &SpawnRequested) -> bool {
+    let old = r.replaces.as_deref().map(|x| state.replaced_agent(x));
+    let level = old.and_then(|a| state.roles.get(a)).map(|x| x.level);
+    r.takes_name == Some(true) || matches!(level, Some(Level::DomainLead | Level::RootCoordinator))
 }
 
 /// The lead a spawn gives its agent: the one the request names, else the agent that asked. The
@@ -2232,7 +2396,14 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
 pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
     let lead = spawned_lead(sp);
-    if let Some(level) = r.level {
+    // A role written since the spawn was asked stands: this may be a pass hours later (#2698).
+    let set_since = host.view().ok().is_some_and(|v| {
+        let role = v.state.roles.get(&r.agent);
+        role.is_some_and(|x| x.since > sp.since)
+    });
+    if let Some(level) = r.level
+        && !set_since
+    {
         host.publish(host.presence(Known::AgentRole(AgentRole {
             agent: r.agent.clone(),
             level: Some(level),
@@ -2340,6 +2511,10 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     if let Some(replaces) = r.replaces.as_deref() {
         let mut late = Some(Vec::new());
         let mut left_open = false;
+        // Why a session of the old agent may run on, outside its pane.
+        let mut still = None;
+        // Why a plain agent's old session was closed without proof that nothing of it runs on.
+        let mut unproved = None;
         let old_agent = view
             .as_ref()
             .map_or(replaces, |v| v.state.replaced_agent(replaces));
@@ -2381,7 +2556,29 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     }
                     unmoved = kept;
                     left_open = true;
+                    // What the program moved out of the old pane goes first: closing the pane
+                    // does not end it, and it would go on beside the replacement.
+                    if let Some((v, pane)) = view
+                        .as_ref()
+                        .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
+                        && let Err(no) = host.end_noted(old_agent, pane, moved_turn()).await
+                    {
+                        match no {
+                            NotProved::Unread(why) if !name_goes_over(&v.state, r) => {
+                                unproved = Some(format!("{why:#}"));
+                            }
+                            no => {
+                                still = Some(format!("{:#}", no.why()));
+                                if let Some((id, _)) = v.state.spawn_entry_of(&r.agent) {
+                                    host.kept_panes.lock().unwrap().insert(id.into(), None);
+                                }
+                            }
+                        }
+                    }
                     for _ in 0..3 {
+                        if still.is_some() {
+                            break;
+                        }
                         let live = view
                             .as_ref()
                             .and_then(|v| v.state.agents.get(&old.request.agent))
@@ -2430,7 +2627,14 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             .and_then(|v| v.state.prev_id(old_agent));
         if let (Some(l), Some(prev)) = (lead.as_deref(), prev) {
             let moved = landed && tasks_known && untransferred.is_empty();
-            let m = name_pending_tell(r, l, old_agent, &prev, left_open || !moved);
+            let left = (left_open && still.is_none()) || !moved;
+            let mut m = name_pending_tell(r, l, old_agent, &prev, left);
+            if let Some(why) = &still {
+                m.text.push_str(&may_run_on(why));
+            }
+            if let Some(why) = &unproved {
+                m.text.push_str(&not_proved(why));
+            }
             host.publish(host.presence(Known::MsgSent(m))).await;
         } else if let Some(mut m) = lead.as_deref().and_then(|l| {
             handoff_tell_result(
@@ -2443,7 +2647,12 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                 old_agent,
             )
         }) {
-            if left_open {
+            if let Some(why) = &unproved {
+                m.text.push_str(&not_proved(why));
+            }
+            if let Some(why) = &still {
+                m.text.push_str(&may_run_on(why));
+            } else if left_open {
                 // #699: a lead has no pane to close by hand — the fleet way is a pane-only
                 // retire of the replaced agent, which its host closes and nothing else.
                 m.text.push_str(&format!(
@@ -3290,9 +3499,11 @@ pub(crate) mod tests {
             repos: vec!["o/r".into()],
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -3451,9 +3662,13 @@ pub(crate) mod tests {
                         // A ready claude input box: a spawn's screen reads show it unless scripted.
                         let blank =
                             json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
+                        // herdr names a shell for every live pane; pid 1 holds no session.
+                        let shell = json!({"result": {"process_info": {"shell_pid": 1}}});
                         let q = sc.entry(m.clone()).or_insert_with(|| {
                             vec![if m == "pane.read" || m == "agent.read" {
                                 blank
+                            } else if m == "pane.process_info" {
+                                shell
                             } else {
                                 json!({})
                             }]
@@ -4416,6 +4631,36 @@ profile = "devin"
         r
     }
 
+    /// #2227: the host starts no root coordinator while that sits in a chat.
+    #[tokio::test]
+    async fn no_root_coordinator_is_started_while_it_sits_in_a_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let seat = crate::seat::Seat {
+            version: 1,
+            attempt: "one".into(),
+            at: crate::seat::At::Seated {
+                place: crate::seat::Place {
+                    session: "s".into(),
+                    program: "claude".into(),
+                    url: "u".into(),
+                    token_file: "t".into(),
+                },
+                thread: "th".into(),
+            },
+        };
+        crate::seat::write(&host.cfg.data_dir, &seat).unwrap();
+        let mut r = req(None);
+        r.name = "coordinator".into();
+        r.agent = "agent:h/s/coordinator".into();
+        r.level = Some(Level::RootCoordinator);
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(!res.ok);
+        let why = res.error.unwrap_or_default();
+        assert!(why.contains(crate::seat::MOVED), "{why}");
+    }
+
     /// #779 I5: the host checks a handed-over tree itself: a linked worktree of its checkout
     /// of the repo, by absolute path, that the fold lets go.
     #[tokio::test]
@@ -4798,7 +5043,8 @@ profile = "devin"
             e.contains("where a fresh handoff makes its tree, is taken"),
             "{res:?}"
         );
-        assert!(stub.calls.lock().unwrap().is_empty(), "no create");
+        // The look at the old pane (#2506), and no create.
+        assert_eq!(stub.calls(), ["pane.process_info"]);
     }
 
     /// #779: the host refuses a name herdr would, so a `/` or `..` cannot place a handoff's tree.
@@ -4850,10 +5096,8 @@ profile = "devin"
                 e.contains("is live: hand it over without"),
                 "fresh {fresh}: {res:?}"
             );
-            assert!(
-                stub.calls.lock().unwrap().is_empty(),
-                "fresh {fresh}: nothing opened"
-            );
+            // The look at the old pane (#2506), and nothing opened.
+            assert_eq!(stub.calls(), ["pane.process_info"], "fresh {fresh}");
         }
     }
 
@@ -7595,6 +7839,266 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// A claude in the pane `w9:p1` of `dv-7`, and a second session that writes under its name,
+    /// both stood for by shells that end when their pipe closes.
+    struct Records {
+        dir: PathBuf,
+        shells: Vec<std::process::Child>,
+    }
+
+    impl Records {
+        fn new(dir: &Path) -> Self {
+            let dir = dir.join("claude");
+            std::fs::create_dir_all(dir.join("sessions")).unwrap();
+            std::fs::create_dir_all(dir.join("daemon")).unwrap();
+            let shell = |_| {
+                std::process::Command::new("sh")
+                    .args(["-c", "read _"])
+                    .env("CLAUDE_CONFIG_DIR", &dir)
+                    .env("AGENT_FLEET_AGENT", "agent:h/s/dv-7")
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let shells = (0..2).map(shell).collect::<Vec<_>>();
+            let pid = shells[0].id();
+            let now = Utc::now().timestamp_millis();
+            let held = json!({ "pid": pid, "sessionId": "old", "startedAt": now });
+            std::fs::write(dir.join(format!("sessions/{pid}.json")), held.to_string()).unwrap();
+            Records { dir, shells }
+        }
+
+        /// The second session: `moved` from the pane's own, or nobody's.
+        fn second(&self, moved: bool) {
+            Self::write_second(&self.dir, self.shells[1].id(), moved);
+        }
+
+        fn write_second(dir: &Path, pid: u32, moved: bool) {
+            let worker = json!({ "sessionId": "second", "replPid": pid,
+                "startedAt": Utc::now().timestamp_millis(),
+                "dispatch": { "source": "shell" } });
+            let all = json!({ "proto": 1, "workers": { "second01": worker } });
+            std::fs::write(dir.join("daemon/roster.json"), all.to_string()).unwrap();
+            if moved {
+                let job = dir.join("jobs/second01");
+                std::fs::create_dir_all(&job).unwrap();
+                let state = json!({ "state": "idle", "sessionId": "second",
+                    "movedFromSessionId": "old" });
+                std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+            }
+        }
+
+        /// A new form of the program's records: nobody can read them.
+        fn unreadable(&self) {
+            std::fs::write(self.dir.join("daemon/roster.json"), "{half").unwrap();
+        }
+
+        fn stopped_by_a_person(&self) {
+            std::fs::remove_file(self.dir.join("daemon/roster.json")).unwrap();
+        }
+    }
+
+    impl Drop for Records {
+        fn drop(&mut self) {
+            for shell in &mut self.shells {
+                drop(shell.stdin.take());
+                let _ = shell.wait();
+            }
+        }
+    }
+
+    /// The host of a handoff of `dv-7`, whose pane holds the claude of `records`.
+    async fn handoff_of_a_claude(
+        dir: &Path,
+        records: &Records,
+    ) -> (Arc<Host>, Arc<Stub>, SpawnRequested, State) {
+        let wt = dir.join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({"result": {"agent":
+            {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+        let shell = json!({"result": {"process_info": {"shell_pid": records.shells[0].id()}}});
+        let (host, stub) = run_hubbed(
+            dir,
+            &[
+                ("workspace.create", vec![ws_created(wt.to_str().unwrap())]),
+                ("agent.get", vec![got]),
+                ("pane.process_info", vec![shell]),
+            ],
+        )
+        .await;
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some("agent:h/s/dv-7".into());
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        let mut state = State::default();
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/dv-7".into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+            pane: Some("w9:p1".into()),
+        });
+        let up = Envelope::new(host_actor(), "p", up).into_event();
+        for e in spawned_old("agent:h/s/dv-7").into_iter().chain([up]) {
+            write_replayed(&host, &e).await;
+            state.apply(&e);
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        (host, stub, r, state)
+    }
+
+    async fn ask_and_run(host: &Arc<Host>, r: &SpawnRequested, state: &mut State) {
+        let asked = replacement_asked(r, &ulid::Ulid::new().to_string());
+        write_replayed(host, &asked).await;
+        state.apply(&asked);
+        host.replica.lock().unwrap().append(&asked).unwrap();
+        execute(host, &asked.id, &spawn_of(r.clone()), state, busy(host)).await;
+    }
+
+    /// #2506: refused before anything starts, and asked again once the person stopped it.
+    #[tokio::test]
+    async fn a_handoff_is_refused_before_it_starts_beside_a_session_nobody_can_end() {
+        if crate::platform::environ(std::process::id()).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let records = Records::new(dir.path());
+        records.second(false);
+        let (host, stub, r, mut state) = handoff_of_a_claude(dir.path(), &records).await;
+
+        ask_and_run(&host, &r, &mut state).await;
+
+        // The first answer in the log is the old agent's own start.
+        let logged = host.replica.lock().unwrap().all().unwrap();
+        let refused = logged.iter().rev().find_map(|e| match &e.body {
+            Body::Known(Known::SpawnResult(r)) => Some(r.clone()),
+            _ => None,
+        });
+        let refused = refused.unwrap();
+        assert!(!refused.ok);
+        let why = refused.error.unwrap();
+        assert!(why.contains("claude stop second01"), "{why}");
+        let calls = stub.calls();
+        assert!(!calls.contains(&"workspace.create".into()), "{calls:?}");
+        assert!(!calls.contains(&"pane.close".into()), "{calls:?}");
+
+        records.stopped_by_a_person();
+        let mut state = host.client.state().await.unwrap();
+        down_once_closed(&host, &stub, "agent:h/s/dv-7");
+        ask_and_run(&host, &r, &mut state).await;
+
+        let calls = stub.calls();
+        assert!(calls.contains(&"workspace.create".into()), "{calls:?}");
+        assert!(calls.contains(&"pane.close".into()), "{calls:?}");
+    }
+
+    /// #2506: what the program moved is ended first; no proof of it, and the old pane stays.
+    #[tokio::test]
+    async fn a_handoff_leaves_the_old_pane_up_while_a_moved_session_may_run_on() {
+        if crate::platform::environ(std::process::id()).is_none() {
+            return;
+        }
+        SHORT_MOVED_TURN.set(Some(Duration::from_millis(100)));
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let records = Records::new(dir.path());
+        // Moved, so not refused at the start; its "program" here is a shell, which ends nothing.
+        records.second(true);
+        let (host, stub, r, mut state) = handoff_of_a_claude(dir.path(), &records).await;
+
+        ask_and_run(&host, &r, &mut state).await;
+
+        let calls = stub.calls();
+        assert!(calls.contains(&"workspace.create".into()), "{calls:?}");
+        assert!(!calls.contains(&"pane.close".into()), "{calls:?}");
+        let logged = host.replica.lock().unwrap().all().unwrap();
+        let told = logged.iter().any(|e| {
+            matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.text.contains("may run on outside it"))
+        });
+        assert!(told, "the lead hears why the old pane is left up");
+
+        // Stopped by a person, the fleet closes the pane itself.
+        records.stopped_by_a_person();
+        let state = host.client.state().await.unwrap();
+        close_kept(&host, &state).await;
+        let calls = stub.calls();
+        assert!(calls.contains(&"pane.close".into()), "{calls:?}");
+    }
+
+    /// #2506: the program moves the old session away while its replacement is being started. The
+    /// pane then tells another session, and the one noted first is still asked about.
+    #[tokio::test]
+    async fn a_session_moved_during_its_handover_is_still_asked_about() {
+        if crate::platform::environ(std::process::id()).is_none() {
+            return;
+        }
+        SHORT_MOVED_TURN.set(Some(Duration::from_millis(100)));
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let records = Records::new(dir.path());
+        let (host, stub, r, mut state) = handoff_of_a_claude(dir.path(), &records).await;
+        let (folder, pane, second) = (
+            records.dir.clone(),
+            records.shells[0].id(),
+            records.shells[1].id(),
+        );
+        *stub.on_call.lock().unwrap() = Some(Box::new(move |method| {
+            if method != "workspace.create" {
+                return;
+            }
+            let now = Utc::now().timestamp_millis();
+            let list = json!({ "pid": pane, "sessionId": "list", "startedAt": now });
+            let file = folder.join(format!("sessions/{pane}.json"));
+            std::fs::write(file, list.to_string()).unwrap();
+            Records::write_second(&folder, second, true);
+        }));
+
+        ask_and_run(&host, &r, &mut state).await;
+
+        let calls = stub.calls();
+        assert!(calls.contains(&"workspace.create".into()), "{calls:?}");
+        assert!(!calls.contains(&"pane.close".into()), "{calls:?}");
+    }
+
+    /// #2506: records nobody can read hold a name that goes over, not a plain agent.
+    #[tokio::test]
+    async fn unreadable_records_hold_a_handoff_only_where_a_name_goes_over() {
+        if crate::platform::environ(std::process::id()).is_none() {
+            return;
+        }
+        for takes_name in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let _co = checkout(dir.path());
+            let records = Records::new(dir.path());
+            records.unreadable();
+            let (host, stub, mut r, mut state) = handoff_of_a_claude(dir.path(), &records).await;
+            r.takes_name = takes_name.then_some(true);
+            if !takes_name {
+                down_once_closed(&host, &stub, "agent:h/s/dv-7");
+            }
+
+            ask_and_run(&host, &r, &mut state).await;
+
+            let calls = stub.calls();
+            let started = calls.contains(&"workspace.create".into());
+            assert_eq!(started, !takes_name, "{calls:?}");
+            assert_eq!(
+                calls.contains(&"pane.close".into()),
+                !takes_name,
+                "{calls:?}"
+            );
+            let logged = host.replica.lock().unwrap().all().unwrap();
+            let said = logged.iter().any(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => {
+                    m.text.contains("was not proved") && m.text.contains("roster.json")
+                }
+                _ => false,
+            });
+            assert_eq!(said, !takes_name, "the lead hears which file and why");
+        }
+    }
+
     #[tokio::test]
     async fn a_handoff_without_folded_takeover_proof_leaves_the_replaced_agent_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -7705,6 +8209,81 @@ profile = "devin"
             "with the work moved, the replaced pane closes: {:?}",
             stub.calls()
         );
+    }
+
+    /// #2698: the host stopped between the ok and `finish_up`; the next pass moves the tasks and
+    /// closes the replaced pane, once, and leaves alone one that got work since.
+    #[tokio::test]
+    async fn a_handoff_nobody_finished_is_finished_by_a_later_pass_once() {
+        // What is true of the old one since the ok, and whether it is still finished.
+        for (since, finished) in [
+            ("nothing", true),
+            ("seen working 20 s after", true),
+            ("seen working 150 s after", false),
+            ("told", false),
+            ("a role set on the successor", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = json!({"result": {"agent":
+                {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+            let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+            let old = "agent:h/s/dv-7";
+            let mut r = req(None);
+            r.replaces = Some(old.into());
+            r.name = "dv-7-2".into();
+            r.agent = "agent:h/s/dv-7-2".into();
+            let up = |agent: &str| {
+                let up = crate::event::AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                };
+                Envelope::new(host_actor(), "p", Known::AgentUp(up)).into_event()
+            };
+            // Ids are made in order: the old one came up before it was asked to be replaced.
+            let [spawned, spawn_ok] = spawned_old(old);
+            let old_up = up(old);
+            let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone())))
+                .into_event();
+            let mut answered = replacement_answered(&asked, &r);
+            // Long enough ago that the spawn's own finish is not at it.
+            answered.ts = chrono::Utc::now() - chrono::Duration::minutes(3);
+            for e in [spawned, spawn_ok, old_up, asked, answered, up(&r.agent)] {
+                write_replayed(&host, &e).await;
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+            if since == "a role set on the successor" {
+                let role = AgentRole {
+                    agent: r.agent.clone(),
+                    level: Some(Level::Implementer),
+                    lead: None,
+                    domain: Some("set-since".into()),
+                };
+                let role = Envelope::new(actor(), "p", Known::AgentRole(role)).into_event();
+                write_replayed(&host, &role).await;
+                host.replica.lock().unwrap().append(&role).unwrap();
+            }
+            let mut state = host.client.state().await.unwrap();
+            let ok = chrono::Utc::now() - chrono::Duration::minutes(3);
+            let seen = |secs| Some(ok + chrono::Duration::seconds(secs));
+            match since {
+                "told" => drop(state.told.insert(old.into(), chrono::Utc::now())),
+                "seen working 20 s after" => state.agents.get_mut(old).unwrap().worked = seen(20),
+                "seen working 150 s after" => state.agents.get_mut(old).unwrap().worked = seen(150),
+                _ => {}
+            }
+            down_once_closed(&host, &stub, old);
+            host.handoffs_left(&state).await;
+            host.handoffs_left(&state).await;
+            let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
+            assert_eq!(closes, usize::from(finished), "{since}: {:?}", stub.calls());
+            if since == "a role set on the successor" {
+                let now = host.client.state().await.unwrap();
+                assert_eq!(now.roles[&r.agent].domain.as_deref(), Some("set-since"));
+            }
+        }
     }
 
     /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is

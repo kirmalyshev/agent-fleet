@@ -595,6 +595,7 @@ fn the_book_has_what_was_written_before_it_was_read_and_after() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         })
     };
     let state = h.state.clone();
@@ -621,6 +622,7 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         }),
     );
     let strike = json!({"do": "strike", "note": note});
@@ -643,13 +645,30 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
     why(press(&mut h, "p4", now(), undo));
     let told: Vec<&str> = (h.state.mail.values()).map(|m| m.msg.to.as_str()).collect();
     assert_eq!(told, [LEAD, LEAD]);
-    press(&mut h, "p5", now(), json!({"do": "clear", "note": note})).unwrap();
+    press(&mut h, "p5", now(), json!({"do": "seen", "notes": [note]})).unwrap();
     why(press(
         &mut h,
         "p6",
         now(),
-        json!({"do": "clear", "note": "x"}),
+        json!({"do": "seen", "notes": ["x"]}),
     ));
+    // What is right goes to who wrote it down, and only for a note said to be wrong.
+    let tell = json!({"do": "tell", "note": note, "words": "only for firms"});
+    why(press(&mut h, "p7", now(), tell.clone()));
+    let strike = json!({"do": "strike", "note": note});
+    let struck = press(&mut h, "p8", now(), strike).unwrap();
+    assert!(struck["strike"].is_string(), "{struck}");
+    assert_eq!(struck["told"], json!([LEAD]));
+    for (id, words) in [("p9", " ".to_string()), ("p9b", "a".repeat(501))] {
+        let refused = json!({"do": "tell", "note": note, "words": words});
+        why(press(&mut h, id, now(), refused));
+    }
+    let answer = press(&mut h, "p10", now(), tell).unwrap();
+    assert_eq!(answer["told"], json!([LEAD]));
+    let last = h.state.mail.values().map(|m| &m.msg);
+    let told: Vec<_> = last.filter(|m| m.text.contains("only for firms")).collect();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].to, LEAD);
 }
 
 #[test]
@@ -716,6 +735,7 @@ fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
             said: said.into(),
             corrects: None,
             changes: None,
+            standing: None,
         })
     };
     let envelope = |body| {
@@ -759,6 +779,7 @@ fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer()
             said: "chat".into(),
             corrects: None,
             changes,
+            standing: None,
         })
     };
     let first = lead_says(&mut h, note("one", None));
@@ -828,6 +849,7 @@ async fn the_second_of_two_strikes_or_marks_is_refused_while_the_first_waits() {
             said: "chat".into(),
             corrects: None,
             changes: None,
+            standing: None,
         }),
     );
     bed.closed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -856,7 +878,7 @@ async fn a_press_whose_commit_failed_is_taken_again() {
         press(&mut h, "p1", now(), not_a_goal()).unwrap();
         assert_eq!(h.goal_presses.taken.len(), 1);
         // Something for the commit that fails: a held close writes nothing yet.
-        h.clear_note("x").unwrap();
+        h.clear_notes(&["x".into()]).unwrap();
     }
     bed.closed.store(false, Ordering::SeqCst);
     while bed.hub.lock().unwrap().progress.borrow().failed == 0 {

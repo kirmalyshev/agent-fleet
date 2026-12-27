@@ -65,7 +65,7 @@ struct Struck {
     at: DateTime<Utc>,
 }
 
-/// A line of the Inbox's "Written down as said by you".
+/// What an agent wrote down as said by the person, for "What you told your leads".
 #[derive(Serialize)]
 pub(super) struct NotedLine {
     pub(super) id: String,
@@ -76,6 +76,29 @@ pub(super) struct NotedLine {
     by: String,
     said: &'static str,
     at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<NotedTask>,
+    /// The `decision.struck` that stands, which "Undo" names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    struck: Option<String>,
+    #[serde(rename = "canUndo")]
+    can_undo: bool,
+}
+
+#[derive(Serialize)]
+struct NotedTask {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Notes {
+    notes: Vec<NotedLine>,
 }
 
 #[derive(Serialize)]
@@ -255,18 +278,18 @@ pub(super) fn of_goal(state: &State, book: &Book, goal: &str) -> (Vec<Decision>,
     )
 }
 
-/// What an agent wrote down as said by the person since there are goals, newest first. Older
-/// chat answers are on the decisions page only: nobody was asked to look at them here.
+/// What an agent wrote down as said by the person since there are goals, newest first: what
+/// holds, and what the person said is wrong. Older chat answers are on the decisions page only:
+/// nobody was asked to look at them.
 pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
     let first = |g: &Goal| g.versions.first().map(|v| v.at);
     let Some(since) = state.goals.values().filter_map(first).min() else {
         return Vec::new();
     };
     let read = Read::new(state, book);
-    let new = |id: &str, e: &Entry| {
-        read.holding.contains(id) && e.whose() == Whose::Chat && e.at >= since
-    };
-    (read.entries(new).into_iter())
+    let theirs =
+        |id: &str, e: &Entry| read.shown(id, e) && e.whose() == Whose::Chat && e.at >= since;
+    (read.entries(theirs).into_iter())
         .map(|(id, e)| NotedLine {
             id: id.into(),
             words: e.words.clone(),
@@ -275,8 +298,42 @@ pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
             by: who(&e.by),
             said: said(e),
             at: e.at,
+            question: e.question.clone(),
+            task: e.task.as_ref().map(|id| NotedTask {
+                id: id.clone(),
+                title: state.tasks.get(id).map(|t| t.title.clone()),
+                url: state.tasks.get(id).and_then(|t| t.url.clone()),
+            }),
+            struck: match &e.standing {
+                Standing::Struck { strike, .. } => Some(strike.clone()),
+                _ => None,
+            },
+            can_undo: book.can_undo_in(id, |i| read.holding.contains(i)),
         })
         .collect()
+}
+
+impl NotedLine {
+    pub(super) fn is_struck(&self) -> bool {
+        self.struck.is_some()
+    }
+}
+
+/// `GET /board/goals/notes`: all of them, of every project.
+pub(in crate::hub) async fn get_notes(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let hub = hub.lock().unwrap();
+    let book = match hub.book.read() {
+        Ok(book) => book,
+        Err(why) => return error(StatusCode::SERVICE_UNAVAILABLE, &why),
+    };
+    let notes = noted(&hub.state, book);
+    axum::Json(Notes { notes }).into_response()
 }
 
 /// The questions and goals of `project` that wait for a decision: what `GoalProject` counts.

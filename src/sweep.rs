@@ -21,6 +21,7 @@ pub(crate) use keep::{Class, Keep};
 
 mod copies;
 pub(crate) mod deletions;
+pub(crate) mod fetch_left;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
@@ -3341,110 +3342,107 @@ pub(crate) fn cache_candidates(
         .collect()
 }
 
-/// Stops the processes a retired agent leaked (#577): only an orphan (`orphan`), never one
-/// `kill`'s own guard protects (an agent, a pane, a multiplexer, a fleet daemon) nor this one:
-/// TERM, then KILL 2 s on to each still the same orphan.
-pub fn stop_leaked(pids: Vec<u32>) {
-    match crate::kill::table() {
-        Ok(t) => stop_leaked_in(
-            &t,
-            pids,
-            std::process::id(),
-            // SAFETY: kill only sends a signal; KILL goes only to a pid that is still the same.
-            |p, sig| unsafe {
-                libc::kill(p as i32, sig);
-            },
-            // ponytail: blocks one runtime worker 2 s, once per held retired dir.
-            || std::thread::sleep(Duration::from_secs(2)),
-            || crate::kill::table().ok(),
-        ),
-        Err(e) => {
-            eprintln!("agent-fleet host: disk floor: leaked pids {pids:?} not stopped: {e:#}")
-        }
-    }
-}
-
-/// Whether `p` is an orphan: its parent is init or a user's service manager, which adopts what
-/// a dead pane leaves (#577). A person's shell or tool has its sshd, terminal or shell above it.
-fn orphan(t: &crate::kill::Table, p: u32) -> bool {
-    t.get(&p).is_some_and(|x| {
-        x.ppid == 1
-            || t.get(&x.ppid)
-                .is_some_and(|q| q.name == "systemd" || q.name == "launchd")
-    })
-}
-
-fn stop_leaked_in(
-    t: &crate::kill::Table,
-    pids: Vec<u32>,
-    me: u32,
-    mut signal: impl FnMut(u32, i32),
-    pause: impl Fn(),
-    again: impl Fn() -> Option<crate::kill::Table>,
+/// Stops the processes a retired agent leaked in one folder (#577), so that the folder can go:
+/// all its holders or none. One that may not be ended keeps the folder whatever happens to the
+/// others, so then nobody is signalled and the host's log names it (leaks for their own sake
+/// are `reap_orphans`'). `since`: when the agent went away; `kept`: a live keep's cover. The
+/// signals go through `stop_identified_guarded`, which also takes a holder's children in its
+/// process group.
+pub async fn stop_leaked(
+    holders: Vec<u32>,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    kept: &(dyn Fn(&crate::scan::Procs, u32) -> bool + Send + Sync),
 ) {
-    let ok: Vec<(u32, String)> = pids
-        .into_iter()
-        .filter(|&p| {
-            let skip = if p == me {
-                Some("this process".to_string())
-            } else if let Some(why) = crate::kill::never_killable(t, p) {
-                Some(why)
-            } else if !orphan(t, p) {
-                // An agent's, a person's: only a leak, adopted by init, is stopped here.
-                Some("not an orphan".into())
-            } else {
-                None
-            };
-            if let Some(why) = &skip {
-                eprintln!("agent-fleet host: disk floor: pid {p} not stopped: {why}");
-            }
-            skip.is_none()
-        })
-        .filter_map(|p| t.get(&p).map(|x| (p, x.name.clone())))
-        .collect();
-    if ok.is_empty() {
+    if holders.is_empty() {
         return;
     }
-    for (p, _) in &ok {
-        eprintln!("agent-fleet host: disk floor: TERM to leaked pid {p}");
-        signal(*p, libc::SIGTERM);
-    }
-    pause();
-    // KILL only what is still the same orphan: a pid freed by TERM may be reused in the pause.
-    let Some(t2) = again() else {
+    let (Some(procs), Ok(table)) = (crate::scan::table_wait().await, crate::kill::table()) else {
+        eprintln!("agent-fleet host: disk floor: pids {holders:?} not stopped: processes unknown");
         return;
     };
-    for (p, name) in &ok {
-        if t2.get(p).is_some_and(|x| &x.name == name) && orphan(&t2, *p) {
-            eprintln!("agent-fleet host: disk floor: KILL to leaked pid {p}");
-            signal(*p, libc::SIGKILL);
+    let them = match leaked(&procs, &table, &holders, since, kept) {
+        Ok(them) if them.is_empty() => return,
+        Ok(them) => them,
+        Err(why) => {
+            eprintln!("agent-fleet host: disk floor: none of pids {holders:?} stopped: {why}");
+            return;
+        }
+    };
+    match crate::scan::stop_identified_guarded(&them, crate::scan::GRACE, kept).await {
+        Ok(how) => eprintln!("agent-fleet host: disk floor: leaked pids {how}"),
+        Err(why) => {
+            eprintln!("agent-fleet host: disk floor: leaked pids {holders:?} not stopped: {why}")
         }
     }
 }
 
-async fn relieve_holders(
+/// The holders to stop, each with the start the choice was made on, out of one reading of the
+/// processes; or why one of them may not be ended. A holder is a leak only if it began before
+/// its agent went away (`since`) and was adopted by init or a user's service manager, which
+/// takes what a dead pane leaves: a person's shell or tool has its sshd, terminal or shell
+/// above it. Never what a keep covers, the fleet owns, or `kill`'s own guard protects. One
+/// that is gone holds nothing.
+fn leaked(
+    procs: &crate::scan::Procs,
+    table: &crate::kill::Table,
+    holders: &[u32],
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    kept: &(dyn Fn(&crate::scan::Procs, u32) -> bool + Send + Sync),
+) -> Result<Vec<crate::scan::Leftover>, String> {
+    let fleet = crate::scan::fleet_pids(procs);
+    let mut them = Vec::new();
+    for &pid in holders {
+        let Some(p) = procs.0.get(&pid).filter(|p| !p.zombie) else {
+            continue;
+        };
+        let orphan = p.ppid == 1
+            || procs
+                .0
+                .get(&p.ppid)
+                .is_some_and(|q| q.name == "systemd" || q.name == "launchd");
+        let why = match (p.started, since) {
+            (None, _) => Some("its start is unread".to_string()),
+            (_, None) => Some("when its agent went away is unknown".into()),
+            (Some(started), Some(since)) if started > since => {
+                Some("it began after its agent went away".into())
+            }
+            _ if !orphan => Some("it is no orphan".into()),
+            _ if pid == std::process::id() => Some("it is this process".into()),
+            _ if kept(procs, pid) => Some("a keep covers it".into()),
+            _ if fleet.contains(&pid) || procs.under_any(pid, &fleet) => {
+                Some("it is the fleet's".into())
+            }
+            _ => crate::kill::never_killable(table, pid),
+        };
+        if let Some(why) = why {
+            return Err(format!("pid {pid}: {why}"));
+        }
+        them.push(crate::scan::Leftover {
+            pid,
+            started: p.started,
+            command: p.args.clone().unwrap_or_else(|| p.name.clone()),
+        });
+    }
+    Ok(them)
+}
+
+async fn relieve_holders<F: Future<Output = ()>>(
     dir: &Path,
     probe: Prober,
-    stop: &impl Fn(Vec<u32>),
+    stop: &impl Fn(Vec<u32>, Option<chrono::DateTime<chrono::Utc>>) -> F,
     since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool, String> {
     let holders = probe(dir).await?.holders;
-    // Only what started before the agent went away is its leak.
-    stop(
-        holders
-            .into_iter()
-            .filter(|&h| since.is_some_and(|t| crate::scan::started_of(h).is_some_and(|s| s <= t)))
-            .collect(),
-    );
+    stop(holders, since).await;
     Ok(probe(dir).await?.holders.is_empty())
 }
 
 /// Whether the retired agent's scratch `dir` was moved aside: it holds a repository that may be
 /// somebody's work. A process still in it keeps it where it is.
-async fn aside_first(
+async fn aside_first<F: Future<Output = ()>>(
     dir: &Path,
     probe: Prober,
-    stop: &impl Fn(Vec<u32>),
+    stop: &impl Fn(Vec<u32>, Option<chrono::DateTime<chrono::Utc>>) -> F,
     since: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool, String> {
     let temp = crate::tmpdir::repos::temp_roots(dir.ancestors().nth(2).unwrap_or(dir));
@@ -3477,14 +3475,14 @@ async fn aside_first(
 /// The floor pass (#577): while the filesystem under a candidate has less than `floor` bytes
 /// free (`free`, `None` unreadable: skipped), delete it, in `cands`' order, when nothing has it
 /// open: no age, grace or person waited for. A retired agent's dir goes only while
-/// `retired_since` says so (`Some`: its agent's away time); one that something holds has those holders stopped (`stop`) and is
-/// tried once more. What stays lands in `rep.kept`.
-pub async fn relieve(
+/// `retired_since` says so (`Some`: its agent's away time); one that something holds has its
+/// holders given to `stop` (`stop_leaked`) and is tried once more. What stays lands in `rep.kept`.
+pub async fn relieve<F: Future<Output = ()>>(
     mut cands: Vec<Regenerable>,
     floor: u64,
     free: impl Fn(&Path) -> Option<u64>,
     probe: Prober,
-    stop: impl Fn(Vec<u32>),
+    stop: impl Fn(Vec<u32>, Option<chrono::DateTime<chrono::Utc>>) -> F,
     retired_since: impl Fn(&Path) -> Option<Option<chrono::DateTime<chrono::Utc>>>,
     rep: &mut Report,
 ) {
@@ -3531,19 +3529,8 @@ pub async fn relieve(
         if c.class == Regen::Retired && matches!(got, Ok(None)) {
             match probe(&c.path).await {
                 Ok(p) => {
-                    // Only what started before the agent went away is its leak: a person's own
-                    // daemon begun in the dir since (#614) is not, and a start unread is unproven.
                     held = p.holders.clone();
-                    stop(
-                        p.holders
-                            .into_iter()
-                            .filter(|&h| {
-                                since.is_some_and(|t| {
-                                    crate::scan::started_of(h).is_some_and(|s| s <= t)
-                                })
-                            })
-                            .collect(),
-                    );
+                    stop(p.holders, since).await;
                     got = crate::cache::remove_unused_with(&c.path, probe).await;
                 }
                 Err(e) => got = Err(e),
@@ -5384,7 +5371,16 @@ mod tests {
                 })
             })
         };
-        relieve(cands, 1, |_| Some(0), probe, |_| {}, |_| None, &mut rep).await;
+        relieve(
+            cands,
+            1,
+            |_| Some(0),
+            probe,
+            |_, _| async {},
+            |_| None,
+            &mut rep,
+        )
+        .await;
         MEMORY.set(None);
         assert!(!dir.exists());
         assert_eq!((rep.freed, rep.measured), (0, 0), "{rep:?}");
@@ -7274,13 +7270,14 @@ mod tests {
             floor,
             free,
             probe,
-            |pids: Vec<u32>| {
+            |pids: Vec<u32>, _| {
                 for p in &pids {
                     // SAFETY: only pids the probe found in the retired agent's dir: our own sleep.
                     unsafe { libc::kill(*p as i32, libc::SIGKILL) };
                 }
                 HOLDS.lock().unwrap().retain(|h| !pids.contains(&h.1));
                 stopped.lock().unwrap().extend(pids);
+                async {}
             },
             |p: &Path| (p == dead).then(|| Some(chrono::Utc::now() + chrono::Duration::hours(1))),
             &mut rep,
@@ -7461,7 +7458,16 @@ mod tests {
                 })
             })
         };
-        relieve(cands, 1, |_| Some(0), probe, |_| {}, |_| None, &mut rep).await;
+        relieve(
+            cands,
+            1,
+            |_| Some(0),
+            probe,
+            |_, _| async {},
+            |_| None,
+            &mut rep,
+        )
+        .await;
         assert!(!pip.exists() && !npm.exists(), "{rep:?}");
         assert!(!root.join("npm/._cacache.agent-fleet-removing").exists());
         assert!(moved.exists() && root.join("go-build").exists(), "{rep:?}");
@@ -7534,14 +7540,19 @@ mod tests {
             10,
             |_| Some(0),
             probe,
-            |pids| stopped.lock().unwrap().extend(pids),
+            |pids, since| {
+                stopped.lock().unwrap().push((pids, since));
+                async {}
+            },
             |_| Some(Some(gone_at)),
             &mut rep,
         )
         .await;
         let _ = late.kill();
         let _ = late.wait();
-        assert!(stopped.lock().unwrap().is_empty());
+        // Told when the agent went away, by which `leaked` refuses the late one.
+        let told: Vec<_> = stopped.lock().unwrap().iter().map(|s| s.1).collect();
+        assert_eq!(told, [Some(gone_at)]);
     }
 
     #[tokio::test]
@@ -7561,7 +7572,7 @@ mod tests {
             u64::MAX,
             |_| Some(0),
             busy_probe(),
-            |_| {},
+            |_, _| async {},
             |_| Some(None),
             &mut rep,
         )
@@ -7590,7 +7601,7 @@ mod tests {
             u64::MAX,
             |_| Some(0),
             idle_probe(),
-            |_| {},
+            |_, _| async {},
             |_| Some(None),
             &mut rep,
         )
@@ -7619,7 +7630,7 @@ mod tests {
             u64::MAX,
             |_| Some(0),
             idle_probe(),
-            |_| {},
+            |_, _| async {},
             |_| None,
             &mut rep,
         )
@@ -7653,7 +7664,10 @@ mod tests {
             10,
             free,
             idle_probe(),
-            |_| *stopped.lock().unwrap() += 1,
+            |_, _| {
+                *stopped.lock().unwrap() += 1;
+                async {}
+            },
             |_| Some(None),
             &mut rep,
         )
@@ -7669,7 +7683,7 @@ mod tests {
             10,
             |_| None,
             idle_probe(),
-            |_| {},
+            |_, _| async {},
             |_| Some(None),
             &mut rep,
         )
@@ -7677,38 +7691,92 @@ mod tests {
         assert!(rep.kept[0].2.contains("free space unreadable"), "{rep:?}");
     }
 
+    /// Holders of one folder: all of them or none, each by the start the choice was made on.
     #[test]
-    fn only_a_leaked_process_no_agent_or_mux_is_above_is_stopped() {
-        // 1 init; 50 herdr, 51 its pane shell, 52 claude in it, 53 cargo under the agent;
-        // 60 a leaked tmux server and 61 a leaked test, reparented to init; 70 is the host;
-        // 80 sshd, 81 a person's shell, 82 their `tail`; 90 a user systemd, 91 a leak it adopted.
-        let ps = "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n53 52 cargo\n60 1 tmux\n\
-                  61 1 sleep\n70 1 agent-fleet\n80 1 sshd\n81 80 bash\n82 81 tail\n\
-                  90 1 systemd\n91 90 node\n";
-        let t = crate::kill::parse_ps(ps);
-        let mut sent = Vec::new();
-        let paused = std::cell::Cell::new(0);
-        // In the pause 61 exited and its pid went to a stranger: it gets no KILL.
-        let after = ps.replace("61 1 sleep", "61 1 python3");
-        stop_leaked_in(
-            &t,
-            vec![50, 51, 52, 53, 60, 61, 70, 81, 82, 91],
-            70,
-            |p, s| sent.push((p, s)),
-            || paused.set(paused.get() + 1),
-            || Some(crate::kill::parse_ps(&after)),
+    fn a_folders_holders_are_stopped_all_or_none() {
+        // 1 init; 50 herdr, 51 its pane shell, 52 claude in it; 60 a leaked tmux server; 61
+        // and 62 leaked tests; 63 a leak with an agent under it; 80 sshd, 81 a person's
+        // shell; 90 a user systemd, 91 a leak it adopted.
+        let ps = "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n60 1 tmux\n61 1 sleep\n\
+                  62 1 sleep\n63 1 sh\n64 63 claude\n80 1 sshd\n81 80 bash\n90 1 systemd\n\
+                  91 90 node\n";
+        let table = crate::kill::parse_ps(ps);
+        let at = |s| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let mut procs = crate::scan::Procs(
+            table
+                .iter()
+                .map(|(&pid, p)| {
+                    let mut x = crate::scan::tests::procs(&[(pid, p.ppid, pid, &p.name)]);
+                    let mut x = x.0.remove(&pid).unwrap();
+                    x.started = Some(at(100));
+                    (pid, x)
+                })
+                .collect(),
         );
+        let free = |_: &crate::scan::Procs, _: u32| false;
+        let chosen = |procs: &crate::scan::Procs, holders: &[u32], since| {
+            leaked(procs, &table, holders, since, &free)
+                .map(|t| t.iter().map(|l| (l.pid, l.started)).collect::<Vec<_>>())
+        };
+        let (left, start) = (Some(at(200)), Some(at(100)));
+        // A gone pid holds nothing.
         assert_eq!(
-            sent,
-            vec![
-                (60, libc::SIGTERM),
-                (61, libc::SIGTERM),
-                (91, libc::SIGTERM),
-                (60, libc::SIGKILL),
-                (91, libc::SIGKILL)
-            ]
+            chosen(&procs, &[61, 91, 999], left),
+            Ok(vec![(61, start), (91, start)])
         );
-        assert_eq!(paused.get(), 1);
+        // One that may not be ended refuses the others with it.
+        for bad in [50, 51, 52, 60, 63, 81] {
+            let got = chosen(&procs, &[61, bad], left);
+            assert!(got.is_err_and(|w| w.starts_with(&format!("pid {bad}"))));
+        }
+        assert!(chosen(&procs, &[61], None).is_err(), "no time it left");
+        assert!(chosen(&procs, &[61], Some(at(99))).is_err(), "begun after");
+        let kept = |_: &crate::scan::Procs, p: u32| p == 62;
+        assert!(leaked(&procs, &table, &[61, 62], left, &kept).is_err());
+        procs.0.get_mut(&62).unwrap().started = None;
+        assert!(chosen(&procs, &[61, 62], left).is_err(), "start unread");
+    }
+
+    /// Real processes: an orphan and its child in its group end; a kept one is left, and so
+    /// is one that reads another start than the choice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_free_orphan_and_its_child_are_stopped_and_a_kept_one_is_not() {
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "nohup sh -c 'sleep 30 & wait' >/dev/null 2>&1 & echo $!",
+            ])
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let table = crate::scan::Procs::read();
+        let child = table.0.iter().find(|(_, p)| p.ppid == pid).map(|(&c, _)| c);
+        let child = child.expect("the orphan's child");
+        let since = Some(chrono::Utc::now() + chrono::Duration::seconds(2));
+        let kept = |_: &crate::scan::Procs, p: u32| p == pid;
+        stop_leaked(vec![pid], since, &kept).await;
+        assert!(crate::scan::alive(pid) && crate::scan::alive(child));
+        // The start of the choice is the one compared before the signal.
+        let other = crate::scan::Leftover {
+            pid,
+            started: table.0[&pid]
+                .started
+                .map(|s| s - chrono::Duration::seconds(1)),
+            command: "sh".into(),
+        };
+        let free = |_: &crate::scan::Procs, _: u32| false;
+        let grace = Duration::from_secs(1);
+        assert!(
+            crate::scan::stop_identified_guarded(&[other], grace, &free)
+                .await
+                .is_err()
+        );
+        assert!(crate::scan::alive(pid));
+        stop_leaked(vec![pid], since, &free).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!crate::scan::alive(pid) && !crate::scan::alive(child));
     }
 
     #[test]

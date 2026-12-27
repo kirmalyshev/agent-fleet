@@ -22,6 +22,9 @@ use tauri::menu::{Menu, MenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
 
+/// What a person reads, written in the file `name` alone. `productName` stays `agent-fleet`: it names the .app, the packages and the
+/// Windows install folder, and another one would put a second app beside the installed one.
+const NAME: &str = include_str!("../name").trim_ascii();
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// How long ssh may take to open the tunnel.
 const TUNNEL_WITHIN: Duration = Duration::from_secs(30);
@@ -136,8 +139,14 @@ fn answers(wanted: &Wanted) -> Result<(), String> {
     Err(no)
 }
 
-/// Starts ssh and waits until the forwarded port takes a connection.
-fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
+/// Starts ssh for `attempt`, which holds it from then on, and waits until the forwarded port
+/// takes a connection. `false`: a newer attempt took over, and has ended this one's ssh.
+fn open_tunnel(
+    link: &Mutex<Link<Child>>,
+    attempt: u64,
+    destination: &str,
+    port: u16,
+) -> Result<bool, String> {
     // Taken by another program, the port would answer in the tunnel's place.
     TcpListener::bind(("127.0.0.1", port))
         .map_err(|_| format!("Port {port} is in use on this computer."))?;
@@ -150,6 +159,11 @@ fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
     // A window's program gets a console window for each console program unless told not to.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // Under the lock from the check to the hold: a newer attempt finds no ssh it cannot end.
+    let mut held = link.lock().unwrap();
+    if !held.is_connecting(attempt) {
+        return Ok(false);
+    }
     let mut ssh = command
         .spawn()
         .map_err(|e| format!("ssh did not start: {e}"))?;
@@ -166,20 +180,34 @@ fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
             said.drain(..cut.unwrap_or(0));
         }
     });
+    if let Err(ssh) = held.hold(attempt, ssh) {
+        end(Some(ssh));
+        return Ok(false);
+    }
+    drop(held);
     let until = Instant::now() + TUNNEL_WITHIN;
     while Instant::now() < until {
-        if !matches!(ssh.try_wait(), Ok(None)) {
-            end(Some(ssh));
-            let _ = reader.join();
-            let why = said.lock().unwrap().trim().to_string();
-            return Err(format!("ssh to {destination} ended: {why}"));
+        {
+            let mut held = link.lock().unwrap();
+            let Some(ssh) = held.tunnel(attempt) else {
+                return Ok(false);
+            };
+            if !matches!(ssh.try_wait(), Ok(None)) {
+                let tunnel = held.failed(attempt);
+                drop(held);
+                end(tunnel);
+                let _ = reader.join();
+                let why = said.lock().unwrap().trim().to_string();
+                return Err(format!("ssh to {destination} ended: {why}"));
+            }
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(ssh);
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    end(Some(ssh));
+    let tunnel = link.lock().unwrap().failed(attempt);
+    end(tunnel);
     Err(format!("ssh to {destination} opened no tunnel in 30 s."))
 }
 
@@ -239,18 +267,19 @@ fn connect(
     state.home.lock().unwrap().get_or_insert(shown);
     let (attempt, old) = state.link.lock().unwrap().start();
     end(old);
-    let tunnel = match &wanted.ssh {
-        Some(destination) => Some(open_tunnel(destination, wanted.port())?),
-        None => None,
-    };
+    if let Some(destination) = &wanted.ssh
+        && !open_tunnel(&state.link, attempt, destination, wanted.port())?
+    {
+        return Ok(());
+    }
     if let Err(e) = answers(&wanted) {
+        let tunnel = state.link.lock().unwrap().failed(attempt);
         end(tunnel);
         return Err(e);
     }
-    let tunneled = tunnel.is_some();
-    if let Err(tunnel) = state.link.lock().unwrap().opened(attempt, tunnel) {
-        // A later attempt took over.
-        end(tunnel);
+    let tunneled = wanted.ssh.is_some();
+    if !state.link.lock().unwrap().opened(attempt) {
+        // A later attempt took over, and has ended this one's tunnel.
         return Ok(());
     }
     // Only the next start misses it: this connection stands.
@@ -342,6 +371,11 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    // The macOS menu and its About read this name.
+    if cfg!(target_os = "macos") {
+        context.package_info_mut().name = NAME.into();
+    }
     let app = tauri::Builder::default()
         .manage(Arc::new(App::default()))
         .invoke_handler(tauri::generate_handler![
@@ -360,7 +394,7 @@ fn main() {
             let state = app.state::<Arc<App>>().inner().clone();
             let may = state.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-                .title("agent-fleet")
+                .title(NAME)
                 .inner_size(1280.0, 800.0)
                 // The board takes dropped files itself.
                 .disable_drag_drop_handler()
@@ -390,7 +424,7 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the app could not start");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
@@ -398,4 +432,25 @@ fn main() {
             end(tunnel);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NAME;
+
+    #[test]
+    fn the_shown_name_changes_and_the_installed_app_stays_the_same_one() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["productName"], "agent-fleet");
+        assert_eq!(conf["identifier"], "io.github.kirmalyshev.agent-fleet");
+        let named = |text: &str, line: String| assert!(text.contains(&line), "{line}");
+        named(
+            include_str!("../generated/agent-fleet.desktop"),
+            format!("\nName={NAME}\n"),
+        );
+        let strings = include_str!("../generated/InfoPlist.strings");
+        named(strings, format!("CFBundleDisplayName = \"{NAME}\";"));
+        named(strings, format!("CFBundleName = \"{NAME}\";"));
+    }
 }

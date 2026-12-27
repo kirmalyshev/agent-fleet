@@ -27,7 +27,7 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
-pub(crate) use joined::{Away, Joined, SEAT_PANE, times_shown};
+pub(crate) use joined::{Away, Joined, SEAT_PANE, chat_at_work, find_t3, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
@@ -117,6 +117,16 @@ impl Mux {
     /// it would read as a listing that failed.
     pub(crate) fn has_processes(&self, pane: &str) -> bool {
         !self.is_chat(pane)
+    }
+
+    /// Whether it names the shell of every terminal pane: Orca knows none for a terminal made
+    /// before this host started.
+    pub(crate) fn names_every_shell(&self) -> bool {
+        match self {
+            Mux::Herdr(_) | Mux::Tmux(_) => true,
+            Mux::Joined(j) => j.agents.names_every_shell(),
+            Mux::Orca(_) | Mux::T3Code(_) => false,
+        }
     }
 
     /// The messages of the taken chat in `pane`, to see whether a line sent there arrived.

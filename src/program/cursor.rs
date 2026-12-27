@@ -23,6 +23,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("cursor"),
     ends_turn_with: None,
     turn_prompt: None,
+    typed: None,
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
@@ -30,6 +31,7 @@ pub(super) const PROGRAM: Program = Program {
         input_box: prompt_glyph_shows,
         typed: None,
         box_closed: false,
+        box_hints: false,
         lines: &USUAL,
     },
     start: Start {

@@ -221,6 +221,28 @@ pub async fn stop_identified_proven(
     protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
     proven: &HashSet<u32>,
 ) -> Result<String, String> {
+    stop_proved(them, grace, protected, proven, &HashSet::new()).await
+}
+
+/// `stop_identified_guarded`, where the proof also covers the pids in `lifted`, whatever they
+/// are named: a tmux server a gone agent left in its scratch and what its panes run (#2567,
+/// `retire::mux_left`). Nothing else may name one.
+pub(crate) async fn stop_left_mux(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+) -> Result<String, String> {
+    let lifted = them.iter().map(|l| l.pid).collect();
+    stop_proved(them, grace, protected, &HashSet::new(), &lifted).await
+}
+
+async fn stop_proved(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+    proven: &HashSet<u32>,
+    lifted: &HashSet<u32>,
+) -> Result<String, String> {
     if them.is_empty() {
         return Err("no processes named".into());
     }
@@ -239,7 +261,8 @@ pub async fn stop_identified_proven(
     let now = read().await?;
     let mut guarded = fleet_pids(&now);
     guarded.retain(|pid| {
-        !(proven.contains(pid) && now.0.get(pid).is_some_and(|p| p.name == "agent-fleet"))
+        !(lifted.contains(pid)
+            || proven.contains(pid) && now.0.get(pid).is_some_and(|p| p.name == "agent-fleet"))
     });
     for l in them {
         if now.0.contains_key(&l.pid)
@@ -563,6 +586,43 @@ mod tests {
         .unwrap();
         assert!(got.contains(&format!("{pid} TERM")), "{got}");
         assert!(!alive(pid), "sleep was stopped before its thirty seconds");
+    }
+
+    /// #2567: a process the fleet protects by its name goes only through the call for a proved
+    /// left-over multiplexer.
+    #[tokio::test]
+    async fn only_the_left_mux_stop_takes_a_process_named_like_an_agent() {
+        // A link to a shell, not a script: a Mac names a process after its `argv[0]`, which for
+        // a script is its interpreter.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "nohup \"$1\" -c 'while :; do sleep 1; done' >/dev/null 2>&1 & echo $!",
+                "sh",
+            ])
+            .arg(&link)
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let seen = Procs::read();
+        assert_eq!(seen.0[&pid].name, "claude");
+        let started = seen.0[&pid].started;
+        let them = [Leftover {
+            pid,
+            started,
+            command: "claude".into(),
+        }];
+        let none = |_: &Procs, _: u32| false;
+        let grace = std::time::Duration::from_secs(2);
+        let refused = stop_identified_guarded(&them, grace, &none).await;
+        assert!(refused.is_err_and(|e| e.contains("fleet-owned")));
+        assert!(alive(pid));
+        stop_left_mux(&them, grace, &none).await.unwrap();
+        assert!(!alive(pid));
     }
 
     #[tokio::test]

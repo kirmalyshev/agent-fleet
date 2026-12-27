@@ -7,6 +7,15 @@
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
 # It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result, and
 # for a change of the board page webkit-gate.sh (#2113), which needs Bun, docker and an image.
+# Then `cargo clippy --all-targets` and a short check (#2696): the tests of the changed files and
+# the guards below, not the whole suite. NOT PROVED before a merge: that a test of an unchanged
+# module still passes with this change; main's full run on GitHub finds that, after the merge. A
+# change that maps to no test runs the whole suite and says why, and AGENT_FLEET_GATE_FULL=1
+# always does.
+# With one PR whose head already holds the base tip, the merge result is the head's own tree: when
+# GitHub's required checks are green at that head, nothing but lint-agents and the replay runs,
+# unless the PR changes .github/, scripts/, .agent-fleet/ or what cargo builds from. GitHub runs
+# no `two_hosts` on a PR, so that test is then not run before the merge either.
 # Up to 3 failed tests get a second run by themselves (#2224), none of a file the gate's PRs
 # change; each is listed in issue $flaky_issue. The price: a rare race these PRs bring in through a
 # file they do not touch can pass on the second run.
@@ -40,7 +49,9 @@ log="$logs/$n.log"
 # takes about half as long (#1790).
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
 
-step() { echo "merge gate: $*"; }
+# A clock time in front (UTC): a lot's log says when each step and side ran. Nothing reads a line by
+# its start.
+step() { echo "$(date -u +%T) merge gate: $*"; }
 now() { date +%s; }
 fail() { echo "MERGE GATE: $*" >&2; exit 1; }
 # cargo <args>, its output kept in the log; a failure says what failed.
@@ -50,25 +61,105 @@ build() {
     step "cargo $what"
     : >"$log"
     from=$(now)
-    cargo "$@" >"$log" 2>&1 || {
+    front cargo "$@" >"$log" 2>&1 || {
         "$here/gate-report.sh" "$log" >&2
         echo "the whole output: $log" >&2
         fail "cargo $what failed on the merge result"
     }
     step "cargo $what took $(($(now) - from))s"
 }
+# Steps beside the others (#2696): the board's WebKit tests and the fold
+# of the replay. Each writes `$logs/$n.<step>.side.log`, and
+# `<exit> <seconds>` to `.rc` when it ends.
+sides=
+# The long steps in front, by pid: they run in the background too, as sh answers a TERM sent to
+# it alone only once the command it waits for in front has ended.
+fronts=
+front() {
+    "$@" &
+    fronts=$!
+    front_rc=0
+    wait "$fronts" || front_rc=$?
+    fronts=
+    return "$front_rc"
+}
+# side <step> <program> <args>...: the program is the step's own process, so a TERM reaches it.
+side() {
+    s=$1
+    shift
+    rm -f "$logs/$n.$s.rc"
+    (
+        c=
+        trap '[ -z "$c" ] || { kill "$c" && wait "$c"; } 2>/dev/null; exit 143' TERM
+        from=$(now)
+        "$@" >"$logs/$n.$s.side.log" 2>&1 </dev/null &
+        c=$!
+        rc=0
+        wait "$c" || rc=$?
+        echo "$rc $(($(now) - from))" >"$logs/$n.$s.rc"
+    ) &
+    eval "pid_$s=\$!"
+    sides="$sides $s"
+}
+# Waits for the step $1 and sets `rc` and `took`. A step that left no result is a refusal.
+await_side() {
+    eval "p=\$pid_$1"
+    wait "$p" 2>/dev/null || :
+    left=
+    for s in $sides; do [ "$s" = "$1" ] || left="$left $s"; done
+    sides=$left
+    [ -f "$logs/$n.$1.rc" ] || {
+        tail -n 20 "$logs/$n.$1.side.log" >&2
+        fail "the $1 step ended with no result"
+    }
+    read -r rc took <"$logs/$n.$1.rc"
+}
+# No step is left running when the gate ends, whatever ends it. The steps not judged yet are
+# said as stopped, never as failed: a batch blames by the words of a failure.
+stop_sides() {
+    [ -n "$sides$fronts" ] || return 0
+    # Not to end by our own signal: the gate keeps the exit code of its refusal.
+    trap '' TERM
+    pids=$fronts
+    for p in $fronts; do kill "$p" 2>/dev/null || :; done
+    for s in $sides; do
+        [ -f "$logs/$n.$s.rc" ] || step "stopped: the $s step"
+        eval "p=\$pid_$s"
+        pids="$pids $p"
+        kill "$p" 2>/dev/null || :
+    done
+    # Where the gate leads its process group (`agent-fleet merge` starts it so), what the steps
+    # started goes too. Elsewhere there is no such group, and this does nothing.
+    kill -s TERM -- "-$$" 2>/dev/null || :
+    i=0
+    while [ "$i" -lt 10 ]; do
+        running=
+        for p in $pids; do ! kill -0 "$p" 2>/dev/null || running="$running $p"; done
+        [ -n "$running" ] || break
+        sleep 1
+        i=$((i + 1))
+    done
+    for p in ${running:-}; do kill -9 "$p" 2>/dev/null || :; done
+    wait 2>/dev/null || :
+    sides=
+    fronts=
+}
+# The copy of the merge result's program goes too: it is large, and can be built again.
+trap 'stop_sides; rm -f "$logs/$n.merged"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # Where the test step's time went, from the logs $@: the compile, and each test binary of 10 s or
 # more.
 slow() {
-    awk '/Finished `test` profile/ { sub(/.* in /, ""); if ($0 + 0 > 1 || /m /) print "merge gate: compiling the tests took " $0; next }
+    awk -v at="$(date -u +%T) " '/Finished `test` profile/ { sub(/.* in /, ""); if ($0 + 0 > 1 || /m /) print at "merge gate: compiling the tests took " $0; next }
         $1 == "Running" { bin = $2 == "unittests" ? $3 : $2 }
-        /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$@"
+        /^test result:/ && $NF + 0 >= 10 { print at "merge gate: " bin " ran " $NF }' "$@"
 }
 flaky_issue=${AGENT_FLEET_GATE_FLAKY_ISSUE:-2536}
 # What the second run has to say, printed last: `agent-fleet merge` shows the end of the output.
 second=
 say_second() {
-    second="$second$1
+    second="$second$(date -u +%T) $1
 "
 }
 # The failed tests of the red run whose whole output is $1, as `<target>\t<test>` lines. Fails
@@ -195,7 +286,7 @@ second_run() {
         again="$logs/$n.again"
         # shellcheck disable=SC2086
         { [ "$left" -gt 0 ] &&
-            timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
+            front timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
             grep -q "^test result: ok\. $want passed;" "$again"; } || result=failed
         [ ! -f "$again" ] || cat "$again" >>"$log"
         rm -f "$again"
@@ -207,16 +298,21 @@ second_run() {
     rm -f "$list"
     [ "$result" = passed ]
 }
-# The tests, after their compile: `two_hosts`, one test of half a minute that mostly waits, runs
-# beside every other test binary (#1790). Both are waited for, and either refuses.
-run_tests() {
+# The machine's load before the tests add to it, and the live tmux tests' tool.
+before_tests() {
     # The machine's load before the tests add to it: two gates' times compare only at like load.
     load=$(uptime | sed 's/.*load average[s]*: *//')
     step "load at the start of the test step: $load"
     # Not refused: a host without tmux could merge nothing, and the PR's CI runs those tests.
     tmux -V >/dev/null 2>&1 || step "tmux is missing on this host: the live tmux tests are skipped here"
+}
+# The whole suite, after its compile: `two_hosts`, one test of half a minute that mostly waits,
+# runs beside every other test binary (#1790).
+run_tests() {
+    before_tests
     build test --no-run
     slow "$log"
+    start_fold
     others=--bins
     for f in tests/*.rs tests/*/main.rs; do
         [ -f "$f" ] || continue
@@ -225,22 +321,33 @@ run_tests() {
         name=${name%.rs}
         [ "$name" = two_hosts ] || others="$others --test $name"
     done
+    beside_args=
+    [ ! -f tests/two_hosts.rs ] || beside_args="--test two_hosts -- $skip"
+    # Every target runs: a second run of the failed tests must not stand for ones never run.
+    test_step "$others -- $skip" "$beside_args"
+}
+# `cargo test` with the arguments $1, and beside it with $2 when given. Both are waited for, and
+# either refuses.
+test_step() {
     step "cargo test"
     from=$(now)
     beside="$logs/$n.two_hosts.log"
     pid=
-    if [ -f tests/two_hosts.rs ]; then
+    if [ -n "$2" ]; then
         # shellcheck disable=SC2086
-        cargo test --no-fail-fast --test two_hosts -- $skip >"$beside" 2>&1 &
+        cargo test --no-fail-fast $2 >"$beside" 2>&1 &
         pid=$!
     fi
     failed=
     # shellcheck disable=SC2086
-    # Every target runs: a second run of the failed tests must not stand for ones never run.
-    cargo test --no-fail-fast $others -- $skip >"$log" 2>&1 || failed=$log
+    cargo test --no-fail-fast $1 >"$log" 2>&1 &
+    main=$!
+    fronts="$pid $main"
+    wait "$main" || failed=$log
     if [ -n "$pid" ]; then
         wait "$pid" || failed="$failed $beside"
     fi
+    fronts=
     if [ -n "$failed" ]; then
         # Read before the second run adds to the log.
         report=$(for out in $failed; do "$here/gate-report.sh" "$out"; done)
@@ -253,12 +360,213 @@ run_tests() {
         }
     fi
     step "cargo test took $(($(now) - from))s"
+    # A short check whose names match nothing would pass having proved nothing.
+    ran=$(cat "$log" ${pid:+"$beside"} | awk '/^test result:/ { n += $4 } END { print n + 0 }')
+    if [ -n "${meant:-}" ] && [ "$ran" = 0 ]; then
+        fail "cargo test failed on the merge result: no test ran where $meant were meant"
+    fi
     if [ -n "$second" ]; then
         mv "$log" "$logs/$n.flaky.log"
     else
         slow "$log" ${pid:+"$beside"}
     fi
     rm -f "$beside"
+}
+
+# What the short check always runs, whatever changed: test programs of tests/, and unit tests by
+# their whole name. tests/merge_gate_script.rs fails when a name here no longer exists.
+guard_targets='module_pairs program_names forge_gate readme_diagrams'
+guard_tests='
+event::tests::committed_schema_is_current
+remote_pane::tests::who_can_read_is_said_in_the_same_words_in_the_docs
+cli::remote_board::tests::the_docs_say_what_init_says
+cli::tests::the_start_page_names_the_programs_the_code_knows
+cli::tests::each_command_and_flag_of_the_setup_guide_exists
+cli::tasks::tests::the_help_and_the_shipped_texts_show_the_context_example
+'
+# The module of the source file $1 as the test names start.
+module_of() {
+    case $1 in
+    src/main.rs) echo "tests::" ;;
+    *) m=${1#src/}; m=${m%.rs}; m=${m%/mod}; echo "$m::" | sed 's|/|::|g' ;;
+    esac
+}
+# `<included file> <source that includes it>`, a line each, for the merge result's sources.
+includes() {
+    git grep -E -o 'include_(str|bytes)!\("[^"]+"\)' -- src tests 2>/dev/null | awk '
+        { at = index($0, ":"); by = substr($0, 1, at - 1); what = substr($0, at + 1)
+          sub(/^[^"]*"/, "", what); sub(/".*/, "", what)
+          dir = by; sub(/\/[^\/]*$/, "", dir); n = split(dir "/" what, part, "/"); top = 0
+          for (i = 1; i <= n; i++)
+              if (part[i] == "..") top--; else if (part[i] != ".") path[++top] = part[i]
+          full = path[1]; for (i = 2; i <= top; i++) full = full "/" path[i]
+          print full " " by }'
+}
+# The files that name the script $1: in src/, tests/ and build.rs, and those of the scripts and
+# workflows that call it. A script another script calls is named by what names that one too.
+named_by() {
+    todo=$1
+    done_=
+    while [ -n "$todo" ]; do
+        s=${todo%% *}
+        case $todo in *" "*) todo=${todo#* } ;; *) todo= ;; esac
+        case " $done_ " in *" $s "*) continue ;; esac
+        done_="$done_ $s"
+        for by in $(git grep -lF -e "${s##*/}" -- src tests build.rs scripts .github 2>/dev/null); do
+            case $by in
+            "$s") ;;
+            scripts/*) todo="${todo:+$todo }$by" ;;
+            *) echo "$by" ;;
+            esac
+        done
+    done | sort -u
+}
+# Adds to pick's `sources` and `targets` what runs for the files that name $1; `named` lists them.
+run_named() {
+    named=$(named_by "$1")
+    for b in $named; do
+        case $b in
+        src/*.rs) sources="$sources $b" ;;
+        tests/*/main.rs) t=${b#tests/}; targets="$targets ${t%/main.rs}" ;;
+        tests/*/*) why="$1 is named by $b, which the tests share" ;;
+        tests/*.rs) t=${b#tests/}; targets="$targets ${t%.rs}" ;;
+        .github/*) targets="$targets ci_workflow" ;;
+        build.rs) why="$1 is named by build.rs" ;;
+        esac
+    done
+}
+# Sorts the changed files into `sources` (whose unit tests run) and `targets` (of tests/), or sets
+# `why`, the reason for the whole suite.
+pick() {
+    why=
+    sources=
+    targets=$guard_targets
+    table=$(includes)
+    for f in $(git -c core.quotepath=off diff --no-renames --name-only "$base_tip" HEAD); do
+        by=$(echo "$table" | awk -v f="$f" '$1 == f { print $2 }')
+        for b in $by; do
+            case $b in
+            src/*.rs) sources="$sources $b" ;;
+            tests/*/*) why="$f is read by $b, which the tests share" ;;
+            tests/*.rs) b=${b#tests/}; targets="$targets ${b%.rs}" ;;
+            esac
+        done
+        case $f in
+        src/*.rs) sources="$sources $f" ;;
+        tests/*/main.rs) t=${f#tests/}; [ ! -f "$f" ] || targets="$targets ${t%/main.rs}" ;;
+        tests/*/*) why="$f is shared by the tests of tests/" ;;
+        tests/*.rs) t=${f#tests/}; [ ! -f "$f" ] || targets="$targets ${t%.rs}" ;;
+        # A list a test reads (`tests/*.txt`): the tests that name it. No code naming it: all.
+        tests/*)
+            run_named "$f"
+            case $named in *.rs*) ;; *) [ -n "$by" ] || why="$f is named by no test" ;; esac ;;
+        # The guard of the schema covers it.
+        schema/*) ;;
+        # A workflow or an action runs every test of the workflows, as one may build the name it
+        # reads, and the tests that name it.
+        .github/*)
+            for t in tests/*workflow*.rs; do
+                [ ! -f "$t" ] || { t=${t#tests/}; targets="$targets ${t%.rs}"; }
+            done
+            run_named "$f" ;;
+        # The gate's own: what decides what runs and what is red.
+        scripts/merge-gate* | scripts/gate-report.sh | scripts/webkit-gate.sh | scripts/lint-agents.sh)
+            why="$f is the gate's own" ;;
+        # Any other script runs the tests that name it (#2696); one nothing names is like a doc.
+        scripts/*)
+            run_named "$f"
+            [ -n "$named" ] || step "no test names $f" ;;
+        Cargo.* | build.rs | .cargo/* | programs/*) why="$f changes what is built or run" ;;
+        # Workspaces of their own, which no run of this gate tests; web/ has the step above.
+        desktop/* | mobile/* | web/*) step "no test here for $f" ;;
+        src/*) [ -n "$by" ] || why="$f is in src/ and no source includes it" ;;
+        docs/* | *.md) [ -n "$by" ] || step "no test reads $f beyond the guards" ;;
+        *) [ -n "$by" ] || why="$f is not mapped to a test" ;;
+        esac
+    done
+}
+# Whether $1 is a file of src/platform/ that src/platform.rs compiles only on another system than
+# this one: its tests are not there to run, in no suite here.
+other_system() {
+    case $1 in src/platform/*.rs) ;; *) return 1 ;; esac
+    file_of=${1#src/platform/}
+    case $(uname -s) in Linux) here_os=linux ;; Darwin) here_os=macos ;; *) here_os=other ;; esac
+    # The line above `mod <name>;` says for which system it is.
+    over=$(grep -B1 -xF "mod ${file_of%.rs};" src/platform.rs 2>/dev/null | grep 'cfg(.*target_os')
+    case $over in
+    '') return 1 ;;
+    *"not("*) case $over in *"\"$here_os\""*) return 0 ;; *) return 1 ;; esac ;;
+    *) case $over in *"\"$here_os\""*) return 1 ;; *) return 0 ;; esac ;;
+    esac
+}
+# The short check: the guards, the unit tests of `sources` and the programs `targets`. A source
+# with tests that the names do not show runs the whole suite instead.
+short_tests() {
+    wanted=
+    for t in $(printf '%s\n' $targets | sort -u); do wanted="$wanted --test $t"; done
+    build test --no-run --bin agent-fleet $wanted
+    slow "$log"
+    start_fold
+    # shellcheck disable=SC2086
+    all=$(cargo test -q --bin agent-fleet -- --list $skip 2>"$log" </dev/null) ||
+        { cat "$log" >&2; fail "cargo test failed on the merge result: the tests cannot be listed"; }
+    all=$(echo "$all" | sed -n 's/: test$//p')
+    names=
+    for t in $guard_tests; do
+        echo "$all" | grep -qxF "$t" || fail "the guard test $t is not there: mend the list in merge-gate.sh"
+        names="$names $t"
+    done
+    for f in $(printf '%s\n' $sources | sort -u); do
+        m=$(module_of "$f")
+        own=$(echo "$all" | awk -v m="$m" 'index($0, m) == 1')
+        if [ -n "$own" ]; then
+            step "tests of $f: $(($(echo "$own" | wc -l))) under $m"
+            names="$names $(echo "$own" | tr '\n' ' ')"
+        elif other_system "$f"; then
+            step "$f is of another system: its tests run only on main's run there"
+        elif [ -f "$f" ] && grep -Eq '^[[:space:]]*#\[(tokio::)?test[](]' "$f"; then
+            step "whole suite: $f has tests and none is named $m"
+            run_tests
+            return
+        else
+            step "$f has no test of its own"
+        fi
+    done
+    names=$(printf '%s\n' $names | sort -u | tr '\n' ' ')
+    meant=$(($(echo "$names" | wc -w)))
+    step "running $meant unit tests and the test programs:$(echo "$wanted" | sed 's/ --test//g')"
+    before_tests
+    test_step "--bin agent-fleet -- --exact $names" "$wanted -- $skip"
+}
+# Whether GitHub has passed the very tree this run would test (#2696): one PR, its head holds the
+# base tip, so the merge result is the head's tree, and every check the base requires passed at
+# that head. Anything unclear is no.
+github_passed() {
+    one=${stack:-$n:$head}
+    case $one in *" "*) return 1 ;; esac
+    m=${one%%:*}
+    h=${one#*:}
+    git merge-base --is-ancestor "$base_tip" "$h" || return 1
+    [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$h^{tree}")" ] || return 1
+    # A change of what checks or builds: GitHub's green was made by the PR's own version of it.
+    ! git diff --no-renames --name-only "$base_tip" HEAD |
+        grep -Eq '^(\.github|scripts|\.agent-fleet|\.cargo)/|(^|/)(Cargo\.(toml|lock)|build\.rs)$' || return 1
+    command -v timeout >/dev/null 2>&1 || return 1
+    repo=${pr%#*}
+    base=$(timeout 60 gh pr view "$m" --repo "$repo" --json baseRefName --jq .baseRefName </dev/null) &&
+        need=$(timeout 60 gh api "repos/$repo/branches/$base" \
+            --jq '.protection.required_status_checks.contexts[]' </dev/null) &&
+        got=$(timeout 60 gh pr checks "$m" --repo "$repo" --required --json name,bucket \
+            --jq '.[] | .bucket + " " + .name' </dev/null) || return 1
+    [ -n "$need" ] && echo "$got" | grep -q '^pass ' || return 1
+    ! echo "$got" | grep -Evq '^(pass|skipping) ' || return 1
+    while IFS= read -r c; do
+        echo "$got" | grep -qxF -e "pass $c" -e "skipping $c" || return 1
+    done <<EOF
+$need
+EOF
+    # Read last: a push during the reads above shows here.
+    [ "$(timeout 60 gh pr view "$m" --repo "$repo" --json headRefOid --jq .headRefOid </dev/null)" = "$h" ]
 }
 
 # The gate's trees are its own, one gate at a time holds the lock, and all in their target/ can be
@@ -313,36 +621,139 @@ else
         fail "#$n does not merge cleanly into $base_tip"
 fi
 
+# The reducer replay (#1052). What it is run for: the list in the base tip and the one in the merge
+# result together, so a PR can add to the list its own gate reads and never take from it (#2714).
+reducer=$({ git show "$base_tip:scripts/replay-files.txt" 2>/dev/null || :
+    git show HEAD:scripts/replay-files.txt 2>/dev/null || :; } |
+    sed -e '/^#/d' -e '/^$/d' -e 's/\./\\./g' -e 's/[^/]$/&$/' | sort -u | paste -sd'|' -)
+# No list at all: every file.
+if [ -n "$reducer" ]; then reducer="^($reducer)"; else reducer=.; fi
+replay_wanted() {
+    [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
+        git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"
+}
+# Whether the base tip's program waits for its fold.
+based=
+# The base tip's tree, checked out for its build.
+prepare_old() {
+    step "reducer touched: replaying the event log against the base tip"
+    old="$(dirname "$tree")/merge-gate.replay"
+    if [ ! -e "$old/.git" ]; then
+        git worktree prune
+        git worktree add -q --detach "$old" "$base_tip"
+    fi
+    trim "$old"
+    (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd) ||
+        fail "cannot build the base tip for the replay"
+}
+build_base() {
+    front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
+        fail "cannot build the base tip for the replay"
+}
+# The memory the fold beside the compile of the tests asks for, in MB: the compile takes some 13 GB
+# and the fold 9 (#2696, measured here), and 8 GB stay for the rest of the machine.
+fold_min_mb=${AGENT_FLEET_GATE_FOLD_MIN_MB:-30720}
+# The memory available now, in MB; nothing where it cannot be read.
+free_mb() { awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || :; }
+# Once: the fold starts, on a copy of the merge result's program that no later build touches.
+start_fold() {
+    [ -n "$based" ] || return 0
+    based=
+    from=$(now)
+    front cargo build -q || fail "cannot build the merge result for the replay"
+    step "replay: building the merged program took $(($(now) - from))s"
+    cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    step "replay: the fold starts"
+    side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
+        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
+}
+
 skip=
 while IFS= read -r t; do
     case $t in ''|'#'*) ;; *) skip="$skip --skip $t" ;; esac
 done < "$here/merge-gate.known-failures"
 
-# AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
-# result's diff against the base tip is the PR's change.
-step "lint-agents"
-AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
-
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
-# The board page (#2113): before the build, as it takes seconds. A change of the web packages
-# or the theme runs five times.
-changed=$(git diff --name-only "$base_tip" HEAD)
-if echo "$changed" | grep -Eq '^(src/board-next\.html$|web/)'; then
-    runs=1
-    if echo "$changed" | grep -Eq '^web/(package\.json$|bun\.lock$|src/theme/)'; then runs=5; fi
-    step "the board page changed: WebKit, $runs run(s)"
-    sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
+# What a killed gate left: the copy of a program is large.
+find "$logs" -type f \( -name '*.merged' -o -name '*.rc' \) -mtime +0 -delete
+# AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
+# result's diff against the base tip is the PR's change. Always: GitHub ran the PR's own script.
+step "lint-agents"
+AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
+if [ "${AGENT_FLEET_GATE_FULL:-}" != 1 ] && github_passed; then
+    step "GitHub passed this very tree at the head of #$m: nothing is built or tested here"
+else
+    # The board page (#2113): before the build, as it takes seconds. A change of the web packages
+    # or the theme runs five times.
+    changed=$(git diff --name-only "$base_tip" HEAD)
+    runs=
+    if echo "$changed" | grep -Eq '^(src/board-next\.html$|web/)'; then
+        runs=1
+        if echo "$changed" | grep -Eq '^web/(package\.json$|bun\.lock$|src/theme/)'; then runs=5; fi
+    fi
+    build fmt --check
+    if [ -n "${runs:-}" ]; then
+        step "the board page changed: WebKit, $runs run(s), beside the cargo steps"
+        side webkit sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit"
+    fi
+    # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
+    # compiles the tests.
+    build clippy --all-targets -- -D warnings
+    # In the chain of builds, not beside it: with WebKit beside, two builds at once took more
+    # memory than the machine often has free.
+    if replay_wanted; then
+        prepare_old
+        from=$(now)
+        build_base
+        step "replay: building the base tip took $(($(now) - from))s"
+        based=1
+        # Beside the compile where the memory holds both, so that the fold is not the last to end;
+        # else after it, beside the tests.
+        free=$(free_mb)
+        if [ "${free:-0}" -ge "$fold_min_mb" ]; then
+            step "replay: ${free:-0} MB available: the fold runs beside the compile"
+            start_fold
+        else
+            step "replay: ${free:-0} MB available, under $fold_min_mb: the fold starts after the compile"
+        fi
+    fi
+    if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
+        step "whole suite: AGENT_FLEET_GATE_FULL is set"
+        run_tests
+    else
+        pick
+        if [ -n "$why" ]; then
+            step "whole suite: $why"
+            run_tests
+        else
+            short_tests
+        fi
+    fi
 fi
-build fmt --check
-# No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
-# compiles the tests.
-build clippy --all-targets -- -D warnings
-run_tests
+# The fold and WebKit, where they ran beside the tests.
+folded=
+case " $sides " in *" fold "*)
+    await_side fold
+    folded=$rc
+    out=$(cat "$logs/$n.fold.side.log")
+    echo "$out"
+    step "replay: folding the log both ways took ${took}s"
+    ;;
+esac
+case " $sides " in *" webkit "*)
+    await_side webkit
+    if [ "$rc" = 0 ]; then
+        cat "$logs/$n.webkit.side.log"
+    else
+        # Beside the compile and the tests it may miss a time limit: its word counts alone.
+        step "WebKit was red beside the other steps: one run by itself"
+        front sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
+    fi
+    ;;
+esac
 rm -f "$log"
 
-# The reducer replay (#1052). Reducer inputs: the fold, the event types, the idle state.
-reducer='^src/(state\.rs|state/|event\.rs|idle_state\.rs)'
 # The PRs whose own change touches them: in a stack, each must name the difference.
 touching() {
     if [ -z "$stack" ]; then
@@ -356,26 +767,24 @@ touching() {
         if git diff --name-only "$c^" "$c" | grep -Eq "$reducer"; then echo "${m%%:*}"; fi
     done
 }
-if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
-    git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
-    step "reducer touched: replaying the event log against the base tip"
-    from=$(now)
-    old="$(dirname "$tree")/merge-gate.replay"
-    if [ ! -e "$old/.git" ]; then
-        git worktree prune
-        git worktree add -q --detach "$old" "$base_tip"
+if replay_wanted; then
+    # Not folded beside the tests: nothing was built above, as GitHub's run stood for it.
+    if [ -z "$folded" ]; then
+        prepare_old
+        from=$(now)
+        front cargo build -q || fail "cannot build the merge result for the replay"
+        build_base
+        step "replay: building the base tip took $(($(now) - from))s"
+        from=$(now)
+        folded=0
+        out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
+            --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) ||
+            folded=$?
+        echo "$out"
+        step "replay: folding the log both ways took $(($(now) - from))s"
     fi
-    trim "$old"
-    (cd "$old" && git checkout -q -f --detach "$base_tip" && git clean -qfd &&
-        cargo build -q) || fail "cannot build the base tip for the replay"
-    step "replay: building the base tip took $(($(now) - from))s"
-    from=$(now)
     # It exits 1 on a difference and on any error: only its "places differ" line is a difference.
-    rc=0
-    out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
-        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) || rc=$?
-    echo "$out"
-    step "replay: folding the log both ways took $(($(now) - from))s"
+    rc=$folded
     if [ "$rc" = 0 ]; then
         step "replay: no difference"
     else
@@ -415,6 +824,7 @@ if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
     echo "MERGE GATE: REPLAY SKIPPED: this changes the reducer or the event types and AGENT_FLEET_REPLAY_DB is not set, so nothing checked how the event log folds" >&2
 fi
+rm -f "$logs/$n."*.rc "$logs/$n."*.side.log
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"
 printf %s "$second" >&2

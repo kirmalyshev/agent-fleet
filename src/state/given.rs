@@ -778,6 +778,8 @@ mod tests {
             "task.assessed",
             "task.assigned",
             "task.unassigned",
+            "task.due",
+            "journal.noted",
             "task.state",
             "task.dep.added",
             "task.dep.removed",
@@ -857,6 +859,8 @@ mod tests {
             "goal.returned",
             "goal.closed",
             "goal.reopened",
+            "goal.ordered",
+            "task.ordered",
             "task.goal",
             "task.record",
             "red.dismissed",
@@ -865,6 +869,7 @@ mod tests {
             "decision.noted",
             "decision.struck",
             "decision.restored",
+            "said.kept",
         ];
         let source = include_str!("../event.rs");
         let body = &source[source.find("pub fn type_name(&self)").unwrap()..];

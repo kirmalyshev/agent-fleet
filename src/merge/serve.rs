@@ -469,17 +469,11 @@ pub fn serve(
                 Err(e) => {
                     // A closed PR's merge lifecycle is over: spend its kept verdict and
                     // implementer binding, as a merge does.
-                    if e.downcast_ref::<NotOpen>().is_some() {
+                    if let Some(gone) = e.downcast_ref::<NotOpen>() {
                         host.publish(Envelope::new(
                             host.actor(),
                             &m.project,
-                            crate::event::Known::MergeDone(crate::event::MergeDone {
-                                repo: r.repo.clone(),
-                                pr: r.pr,
-                                sha: r.sha.clone(),
-                                commit: None,
-                                skip_review: None,
-                            }),
+                            crate::event::Known::MergeDone(gone.done(&r.repo, &r.sha)),
                         ))
                         .await;
                     }

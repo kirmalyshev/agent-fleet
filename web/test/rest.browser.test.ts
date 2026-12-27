@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
-import type {Did} from '../src/did.ts';
-import {didOfDays} from './didFixture.ts';
-import {DISK, FLOW, NOW, rest, STATS} from './fleetFixture.ts';
+import {diskOf, fieldOf} from './fieldFixture.ts';
+import {FLOW, NOW, rest, STATS} from './fleetFixture.ts';
 import {cutTables, fakeHub, overflow, shortened, widen} from './harness.ts';
 import type {Page} from 'playwright';
-import {size} from '../src/freed.ts';
 
 let data = rest();
-// `undefined`: a hub from before, with no `/did`.
-let did: Did | undefined = didOfDays();
-const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': DISK, '/did': did})[path], {now: NOW});
+const {open, asked} = fakeHub(path => ({'/board': data, '/stats': STATS, '/flow': FLOW, '/disk': diskOf(), '/did/field': fieldOf()})[path], {now: NOW});
 beforeEach(() => {
   data = rest();
   asked.length = 0;
@@ -151,6 +147,47 @@ for (const [hash, width, names] of NAMES) {
   });
 }
 
+test('the heavy queue names each job, and a waiting agent shows its place (#2598)', () =>
+  open('#tab=resources&token=good', {viewport: {width: 1440, height: 1100}}, async tab => {
+    const idle = 'agent:studio/storefront/payments-reviewer';
+    const since = new Date(NOW - 180_000).toISOString();
+    const job = (pid: number, scope: string, agent?: string) => ({pid, since, agent, scope});
+    data.heavy = [{
+      host: 'studio', count: 21, oldest_only: false,
+      running: [job(1, 'cargo test', 'agent:studio/storefront/checkout-implementer-with-a-very-long-name'), job(2, 'bun run build', 'agent:mini/unplaced/export-helper'), job(3, 'cargo clippy')],
+      waiting: Array.from({length: 12}, (_, i) => job(10 + i, 'cargo test', i === 2 ? idle : undefined)),
+      next: 'The next one starts when the machine is less busy: load 2.41 a core now, under 2.00 needed.',
+    }];
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Big jobs'}).waitFor();
+    await tab.getByText('studio: 21 run, 12 wait for the machine').waitFor();
+    await tab.getByText('and 18 more run').waitFor();
+    await tab.getByText('under 2.00 needed').waitFor();
+    await tab.getByText('and 7 more wait').waitFor();
+    assert.equal(await tab.getByText('waits, place 6 of 12').count(), 0);
+    await tab.getByText('no agent (process 10)').waitFor();
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    // A filter keeps the jobs that match, with their places; the machine's name keeps them all.
+    const filter = tab.getByPlaceholder('Filter');
+    await filter.fill('payments-reviewer');
+    await tab.getByText('waits, place 3 of 12').waitFor();
+    assert.equal(await tab.getByText(/^waits, place/).count(), 1);
+    assert.equal(await tab.getByText('bun run build').count(), 0);
+    await filter.fill('studio');
+    await tab.getByText('waits, place 12 of 12').waitFor();
+    await tab.getByText('bun run build').waitFor();
+    await filter.fill('');
+    await tab.getByRole('link', {name: /^Agents\b/}).click();
+    await tab.getByText('waits for the machine, place 3 of 12').waitFor();
+    await tab.getByRole('link', {name: /^Tree\b/}).click();
+    await tab.getByRole('heading', {level: 1}).waitFor();
+    data.heavy = [];
+    await tab.getByRole('link', {name: /^Resources\b/}).click();
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'Capacity rules'}).waitFor();
+    assert.equal(await tab.getByRole('heading', {name: 'Big jobs'}).count(), 0);
+  }));
+
 for (const width of [390, 1440]) {
   test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
@@ -191,203 +228,14 @@ for (const width of [390, 1440]) {
   });
 }
 
-const card = (tab: Page) => tab.getByRole('heading', {name: 'Disk space cleared'});
-
-test('the card gives the total, the split by repository, kind and machine, and the days', () =>
-  open('#tab=stats&token=good', {}, async tab => {
-    await card(tab).waitFor();
-    await tab.getByText(size(DISK.measured.total), {exact: true}).waitFor();
-    await tab.getByText('cleared on 2 machines, measured since', {exact: false}).waitFor();
-    await tab.getByRole('button', {name: /^storefront/}).waitFor();
-    await tab.getByRole('radio', {name: 'Kind of data'}).click();
-    await tab.getByRole('button', {name: /^Removed worktrees/}).waitFor();
-    await tab.getByRole('button', {name: /^Not recorded/}).waitFor();
-    await tab.getByRole('radio', {name: 'Machine'}).click();
-    await tab.getByRole('button', {name: /^mini/}).waitFor();
-    await tab.getByRole('group', {name: /^Freed a day/}).waitFor();
-    await tab.getByText(`${size(DISK.measured.per_cleanup)} per cleanup`).waitFor();
-    await tab.getByRole('table', {name: 'Disk space cleared by day (UTC)'}).waitFor();
-  }));
-
-test('a row and a day show their details on hover, and dim the other groups', () =>
-  open('#tab=stats&token=good', {}, async tab => {
-    const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
-    const payments = tab.getByRole('button', {name: /^payments/});
-    await payments.hover();
-    await tip.filter({hasText: 'Best day'}).waitFor();
-    assert.equal(await tab.getByRole('button', {name: /^storefront/}).evaluate(n => n.style.opacity), '0.22');
-    assert.equal(await payments.evaluate(n => n.style.opacity), '1');
-    await tab.getByRole('button', {name: /^docs-site/}).hover();
-    await tip.filter({hasText: 'docs-site'}).waitFor();
-    await tab.getByRole('group', {name: /^Freed a day/}).getByRole('button').first().hover();
-    await tip.filter({hasText: '9.0 GB'}).waitFor();
-    await tab.mouse.move(1, 1);
-    await tip.waitFor({state: 'hidden'});
-  }));
-
-test('the keyboard shows a day, the arrows go to the next, and Escape hides it', () =>
-  open('#tab=stats&token=good', {}, async tab => {
-    const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
-    await days.last().focus();
-    await tab.keyboard.press('ArrowLeft');
-    const tip = tab.getByRole('status').filter({hasText: 'Cleanups'});
-    await tip.filter({hasText: '12 GB'}).waitFor();
-    assert.equal(await days.nth((await days.count()) - 2).getAttribute('tabindex'), '0');
-    await tab.keyboard.press('Escape');
-    await tip.waitFor({state: 'hidden'});
-  }));
-
-test('a tap shows the details', () =>
-  open('#tab=stats&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
-    await tab.getByRole('button', {name: /^payments/}).tap();
-    await tab.getByRole('status').filter({hasText: 'Best day'}).waitFor();
-  }));
-
-for (const width of [390, 2560])
-  test(`the card stays inside the window at ${width} px, its details too`, () =>
-    open('#tab=stats&token=good', {viewport: {width, height: 900}}, async tab => {
-      await tab.getByRole('button', {name: /^storefront/}).hover();
-      const box = (await tab.getByRole('status').filter({hasText: 'Best day'}).boundingBox())!;
-      assert.ok(box.x >= 0 && box.x + box.width <= width);
-      assert.deepEqual(await overflow(tab), []);
-      assert.deepEqual(await tab.evaluate(shortened), []);
-    }));
-
-test('a log with nothing freed shows no card', async () => {
-  const kept = {...DISK};
-  Object.assign(DISK, {since: null, cleanups: 0, measured: {...kept.measured, since: null, cuts: []}});
-  try {
-    await open('#tab=stats&token=good', {}, async tab => {
-      await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-      assert.equal(await card(tab).count(), 0);
-    });
-  } finally {
-    Object.assign(DISK, kept);
-  }
-});
-
-test('on a phone the switch has its short names, whole in a wider font too', () =>
-  open('#tab=stats&token=good', {viewport: {width: 320, height: 900}}, async tab => {
-    await tab.getByRole('radio', {name: 'Kind', exact: true}).click();
-    await tab.getByRole('button', {name: /^Removed worktrees/}).waitFor();
-    await tab.evaluate(() => { for (const n of document.querySelectorAll<HTMLElement>('[role=radio]')) n.style.letterSpacing = '0.12em'; });
-    assert.deepEqual(await tab.evaluate(shortened), []);
-  }));
-
-test('the filter by time goes for the whole card and is kept, and only measured sizes are on it', async () => {
-  const kept = {...DISK};
-  const day = new Date(NOW - 99 * 86_400_000).toISOString().slice(0, 10);
-  const old = {day, host: 'studio', repo: 'storefront', swept: false, bytes: 500e9, cleanups: 1, largest: 500e9};
-  const measured = {...kept.measured, since: `${day}T09:00:00Z`, cuts: [...kept.measured.cuts!, old]};
-  const total = measured.cuts.reduce((n, c) => n + c.bytes, 0);
-  Object.assign(DISK, {
-    since: new Date(NOW - 120 * 86_400_000).toISOString(), cleanups: 999, measured,
-    mac_cleanups: {[day]: 4, [new Date(NOW).toISOString().slice(0, 10)]: 1},
-  });
-  try {
-    await open('#tab=stats&token=good', {}, async tab => {
-      const radio = (name: string) => tab.getByRole('radio', {name, exact: true});
-      // All time first: 100 days, so weeks.
-      await tab.getByText(size(total), {exact: true}).waitFor();
-      await tab.getByText(/, measured since \d+ \w+$/).waitFor();
-      const rest = tab.getByText(new RegExp(`^999 cleanups since \\d+ \\w+: ${measured.cleanups} with a measured size, 5 on a Mac, where sizes cannot be measured yet, ${999 - 5 - measured.cleanups} not measured exactly\\. Only the first are counted here\\.$`));
-      await rest.waitFor();
-      assert.equal(await radio('All time').getAttribute('aria-checked'), 'true');
-      await tab.getByRole('group', {name: /^Freed a week/}).waitFor();
-      assert.equal(await tab.getByText(/up to|of it exact/).count(), 0);
-      await radio('30 days').click();
-      const days = tab.getByRole('group', {name: /^Freed a day/}).getByRole('button');
-      await tab.getByText(size(total - 500e9), {exact: true}).waitFor();
-      assert.equal(await days.count(), 30);
-      // Of all time, whatever the period.
-      await rest.waitFor();
-      await radio('7 days').click();
-      assert.equal(await days.count(), 7);
-      await tab.getByText(/^cleared on .* in the last 7 days$/).waitFor();
-      await tab.reload();
-      await tab.getByText(/^cleared on .* in the last 7 days$/).waitFor();
-      assert.equal(await radio('7 days').getAttribute('aria-checked'), 'true');
-    });
-  } finally {
-    Object.assign(DISK, kept);
-    delete DISK.mac_cleanups;
-  }
-});
-
-test('the Stats tab starts with what the fleet did, over a period that is kept', () =>
-  open('#tab=stats&token=good', {}, async tab => {
-    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-    await tab.getByRole('heading', {name: 'PRs the fleet finished'}).waitFor();
-    await tab.getByText('app-lead', {exact: true}).waitFor();
-    await tab.getByText(/^For \d+ hours more the log does not say why\.$/).waitFor();
-    await tab.getByText('merged in all the log').waitFor();
-    await tab.getByText('you answered', {exact: true}).waitFor();
-    await tab.getByText(/taken back before an answer · 2 open now$/).waitFor();
-    await tab.getByRole('group', {name: /^PRs finished a week/}).waitFor();
-    await tab.getByRole('radio', {name: '7 days', exact: true}).click();
-    const days = tab.getByRole('group', {name: /^PRs finished a day/}).getByRole('button');
-    assert.equal(await days.count(), 7);
-    await days.last().focus();
-    await tab.keyboard.press('ArrowLeft');
-    await tab.getByRole('status').filter({hasText: 'recipes-app'}).waitFor();
-    // The card: the list under it may name an agent.
-    const card = tab.locator('div').filter({has: tab.getByRole('heading', {name: 'What the fleet did'})}).filter({hasText: "From the fleet's own log"}).filter({has: tab.locator('table')}).last();
-    assert.ok(!(await card.innerText()).includes('agent:'));
-    await tab.reload();
-    await tab.getByText('merged in the last 7 days').waitFor();
-  }));
-
-test('a hub from before: no card without `/did`, and no waiting rows without the day they count from', async () => {
-  const older = didOfDays();
-  delete older.since.waiting;
-  delete older.waits;
-  delete older.answers;
-  try {
-    did = older;
-    await open('#tab=stats&token=good', {}, async tab => {
-      await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-      assert.equal(await tab.getByRole('heading', {name: 'Time lost waiting'}).count(), 0);
-      await tab.getByText('cards raised', {exact: true}).waitFor();
-    });
-    did = undefined;
-    // The page keeps no answer of a load before.
-    await open('#tab=stats&token=good', {}, async tab => {
-      await tab.getByText('This hub does not say what the fleet did.').waitFor();
-      assert.equal(await tab.getByRole('heading', {name: 'What the fleet did'}).count(), 0);
-    }, /404/);
-  } finally {
-    did = didOfDays();
-  }
-});
-
-test('each card is drawn when its own answer is there, and a reload starts from the last numbers', () =>
-  open('#tab=stats&token=good', {}, async tab => {
-    let answer = () => {};
-    const held = new Promise<void>(done => (answer = done));
-    await tab.route('**/did', async route => {
-      await held;
-      await route.continue();
-    });
-    await tab.evaluate(() => localStorage.removeItem('agent-fleet-answer /did'));
-    await tab.reload();
-    await tab.getByText('Reading the log…').waitFor();
-    await card(tab).waitFor();
-    answer();
-    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-    await tab.unroute('**/did');
-    await tab.route('**/did', () => {});
-    await tab.reload();
-    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-    // The other cards may still be old too.
-    await tab.getByText(/^Numbers of .+, reading the new ones…$/).first().waitFor();
-  }));
+const field = (tab: Page) => tab.getByRole('radiogroup', {name: 'What is counted'});
 
 const keptAnswers = (tab: Page) => tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('agent-fleet-answer ')));
 const keep = (tab: Page) => tab.evaluate(() => localStorage.setItem('agent-fleet-answer /x', '{}'));
 
 test('signing out, a refused token and a sign-out in another tab remove every kept answer', () =>
   open('#tab=stats&token=good', {}, async tab => {
-    await card(tab).waitFor();
+    await field(tab).waitFor();
     assert.ok((await keptAnswers(tab)).includes('agent-fleet-answer /disk'));
     await tab.getByRole('button', {name: 'Sign out'}).click();
     await tab.getByLabel('Hub token').waitFor();
@@ -403,7 +251,7 @@ test('signing out, a refused token and a sign-out in another tab remove every ke
 
     await tab.getByLabel('Hub token').fill('good');
     await tab.getByRole('button', {name: 'Open the board'}).click();
-    await card(tab).waitFor();
+    await field(tab).waitFor();
     const other = await tab.context().newPage();
     await other.goto(tab.url());
     await other.getByRole('button', {name: 'Sign out'}).click();
@@ -413,20 +261,15 @@ test('signing out, a refused token and a sign-out in another tab remove every ke
 
 test('a kept answer that this page cannot draw breaks one load, not the next', () =>
   open('#tab=stats&token=good', {}, async tab => {
-    await card(tab).waitFor();
-    await tab.evaluate(() => localStorage.setItem('agent-fleet-answer /did', '{"data":{},"at":1}'));
+    await field(tab).waitFor();
+    await tab.evaluate(() => localStorage.setItem('agent-fleet-answer /disk', '{"data":{"measured":{"cuts":{}}},"at":1}'));
+    // The hub's answer comes after the kept one was drawn, as on a slow hub.
+    await tab.route('**/disk', () => {});
     const broke = tab.waitForEvent('pageerror');
     await tab.reload();
     await broke;
+    await tab.unroute('**/disk');
     await tab.reload();
-    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+    await field(tab).waitFor();
   }, /./));
 
-test('a period says its length only once all of it is measured', () =>
-  // The fixture's log is measured since 16 days ago.
-  open('#tab=stats&token=good', {}, async tab => {
-    await tab.getByRole('radio', {name: '30 days', exact: true}).click();
-    await tab.getByText(/^cleared on 2 machines, measured since \d+ \w+$/).waitFor();
-    await tab.getByRole('radio', {name: '7 days', exact: true}).click();
-    await tab.getByText('cleared on 2 machines in the last 7 days', {exact: true}).waitFor();
-  }));

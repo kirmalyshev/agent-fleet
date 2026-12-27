@@ -122,6 +122,8 @@ impl Host {
             update_last: false,
             max_load_per_core: f64::INFINITY,
             min_memory_free: crate::state::Limits::default().min_memory_free,
+            // A return never waits for the battery.
+            min_battery: 0,
         })
     }
 
@@ -663,6 +665,7 @@ impl Host {
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "that return after a crash is over".into(),
+                standing: None,
             });
             self.publish(self.presence(body).re(id)).await;
         }
