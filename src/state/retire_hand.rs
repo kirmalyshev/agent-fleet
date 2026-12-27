@@ -196,7 +196,7 @@ mod tests {
         says(&s, Some(true), "agent-fleet ask retire a");
         let req = serde_json::from_value(serde_json::json!({
             "agent": A, "name": "a", "host": "h", "session": "s", "profile": "p",
-            "program": "x", "repo": "o/r"
+            "repo": "o/r", "branch": "b", "brief": "x", "why": "t"
         }))
         .unwrap();
         let sp = crate::state::Spawn::requested(req, A.into(), "p".into(), chrono::Utc::now());

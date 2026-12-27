@@ -93,6 +93,7 @@ async fn requests_loop(host: Arc<Host>) {
         host.restarts_serve().await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
+        host.handoffs_left(state).await;
         host.successions(state, &mut successions_failed).await;
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);

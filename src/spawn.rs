@@ -29,6 +29,7 @@ mod pane;
 mod programs;
 
 mod routing;
+mod unfinished;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
@@ -7779,8 +7780,8 @@ profile = "devin"
                 _ => {}
             }
             down_once_closed(&host, &stub, old);
-            host.successions(&state, &mut HashMap::new()).await;
-            host.successions(&state, &mut HashMap::new()).await;
+            host.handoffs_left(&state).await;
+            host.handoffs_left(&state).await;
             let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
             assert_eq!(closes, usize::from(finished), "{since}: {:?}", stub.calls());
             if since == "a role set on the successor" {

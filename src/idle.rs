@@ -2064,7 +2064,7 @@ mod tests {
         };
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(
-            text.contains("the cleanup takes it once") && text.starts_with("a "),
+            text.contains("it has no task: give it one") && text.starts_with("a "),
             "{text}"
         );
         assert!(!text.contains("agent-fleet retire"), "{text}");

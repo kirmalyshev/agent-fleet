@@ -45,6 +45,7 @@ mod restart;
 mod retire;
 mod starts;
 mod succession;
+pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 
 pub(crate) use delivery::*;
