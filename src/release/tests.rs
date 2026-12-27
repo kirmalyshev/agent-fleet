@@ -74,6 +74,15 @@ impl Fleet {
         rust: &[(&str, &str)],
         desktop: &[(&str, &str)],
     ) -> std::result::Result<Release, String> {
+        self.plan_of(None, rust, desktop).await
+    }
+
+    async fn plan_of(
+        &self,
+        named: Option<&str>,
+        rust: &[(&str, &str)],
+        desktop: &[(&str, &str)],
+    ) -> std::result::Result<Release, String> {
         let runs = |r: &[(&str, &str)]| {
             serde_json::Value::from_iter(
                 r.iter()
@@ -100,7 +109,7 @@ impl Fleet {
                     json!({"name": name, "conclusion": ended})
                 }));
                 format!(
-                    "\"run view {i} \"*) echo '{}' ;;\n",
+                    "\"run view {i} --json jobs\") echo '{}' ;;\n",
                     json!({ "jobs": jobs })
                 )
             })
@@ -115,7 +124,7 @@ impl Fleet {
                 runs(desktop)
             ),
         );
-        super::plan(self.dir.path(), gh.to_str().unwrap())
+        super::plan(self.dir.path(), gh.to_str().unwrap(), named)
             .await
             .unwrap()
     }
@@ -187,4 +196,59 @@ async fn the_newest_green_commit_with_mains_workflows_is_released() {
     f.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let why = f.plan(&[(&docs, "success")], &[]).await.unwrap_err();
     assert!(why.contains("nothing the program is built from"), "{why}");
+}
+
+#[tokio::test]
+async fn a_named_commit_is_released_only_with_every_check_and_the_mac() {
+    let f = Fleet {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    f.git(&["init", "-q"]);
+    std::fs::write(f.dir.path().join("Cargo.toml"), manifest("0.1.1")).unwrap();
+    let before = f.commit(".github/workflows/a.yml", "1");
+    let released = f.commit("src/a.rs", "1");
+    f.git(&["tag", "0.1.1"]);
+    let docs = f.commit("docs/x.md", "1");
+    let old_workflow = f.commit("src/a.rs", "2");
+    f.commit(".github/workflows/a.yml", "2");
+    let green = f.commit("src/a.rs", "3");
+    let newer = f.commit("src/a.rs", "4");
+    let rust = [
+        (newer.as_str(), "success"),
+        (green.as_str(), "success"),
+        (old_workflow.as_str(), "success"),
+        (docs.as_str(), "success"),
+    ];
+    // A run made again counts by its newest attempt: the fake `gh` answers only a view that names
+    // none, which is what GitHub answers with that one.
+    // Not the newest: the one that was named.
+    let r = f.plan_of(Some(&green), &rust, &[]).await.unwrap();
+    assert_eq!((r.commit, r.version.as_str()), (green.clone(), "0.1.2"));
+    let off = "0".repeat(40);
+    for (commit, why) in [
+        (&green[..12], "not a commit of 40 hex"),
+        (&off, "not a commit of main"),
+        (&before, "not after the last release"),
+        (&released, "not after the last release"),
+        (&old_workflow, "has to wait"),
+    ] {
+        let said = f.plan_of(Some(commit), &rust, &[]).await.unwrap_err();
+        assert!(said.contains(why), "{commit}: {said}");
+    }
+    for (how, why) in [
+        ("failure", "not passed in rust.yml: web-shard"),
+        ("mac failure", "not passed in rust.yml: build-macos"),
+        ("mac cancelled", "not passed in rust.yml: build-macos"),
+    ] {
+        let rust = [(green.as_str(), how)];
+        let said = f.plan_of(Some(&green), &rust, &[]).await.unwrap_err();
+        assert!(said.contains(why), "{how}: {said}");
+    }
+    let said = f.plan_of(Some(&green), &[], &[]).await.unwrap_err();
+    assert!(said.contains("no run of rust.yml"), "{said}");
+    let said = f
+        .plan_of(Some(&green), &rust, &[(&green, "")])
+        .await
+        .unwrap_err();
+    assert!(said.contains("desktop run has not passed"), "{said}");
 }
