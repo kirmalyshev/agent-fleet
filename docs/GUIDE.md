@@ -210,7 +210,8 @@ hours (`--remind-hours`) comes back to its sender once. Only `ASK`, `QUESTION`, 
 an instruction. `peer rm <hub>` ends it: run it on both sides. `peer ls`, on either side, says
 whether the link is up and since when. Carry the connection as you carry a host's (a private
 network or TLS in front): the token travels on it. Update both hubs and every host before you set
-it up.
+it up. The board shows the links, and the messages with their first 1000 characters, at the top
+of its Doorbells tab, as "Other fleets".
 
 When the hub is down,
 ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
