@@ -243,6 +243,19 @@ impl Mux {
         !matches!(self.agents(), Mux::T3Code(_))
     }
 
+    /// Why no brief could ever be typed to a `kind` program here; `None` where one can.
+    pub(crate) fn cannot_brief(&self, kind: &str) -> Option<String> {
+        use crate::program::screen::{can_wait_empty, provable};
+        if !matches!(self.agents(), Mux::HerdrApp(_)) || can_wait_empty(kind) {
+            return None;
+        }
+        Some(format!(
+            "on Herdr App the fleet cannot prove an empty {kind} prompt, so its brief could never \
+             be typed; use {} here, or run {kind} on a herdr machine",
+            provable().collect::<Vec<_>>().join(", ")
+        ))
+    }
+
     /// The taken chat (#2193) in `pane`.
     pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
         match self {
@@ -702,6 +715,21 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) use super::orca::tests::stub;
+
+    #[test]
+    fn only_herdr_app_refuses_a_program_it_could_never_brief() {
+        let d = tempfile::tempdir().unwrap();
+        let app = HerdrApp::new("/c.sock", "inst", "s", d.path().join("t.json")).unwrap();
+        let app = Mux::HerdrApp(std::sync::Arc::new(app));
+        for kind in ["claude", "codex", "devin", "agy"] {
+            assert_eq!(app.cannot_brief(kind), None, "{kind}");
+        }
+        for kind in ["cursor", "grok", "omp", "opencode"] {
+            let why = app.cannot_brief(kind).unwrap();
+            assert!(why.contains("herdr machine"), "{why}");
+        }
+        assert_eq!(Mux::herdr("/s").cannot_brief("opencode"), None);
+    }
 
     #[test]
     fn t3code_needs_its_section_has_no_shell_and_reads_no_herdr_ground() {

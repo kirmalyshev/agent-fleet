@@ -551,6 +551,9 @@ async fn run_spawn(
             .with_context(|| format!("profile {:?}", r.profile))?;
     }
     check_mcp_kind(&r.profile, &prof.kind, &r.mcp)?;
+    if let Some(why) = host.cfg.mux.cannot_brief(&prof.kind) {
+        bail!("profile {:?}: {why}", r.profile);
+    }
     if prof.kind == "cursor" {
         // A test's spawn asks its own stand-in, never the machine's program.
         let path = if cfg!(test) {

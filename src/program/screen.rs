@@ -243,6 +243,22 @@ pub(crate) fn word_on_screen(kind: &str, screen: &str) -> &'static str {
     }
 }
 
+/// Whether some plain screen of a `kind` program can prove an empty waiting prompt
+/// ([`waits_empty`]): its state is read, and its box is either read or named by the reader.
+pub(crate) fn can_wait_empty(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| match p.screen.state {
+        StateReader::Unread | StateReader::LimitOnly(_) => false,
+        StateReader::Notice(_) => true,
+        _ => p.screen.typed.is_some(),
+    })
+}
+
+/// The programs [`can_wait_empty`] says yes to.
+pub(crate) fn provable() -> impl Iterator<Item = &'static str> {
+    let kinds = super::all().iter().map(|p| p.kind);
+    kinds.filter(|k| can_wait_empty(k))
+}
+
 /// Whether plain `screen` proves a `kind` agent waits at an empty prompt: the only screen a
 /// multiplexer that knows no more of the agent may type on. Plain text shows no faintness, so
 /// a placeholder a program does not name itself counts as typed text, and is refused.
@@ -800,5 +816,8 @@ mod tests {
         // A program the fleet knows by the words of a file: its box cannot be proved empty.
         assert!(!waits_empty("opencode", "ctrl+p commands\n"));
         assert!(!waits_empty("nothing", "› \n"));
+        let mut can: Vec<&str> = provable().collect();
+        can.sort_unstable();
+        assert_eq!(can, ["agy", "claude", "codex", "devin"]);
     }
 }

@@ -1999,7 +1999,8 @@ program's OSC 7501 reports and pushes terminal events, so presence is push rathe
 A program that sends no OSC 7501 report has its state read off its screen, as on tmux, and is
 typed to only while that screen shows its prompt empty and waiting. Any other screen is refused
 and nothing is typed. The fleet can prove an empty prompt for `claude`, `codex`, `devin` and
-`agy`; any other program is typed to only if it reports. A tree is removed only while it is still on
+`agy`. A spawn of `cursor`, `grok`, `omp` or `opencode` is refused there before a tree or a
+terminal is made, as its brief could never be typed; use one of the four, or a herdr machine. A tree is removed only while it is still on
 the branch it was made with and holds nothing uncommitted, forced or not. The programs see the
 environment Core itself was started with (when an app or a command starts Core: your login
 shell's), not the host's, so a `PATH` set only for the host does not reach them. A host's
