@@ -623,6 +623,19 @@ impl<'a> Move<'a> {
         Ok(())
     }
 
+    /// The host in its pane has reported, later than `since`.
+    async fn host_back(&self, since: DateTime<Utc>) -> Result<()> {
+        let up = until(REPORT_WAIT, async || {
+            reported(self.ctx).await.filter(|ts| *ts > since).map(drop)
+        })
+        .await;
+        if up.is_none() {
+            bail!("the host is not up in its pane; run `agent-fleet setup` again");
+        }
+        say(good("the host runs in its pane again"));
+        Ok(())
+    }
+
     /// Back into panes: each service is proved gone before its command is typed. tmux's server
     /// is never stopped.
     async fn back(&mut self, why: Back) -> Result<()> {
@@ -630,6 +643,8 @@ impl<'a> Move<'a> {
         let instance = self.ctx.cli.instance.clone();
         let home =
             std::env::var_os("HOME").map_or_else(|| self.dir.into(), std::path::PathBuf::from);
+        // When the host was started with no hub to report to: heard once the hub is up.
+        let mut unheard = None;
         for role in [Role::Host, Role::Hub] {
             let name = service_unit::name(&instance, role.name());
             let process = units::main_pid(&name).and_then(Proven::of);
@@ -667,22 +682,21 @@ impl<'a> Move<'a> {
             let since = Utc::now();
             self.panes.start(role, &home, &[line]).await?;
             self.panes.note_program(role, &exe_name()?).await?;
-            let up = match role {
-                Role::Hub => until(HUB_WAIT, async || state(self.ctx).await.map(drop)).await,
-                _ => {
-                    until(REPORT_WAIT, async || {
-                        reported(self.ctx).await.filter(|ts| *ts > since).map(drop)
-                    })
-                    .await
+            match role {
+                Role::Hub => {
+                    let up = until(HUB_WAIT, async || state(self.ctx).await.map(drop)).await;
+                    if up.is_none() {
+                        bail!("the hub is not up in its pane; run `agent-fleet setup` again");
+                    }
+                    say(good("the hub runs in its pane again"));
                 }
-            };
-            if up.is_none() {
-                bail!(
-                    "the {} is not up in its pane; run `agent-fleet setup` again",
-                    role.name()
-                );
+                // After a restart there may be none: the move had not made the hub's service.
+                _ if state(self.ctx).await.is_none() => unheard = Some(since),
+                _ => self.host_back(since).await?,
             }
-            say(good(format!("the {} runs in its pane again", role.name())));
+        }
+        if let Some(since) = unheard {
+            self.host_back(since).await?;
         }
         if self.kind == MuxKind::Tmux {
             units::retire(&data, &instance, "tmux")?;
