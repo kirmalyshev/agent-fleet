@@ -1858,6 +1858,7 @@ pub struct PaneRefused {
     pub pane: String,
     pub agent: String,
     #[schemars(with = "String")]
+    // lint-allow(wire): the same field, a string on the wire as before; only its Rust type is new.
     pub command: ShortCmd,
 }
 
