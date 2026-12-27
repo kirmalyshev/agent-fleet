@@ -397,9 +397,12 @@ says so. Its `READY` and its review go as on GitHub, with two differences: a `RE
 are taken only at the head the pull request has now, and the account of the token must be able to
 read the project's code. No command reads an issue's or a pull request's text there, so a reviewer works from the commits.
 
-`agent-fleet merge team/app#pr3 <sha>` merges one pull request at a time (no `--batch`). It takes
+`agent-fleet merge team/app#pr3 <sha>` merges one pull request at a time (no `--batch`), and only
+with a merge commit: a pull request set to squash or rebase is refused. Set its strategy to Create
+Merge Commit (for new ones: the project's settings, Pull Request, Default Merge Strategy). It takes
 the server's preview commit of the merge, whose two parents have to be the base as it is and the
-reviewed head, and pushes it to the base branch, never by force. Before that:
+reviewed head, and pushes it to the base branch, never by force: that one ref, with no hook of the
+checkout, no tag or submodule along and no credential helper. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;

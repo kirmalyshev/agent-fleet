@@ -15,6 +15,8 @@ pub(crate) struct Landing {
     /// The branch it goes into, and the server's number of that branch's project.
     pub base: String,
     pub project: u64,
+    /// The merge strategy chosen for it, in the server's words.
+    pub strategy: String,
 }
 
 impl Server {
@@ -37,6 +39,10 @@ impl Server {
             head: self.head_of(&pull, number).await?,
             base: base.to_string(),
             project,
+            strategy: pull["mergeStrategy"]
+                .as_str()
+                .unwrap_or("not said")
+                .to_string(),
         })
     }
 

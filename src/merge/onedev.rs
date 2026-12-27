@@ -12,6 +12,7 @@ use super::{
 };
 use crate::forge::Check;
 use crate::forge::onedev::Server;
+use crate::forge::onedev::pulls::Landing;
 use crate::git::{answer as git, scrub_git_env};
 
 /// How long the one push may take.
@@ -86,7 +87,8 @@ pub(crate) async fn plan(
 
 /// The server's preview of the merge: a commit of exactly the base's tip and the reviewed head.
 /// It follows a push by a moment, so a stale one is read again before it refuses.
-async fn preview(a: &Ask<'_>, co: &Path, base: &str, tip: &str, head: &str) -> Result<String> {
+async fn preview(a: &Ask<'_>, co: &Path, found: &Landing, tip: &str) -> Result<String> {
+    let (base, head) = (found.base.as_str(), found.head.as_str());
     let n = a.pr;
     let merge = format!("refs/pulls/{n}/merge");
     let mut seen = String::from("none");
@@ -102,6 +104,14 @@ async fn preview(a: &Ask<'_>, co: &Path, base: &str, tip: &str, head: &str) -> R
             let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
             if parents == [tip, head] {
                 return Ok(sha.to_string());
+            }
+            // A squash, a rebase or a fast-forward: no wait changes that.
+            if let [_] = parents[..] {
+                bail!(
+                    "#{n}: the server's preview of the merge is one commit with one parent: the pull request's merge strategy is {}, and on OneDev the fleet merges only with a merge commit. Set the strategy to Create Merge Commit (for new pull requests: the project's settings, Pull Request, Default Merge Strategy), or a person merges it at {}",
+                    found.strategy,
+                    crate::forge::pr_url(a.repo, n)
+                );
             }
             seen = parents
                 .iter()
@@ -154,17 +164,33 @@ fn refspec(commit: &str, branch: &str) -> Result<String> {
     Ok(format!("{commit}:refs/heads/{branch}"))
 }
 
-/// The one push, with the token in git's environment. An `Err` carries the server's words.
-async fn push(co: &Path, server: &Server, refspec: &str) -> Result<()> {
+/// `git push` of that one refspec. It runs in a person's checkout, with the token in its
+/// environment, so what the checkout's and the person's git settings would add is turned off:
+/// hooks, tags and submodules pushed along, and another account's credentials.
+fn push_command(co: &Path, url: &str, refspec: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     scrub_git_env(&mut cmd);
-    cmd.arg("-C")
-        .arg(co)
-        .args(["-c", "http.followRedirects=false", "push", "--porcelain"])
-        .arg(server.git_url())
-        .arg(refspec)
-        .envs(server.git_auth()?)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("-C").arg(co);
+    for set in [
+        "core.hooksPath=/dev/null",
+        "credential.helper=",
+        "http.followRedirects=false",
+        "push.gpgSign=false",
+    ] {
+        cmd.args(["-c", set]);
+    }
+    cmd.args(["push", "--porcelain", "--no-verify", "--no-follow-tags"])
+        .args(["--recurse-submodules=no", url, refspec])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Set and empty: no askpass program of anyone's is run.
+        .env("GIT_ASKPASS", "");
+    cmd
+}
+
+/// The one push, with the token in git's environment. An `Err` carries the server's words.
+async fn push(co: &Path, server: &Server, refspec: &str) -> Result<()> {
+    let mut cmd = push_command(co, &server.git_url(), refspec);
+    cmd.envs(server.git_auth()?);
     let out = crate::kill::limited(cmd, PUSH_LIMIT).await?;
     if !out.status.success() {
         let said = format!(
@@ -206,11 +232,11 @@ pub(super) async fn run(
     head_matches(&found.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     brake(a, a.hub)?;
     let required = required(a.repo, n)?;
-    let (head, base) = (found.head, found.base);
     let co = (a.checkout)()?;
-    fetch(&co, &base, n).await?;
-    let tip = server.tip(found.project, &base).await?;
-    let merge = preview(a, &co, &base, &tip, &head).await?;
+    fetch(&co, &found.base, n).await?;
+    let tip = server.tip(found.project, &found.base).await?;
+    let merge = preview(a, &co, &found, &tip).await?;
+    let (head, base) = (found.head, found.base);
     let mut cfg = base_config(&co, a.repo, &tip, a.machine).await?;
     if !cfg.merge.label_checks.is_empty() {
         bail!("#{n}: [merge] label_checks is not checked on OneDev, so nothing is merged");

@@ -452,7 +452,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. OneDev has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. The fleet merges only with a merge commit: a pull request set to squash or rebase is merged by a person. OneDev has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }

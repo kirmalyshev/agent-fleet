@@ -45,3 +45,47 @@ fn every_build_of_the_commit_and_every_required_job_has_to_be_green() {
     assert!(judged(&[build("check", None)]).contains("not finished"));
     assert!(judged(&[build("check", Some("CANCELLED"))]).contains("cancelled"));
 }
+
+/// In a checkout whose settings would push a tag along and run a hook: one ref goes out.
+#[tokio::test]
+async fn one_ref_goes_out_and_no_hook_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path();
+    let sh = |script: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &format!("set -e; {script}")]).current_dir(t);
+        for (k, v) in [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+        ] {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    sh("git init -q --bare -b base origin.git && git clone -q origin.git co 2>/dev/null");
+    sh("cd co && git commit -q --allow-empty -m one && git push -q origin HEAD:refs/heads/base");
+    sh("cd co && git commit -q --allow-empty -m two && git tag -a -m along v1");
+    sh("cd co && git config push.followTags true && git config push.recurseSubmodules on-demand");
+    crate::write_script(
+        &t.join("co/.git/hooks/pre-push"),
+        &format!("#!/bin/sh\ntouch '{}'\n", t.join("hooked").display()),
+    );
+    let commit = sh("git -C co rev-parse HEAD");
+    let url = t.join("origin.git").display().to_string();
+    let to = refspec(&commit, "base").unwrap();
+    let out = push_command(&t.join("co"), &url, &to)
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        sh("git -C origin.git for-each-ref --format='%(refname) %(objectname)'"),
+        format!("refs/heads/base {commit}")
+    );
+    assert!(!t.join("hooked").exists(), "a hook of the checkout ran");
+}
