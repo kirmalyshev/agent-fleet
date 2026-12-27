@@ -2161,14 +2161,14 @@ async fn judge_or_prove(
     prover: &mut proof::Prover,
     pr_head: PrHead,
 ) -> Result<String, Keep> {
-    match judge_clone(dir, pad, pr_head).await {
+    let why = match judge_clone(dir, pad, pr_head).await {
         // A submodule's too, worded under its name.
-        Err(why) if why.to_string().ends_with(IGNORED) => {}
+        Err(why) if why.to_string().ends_with(IGNORED) => why,
         judged => return judged,
-    }
+    };
     let verdict = prover.judge(dir, &BTreeSet::new()).await;
     if verdict.fails.is_some() {
-        return Err(Keep::work(IGNORED).seen_now(&verdict.line()));
+        return Err(why.seen_now(&verdict.line()));
     }
     Ok(ask(dir, &["rev-parse", "HEAD"]).await?.trim().to_string())
 }

@@ -1276,10 +1276,11 @@ mod tests {
             &["submodule", "add", "-q", lib.to_str().unwrap(), "s"],
         ]
         .concat();
-        git(&f.checkout, &add);
-        git(&f.checkout, &["commit", "-qm", "with a submodule"]);
-        git(&f.checkout, &["push", "-q", "origin", "HEAD:main"]);
+        git(&f.origin, &add);
+        git(&f.origin, &["commit", "-qm", "with a submodule"]);
+        git(&f.checkout, &["pull", "-q", "origin", "main"]);
         let update = [&allow[..], &["submodule", "update", "-q", "--init"]].concat();
+        git(&f.checkout, &update);
         let copy = f.clone_of("copy");
         git(&copy, &update);
         assert_eq!(f.judge(&copy).await.fails, None);
