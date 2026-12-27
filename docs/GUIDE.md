@@ -1230,7 +1230,9 @@ waits in the queue. A desktop, a machine on AC and one whose power cannot be rea
 mouse's or a phone's battery is not the machine's.
 
 The host of any machine with a battery also tells the coordinator once at 20%, once at 10%, and
-after those once when AC is back. This happens without `[heavy]` too.
+after those once when AC is back. This happens without `[heavy]` too. A tell right after the
+machine slept on battery says so, so that alarms after a wake are not taken for something else.
+The hosts listing and the board show a host's charge while it is on battery.
 
 Change the level, or set 0 to turn the waiting off, in the machine's `fleet.toml` (remove the
 line before a rollback: an older binary refuses the file):
@@ -1561,7 +1563,8 @@ them until it passes, however many mends follow.
 A run started by hand lifts the red too, once every failed job has passed in it and none of its jobs has failed or been
 cancelled; it has to start after the red run and on its commit or a newer one.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
-match none of its files: the merge says which.
+match none of its files (and touches no file that workflow is made of under `.github/`): the merge says which, and for a
+PR it holds, why.
 A red whose workflow file was removed by a commit after the failed one, with no workflow of that name left, holds
 nothing any more: the merge says by which commit.
 A scheduled run that fails there is told to the same agents and holds nothing.

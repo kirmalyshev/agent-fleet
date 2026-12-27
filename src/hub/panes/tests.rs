@@ -438,7 +438,7 @@ async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
 
     assert!(phones.remove("pocket").unwrap());
     say(&mut socket, json!({"type": "text", "text": "rm"})).await;
-    let answer = next(&mut socket).await;
+    let answer = said(&mut socket).await;
     assert_eq!(answer["reason"], "this device was removed", "{answer}");
     assert_eq!(rig.calls().len(), 1);
     assert_eq!(status("/board").await, 401);
@@ -462,7 +462,7 @@ async fn input_reaches_the_agents_pane_in_the_order_typed_and_is_not_logged() {
     say(&mut socket, json!({"type": "run", "text": "rm"})).await;
     say(&mut socket, json!({"type": "history"})).await;
     assert_eq!(
-        next(&mut socket).await,
+        said(&mut socket).await,
         json!({"type": "history", "text": "older\nlines"})
     );
     let calls = rig.calls();
@@ -521,7 +521,7 @@ async fn nothing_is_typed_at_a_shell_or_at_another_agent() {
     for agent in [None, Some(Some("someone-else".to_string()))] {
         rig.mux.lock().unwrap().agent = agent;
         say(&mut socket, json!({"type": "text", "text": "x"})).await;
-        assert_eq!(next(&mut socket).await["type"], "refused");
+        assert_eq!(said(&mut socket).await["type"], "refused");
     }
     assert!(rig.calls().is_empty());
     rig.mux.lock().unwrap().agent = Some(Some("pay".into()));
@@ -656,20 +656,20 @@ async fn numbered_input_is_confirmed_once_written_and_a_refused_one_is_named() {
     let rig = rig().await;
     let mut socket = rig.pane(LEAD).await;
     say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 1}));
     assert_eq!(rig.calls().len(), 1, "written, then confirmed");
     say(&mut socket, json!({"type": "key", "key": "up", "n": 2})).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 2}));
     // A shell now: the refusal names it, and nothing confirms it.
     rig.mux.lock().unwrap().agent = None;
     say(&mut socket, json!({"type": "paste", "text": "b", "n": 3})).await;
-    let said = next(&mut socket).await;
+    let got = said(&mut socket).await;
     assert_eq!(
-        (said["type"].as_str(), said["n"].as_u64()),
+        (got["type"].as_str(), got["n"].as_u64()),
         (Some("refused"), Some(3))
     );
     say(&mut socket, json!({"type": "probe", "n": 4})).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 4}));
+    assert_eq!(said(&mut socket).await, json!({"type": "probed", "n": 4}));
 }
 
 /// The page's three signs of a return can fire at once, and it waits for the last one's answer.
@@ -692,7 +692,7 @@ async fn unnumbered_input_is_not_confirmed() {
     let mut socket = rig.pane(LEAD).await;
     say(&mut socket, json!({"type": "text", "text": "a"})).await;
     say(&mut socket, json!({"type": "history"})).await;
-    assert_eq!(next(&mut socket).await["type"], "history");
+    assert_eq!(said(&mut socket).await["type"], "history");
 }
 
 #[tokio::test]
@@ -703,9 +703,9 @@ async fn a_probe_does_not_wait_for_a_slow_pane_call() {
     rig.mux.lock().unwrap().stuck = Duration::from_secs(3);
     say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
     say(&mut socket, json!({"type": "probe", "n": 2})).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "probed", "n": 2}));
+    assert_eq!(said(&mut socket).await, json!({"type": "probed", "n": 2}));
     assert!(rig.calls().is_empty(), "the pane call is still running");
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 1}));
 }
 
 /// #1465: the composer's message is one paste and then Enter.
@@ -719,7 +719,7 @@ async fn a_composed_message_is_pasted_once_and_entered() {
     let mut socket = rig.pane(LEAD).await;
     let send = json!({"type": "send", "text": "one\r\ntwo\u{1b}[201~\n", "files": [file], "n": 1});
     say(&mut socket, send).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 1}));
     let calls = rig.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
     let path = crate::files::dropped(&files.join(&file));
@@ -739,12 +739,12 @@ async fn a_refused_paste_is_not_followed_by_enter() {
     ] {
         let n = bad["n"].clone();
         say(&mut socket, bad).await;
-        let said = next(&mut socket).await;
-        assert_eq!((said["type"].as_str(), &said["n"]), (Some("refused"), &n));
+        let got = said(&mut socket).await;
+        assert_eq!((got["type"].as_str(), &got["n"]), (Some("refused"), &n));
     }
     rig.mux.lock().unwrap().agent = None;
     say(&mut socket, json!({"type": "send", "text": "x", "n": 3})).await;
-    assert_eq!(next(&mut socket).await["type"], "refused");
+    assert_eq!(said(&mut socket).await["type"], "refused");
     assert!(rig.calls().is_empty(), "{:?}", rig.calls());
 }
 
@@ -755,21 +755,21 @@ async fn a_blocked_pane_takes_a_message_only_when_the_person_says_so() {
     let mut socket = rig.pane(LEAD).await;
     blocked(&rig.hub);
     say(&mut socket, json!({"type": "send", "text": "x", "n": 1})).await;
-    let said = next(&mut socket).await;
+    let got = said(&mut socket).await;
     assert_eq!(
-        (said["blocked"].as_bool(), said["n"].as_u64()),
+        (got["blocked"].as_bool(), got["n"].as_u64()),
         (Some(true), Some(1))
     );
     assert!(rig.calls().is_empty());
     // Its menu's keys pass.
     say(&mut socket, json!({"type": "text", "text": "1", "n": 2})).await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 2}));
     say(
         &mut socket,
         json!({"type": "send", "text": "x", "anyway": true, "n": 3}),
     )
     .await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 3}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 3}));
     assert_eq!(rig.calls().len(), 3);
 }
 
@@ -792,14 +792,14 @@ async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
     let mut socket = rig.pane(LEAD).await;
     rig.mux.lock().unwrap().prompts = Some(rig.hub.clone());
     say(&mut socket, json!({"type": "send", "text": "x", "n": 1})).await;
-    let said = next(&mut socket).await;
-    assert_eq!(said["type"], "refused", "{said}");
+    let got = said(&mut socket).await;
+    assert_eq!(got["type"], "refused", "{got}");
     assert_eq!(
-        said["reason"],
+        got["reason"],
         "it was pasted into the pane, but Enter was not typed: the agent waits at a prompt"
     );
     // Not the refusal that offers to send it again, which would paste it twice.
-    assert_eq!(said["blocked"], Value::Null);
+    assert_eq!(got["blocked"], Value::Null);
     assert_eq!(rig.calls().len(), 1);
     // With the person's word it is entered.
     rig.mux.lock().unwrap().prompts = Some(rig.hub.clone());
@@ -808,7 +808,7 @@ async fn a_prompt_that_comes_up_during_the_paste_gets_no_enter() {
         json!({"type": "send", "text": "x", "anyway": true, "n": 2}),
     )
     .await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 2}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 2}));
     assert_eq!(rig.calls().len(), 3);
 }
 
@@ -823,7 +823,7 @@ async fn history_is_as_long_as_asked_up_to_its_limit() {
         (json!({"type": "history", "lines": 900_000}), 2000),
     ] {
         say(&mut socket, ask).await;
-        assert_eq!(next(&mut socket).await["type"], "history");
+        assert_eq!(said(&mut socket).await["type"], "history");
         assert_eq!(rig.calls().last().unwrap().1["lines"], lines);
     }
 }
@@ -843,7 +843,7 @@ async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
     let mut socket = rig.pane(LEAD).await;
     say(&mut socket, json!({"type": "file", "file": "../secret"})).await;
     assert_eq!(
-        next(&mut socket).await,
+        said(&mut socket).await,
         json!({"type": "refused", "reason": "the hub no longer has that file"})
     );
     say(&mut socket, json!({"type": "file", "file": file})).await;
@@ -1164,7 +1164,7 @@ async fn a_pane_that_herdr_does_not_scroll_down_is_not_typed_into_unseen() {
     rig.mux.lock().unwrap().scrolled = (3, true);
     let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
     hello(&mut socket).await;
-    assert_eq!(next(&mut socket).await["type"], "scrolled");
+    assert_eq!(said(&mut socket).await["type"], "scrolled");
     for (n, input) in [
         json!({"type": "text", "text": "a"}),
         json!({"type": "paste", "text": "a"}),
@@ -1246,7 +1246,7 @@ async fn a_key_held_on_the_way_is_not_typed_late() {
         json!({"type": "text", "text": "old-tab", "n": 1}),
     )
     .await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 1}));
     let beat = hubs_beat(&mut socket).await;
     holds(true);
     say(
@@ -1259,7 +1259,7 @@ async fn a_key_held_on_the_way_is_not_typed_late() {
     tokio::time::sleep(Duration::from_secs(6)).await;
     holds(false);
     for n in [2, 3] {
-        let no = next(&mut socket).await;
+        let no = said(&mut socket).await;
         assert_eq!(
             (&no["type"], &no["n"], &no["reason"]),
             (&json!("refused"), &json!(n), &json!("it came too late"))
@@ -1277,7 +1277,7 @@ async fn a_key_held_on_the_way_is_not_typed_late() {
         json!({"type": "text", "text": "again", "n": 4, "beat": beat}),
     )
     .await;
-    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 4}));
+    assert_eq!(said(&mut socket).await, json!({"type": "typed", "n": 4}));
     let typed: Vec<_> = rig
         .calls()
         .into_iter()

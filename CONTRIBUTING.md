@@ -96,6 +96,7 @@ installers goes there.
 | `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
 | `src/cli/peers.rs` | `peer add`, `rm` and `ls`: the links to other hubs (#2570), refused to an agent. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
+| `src/cli/onboard/last_words.rs` | `setup` (#2773): the hub or the host it typed into a pane stopped as it started; its last words from that pane, and for a taken port what to run. |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
 | `src/cli/leads.rs` | `leads`: print `lead_advice`'s reading of the hub's state; `--for` reads an issue through `gh`. |
@@ -454,6 +455,10 @@ halves in one.
    waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
    in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
+   To release a commit that was checked, while merges go on, give it as the run's input `commit`
+   (`--commit`, 40 hex): it must be on `main` after the last release, with every Linux job and
+   `build-macos` passed and `main`'s workflow files, else the run ends red and says what is
+   missing. A merge that changes `.github/workflows` still has to wait.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no

@@ -1107,7 +1107,18 @@ impl Tmux {
                     tokio::time::sleep(WAIT_POLL).await;
                 }
             }
-            "pane.read" => Ok(json!({ "read": { "text": self.screen(&s("pane_id")).await? } })),
+            "pane.read" => {
+                let pane = s("pane_id");
+                // herdr's name for what has scrolled too, each line whole.
+                let text = match p["source"] == "recent_unwrapped" {
+                    true => {
+                        let args = ["capture-pane", "-p", "-J", "-S", "-200", "-t", &pane];
+                        self.run(&args).await?
+                    }
+                    false => self.screen(&pane).await?,
+                };
+                Ok(json!({ "read": { "text": text } }))
+            }
             "agent.read" => {
                 let (r, _) = self.pane(&s("target")).await?;
                 // With `-e` the styles stay: they alone tell a suggestion from typed text.

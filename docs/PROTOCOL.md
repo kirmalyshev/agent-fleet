@@ -1926,7 +1926,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `[heavy]`, and tells the root coordinator once when on battery at 20% or less, once at 10% or
   less (`BLOCKED`, with the charge and how many wait in the queue, no command line), and, only after such a tell, once
   that AC is back (`INFO`). What was told is kept in `battery.json` in the host's data dir, so a
-  restart says nothing twice. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  restart says nothing twice. A tell made within 30 min after the looks stopped for over 5 min,
+  the last one on battery, says from when and at what charge (the machine slept or the host was
+  stopped): in memory only, so a host that died with the battery says nothing of it. The look's
+  reading goes in `host.health` as `machine.power`, left out where there is no battery or it
+  cannot be read; `ps` hosts and the board say "on battery at N%", and `doctor` has a `battery`
+  finding at 20% or less, which rings nobody. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -1949,6 +1954,7 @@ how many worktrees may hold any of a set of resources at once.
 |---|---|
 | `seat` | an agent idle, done or held for 15 minutes in a profile at its `cap` while a task of the repository is `submitted` or a spawn for it is queued: names the agent, what it waits on and the queued work, and, only when nothing keeps it (`recommend::keeps`) and no hold is on it, says to close its task so that the cleanup takes it, or by hand to ask the person (`ask retire`). The host sends one `INFO` to the root coordinator per idle stretch (`ref` `seat:<agent>`); it retires nothing itself (#1177) |
 | `skipped` | `doctor` ran past its 60 s budget: names the checks of this machine's disks and programs it did not do (temp dirs and folders, scratchpads, connected repos, build folders, browser tabs, caches; `--apply`'s cache cleanup always runs) |
+| `battery` | a host whose last report says it runs on its battery at 20% or less: a person plugs it in (#2472). It rings nobody: the host's own watch tells the coordinator at 20% and at 10% |
 | `swap` | a host with more swap in use than the machine's `[doctor] swap_used_gb` (off unless set); names the top three resident-memory holders on it |
 | `session-records` | records of a program's sessions, in the config folder of `doctor`'s own environment, that cannot be read in two looks half a second apart: how many and the first. A handoff or `coordinator rotate` may then not prove that the old session ended |
 | `stale` | an agent idle, done or blocked for 2 h |
@@ -2967,7 +2973,7 @@ work, no new `/exit` is typed for 30 minutes.
 The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up,
 and what each holds: its open tasks and their blockers, as at the last listing. When another server
 answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
-(wanted, starting, held, back, left, given up; one table of moves, each naming its attempt), and
+(wanted, starting, held, unlisted, back, left, given up; one table of moves, each naming its attempt), and
 90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
 those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
@@ -2975,7 +2981,14 @@ shell is marked: a person may have ended it. Blockers are named by id in the log
 the file. Whether a session also runs outside its pane is not
 looked at for the list. For 10 min after, one said not to run that runs after all gets a line of
 its own; after that the entries still open are looked at once a minute, so one ends when its
-agent runs again, also when a person started it. An agent lost longer ago than the log keeps one
+agent runs again, also when a person started it.
+
+One proved back is `unlisted` (#2787; in the file `back` with `unlisted`, which an older build
+reads as back) until a listing of that list's own server names it: who is up is written from a
+listing only. `mux-up.json` is written first, then the entry is `back`. A crash before then takes
+it along as one still on its way, its starts still counted. It is `left` when it ends while the
+server lives (closed, or by the log, as a retire), and when it was booked at its shell and a later
+listing of that server does not name it. One merely not named yet stays `unlisted`. An agent lost longer ago than the log keeps one
 (`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
 
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
@@ -4760,16 +4773,24 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    says by which commit it passes. For #2254: the workflow file of that name on the base has `paths` on both `push` and
    `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
    no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
-   and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer
+   and more listed. Whatever the filters say, the PR is held when it changes the red workflow's file, a local
+   workflow that one calls (and those they call), or anything under `.github/actions/` when one of these uses a local
+   action, and when a `uses` in them is not plain text (#2713). Other `.github/` files go by the filters like any
+   file. The merge says each red it goes past, and for each that holds, why. A refusal names a newer
    unfinished run that may clear the red. A
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository, the host's
    `--repo` ones included, whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
-   the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
+   the mail. When exactly one up lead that may work for the
+   repository declared the domain `ci` (`agent-fleet role`, in any case), that lead owns the red (#2713): their
+   `CHECKS` says so, the others' names who has it, and nothing is asked of them. The owner is read at each tick; a new
+   one is told, and with none or several again, who heard of an owner hears once that no one lead has it. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   row with neither a green nor a failed job (cancelled, no runner). A job whose machine GitHub lost or never gave
+   is no red night, by the annotation proof of a push run, and is not run again (#2713); a night where that left
+   nothing passed is said as not tested. A failed job that a newer scheduled run passed under the same name is not red. A scheduled run never holds a merge. For each red
    branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
    that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
    is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
