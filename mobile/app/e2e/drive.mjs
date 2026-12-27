@@ -117,6 +117,23 @@ if (isIos)
       await inWeb();
     }
   });
+await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
+  await driver.switchContext('NATIVE_APP');
+  try {
+    const strip = await driver.$(isIos ? '~demo-a' : 'android=new UiSelector().text("demo-a")');
+    const view = await driver.$(isIos ? '-ios class chain:**/XCUIElementTypeWebView' : 'android.webkit.WebView');
+    const top = await strip.getLocation('y');
+    const high = await strip.getSize('height');
+    // iOS counts in points; Android in pixels, `density / 160` of them to one.
+    const point = isIos ? 1 : Number(execFileSync('adb', ['shell', 'wm', 'density'], {encoding: 'utf8'}).match(/\d+(?=\s*$)/)[0]) / 160;
+    assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high`);
+    const page = await view.getLocation('y');
+    assert.ok(Math.abs(page - (top + high)) <= 1, `the page begins at ${page}, the strip ends at ${top + high}`);
+    return `strip ${top}+${high}, page at ${page}`;
+  } finally {
+    await inWeb();
+  }
+});
 await step('02-the-hubs-page-may-call-nothing', async () => {
   for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
     const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);

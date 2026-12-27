@@ -288,6 +288,11 @@ async fn open<R: Runtime>(
     };
     // The rule of the launch secret (mobile/README.md): the old page is gone, then its port,
     // then what the web view keeps, and only then is there a new secret.
+    let name = hubs
+        .list()?
+        .into_iter()
+        .find(|hub| hub.id == id)
+        .map(|hub| hub.name.unwrap_or(hub.address));
     let make = async {
         clear(&window).await?;
         let forwarder = match hubs.forward(&id).await {
@@ -303,7 +308,9 @@ async fn open<R: Runtime>(
     let go = |open: &Open| {
         let failed = || Trouble::new("other", "the board did not open");
         let launch = Url::parse(&open.forwarder.launch_url()).map_err(|_| failed())?;
-        window.navigate(launch).map_err(|_| failed())
+        window.navigate(launch).map_err(|_| failed())?;
+        show_hub(&window, name.as_deref());
+        Ok(())
     };
     let stale = Trouble::new("stale", "another call took over");
     switch(&app.way, &app.open, probe, make, go, stale).await
@@ -350,24 +357,99 @@ fn clear_web_data<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Puts the strip with the hub's name above the board, or takes it away for `None`. The strip is
+/// the system's own view beside the web view: no page draws over it or changes it.
+#[cfg(target_os = "android")]
+fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
+    let name = name.map(str::to_owned);
+    let _ = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _| {
+            let shown = (|| -> jni::errors::Result<()> {
+                let text = match &name {
+                    Some(name) => jni::objects::JObject::from(env.new_string(name)?),
+                    None => jni::objects::JObject::null(),
+                };
+                env.call_method(
+                    activity,
+                    "showHub",
+                    "(Ljava/lang/String;)V",
+                    &[(&text).into()],
+                )?;
+                Ok(())
+            })();
+            if shown.is_err() {
+                let _ = env.exception_clear();
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "ios")]
+const STRIP_TAG: isize = 0x4146;
+#[cfg(target_os = "ios")]
+const STRIP_HIGH: f64 = 32.0;
+#[cfg(target_os = "ios")]
+thread_local! {
+    /// The strip's height, 0 while it is away. Set and read on the main thread.
+    static STRIP_HEIGHT: std::cell::Cell<*mut objc2::runtime::AnyObject> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+#[cfg(target_os = "ios")]
+fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let name = name.and_then(|name| std::ffi::CString::new(name).ok());
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; the tagged view
+        // is the UILabel and the constraint the one `keep_inside_safe_area` made, both held by
+        // the view hierarchy.
+        unsafe {
+            let view = webview.inner().cast::<AnyObject>();
+            let parent: *mut AnyObject = msg_send![view, superview];
+            if parent.is_null() {
+                return;
+            }
+            let strip: *mut AnyObject = msg_send![parent, viewWithTag: STRIP_TAG];
+            let height = STRIP_HEIGHT.get();
+            if strip.is_null() || height.is_null() {
+                return;
+            }
+            if let Some(name) = &name {
+                let text: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+                let _: () = msg_send![strip, setText: text];
+            }
+            let _: () = msg_send![strip, setHidden: name.is_none()];
+            let _: () =
+                msg_send![height, setConstant: if name.is_some() { STRIP_HIGH } else { 0.0 }];
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn show_hub<R: Runtime>(_window: &WebviewWindow<R>, _name: Option<&str>) {}
+
 /// The board does not inset itself from the status bar and the home indicator, so the web view
-/// is laid out between them. (`MainActivity.kt` does the same on Android.)
+/// is laid out between them, under the strip. (`MainActivity.kt` does the same on Android.)
 #[cfg(target_os = "ios")]
 fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
     macro_rules! pin {
-        ($view:ident, $guide:ident, $anchor:ident) => {{
+        ($view:ident, $anchor:ident, $to:ident, $theirs:ident) => {{
             let mine: *mut AnyObject = msg_send![$view, $anchor];
-            let theirs: *mut AnyObject = msg_send![$guide, $anchor];
+            let theirs: *mut AnyObject = msg_send![$to, $theirs];
             let held: *mut AnyObject = msg_send![mine, constraintEqualToAnchor: theirs];
             let _: () = msg_send![held, setActive: true];
         }};
     }
     window.with_webview(|webview| {
         // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; every message
-        // is one of UIView, UILayoutGuide, NSLayoutAnchor or NSLayoutConstraint.
+        // is one of UIView, UILabel, UIFont, UILayoutGuide, NSLayoutAnchor or NSLayoutConstraint.
         unsafe {
             let view = webview.inner().cast::<AnyObject>();
             let parent: *mut AnyObject = msg_send![view, superview];
@@ -376,12 +458,30 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
             }
             let color: *mut AnyObject = msg_send![class!(UIColor), systemBackgroundColor];
             let _: () = msg_send![parent, setBackgroundColor: color];
+            let label: Retained<AnyObject> = msg_send![class!(UILabel), new];
+            let font: *mut AnyObject =
+                msg_send![class!(UIFont), monospacedSystemFontOfSize: 13.0f64, weight: 0.4f64];
+            let _: () = msg_send![&*label, setFont: font];
+            // NSTextAlignmentCenter.
+            let _: () = msg_send![&*label, setTextAlignment: 1isize];
+            let _: () = msg_send![&*label, setTag: STRIP_TAG];
+            let _: () = msg_send![&*label, setHidden: true];
+            let _: () = msg_send![parent, addSubview: &*label];
+            let strip = Retained::as_ptr(&label).cast_mut();
             let _: () = msg_send![view, setTranslatesAutoresizingMaskIntoConstraints: false];
+            let _: () = msg_send![strip, setTranslatesAutoresizingMaskIntoConstraints: false];
             let guide: *mut AnyObject = msg_send![parent, safeAreaLayoutGuide];
-            pin!(view, guide, topAnchor);
-            pin!(view, guide, bottomAnchor);
-            pin!(view, guide, leadingAnchor);
-            pin!(view, guide, trailingAnchor);
+            pin!(strip, topAnchor, guide, topAnchor);
+            pin!(strip, leadingAnchor, guide, leadingAnchor);
+            pin!(strip, trailingAnchor, guide, trailingAnchor);
+            let mine: *mut AnyObject = msg_send![strip, heightAnchor];
+            let height: *mut AnyObject = msg_send![mine, constraintEqualToConstant: 0.0f64];
+            let _: () = msg_send![height, setActive: true];
+            STRIP_HEIGHT.set(height);
+            pin!(view, topAnchor, strip, bottomAnchor);
+            pin!(view, bottomAnchor, guide, bottomAnchor);
+            pin!(view, leadingAnchor, guide, leadingAnchor);
+            pin!(view, trailingAnchor, guide, trailingAnchor);
         }
     })
 }
@@ -393,6 +493,7 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
     };
     let state = app.state::<App>();
     lock(&state.way).leave();
+    show_hub(&window, None);
     let home = lock(&state.home).clone();
     if let Some(mut home) = home {
         home.set_fragment(Some(then));
@@ -476,11 +577,11 @@ pub fn run() {
                     // then no board is loaded any more.
                     .on_page_load(|window, load| {
                         let state = window.state::<App>();
-                        if load.event() == PageLoadEvent::Started
-                            && nav::is_app_page(load.url())
-                            && lock(&state.way).board().is_some()
-                        {
-                            lock(&state.way).leave();
+                        if load.event() == PageLoadEvent::Started && nav::is_app_page(load.url()) {
+                            if lock(&state.way).board().is_some() {
+                                lock(&state.way).leave();
+                            }
+                            show_hub(&window, None);
                         }
                     })
                     .build()?;
