@@ -46,6 +46,7 @@ mod retire;
 mod seat_move;
 mod starts;
 mod succession;
+pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
 
 pub(crate) use delivery::*;
@@ -282,6 +283,8 @@ pub(crate) struct Host {
     pub(crate) open_heads: Mutex<OpenHeads>,
     /// Per task.ended candidate: when its PRs were last looked up, and whether one kept it.
     pub(crate) pr_looked: Mutex<BTreeMap<String, (DateTime<Utc>, bool)>>,
+    /// The handoffs a pass has finished, or tried to, since this process began: each once.
+    pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
     /// Fires after an `agent.state` is recorded.
@@ -744,6 +747,7 @@ impl Host {
                 crate::worktree::open_heads
             })),
             pr_looked: Default::default(),
+            handoffs_tried: Default::default(),
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),

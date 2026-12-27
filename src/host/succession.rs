@@ -14,7 +14,7 @@ use crate::state::{NameDue, SUCCEED, is_prev_of};
 
 /// How long after the ok answer the spawn's own finish may still be moving the work: only then
 /// does the tick take the succession over.
-const FINISH_HOLDS: chrono::Duration = chrono::Duration::minutes(2);
+pub(crate) const FINISH_HOLDS: chrono::Duration = chrono::Duration::minutes(2);
 /// A succession the hub refused is asked again after this long.
 const AGAIN: Duration = Duration::from_secs(300);
 /// How many half seconds a finish waits for its replica to show the name taken.
