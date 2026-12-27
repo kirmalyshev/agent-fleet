@@ -466,7 +466,10 @@ halves in one.
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
 under way, or the build was not started; its summary says which), then at the run of `Release
 build` on `release-candidate/<version>`, which builds and publishes. Once the release is out,
-`Homebrew` and `Desktop app` are runs of their own on the tag, and each can fail by itself.
+`Homebrew` and `Desktop app` are runs of their own on the tag, and each can fail by itself. A
+mended proof is tried before the next release with `gh workflow run homebrew.yml --ref <branch> -f
+version=<version>`: the proof alone, with that branch's script, for the release the tap holds; the
+tap is not touched.
 
 A job that failed for no fault of the commit (a flaky test, a runner) is run again with
 `gh run rerun <run> --failed`, or the button is pressed again while nothing is published. Without
@@ -519,7 +522,8 @@ very commit it releases: it starts a run there and waits for it, never taking a 
 On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
-with no runner is only said.
+with no runner is only said. A job no machine took is tried once on the other Mac (`macos-15`,
+`macos-26`), here and in the Homebrew proof; a failed test is not tried again.
 The `clippy` job holds every check that only reads the code: `cargo fmt --check`, clippy, clippy for
 the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not compile or lint,
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.

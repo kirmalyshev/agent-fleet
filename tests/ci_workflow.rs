@@ -1611,3 +1611,45 @@ fn system_packages_download_in_three_bounded_tries_and_then_install() {
         assert!(!text.contains("apt-get"), "a download with no second try");
     }
 }
+
+/// A run of `homebrew.yml` that only checks a release starts from any branch, with that branch's
+/// files: it must not come near the tap's key.
+#[test]
+fn a_run_that_only_checks_a_release_never_reaches_the_taps_key() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/homebrew.yml"),
+    )
+    .unwrap();
+    let key = job(&text, "homebrew");
+    assert!(
+        key.contains("\n    if: startsWith(github.ref, 'refs/tags/') && !inputs.version\n"),
+        "{key}"
+    );
+    // What only that job may hold, held nowhere else.
+    let rest = text.replace(key, "");
+    for secret in ["secrets.", "environment:", "secrets: inherit"] {
+        assert!(!rest.contains(secret), "{secret} outside the homebrew job");
+    }
+    for name in [
+        "homebrew-proof",
+        "homebrew-proof-mac",
+        "homebrew-proof-mac-again",
+    ] {
+        let proof = job(&text, name);
+        assert!(
+            proof.contains("(inputs.version || (needs.homebrew.result == 'success'"),
+            "{proof}"
+        );
+        assert!(
+            proof.contains("VERSION: ${{ inputs.version || github.ref_name }}"),
+            "{proof}"
+        );
+        // It is checked before anything uses it.
+        let check = proof
+            .find("[[ $VERSION =~ ^[0-9]+\\.[0-9]+\\.[0-9]+$ ]]")
+            .unwrap();
+        assert!(check < proof.find("brew install").unwrap(), "{proof}");
+    }
+    // What was typed reaches a shell through the environment alone.
+    assert_eq!(text.matches("inputs.version").count(), 7, "{text}");
+}
