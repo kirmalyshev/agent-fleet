@@ -479,7 +479,11 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
         assert_eq!(dial(&fleet, "/host/pane?view=1", &refused).await, 401);
     }
 
-    fleet.run("far", &["panes", "on", token_file.to_str().unwrap()]);
+    let said = fleet.run("far", &["panes", "on", token_file.to_str().unwrap()]);
+    assert!(
+        said.contains("Every agent on the hub's machine could too."),
+        "{said}"
+    );
     assert_eq!(mode(&fleet.path("far/cfg/pane-token")), 0o600);
     fleet.offered("the far host connects");
     // Minting cut nothing off: what the far host sees still arrives.
