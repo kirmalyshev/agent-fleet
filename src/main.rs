@@ -130,6 +130,7 @@ mod transcripts;
 mod tree;
 mod treelock;
 mod tui;
+mod typed;
 mod ui;
 mod update;
 mod update_restart;

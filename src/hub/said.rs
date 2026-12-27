@@ -10,12 +10,8 @@ use serde_json::{Value, json};
 
 use super::{Accepted, Hub, Reject, Scope, Shared, commit, operator_only, reject};
 use crate::event::{self, Known, Speaker};
-use crate::mask::mask;
+use crate::mask::{PROMPT_KEPT, REPLY_KEPT, kept};
 use crate::store;
-
-/// The most of one record that is kept, in bytes: what a person typed, and an agent's answer.
-const PROMPT_KEPT: usize = 8 * 1024;
-const REPLY_KEPT: usize = 4 * 1024;
 
 /// The most records one read answers with.
 const MOST: usize = 500;
@@ -28,23 +24,15 @@ pub(super) fn prepare(raw: &mut Value) {
     }
     let speaker = serde_json::from_value(raw["data"]["speaker"].clone());
     if let (Ok(speaker), Some(text)) = (speaker, raw["data"]["text"].as_str()) {
-        let text = kept(text, speaker);
+        let text = kept_of(text, speaker);
         raw["data"]["text"] = text.into();
     }
 }
 
-/// What of `text` is kept: cut to twice the limit, masked, then cut to the limit. A secret the
-/// first cut split stands past what the second keeps.
-fn kept(text: &str, speaker: Speaker) -> String {
-    let most = limit(speaker);
-    let first = &text[..text.floor_char_boundary(2 * most)];
-    cut(mask(first), most)
-}
-
-fn limit(speaker: Speaker) -> usize {
+fn kept_of(text: &str, speaker: Speaker) -> String {
     match speaker {
-        Speaker::Person => PROMPT_KEPT,
-        Speaker::Agent => REPLY_KEPT,
+        Speaker::Person => kept(text, PROMPT_KEPT),
+        Speaker::Agent => kept(text, REPLY_KEPT),
     }
 }
 
@@ -58,7 +46,7 @@ impl Hub {
         let Some(text) = said.text.take() else {
             return Err(Reject::BadRequest("a said.kept carries its text".into()));
         };
-        let text = kept(&text, said.speaker);
+        let text = kept_of(&text, said.speaker);
         said.chars = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
         let e = e.into_event();
         if self
@@ -70,15 +58,6 @@ impl Hub {
         }
         self.applied(e)
     }
-}
-
-/// `text`, cut at the last whole character `most` leaves room for.
-fn cut(mut text: String, most: usize) -> String {
-    if text.len() > most {
-        text.truncate(text.floor_char_boundary(most));
-        text.push('…');
-    }
-    text
 }
 
 #[derive(Deserialize)]
