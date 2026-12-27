@@ -5,7 +5,7 @@ import {test} from 'node:test';
 
 const page = readFileSync(new URL('../../src/board-next.html', import.meta.url), 'utf8');
 /** The script that comes later names classes too (#2090). */
-const late = ['main', 'tabs', 'term', 'lazy'].map(name => readFileSync(new URL(`../../src/board-app/${name}.js`, import.meta.url), 'utf8')).join('\n');
+const late = ['main', 'tabs', 'term'].map(name => readFileSync(new URL(`../../src/board-app/${name}.js`, import.meta.url), 'utf8')).join('\n');
 
 /** A selector list at its own commas, not those inside `:is()` and `:where()`. */
 function selectors(list: string) {

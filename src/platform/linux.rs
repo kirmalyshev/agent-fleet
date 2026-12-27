@@ -313,6 +313,13 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
 
+pub fn has_network_route() -> Option<bool> {
+    super::procfs::has_default_route(
+        text("/proc/net/route").as_deref(),
+        text("/proc/net/ipv6_route").as_deref(),
+    )
+}
+
 pub(crate) mod groups {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};

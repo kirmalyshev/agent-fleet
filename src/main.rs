@@ -82,6 +82,7 @@ mod recommend;
 mod red_main;
 mod rejects;
 mod release;
+mod remote_pane;
 mod replay;
 mod repo_scripts;
 mod restart;
@@ -572,6 +573,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         port,
         agreed,
         service,
+        no_service,
         test,
         again,
     } = &cli.cmd
@@ -585,6 +587,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             port: *port,
             agreed: agreed.clone(),
             service: *service,
+            no_service: *no_service,
             test: *test,
             again: *again,
         };
@@ -705,12 +708,39 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             )
             .await?;
         }
+        Cmd::Panes { cmd } => {
+            let Some(dir) = crate::fleet_config::machine_dir(&ctx.cli.instance) else {
+                bail!("this machine has no config folder");
+            };
+            let token_file = match cmd {
+                cli::PanesCmd::On { token_file } => Some(token_file.as_path()),
+                cli::PanesCmd::Off => None,
+            };
+            if token_file.is_some() {
+                println!(
+                    "{} `agent-fleet panes off` ends it.",
+                    remote_pane::WHO_READS
+                );
+            }
+            remote_pane::turn(&dir, token_file)?;
+            match token_file {
+                Some(_) => println!(
+                    "on: its running host connects by itself (`agent-fleet doctor` says if it \
+                     cannot)"
+                ),
+                None => println!("off: the board reads no pane of this machine"),
+            }
+        }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
-            eprintln!(
-                "wrote a {scope} token to {}; restart the hub to accept it",
-                out.display()
-            );
+            // The hub reads pane tokens at each connection, the others when it starts.
+            let next = match scope.strip_prefix("panes:") {
+                Some(host) => {
+                    format!("copy it to {host} and run `agent-fleet panes on <the copy>` there")
+                }
+                None => "restart the hub to accept it".into(),
+            };
+            eprintln!("wrote a {scope} token to {}; {next}", out.display());
         }
         Cmd::HostInstall { user, host_args } => {
             let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
@@ -795,22 +825,25 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
             }
+            let mut port = mux::for_host(
+                kind,
+                herdr_socket.clone(),
+                &ctx.cli.instance,
+                &session,
+                match (&config_dir, kind) {
+                    (Some(d), crate::fleet_config::MuxKind::T3Code) => {
+                        mux::t3_settings(d, &ctx.paths.dir)?
+                    }
+                    _ => None,
+                },
+            )?;
+            if scratch.is_some() {
+                port = port.without_units();
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(
-                    kind,
-                    herdr_socket.clone(),
-                    &ctx.cli.instance,
-                    &session,
-                    match (&config_dir, kind) {
-                        (Some(d), crate::fleet_config::MuxKind::T3Code) => {
-                            mux::t3_settings(d, &ctx.paths.dir)?
-                        }
-                        _ => None,
-                    },
-                )?
-                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
+                mux: port.with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -855,7 +888,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Without `--as`: the tick writes as the host.
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
-            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
+            let instance = ctx.cli.instance.clone();
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick, instance).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -1451,6 +1485,20 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             }
             let listed = state.coordinator().is_some();
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            let waits = host::comeback_waits(&ctx.paths.dir);
+            f.extend(doctor::comeback_findings(waits));
+            let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+            // This instance's own multiplexer: herdr installed beside another is not in use.
+            if let Some(dir) = dir
+                && matches!(
+                    crate::fleet_config::mux_kind(&dir),
+                    Ok(crate::fleet_config::MuxKind::Herdr)
+                )
+                && let Some(config) = scan::herdr_config()
+            {
+                let on = crate::fleet_config::comeback_start(&dir);
+                f.extend(doctor::herdr_resume_finding(on, &config));
+            }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
@@ -1559,6 +1607,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                             }),
                     );
                 }
+            }
+            if let Some(config) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                let missing = remote_pane::missing(&config, &ctx.paths.dir);
+                f.extend(doctor::panes_findings(&ctx.host_name(), missing));
             }
             let extra = doctor::extra_findings(&state, &ctx.host_name());
             let seen: std::collections::HashSet<String> =

@@ -2,6 +2,7 @@
 //! API: reads here, the writes in `writes`. The token is read from its file for each call and
 //! goes to that server and no other: no redirect is followed, and `http://` only to this machine.
 
+pub(crate) mod pulls;
 mod writes;
 #[cfg(test)]
 use writes::Opened;
@@ -90,6 +91,16 @@ impl Server {
             project,
             token_file,
         })
+    }
+
+    /// The page of the project's pull requests.
+    pub fn pulls_url(&self) -> String {
+        format!("{}{}/~pulls", self.base, self.project)
+    }
+
+    /// The page of the pull request `number`.
+    pub fn pr_url(&self, number: u64) -> String {
+        format!("{}{}/~pulls/{number}", self.base, self.project)
     }
 
     pub fn token_file(&self) -> &Path {
@@ -256,7 +267,7 @@ impl Server {
             title: text(&pull["title"]),
             branch: text(&pull["sourceBranch"]),
             draft: pull["workInProgress"].as_bool() == Some(true),
-            url: format!("{}{}/~pulls/{number}", self.base, self.project),
+            url: self.pr_url(number),
             mergeable: mergeable.into(),
             checks,
             head: text(&preview["headCommitHash"]),
@@ -267,7 +278,7 @@ impl Server {
 
     /// The builds of the commit `sha` as checks: the newest of each job and, where the job ran
     /// with several parameter sets, of each set.
-    async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
+    pub(crate) async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
         let query = format!("\"Commit\" is \"{}:{sha}\"", self.project);
         let count = PAGE.to_string();
         let page = [

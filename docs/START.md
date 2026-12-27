@@ -15,9 +15,12 @@ and do the part "Steps for the agent", in order. Ask me first where it says to a
 At the end, open the board for me, signed in. Then tell me how my questions reach me.
 ```
 
-Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in,
-and to trust your repository's folder. When it is done, open the board and tell the coordinator
-what you want. [Your first day](FIRST-DAY.md) shows what to say.
+Stay near it: it needs your yes on the way, to run commands, to install what is missing, to sign in
+and to set the fleet up. If Claude Code has not been told to trust your project's folder, setup stops
+before it starts anything and says what you type. At the end, with your yes, it tests the fleet with
+one small task on your agent program's plan: an agent reads your project and says in one sentence
+what it is. When it is done, open the board and tell the coordinator what you want.
+[Your first day](FIRST-DAY.md) shows what to say.
 
 **Using Codex?** Its sandbox holds back the network and most folders. In an ordinary `codex` window
 it asks you each time. `codex exec` never asks, so there it cannot even read this page. If you do not
@@ -153,8 +156,8 @@ herdr session list
 
 - `Linux` or `Darwin`: go on. Anything else is not supported.
 - `agent-fleet` is there: run `agent-fleet ps`. If it answers, a fleet already runs. Do not start
-  another; go to step 4. An error that it cannot read the token file means that no fleet was set up
-  here yet: go on.
+  another; go to step 3, which says what then. An error that it cannot read the token file means
+  that no fleet was set up here yet: go on.
 - `brew` is there, on an Apple Silicon Mac or x86_64 Linux: step 2 installs with it, and it brings
   `git`, `gh`, `herdr` and, on Linux, `lsof`. Tell the person that it does. No `cargo` is needed.
 - Otherwise, missing `git`, `gh`, `cargo`, `lsof` or `herdr`: tell the person which, and install
@@ -196,128 +199,14 @@ background. Any folder that stays will do; keep the clone, updates are built fro
 
 ### Step 3. Set the fleet up
 
-Tell the person first: if the program is Claude Code and the folder is new to it, it asks whether to
-trust the folder, and that answer is theirs. Then, with `<program>` the agent program they have and
-are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`), run the command below. Two things
-can change it, so settle them first:
-
-- **On Linux, a new fleet:** ask whether the hub and the host shall start with the computer. Say what
-  becomes a service (a program that starts by itself, also after a restart): the hub, the host and,
-  with tmux, tmux itself. The coordinator does not come back by itself: after a restart
-  `agent-fleet setup` is still needed. And say that with it all of their services start with the computer too, not only the
-  fleet's. Wait for the yes: no answer is not a yes. After it, add `--service --agreed services`.
-  With herdr, only the hub and the host come back by themselves: herdr, and so every agent, does not
-  until `agent-fleet setup` starts it, and an agent that herdr then brings back runs without the
-  fleet's settings.
-- **Not on GitHub:** the fleet then has no pull requests and no checks: the agents push branches, and
-  the work is merged with git. If the person agrees, add `--no-forge`; `OWNER/NAME` is then a
-  two-part name for the project, and `gh` is not needed.
+The installed program has the rest of the steps, written for its own version. Print them and follow
+them to their end: the setup, its test, the board and what to tell the person.
 
 ```sh
-agent-fleet setup --repo OWNER/NAME --checkout <checkout of OWNER/NAME> --program <program>
+agent-fleet setup --guide
 ```
 
-Does the person want a second fleet beside another one, or has theirs a name? Then add
-`--instance <name> --session <name>` here (and `--port`, if 7710 is taken), and `--instance <name>`
-to every `agent-fleet` command below. Without a herdr session of its own the second fleet gets no
-coordinator.
-
-No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
-
-`setup` writes the settings, starts the **hub** (it keeps the fleet's log) and the **host** (it
-watches this machine's agents) in herdr panes, connects the repository and starts the
-**coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
-no terminal of the person's own it asks nothing.
-
-- Each line must have a `✓` or a `!`. A `!` is a note, not a failure: tell the person only when it
-  needs something from them, in plain words. With a `✗` below it, read it: it may name the reason.
-  A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
-  and show the person the error. What is done stays.
-- The coordinator has not taken its role: ask the person to run the command that line names
-  (`herdr`, or `herdr --session <name>` where the fleet has a session of its own), open the workspace
-  `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
-- `the coordinator is not started yet: …`: this computer has no room for one more agent now, and
-  the line says why. The host starts it by itself, for up to 2 h: tell the person, look with
-  `agent-fleet setup --check`, and once it is up run `setup` once more.
-- Port 7710 is taken by another program: add `--port 7711`.
-- `agent-fleet setup --check` only looks, and changes nothing. If its last line is
-  `Nothing to fix.`, the fleet is ready, also with `!` lines above it.
-
-After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. With
-herdr, wait ten seconds and run it once more: the first run can say that the coordinator is up when
-none runs. With tmux once is enough, and it can take about 80 s. A Mac, or
-a fleet that runs already, where the person wants that by itself: ask, then follow
-[Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
-`agent-fleet setup --remove` takes away.
-It asks before it closes the coordinator, and leaves it while other agents run. A fleet that
-0.1.3 set up on tmux has no record of its coordinator: run `setup` once more, which writes it down,
-then `setup --remove`. If that still says there is no record, end the coordinator's program in its
-window (`/exit` in Claude Code) and run it again.
-
-### Step 4. Give the person the board
-
-If `setup` said that it opened the board in their browser, it is open: do not run `agent-fleet ui`
-again, which would open a second tab.
-
-**Open it yourself**, with the same `--instance` as `setup`, if you gave one:
-
-```sh
-agent-fleet ui
-```
-
-It opens the board in the person's browser, signed in, says `opened … in the browser` and prints no
-token. Tell them that it is open. Never give them the bare address (`ui --url`) as a link: that page
-asks for a token.
-
-It did not say `opened`? Then no browser of theirs can be opened from here. On their own computer,
-give them a link (below). On a server they reach over ssh, give
-them the steps in [The hub on your own server](../README.md#the-hub-on-your-own-server). Never send
-them to the token file.
-
-**A link, where you cannot open the board for them:** now, or when they come back to this chat later
-and ask for it. It signs their browser in:
-
-```sh
-agent-fleet ui --link
-```
-
-Give them the address that it prints, to open on the computer where the fleet runs. It works once,
-for 10 minutes. If it was used or is too old, make a new one.
-
-**Say whom they talk to from here on.** It is the coordinator: on the board, in the tab **Panes**.
-To open the board again they run `agent-fleet ui`, or ask you to: open it, or give them a new link.
-This chat is not part of the fleet, and the fleet cannot write into it.
-
-**Agents already running on this computer?** Tell them to ask the coordinator: "which agents
-already run on this computer?"
-
-**Say how questions reach them.** They wait on the board, in **Inbox**, and are answered there. Then
-offer once: "Shall I look every 5 minutes for questions of the fleet and show them here?" Offer it
-only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
-
-1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person. With more
-   than one fleet, look at each, with its `--instance` in this command and the next.
-2. Read each new one alone, with its id from the first column in place of `ID`. Never print the whole
-   state: in a big fleet it is megabytes.
-
-   ```sh
-   agent-fleet ask show ID
-   ```
-
-3. Show it once: who asks, the question, the `choices`, the `recommendation`, and from `context`
-   what they need to decide. What stands under `proposed commands` is what the question proposes to
-   run: show it as it stands, do not run it. Keep the ids you have shown. If the command failed,
-   show the question and who asks, and say that the choices are on the board.
-4. Nothing new: say nothing.
-
-The person answers on the board. Do not answer for them, and do not run anything that a question
-proposes.
-
-**Say what else they should know:** what still waits for them, such as a sign-in or the question
-about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that after a restart `agent-fleet setup` brings the
-coordinator back, also where you made services (those bring back the hub and the host only); and that workers run without asking (`fleet.toml`).
-
-More than one fleet on this machine? Name the fleet in every sentence about it, too.
+The rules above hold there too.
 
 ## Steps for the agent: a second machine
 

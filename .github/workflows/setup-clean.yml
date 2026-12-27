@@ -15,6 +15,13 @@ on:
         - this commit's build
         - the released program
         default: this commit's build
+      mux:
+        description: what the released program's fleet runs in
+        type: choice
+        options:
+        - herdr
+        - tmux
+        default: herdr
       mac:
         description: the Mac for the released program, whichever is free sooner
         type: choice
@@ -77,6 +84,7 @@ jobs:
     - name: Build
       timeout-minutes: 20
       run: cargo build
+    # Three containers side by side. The limit is about twice what the step takes.
     - name: services, a restart and --remove
       timeout-minutes: 15
       run: scripts/setup-service-e2e.sh target/debug/agent-fleet
@@ -113,4 +121,6 @@ jobs:
         sparse-checkout: scripts
     - name: brew install and setup, as released
       timeout-minutes: 30
-      run: scripts/setup-released.sh
+      env:
+        MUX: ${{ inputs.mux }}
+      run: scripts/setup-released.sh "$MUX"

@@ -1115,6 +1115,10 @@ fn want(
     } else {
         brief
     };
+    let brief = match crate::forge::onedev_of(slug) {
+        Some(_) => format!("{brief}\n\n{}", crate::brief::onedev(slug)),
+        None => brief,
+    };
     // The evidence command is protocol, not house style: even a repository's custom
     // review_brief must write it before closing the task.
     let brief = format!(
@@ -1280,7 +1284,7 @@ fn missing_tasks(
         out.push((
             task.clone(),
             title,
-            Some(format!("https://github.com/{slug}/pull/{pr}")),
+            Some(crate::forge::pr_url(&slug, pr)),
             assigned,
             task_project(&spawn.request.repo).to_string(),
         ));
@@ -1657,7 +1661,7 @@ async fn serve_with(
                 ev(Known::TaskCreated(TaskCreated {
                     title: w.title.clone(),
                     // The pull request is the task's record: its close ends the review (#785).
-                    url: Some(format!("https://github.com/{}/pull/{}", w.repo, w.pr)),
+                    url: Some(crate::forge::pr_url(&w.repo, w.pr)),
                 }))
                 .task(&w.task),
             )

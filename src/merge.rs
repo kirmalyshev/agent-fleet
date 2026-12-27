@@ -20,11 +20,14 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
-use crate::git::{answer as git, scrub_git_env};
+// In `git`: what a host asks of them too.
+pub(crate) use crate::git::gate_running;
+use crate::git::{GATE_LOCK, answer as git, scrub_git_env};
 use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+pub(crate) mod onedev;
 mod rebuild;
 mod serve;
 pub(crate) mod stack;
@@ -821,7 +824,7 @@ async fn carried(
     let co = (a.checkout)().map_err(|e| no(format!("no checkout to prove it: {e:#}")))?;
     let remote = format!("refs/remotes/origin/{base}");
     let refspec = format!("+refs/heads/{base}:{remote}");
-    let pull = format!("pull/{n}/head");
+    let pull = crate::forge::pr_ref(a.repo, n);
     let args = ["fetch", "-q", "origin", &refspec, &pull];
     crate::update::retry_fetch(|| git(&co, &args))
         .await
@@ -933,9 +936,9 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
     Ok(())
 }
 
-/// Where a gate runs: the connected checkout when it is itself on the base branch, else a
-/// scratch worktree detached at `origin/<base>`. The scratch tree is what makes a non-main base
-/// independent of what the connected checkout happens to hold.
+/// Where a gate runs: the connected checkout when it is on the base branch and at
+/// `origin/<base>`, else a scratch worktree detached at `origin/<base>`. The scratch tree is what
+/// makes the gate independent of what the connected checkout happens to hold.
 enum GateTree {
     Checkout,
     Scratch(PathBuf),
@@ -952,6 +955,8 @@ impl GateTree {
     /// Remove the scratch tree and, when git cannot, its administrative entry too. The entry is
     /// unique to this run, so deleting it directly is safe; `worktree prune` would keep one fresh
     /// entry for months. Err names what is left, because a leftover base tree must never be silent.
+    /// A directory left is noted in `GATE_LEFT`: without its entry no listing names it. The caller
+    /// holds `GATE_LOCK`.
     async fn cleanup(self, checkout: &Path) -> Result<(), String> {
         let Self::Scratch(path) = self else {
             return Ok(());
@@ -977,6 +982,18 @@ impl GateTree {
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
         .await;
+        if path.exists()
+            && let Ok(common) = &common
+        {
+            let note = PathBuf::from(common).join(GATE_LEFT);
+            let mut left = left_trees(&note);
+            if !left.contains(&path) {
+                left.push(path.clone());
+                if let Err(e) = write_left(&note, &left) {
+                    problems.push(format!("note it in {}: {e}", note.display()));
+                }
+            }
+        }
         match (common, path.file_name()) {
             (Ok(common), Some(leaf)) => {
                 let admin = PathBuf::from(common).join("worktrees").join(leaf);
@@ -1000,6 +1017,42 @@ impl GateTree {
             Err(problems.join("; "))
         }
     }
+}
+
+/// Beside `GATE_LOCK`: the base trees whose directory could not be removed, one path a line.
+const GATE_LEFT: &str = "agent-fleet-merge.left";
+
+fn left_trees(note: &Path) -> Vec<PathBuf> {
+    let note = std::fs::read_to_string(note).unwrap_or_default();
+    note.lines().map(PathBuf::from).collect()
+}
+
+fn write_left(note: &Path, left: &[PathBuf]) -> std::io::Result<()> {
+    let lines: String = left.iter().map(|p| format!("{}\n", p.display())).collect();
+    std::fs::write(note, lines)
+}
+
+/// Tries the noted trees again. One that still cannot be removed stays noted and stops no gate.
+/// Only a path this program made is removed: a `merge-gate.base.*` beside the checkout.
+async fn reap_left(checkout: &Path, note: &Path) {
+    let mut left = Vec::new();
+    for path in left_trees(note) {
+        let made_here = path.parent() == checkout.parent()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("merge-gate.base."));
+        if !made_here {
+            continue;
+        }
+        // lint-allow(proof): a base tree this program made and noted when it could not remove it
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        if path.exists() {
+            left.push(path);
+        }
+    }
+    // Unwritten, a removed tree stays noted: the next gate finds it gone and drops it.
+    let _ = write_left(note, &left);
 }
 
 /// The worktrees `scripts/merge-gate.sh` keeps warm beside the checkout, from merge to merge.
@@ -1039,6 +1092,13 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
         }
     }
+    let common = git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await
+    .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
+    reap_left(checkout, &PathBuf::from(common).join(GATE_LEFT)).await;
     gate_trees::reap_all(
         checkout,
         crate::sweep::real_probe,
@@ -1048,9 +1108,10 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The gate tree for `base`: the checkout when its own branch is `base`, with the same
-/// provenance checks as before; otherwise a fresh detached worktree of `origin/<base>`, clean
-/// by construction. Ok is the tree and the short commit the gate script comes from.
+/// The gate tree for `base`: the checkout when its own branch is `base` and it is at
+/// `origin/<base>` as just fetched; otherwise a fresh detached worktree of `origin/<base>`, clean
+/// by construction. A checkout on `base` that is ahead or aside, or has local changes of the
+/// gate, is refused. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
     let remote = format!("refs/remotes/origin/{base}");
     let refspec = format!("+refs/heads/{base}:{remote}");
@@ -1063,52 +1124,57 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
         .await
         .ok()
         .filter(|b| !b.is_empty());
-    if branch.as_deref() != Some(base) {
-        let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
-        let path = parent.join(format!(
-            "merge-gate.base.{}",
-            ulid::Ulid::new().to_string().to_lowercase()
-        ));
-        let name = path.display().to_string();
-        if let Err(e) = git(checkout, &["worktree", "add", "--detach", &name, &remote]).await {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            bail!("git worktree add {remote} in {}: {e}", checkout.display());
+    if branch.as_deref() == Some(base) {
+        let at = git(checkout, &["rev-parse", "--short", "HEAD"])
+            .await
+            .map_err(|e| anyhow!("{} has no HEAD: {e}", checkout.display()))?;
+        if git(checkout, &["merge-base", "--is-ancestor", "HEAD", &remote])
+            .await
+            .is_err()
+        {
+            bail!(
+                "{} is at {at}, which is not on origin/{base} (a PR's branch?): its {gate} is not the base branch's, so it does not judge this PR",
+                checkout.display()
+            );
         }
-        let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
-            Ok(at) => at,
-            Err(e) => {
-                let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
-                if let Err(c) = cleanup {
-                    bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
-                }
-                bail!("the detached base worktree has no HEAD: {e}");
-            }
-        };
-        return Ok((GateTree::Scratch(path), at));
+        let dirty = git(checkout, &["status", "--porcelain", "--", gate])
+            .await
+            .map_err(|e| anyhow!("git status in {}: {e}", checkout.display()))?;
+        if !dirty.is_empty() {
+            bail!(
+                "{gate} has local changes in {}: {dirty}",
+                checkout.display()
+            );
+        }
+        // Behind by any commit, the gate or a script it calls may be an old one (#2552).
+        let current = ["merge-base", "--is-ancestor", &remote, "HEAD"];
+        if git(checkout, &current).await.is_ok() {
+            return Ok((GateTree::Checkout, at));
+        }
     }
 
-    let at = git(checkout, &["rev-parse", "--short", "HEAD"])
-        .await
-        .map_err(|e| anyhow!("{} has no HEAD: {e}", checkout.display()))?;
-    if git(checkout, &["merge-base", "--is-ancestor", "HEAD", &remote])
-        .await
-        .is_err()
-    {
-        bail!(
-            "{} is at {at}, which is not on origin/{base} (a PR's branch?): its {gate} is not the base branch's, so it does not judge this PR",
-            checkout.display()
-        );
+    let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
+    let path = parent.join(format!(
+        "merge-gate.base.{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    let name = path.display().to_string();
+    if let Err(e) = git(checkout, &["worktree", "add", "--detach", &name, &remote]).await {
+        // lint-allow(proof): what a failed `worktree add` left at the path this run made up
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        bail!("git worktree add {remote} in {}: {e}", checkout.display());
     }
-    let dirty = git(checkout, &["status", "--porcelain", "--", gate])
-        .await
-        .map_err(|e| anyhow!("git status in {}: {e}", checkout.display()))?;
-    if !dirty.is_empty() {
-        bail!(
-            "{gate} has local changes in {}: {dirty}",
-            checkout.display()
-        );
-    }
-    Ok((GateTree::Checkout, at))
+    let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
+        Ok(at) => at,
+        Err(e) => {
+            let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
+            if let Err(c) = cleanup {
+                bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
+            }
+            bail!("the detached base worktree has no HEAD: {e}");
+        }
+    };
+    Ok((GateTree::Scratch(path), at))
 }
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
@@ -1424,6 +1490,13 @@ async fn run_gate(
     let (tree, at) = gate_tree(&checkout, base, gate)
         .await
         .map_err(|e| e.context(format!("#{}: refused", a.pr)))?;
+    for left in left_trees(&update.with_file_name(GATE_LEFT)) {
+        say(format!(
+            "#{}: an earlier gate's base worktree {} still cannot be removed",
+            a.pr,
+            left.display()
+        ));
+    }
     let gate_root = tree.path(&checkout).to_path_buf();
     let script = gate_root.join(gate);
     if !script.is_file() {
@@ -1470,11 +1543,11 @@ async fn run_gate(
         Err(e) => Err(anyhow!("git rev-parse origin/{base}: {e}")),
     };
     let cleanup = tree.cleanup(&checkout).await;
-    let out = match (out, cleanup) {
+    // A gate's verdict stands whatever became of its tree.
+    let (out, left) = match (out, cleanup) {
         (Err(gate), Err(c)) => bail!("{gate:#}; base worktree cleanup: {c}"),
         (Err(gate), Ok(())) => return Err(gate),
-        (Ok(_), Err(c)) => bail!("#{}: base worktree cleanup: {c}", a.pr),
-        (Ok(out), Ok(())) => out,
+        (Ok(out), cleanup) => (out, cleanup.err()),
     };
     let said = format!(
         "{}{}",
@@ -1494,7 +1567,20 @@ async fn run_gate(
         say(said.clone());
     }
     if !out.status.success() {
-        bail!("#{}: MERGE GATE FAILED ({}){step}", a.pr, out.status);
+        let left = left.map(|c| format!("; base worktree cleanup: {c}"));
+        bail!(
+            "#{}: MERGE GATE FAILED ({}){step}{}",
+            a.pr,
+            out.status,
+            left.unwrap_or_default()
+        );
+    }
+    if let Some(c) = left {
+        say(format!(
+            "#{}: the merge gate passed, and its base worktree {} is left: {c}; a later gate removes it",
+            a.pr,
+            gate_root.display()
+        ));
     }
     Ok(said)
 }
@@ -1582,9 +1668,6 @@ impl Detach<'_> {
     }
 }
 
-/// The lock a gate run holds, in its checkout's git common dir.
-const GATE_LOCK: &str = "agent-fleet-merge.lock";
-
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
 const BATCH_LOCK: &str = "agent-fleet-batch.lock";
 
@@ -1630,16 +1713,6 @@ impl UpdateFirst {
     }
 }
 
-/// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
-pub(crate) async fn gate_running(checkout: &Path) -> bool {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let Ok(common) = git(checkout, &args).await else {
-        return false;
-    };
-    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
-    crate::lock::is_held(&PathBuf::from(common).join(GATE_LOCK))
-}
-
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
@@ -1659,6 +1732,9 @@ async fn main_gate(
         .with_context(|| format!("#{n}: cannot tell whether {base} is red"))?;
     for note in &ci.unread {
         say(format!("#{n}: CI of {base}: {note}"));
+    }
+    for lifted in &ci.lifted {
+        say(format!("#{n}: {base}: {}", lifted.says()));
     }
     let reds = ci.red;
     if reds.is_empty() {
@@ -1958,20 +2034,27 @@ struct Admitted {
     proven: HashSet<String>,
 }
 
+/// An unread STOP or HOLD to the caller about this PR.
+fn brake(a: &Ask<'_>, state: Option<&crate::state::State>) -> Result<()> {
+    if let (Some(s), Some(me)) = (state, a.caller)
+        && let Some((id, m)) = s.unread_brake(a.repo, a.pr, me)
+    {
+        bail!(
+            "#{}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
+            a.pr,
+            m.kind,
+            m.from
+        );
+    }
+    Ok(())
+}
+
 /// Every rule of one PR that needs no gate: the head asked for, no brake, the verdict, the
 /// review due and the pins.
 async fn admit(a: &Ask<'_>, pr: &Pr, say: &(dyn Fn(String) + Sync)) -> Result<Admitted> {
     let n = a.pr;
     head_matches(&pr.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
-    if let (Some(s), Some(me)) = (a.hub, a.caller)
-        && let Some((id, m)) = s.unread_brake(a.repo, n, me)
-    {
-        bail!(
-            "#{n}: an unread {} from {} stops this merge ({id}): `agent-fleet read` it, then retry",
-            m.kind,
-            m.from
-        );
-    }
+    brake(a, a.hub)?;
     let head = pr.head.clone();
     let mut cfg = base_config(a.gh, a.repo, &pr.base, a.machine).await?;
     // The worker's repository defines the worker and reviewer profiles `review::want` reads;
@@ -2021,6 +2104,12 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
+    if let Some(server) = crate::forge::onedev_of(a.repo) {
+        if covered.is_some() {
+            bail!("#{n}: no batch on OneDev: merge one pull request at a time");
+        }
+        return onedev::run(a, &server, detach, say).await;
+    }
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.
     if pr.state == "MERGED" && head_matches(&pr.head, a.sha).is_ok() {
@@ -5243,6 +5332,181 @@ prefix = \"s-\"
             config_of(src).is_err(),
             "a repository file refuses [merge.repos]"
         );
+    }
+
+    /// #2552: the gate or a script it calls must be the base branch's as it is now.
+    #[tokio::test]
+    async fn a_checkout_behind_its_base_is_judged_from_a_detached_base_worktree() {
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let dir = &f.dir.path().canonicalize().unwrap();
+        let d = dir.display();
+        let co = dir.join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        sh(dir, &["init", "-q", "--bare", "origin"]);
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let gate = format!(
+            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\nexec ./step.sh\n"
+        );
+        let step =
+            |name: &str| format!("#!/bin/sh\necho {name} > {d}/step\n[ ! -f {d}/gate-red ]\n");
+        crate::write_script(&co.join("gate.sh"), &gate);
+        crate::write_script(&co.join("step.sh"), &step("old"));
+        sh(&co, &["add", "gate.sh", "step.sh"]);
+        sh(&co, &["commit", "-qm", "gate"]);
+        crate::write_script(&co.join("step.sh"), &step("new"));
+        sh(&co, &["commit", "-qam", "only the script the gate calls"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        let merge = async || {
+            for name in ["merged", "step", "gate-pwd"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            f.run(H, None).await
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let left = || {
+            let listed = sh(&co, &["worktree", "list", "--porcelain"]);
+            let there = std::fs::read_dir(dir).unwrap().any(|e| {
+                let name = e.unwrap().file_name();
+                name.to_string_lossy().starts_with("merge-gate.base.")
+            });
+            there || listed.contains("merge-gate.base.")
+        };
+
+        // Behind: passing and failing, the base tip's script judges, and no tree is left.
+        let tip = sh(&co, &["rev-parse", "--short", "origin/main"]);
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert_eq!(read("step"), "new\n");
+        assert!(read("gate-pwd").contains("merge-gate.base."));
+        assert!(
+            said.iter()
+                .any(|l| l.contains(&format!("at {})", tip.trim()))),
+            "{said:?}"
+        );
+        assert!(!left());
+        f.put("gate-red", "");
+        let (r, _) = merge().await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
+        assert!(!left());
+        std::fs::remove_file(dir.join("gate-red")).unwrap();
+
+        // Stopped with its gate running: the next gate removes the tree.
+        f.put("gate-stays", "");
+        let started = async {
+            while !dir.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            out = merge() => panic!("the gate ended: {out:?}"),
+            () = started => {}
+        }
+        assert!(left());
+        std::fs::remove_file(dir.join("gate-stays")).unwrap();
+        while ownerless(&co.join(".git").join(GATE_NOTE)).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert!(!left());
+
+        // Behind with the gate changed here: refused, not judged from another tree.
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
+        let (r, _) = merge().await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("local changes"));
+        sh(&co, &["checkout", "-q", "gate.sh"]);
+
+        // At the base tip: the checkout itself.
+        sh(&co, &["merge", "-q", "--ff-only", "origin/main"]);
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert_eq!(read("gate-pwd"), format!("{}\n", co.display()));
+        assert!(!left());
+
+        // Ahead, then aside: refused, and no gate runs.
+        for back in ["HEAD", "HEAD~1"] {
+            sh(&co, &["reset", "-q", "--hard", back]);
+            sh(&co, &["commit", "-q", "--allow-empty", "-m", "own"]);
+            let (r, _) = merge().await;
+            assert!(format!("{:#}", r.unwrap_err()).contains("is not on origin/main"));
+            assert_eq!(read("gate-pwd"), "");
+            assert!(!left());
+        }
+    }
+
+    /// #2552: a tree that cannot be removed changes no verdict, and is not forgotten.
+    #[tokio::test]
+    async fn a_base_worktree_that_cannot_be_removed_keeps_the_verdict_and_goes_later() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root removes what permissions protect.
+        // SAFETY: geteuid only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let dir = &f.dir.path().canonicalize().unwrap();
+        let d = dir.display();
+        let co = dir.join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        crate::write_script(
+            &co.join("gate.sh"),
+            &format!(
+                "#!/bin/sh\n[ ! -f {d}/stuck ] || {{ mkdir -p locked/in; chmod 500 locked; pwd >> {d}/trees; }}\n[ ! -f {d}/red ]\n"
+            ),
+        );
+        git_checkout(&co);
+        sh(&co, &["checkout", "-q", "-b", "other"]);
+        let merge = async || {
+            for name in ["merged", "gated"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            f.run(H, None).await
+        };
+        let trees = || -> Vec<PathBuf> {
+            let listed = std::fs::read_to_string(dir.join("trees")).unwrap();
+            listed.lines().map(PathBuf::from).collect()
+        };
+        let note = co.join(".git").join(GATE_LEFT);
+
+        f.put("stuck", "");
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        let first = trees().remove(0);
+        assert!(first.exists());
+        let why = format!("base worktree {} is left: ", first.display());
+        assert!(said.iter().any(|l| l.contains(&why)), "{said:?}");
+        assert_eq!(left_trees(&note), std::slice::from_ref(&first));
+
+        f.put("red", "");
+        let (r, _) = merge().await;
+        let e = format!("{:#}", r.unwrap_err());
+        let second = trees().remove(1);
+        assert!(e.contains("MERGE GATE FAILED"), "{e}");
+        assert!(e.contains(&second.display().to_string()), "{e}");
+        std::fs::remove_file(dir.join("red")).unwrap();
+
+        // Still unremovable: named, and no gate is stopped by them.
+        std::fs::remove_file(dir.join("stuck")).unwrap();
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        for tree in [&first, &second] {
+            let named = format!("{} still cannot be removed", tree.display());
+            assert!(said.iter().any(|l| l.contains(&named)), "{said:?}");
+        }
+
+        for tree in [&first, &second] {
+            let locked = tree.join("locked");
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert!(!first.exists() && !second.exists());
+        assert!(left_trees(&note).is_empty());
     }
 
     #[tokio::test]

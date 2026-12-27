@@ -148,9 +148,14 @@ pub(super) async fn run(
         matches!(last, Seen::Card { .. } | Seen::Failed(_)).then_some(())
     })
     .await;
-    if let Some(why) = last.why_not() {
+    let now = state(ctx).await;
+    let why = match (&last, now) {
+        (Seen::Failed(Some(words)), Some(now)) => Some(failed_words(&now, &task, words)),
+        _ => last.why_not(),
+    };
+    if let Some(why) = why {
         let stale = stale && !matches!(last, Seen::Failed(_));
-        return Err(Halt::failed(
+        return Err(Halt::failed_alone(
             format!("the test did not pass: {why}"),
             next_step(stale, limit),
         ));
@@ -304,6 +309,28 @@ pub(super) enum Seen {
     },
     /// It ended otherwise: the report's words, when there is one.
     Failed(Option<String>),
+}
+
+/// Why a test whose report is `words` did not pass, in the coordinator's words: a report that
+/// is a card's id is said as what the card says, never as the id.
+fn failed_words(state: &State, task: &str, words: &str) -> String {
+    let report = words.trim();
+    let Some(card) = state.asks.get(report).map(AskState::ask) else {
+        return match ulid::Ulid::from_string(report) {
+            Ok(_) => "the coordinator reported a card that is not there".into(),
+            Err(_) => format!("the coordinator reported: {}", crate::ui::visible(words)),
+        };
+    };
+    let why = match agents(state, task).is_empty() {
+        true => "no agent is on the test's task",
+        false => "the coordinator's card does not count for this test",
+    };
+    let said = card.context.as_deref().unwrap_or(&card.question);
+    let said: Vec<&str> = said.lines().map(|l| l.trim_start_matches("- ")).collect();
+    format!(
+        "{why}; the card says: {}",
+        crate::ui::visible(&said.join(" "))
+    )
 }
 
 /// What `state` says of the test handed in as `task`.
@@ -525,6 +552,9 @@ mod tests {
         started(&mut s, &task);
         let other = card(&mut s, A);
         tell(&mut s, ROOT, "human:board", "DONE", &task, &other);
+        let said = failed_words(&s, &task, &other);
+        assert!(!said.contains(&other), "{said}");
+        assert!(said.contains("does not count"), "{said}");
         assert_eq!(seen(&s, &task), Seen::Failed(Some(other)));
 
         let mut s = handed_in().0;
@@ -673,6 +703,12 @@ mod tests {
         let end = seen(&s, &task);
         assert_eq!(end, Seen::Failed(Some("I could not do it".into())));
         assert!(end.why_not().unwrap().ends_with("I could not do it"));
+        assert_eq!(
+            failed_words(&s, &task, "I could not do it"),
+            "the coordinator reported: I could not do it"
+        );
+        let gone = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert!(!failed_words(&s, &task, gone).contains(gone));
     }
 
     #[test]
