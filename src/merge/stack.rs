@@ -78,18 +78,15 @@ const ALONE: [&str; 4] = [
     ".agent-fleet/rebuild.sh",
 ];
 
-/// The reducer's inputs, as `scripts/merge-gate.sh` names them for its replay.
-const REDUCER: [&str; 4] = [
-    "src/state.rs",
-    "src/state/",
-    "src/event.rs",
-    "src/idle_state.rs",
-];
+/// The reducer's inputs: the list `scripts/merge-gate.sh` replays for, as this program was built
+/// with it. It only shapes a batch; the gate reads the base tip's own.
+const REDUCER: &str = include_str!("../../scripts/replay-files.txt");
 
 fn in_reducer(file: &str) -> bool {
     REDUCER
-        .iter()
-        .any(|p| file == *p || (p.ends_with('/') && file.starts_with(p)))
+        .lines()
+        .filter(|p| !p.is_empty() && !p.starts_with('#'))
+        .any(|p| file == p || (p.ends_with('/') && file.starts_with(p)))
 }
 
 /// The trees of the stack on each side of one PR.
@@ -1477,12 +1474,17 @@ esac
 
     #[test]
     fn the_reducer_paths_are_the_merge_gates() {
-        let names: Vec<String> = REDUCER
-            .iter()
-            .map(|p| p.trim_start_matches("src/").replace('.', "\\."))
-            .collect();
-        let line = format!("reducer='^src/({})'", names.join("|"));
         let gate = include_str!("../../scripts/merge-gate.sh");
-        assert!(gate.lines().any(|l| l == line), "{line}");
+        assert!(gate.contains("$base_tip:scripts/replay-files.txt"));
+        for listed in [
+            "src/state.rs",
+            "src/state/a.rs",
+            "src/handoff/x.rs",
+            "src/proof.rs",
+        ] {
+            assert!(in_reducer(listed), "{listed}");
+        }
+        assert!(!in_reducer("src/stateful.rs"));
+        assert!(!in_reducer("# A change of one of these"));
     }
 }
