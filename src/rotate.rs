@@ -5,6 +5,7 @@
 use crate::mux::Mux;
 pub(crate) use crate::platform::started_exact as process_started;
 use crate::program::start::rotates;
+use crate::stuck::InBox;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -1748,8 +1749,10 @@ async fn clear_box(
     kind: &str,
     tells: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
-    let Some(text) = crate::stuck::box_text(sock, pane, kind).await? else {
-        return Ok(());
+    let text = match crate::stuck::in_box(sock, pane, kind).await? {
+        None => return Ok(()),
+        Some(InBox::SessionList) => bail!("{pane} shows the program's list of sessions"),
+        Some(InBox::Text(text)) => text,
     };
     if !crate::tell::our_ring(&text, |id| tells.is_some_and(|t| t.contains(id))) {
         bail!("its input box holds unsent text in {pane}");
@@ -1762,7 +1765,7 @@ async fn clear_box(
         json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
     )
     .await?;
-    if crate::stuck::box_text(sock, pane, kind).await?.is_some() {
+    if crate::stuck::in_box(sock, pane, kind).await?.is_some() {
         bail!("a doorbell of the fleet still stands unsent in {pane}");
     }
     Ok(())
@@ -3110,6 +3113,10 @@ mod tests {
             }
             let text = match self.dialog_up() {
                 false => match boxed {
+                    // The list of sessions, its box empty.
+                    Some(t) if t.contains("Needs input") => {
+                        format!("\x1b[0m{t}\n{rule}\n❯ \n{rule}\n")
+                    }
                     Some(t) => format!("\x1b[0m{rule}\n❯ {t}\n{rule}\n"),
                     None => "❯ \n".to_string(),
                 },
@@ -3127,7 +3134,8 @@ mod tests {
     #[tokio::test]
     async fn exit_is_typed_only_into_an_empty_box() {
         let ours = "[fleet lead→coordinator] OK r#1: go (ack 01A)";
-        for (boxed, exits) in [("half a thought", false), (ours, true)] {
+        let list = "x\n  Needs input\n  Working\n  Completed";
+        for (boxed, exits) in [("half a thought", false), (list, false), (ours, true)] {
             let pane = Pane {
                 boxed: Mutex::new(Some(boxed.into())),
                 ..Pane::default()

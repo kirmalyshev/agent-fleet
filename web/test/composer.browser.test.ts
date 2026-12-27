@@ -232,7 +232,7 @@ test1440('a pane that is only read has a composer and nothing to read back', asy
   await page.mouse.wheel(0, -200);
   await page.waitForTimeout(300);
   assert.equal(pane.asked(), 0);
-  await page.getByText('Orca: the screen is read about once a second.').waitFor();
+  await page.getByText('The screen is read about once a second.').waitFor();
 });
 
 test390('a phone reads the output wrapped, brought up to date no more often than its limit, and can see the screen', async page => {

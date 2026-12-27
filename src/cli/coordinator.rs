@@ -793,7 +793,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
         for (slug, read) in reds {
             match read {
-                Ok(Some((branch, ci))) => {
+                Ok(Some((branch, mut ci))) => {
+                    red_main::gone::dismiss(&state, slug, &mut ci);
                     for note in &ci.unread {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::state::TELL_DIGEST;
+use crate::stuck::InBox;
 use crate::tell::MailState;
 
 /// The cause of the card about the held box of an agent: `box:<agent>@<host>`.
@@ -197,10 +198,10 @@ impl Host {
             return None;
         }
         if let Some(kind) = state.agents.get(agent).and_then(|a| a.kind.as_deref())
-            && let Some(text) = crate::stuck::box_text(&self.cfg.mux, &pane, kind)
+            && let Some(held) = crate::stuck::in_box(&self.cfg.mux, &pane, kind)
                 .await
                 .ok()?
-            && !our_ring(state, &text)
+            && !matches!(&held, InBox::Text(t) if our_ring(state, t))
         {
             return None;
         }

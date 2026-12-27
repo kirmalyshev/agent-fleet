@@ -733,23 +733,52 @@ pub async fn holding(
     head: &str,
     reds: &[Red],
 ) -> (Vec<Red>, Vec<String>) {
-    match gone_past(bin, repo, base, head, reds).await {
-        Ok(past) => {
-            let holds = reds
-                .iter()
-                .filter(|r| !past.iter().any(|(w, _)| *w == r.workflow));
-            (
-                holds.cloned().collect(),
-                past.into_iter().map(|(_, line)| line).collect(),
-            )
+    // Those whose workflow is gone for good first (#2628): no file of the change matters there.
+    let mut left = Vec::new();
+    let mut said = Vec::new();
+    for red in reds {
+        match gone::removed_after(bin, repo, base, red).await {
+            Ok(Some(by)) => said.push(format!(
+                "goes past the red {} (run {}): {} removed its workflow file, after the failed {}, and no workflow of that name is on {base}",
+                red.workflow,
+                red.run,
+                short(&by),
+                short(&red.failed[0])
+            )),
+            Ok(None) => left.push(red.clone()),
+            Err(e) => {
+                said.push(format!(
+                    "cannot tell whether the workflow of the red {} was removed, so it holds: {e:#}",
+                    red.workflow
+                ));
+                left.push(red.clone());
+            }
         }
-        Err(e) => (
-            reds.to_vec(),
-            vec![format!(
-                "cannot tell what a red {base} concerns, so it holds: {e:#}"
-            )],
-        ),
     }
+    if left.is_empty() {
+        return (left, said);
+    }
+    match gone_past(bin, repo, base, head, &left).await {
+        Ok(past) => {
+            left.retain(|r| !past.iter().any(|(w, _)| *w == r.workflow));
+            said.extend(past.into_iter().map(|(_, line)| line));
+        }
+        Err(e) => said.push(format!(
+            "cannot tell what a red {base} concerns, so it holds: {e:#}"
+        )),
+    }
+    (left, said)
+}
+
+/// The text of the workflow file `name` on `base`.
+async fn workflow_file(bin: &str, repo: &str, base: &str, name: &str) -> Result<String> {
+    let file = format!(
+        "repos/{repo}/contents/.github/workflows/{}?ref={}",
+        crate::merge::enc(name),
+        crate::merge::enc(base)
+    );
+    let accept = "Accept: application/vnd.github.raw+json";
+    crate::forge::github::text(bin, &["api", "-H", accept, &file]).await
 }
 
 /// `(workflow, why)` for each red the changes `base...head` cannot reach.
@@ -785,9 +814,7 @@ async fn gone_past(
         .lines()
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
     {
-        let file = format!("{folder}/{}?ref={base_ref}", crate::merge::enc(name));
-        let accept = "Accept: application/vnd.github.raw+json";
-        texts.push(crate::forge::github::text(bin, &["api", "-H", accept, &file]).await?);
+        texts.push(workflow_file(bin, repo, base, name).await?);
     }
     let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds
