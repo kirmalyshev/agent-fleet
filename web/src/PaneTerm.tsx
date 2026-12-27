@@ -309,12 +309,17 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
 
   useEffect(() => setUnsent([]), [agent]);
 
+  // The terminal is made anew under the one who types, as when the system turns dark: the new one
+  // takes the keys, else the letters typed on work the page's shortcuts (#2719).
+  const hadKeys = useRef(false);
+
   useEffect(() => {
     if (!code) return;
     const term = new code.Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false, disableStdin: isRemote});
     const colours = mode === 'light' ? new LightColours() : null;
     prepare(term, code);
     term.open(host.current!);
+    if (hadKeys.current) term.focus();
     // Once there is a box to fit into: the first frame may be drawn before the font comes.
     let isFramed = false;
     const unfollow = followFont(term, () => isFramed && fit());
@@ -548,6 +553,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       clearTimeout(turn);
       socket.close();
       unfollow();
+      hadKeys.current = !!host.current?.contains(document.activeElement);
       term.dispose();
     };
   }, [code, agent, token, mode, isAndroid, isRemote, tries]);

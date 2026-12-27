@@ -249,8 +249,23 @@ pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
+
+/// The user `pid` runs as; `None` when it cannot be told, and everywhere but Linux.
+pub(crate) use os::owner;
+
+/// A unix socket a process listens on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listening {
+    /// As it was bound, also once the file is gone.
+    pub path: String,
+    /// The other sockets of that path: each connection to it, taken or still waiting.
+    pub connected: usize,
+}
+
 /// Who listens on a TCP port of this machine.
 pub(crate) use os::listener;
+/// The unix sockets `pid` listens on, as the kernel says; `None` where it does not say.
+pub(crate) use os::listening;
 
 /// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
 /// read, and on macOS, which reports neither.

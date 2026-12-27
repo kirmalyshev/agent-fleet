@@ -38,7 +38,7 @@ A full `cargo test` then fails in `this_test_binary_was_built_from_this_tree`; a
 A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in the tree's
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
-`scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
+`scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902) and refuses an added conflict marker in any text file; CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
@@ -299,6 +299,7 @@ installers goes there.
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
 | `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
+| `src/retire/mux_left.rs` | #2567: the tmux server a retired agent left in its scratch, with what its panes run: ended only when every part is proved, else named. |
 | `src/retire/kept.rs` | What only a tree's reflog holds, written to a bundle before the retire takes the tree (#1891), and what a noted bundle still holds. |
 | `src/retire/serve.rs` | The host's side: each `retire.requested` run and answered once, with its durable journal, and `trees.requested` asked of and answered by the other hosts. |
 | `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the two moves (an answer; `began`, a newer life), which outcomes mean retired. |
@@ -467,7 +468,10 @@ halves in one.
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
 under way, or the build was not started; its summary says which), then at the run of `Release
 build` on `release-candidate/<version>`, which builds and publishes. Once the release is out,
-`Homebrew` and `Desktop app` are runs of their own on the tag, and each can fail by itself.
+`Homebrew` and `Desktop app` are runs of their own on the tag, and each can fail by itself. A
+mended proof is tried before the next release with `gh workflow run homebrew.yml --ref <branch> -f
+version=<version>`: the proof alone, with that branch's script, for the release the tap holds; the
+tap is not touched.
 
 A job that failed for no fault of the commit (a flaky test, a runner) is run again with
 `gh run rerun <run> --failed`, or the button is pressed again while nothing is published. Without

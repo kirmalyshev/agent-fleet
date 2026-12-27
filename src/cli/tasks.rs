@@ -1072,6 +1072,7 @@ where
                 Known::AskWithdrawn(AskWithdrawn {
                     answer,
                     reason: reason.clone(),
+                    standing: None,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {
