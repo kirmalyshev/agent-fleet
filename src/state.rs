@@ -42,6 +42,7 @@ pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 #[allow(unused_imports)]
 pub(crate) use load::{SETTLE_KINDS, WAIT_KINDS};
 pub use restarts::Restart;
+pub(crate) use retire_hand::{YES, retire_question};
 
 mod asks;
 mod batches;
@@ -66,6 +67,7 @@ mod proofs;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
+mod retire_hand;
 mod spawns;
 mod succession;
 mod sweeps;
@@ -466,7 +468,8 @@ pub struct Host {
     /// (#2227): a sentence for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away: Option<String>,
-    /// No `gh` there can check a downloaded program, so the host builds (#2374): its sentence.
+    /// What stands in that host's update, as it says it: nothing proved to take (#2696), or it
+    /// builds where it would download (#2374).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_check: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
@@ -524,7 +527,7 @@ pub struct KnownProgram {
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
 pub const MUX_SUBJECT: &str = "presence";
-/// The kind of a `HostStats.recent` entry saying no `gh` there can check a downloaded program.
+/// The kind of the `HostStats.recent` entry saying what stands in that host's update.
 pub const NO_CHECK: &str = "download";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
@@ -3142,10 +3145,11 @@ impl State {
                     break 'ask;
                 }
                 let life = self.agents.get(&d.agent).map(|a| a.life.clone());
-                self.retires.insert(
-                    e.id.clone(),
-                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life),
-                );
+                let mut asked =
+                    Retire::requested(d.clone(), e.actor.id.clone(), e.project.clone(), ts, life);
+                // `re` also carries other things; a card only when it is a retire's (#2674).
+                asked.card = e.re.clone().filter(|re| self.is_retire_card(re, &d.agent));
+                self.retires.insert(e.id.clone(), asked);
             }
             Known::RetireResult(d) => {
                 let release =
