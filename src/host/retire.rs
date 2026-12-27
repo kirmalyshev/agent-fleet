@@ -3270,7 +3270,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        let old = chrono::Utc::now() - chrono::Duration::hours(8);
+        // Minutes, not hours: only an unreadable process started since the tree keeps it.
+        let old = chrono::Utc::now() - chrono::Duration::minutes(3);
         let failed = |name: &str, repo: &str, error: &str| {
             let agent = format!("agent:h/s/{name}");
             let req: SpawnRequested = serde_json::from_value(json!({
@@ -3314,13 +3315,7 @@ mod tests {
                 .current_dir(&co)
                 .status();
             assert!(ok.unwrap().success());
-            let gitdir = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(gitdir.join("commondir"))
-                .unwrap()
-                .set_modified((old + made).into())
-                .unwrap();
+            crate::sweep::made_then(&wt, (old + made).into());
             (wt, co.to_string_lossy().into_owned())
         };
         let soon = chrono::TimeDelta::minutes(1);
@@ -3392,7 +3387,7 @@ mod tests {
         host.retire_dead(
             &mut by_lead,
             &made,
-            Duration::from_secs(3600),
+            Duration::from_secs(60),
             false,
             |_: &str| vec![],
         )
@@ -4733,6 +4728,11 @@ mod tests {
         let (_co7, wt7) = repo_tree(&out_root.path().canonicalize().unwrap(), "out");
         crate::sweep::mark(&wt7.to_string_lossy(), dv);
         let (_co8, wt8) = repo_tree(&out_root.path().canonicalize().unwrap(), "bare");
+        // All made now, inside dv's stretch: an age read as 30 days would let any unreadable
+        // process started since keep them, and the asserts below would not run.
+        for t in [&wt, &wt2, &wt3, &wt4, &wt5, &wt6, &wt7, &wt8] {
+            crate::sweep::made_then(t, std::time::SystemTime::now());
+        }
         let old = chrono::Utc::now() - chrono::Duration::hours(8);
         let host_actor = || Actor {
             kind: ActorKind::Host,
