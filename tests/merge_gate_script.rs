@@ -1137,6 +1137,21 @@ fn a_changed_script_runs_the_tests_that_name_it() {
     assert!(args.contains(" a::t"), "{args}");
 }
 
+/// A list of tests/ runs the test that reads it; one no code names still runs everything.
+#[test]
+fn a_changed_list_of_tests_runs_the_test_that_names_it() {
+    let base = [("tests/y.rs", "const L: &str = \"names.txt\";\n")];
+    // It names itself, which is no test.
+    let (ok, out, err, args) = short_gate(&base, &[("tests/names.txt", "names.txt\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    assert!(!out.contains("whole suite: "), "{out}");
+    assert!(args.contains("--test y "), "{args}");
+    let (ok, out, err, _) = short_gate(&base, &[("tests/lone.txt", "lone.txt\n")], &[], &[]);
+    assert!(ok, "{out}{err}");
+    let said = "whole suite: tests/lone.txt is named by no test";
+    assert!(out.contains(said), "{out}");
+}
+
 #[test]
 fn a_changed_workflow_runs_ci_workflow_and_the_tests_that_name_it() {
     let base = [

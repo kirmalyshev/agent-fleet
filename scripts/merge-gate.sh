@@ -454,6 +454,10 @@ pick() {
         tests/*/main.rs) t=${f#tests/}; [ ! -f "$f" ] || targets="$targets ${t%/main.rs}" ;;
         tests/*/*) why="$f is shared by the tests of tests/" ;;
         tests/*.rs) t=${f#tests/}; [ ! -f "$f" ] || targets="$targets ${t%.rs}" ;;
+        # A list a test reads (`tests/*.txt`): the tests that name it. No code naming it: all.
+        tests/*)
+            run_named "$f"
+            case $named in *.rs*) ;; *) [ -n "$by" ] || why="$f is named by no test" ;; esac ;;
         # The guard of the schema covers it.
         schema/*) ;;
         # A workflow or an action runs every test of the workflows, as one may build the name it
