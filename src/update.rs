@@ -3272,6 +3272,21 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             for include in ["include_str!(", "include_bytes!("] {
                 for (at, _) in code.match_indices(include) {
                     let arg = code[at + include.len()..].trim_start();
+                    // A file of the board page: `build.rs` names its folder, `src` or a copy
+                    // of it that is built from `web/`.
+                    let named = arg.strip_prefix("concat!(").and_then(|a| {
+                        a.trim_start()
+                            .strip_prefix("env!(\"AGENT_FLEET_PAGE_DIR\"),")
+                    });
+                    if let Some(named) = named {
+                        let file = named
+                            .trim_start()
+                            .strip_prefix("\"/")
+                            .and_then(|a| a.split_once('"'));
+                        let (file, _) = file.expect("a file of the page");
+                        assert!(affects_binary(&format!("src/{file}")), "{file}");
+                        continue;
+                    }
                     let path = arg.strip_prefix('"').and_then(|a| a.split_once('"'));
                     let (path, _) = path.unwrap_or_else(|| {
                         panic!("{module}: write the path of {include}…) as one string")

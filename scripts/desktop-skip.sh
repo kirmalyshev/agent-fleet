@@ -37,7 +37,8 @@ for file in $changed; do
   # The app's tests: the board's title, and the fleet's version.
   "linux web/index.html" | "linux src/board-next.html" | "linux Cargo.toml") run "it reads $file" ;;
   # What the carried agent-fleet is built with. Its source alone never started this workflow.
-  "bundle-linux Cargo.toml" | "bundle-linux Cargo.lock" | "bundle-linux build.rs" | "bundle-linux src/version.rs")
+  "bundle-linux Cargo.toml" | "bundle-linux Cargo.lock" | "bundle-linux build.rs" | "bundle-linux src/version.rs" | "bundle-linux src/page_source.rs" | \
+    "bundle-linux scripts/check-page.sh")
     run "it reads $file"
     ;;
   # The pinned Bun, which bundles.

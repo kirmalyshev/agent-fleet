@@ -67,6 +67,8 @@ mod mask;
 mod merge;
 mod mux;
 mod orphanpr;
+#[cfg(test)]
+mod page_source;
 mod pane;
 mod pane_input;
 mod pane_setup;
@@ -258,6 +260,9 @@ fn main() -> Result<()> {
     let _log = daemon_log::AtEnd;
     run(matches, cli).inspect_err(daemon_log::failed)
 }
+
+/// Which page this program embeds (#2006), in words the builds that ship look for in the file.
+const PAGE: &str = concat!("agent-fleet-page:", env!("AGENT_FLEET_PAGE_FROM"));
 
 #[tokio::main]
 async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
@@ -1354,6 +1359,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             }
         }
         Cmd::Doctor { json, apply, .. } => {
+            // A program that was built with the page git holds may lack what its sources have.
+            if !*json && std::hint::black_box(PAGE).ends_with("spare") {
+                println!(
+                    "this program has the board page kept in git, not one built from web/: \
+                     `bun run build` in web/, then build again"
+                );
+            }
             let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
             let path = std::env::var_os("PATH").unwrap_or_default();

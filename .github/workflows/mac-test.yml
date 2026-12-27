@@ -20,6 +20,7 @@ jobs:
     outputs:
       started: ${{ steps.started.outputs.started }}
     env:
+      AGENT_FLEET_PAGE: built
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
       # As `build-macos` builds, so that its cache fits.
@@ -39,6 +40,10 @@ jobs:
         of: build-macos
       timeout-minutes: 5
       continue-on-error: true
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
     - name: Run tests
       timeout-minutes: 40
       run: cargo test --verbose
