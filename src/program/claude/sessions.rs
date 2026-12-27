@@ -109,6 +109,11 @@ fn records(folder: &Path) -> Result<Records> {
                     }
                     bail!("{}: {job} names no session", roster.display());
                 };
+                // One that still waits for work has no conversation, and writes nothing.
+                if source == "spare" {
+                    out.live.retain(|l| l.session != session);
+                    continue;
+                }
                 // `slash` is the program moving a session; `shell` is a person's own `--bg`. A
                 // move names the old transcript; `/fork` names a copy of its own.
                 if source == "slash"
@@ -136,7 +141,8 @@ fn records(folder: &Path) -> Result<Records> {
             }
         }
     }
-    for job in entries(&folder.join("jobs"))? {
+    // Beside the jobs' folders there are files of its own (`pins.json`).
+    for job in entries(&folder.join("jobs"))?.iter().filter(|j| j.is_dir()) {
         let Some(state) = read(&job.join("state.json"))? else {
             continue;
         };

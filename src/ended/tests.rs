@@ -74,11 +74,13 @@ impl Folder {
             folder_set: Some(self.0.path().display().to_string()),
             program: self.0.path().join("claude"),
             sees_shells: true,
+            marks: BTreeMap::new(),
         }
     }
 
     fn answer(&self, pane: bool) -> Answer {
-        judge(&self.held(1000), pane, &self.records().unwrap(), |_| true)
+        let records = self.records().unwrap();
+        judge(&self.held(1000), pane, &records, |_| true, |_| false)
     }
 
     /// Who holds the conversation outside the pane: `(job, moved, at rest)`.
@@ -150,6 +152,65 @@ fn a_copy_that_was_not_moved_is_left_alone() {
     assert_eq!(f.answer(false), Answer::Ended);
 }
 
+/// A session born from a tell typed into the program's list (#2617), or a person's own, which
+/// carries this pane's name.
+#[test]
+fn a_stranger_under_the_pane_s_name_is_still_there_and_not_to_be_ended() {
+    let f = Folder::new();
+    f.session(1003, PERSON, "bg", "idle");
+    f.roster(&[(PERSON, 1003, "fleet", String::new())]);
+    let held = f.held(1000);
+    let answer = judge(&held, false, &f.records().unwrap(), |_| true, |_| true);
+    let Answer::Still { elsewhere, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(elsewhere[0].stranger);
+    let why = may_end(&elsewhere, &[], SystemTime::now()).unwrap_err();
+    assert!(why.to_string().contains("claude stop 7503a6f0"), "{why}");
+}
+
+/// A spare worker waits for work: it is no conversation.
+#[test]
+fn a_spare_worker_is_no_session() {
+    let f = Folder::new();
+    f.session(1004, B, "bg", "idle");
+    f.roster(&[(B, 1004, "spare", String::new())]);
+    assert_eq!(f.records().unwrap().live, Vec::new());
+}
+
+#[test]
+fn a_name_is_the_pane_of_the_same_server_or_the_agent() {
+    let of = |vars: &[(&str, &str)]| {
+        marks(|k| {
+            let found = vars.iter().find(|(name, _)| *name == k);
+            found.map(|(_, v)| v.to_string())
+        })
+    };
+    let pane = of(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", "/c/h.sock"),
+    ]);
+    assert!(same_name(&pane, &pane));
+    let elsewhere = of(&[
+        ("HERDR_PANE_ID", "w1:p1"),
+        ("HERDR_SOCKET_PATH", "/c/sessions/web/herdr.sock"),
+    ]);
+    assert!(!same_name(&pane, &elsewhere));
+    assert!(!same_name(&pane, &of(&[("HERDR_PANE_ID", "w1:p2")])));
+    let tmux = of(&[("TMUX_PANE", "%1"), ("TMUX", "/s,1,0")]);
+    assert!(same_name(
+        &tmux,
+        &of(&[("TMUX_PANE", "%1"), ("TMUX", "/s,9,2")])
+    ));
+    assert!(!same_name(
+        &tmux,
+        &of(&[("TMUX_PANE", "%1"), ("TMUX", "/o,1,0")])
+    ));
+    let agent = of(&[("AGENT_FLEET_AGENT", "agent:h/s/coordinator")]);
+    assert!(same_name(&agent, &agent));
+    assert!(!same_name(&of(&[]), &of(&[])), "no mark is no name");
+}
+
 /// `--resume S --bg` after the old one ended: a person holds the session itself.
 #[test]
 fn a_person_in_the_session_itself_is_still_there_and_not_to_be_ended() {
@@ -183,6 +244,9 @@ fn the_pane_s_own_process_counts_until_it_is_gone() {
 #[test]
 fn a_record_that_cannot_be_read_is_not_known_and_a_missing_one_is_none() {
     let f = Folder::new();
+    assert_eq!(f.records().unwrap(), Records::default());
+    // Claude Code keeps files of its own beside the jobs' folders.
+    f.write("jobs/pins.json", json!([]));
     assert_eq!(f.records().unwrap(), Records::default());
     f.session(1001, A, "bg", "idle");
     let why = f.records().unwrap_err().to_string();
@@ -291,17 +355,51 @@ async fn end_leaves_a_session_in_a_turn() {
 async fn end_leaves_a_session_whose_shell_just_started() {
     let own = "c11cbe11-0000-4000-8000-000000000001";
     let (f, _worker) = moved(own, "none", "idle");
-    // Its parent is not the session's: it is found by what it carries.
-    let shell = Stand::new(Some(("CLAUDE_CODE_SESSION_ID", own)));
+    // Re-parented like a shell whose session was moved: found by what it carries.
+    let pid_file = f.0.path().join("shell.pid");
+    let started = Command::new("sh")
+        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $! >\"$0\""])
+        .arg(&pid_file)
+        .env("CLAUDE_CODE_SESSION_ID", own)
+        .status()
+        .unwrap();
+    assert!(started.success());
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let shell = Adopted(pid);
     // macOS may hide the environment of a system program: then there is nothing to see here.
-    if platform::environ(shell.0.id()).is_none() {
+    if platform::environ(shell.0).is_none() {
         return;
     }
     let mut held = f.held(1);
     held.session = own.into();
     let why = end(&held).await.unwrap_err().to_string();
-    assert!(why.contains(&format!("pid {}", shell.0.id())), "{why}");
+    assert!(why.contains(&format!("pid {pid}")), "{why}");
     assert_eq!(asked(&f), "");
+}
+
+/// A process that is nobody's child here any more.
+struct Adopted(u32);
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        // SAFETY: the pid this test's shell printed, still its `sleep`.
+        unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// `rotate`'s finishing process carries the session it ends.
+#[test]
+fn what_this_process_started_is_no_shell_of_the_session() {
+    let id = "c11cbe11-0000-4000-8000-000000000002";
+    let child = Stand::new(Some(("CLAUDE_CODE_SESSION_ID", id)));
+    let claude = program::Program::of("claude").unwrap();
+    let d = claude.detaching.as_ref().unwrap();
+    let found = shells(d, &HashSet::from([id.to_string()]), &HashSet::new());
+    assert_eq!(found, Vec::new(), "{}", child.0.id());
 }
 
 #[test]

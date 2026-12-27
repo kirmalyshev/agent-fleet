@@ -1479,7 +1479,8 @@ starts, as rotate exists to make sure a coordinator runs.
 
 If the old coordinator went to Claude Code's background (`←` on an empty prompt, `/background`),
 rotate ends that session before it starts the new one. It starts none while that session is in a
-turn, or while a shell it started is younger than 10 minutes or still writing, and says so at once:
+turn, while a shell it started is younger than 10 minutes or still writing, or while another
+background session writes under the coordinator's name, and says so at once:
 look with `claude agents`, end it or let it finish, and rotate again. `[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);

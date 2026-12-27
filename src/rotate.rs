@@ -1262,11 +1262,18 @@ async fn swap(
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
     // Already in the background, and the pane only views it: `/exit` would end nothing.
-    match held.as_ref().filter(|h| ended::elsewhere(h)) {
+    let moved = match held.as_ref() {
+        Some(h) => ended::elsewhere(h).context(
+            "tell whether the old session runs in the background; it was not told to exit and \
+             is still the coordinator",
+        )?,
+        None => false,
+    };
+    match held.as_ref().filter(|_| moved) {
         Some(held) => {
             left = ended::finish_off(held, false, w.exit, w.retry)
                 .await
-                .context("the old session runs in the background; it is still the coordinator")?;
+                .context("no new session started; the old one is still the coordinator")?;
             close_list(sock, pane).await?;
         }
         None => {
@@ -1337,7 +1344,7 @@ async fn swap(
         Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
         None => None,
     };
-    left.dedup();
+    left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
     for try_n in 1..=START_TRIES {
@@ -3495,6 +3502,50 @@ mod tests {
         // One read before `/exit`, to tell the old session apart, and one wait for the shell.
         let waits = calls.iter().filter(|c| *c == "pane.process_info").count();
         assert_eq!(waits, 2, "{calls:?}");
+    }
+
+    /// Found with the real program (#2409): "not known" must not type `/exit`.
+    #[tokio::test]
+    async fn finish_tells_no_session_to_exit_while_its_records_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        std::fs::write(records.join("daemon/roster.json"), "{half").unwrap();
+        // The pane's shell stands for the program: it wrote the record of a session.
+        let shell = std::process::Command::new("sh")
+            .env("CLAUDE_CONFIG_DIR", &records)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = shell.id();
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        let pane = Pane {
+            shell: Some(Shell(shell)),
+            ..Pane::default()
+        };
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{why:#}").contains("was not told to exit"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
     }
 
     #[tokio::test]

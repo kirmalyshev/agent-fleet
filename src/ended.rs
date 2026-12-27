@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -42,6 +42,9 @@ pub(crate) struct Held {
     /// Whether a shell's environment can be read here: without it, no shell can be named.
     #[serde(default)]
     pub sees_shells: bool,
+    /// What in its environment says which pane, and which agent, a process is.
+    #[serde(default)]
+    pub marks: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -56,12 +59,51 @@ pub(crate) enum Answer {
     Unknown(String),
 }
 
-/// A live session that holds the conversation outside the pane.
+/// The variables that say which pane, and so which agent, a process writes as.
+fn marks(var: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
+    let more = [
+        "HERDR_SESSION",
+        "HERDR_SOCKET_PATH",
+        "TMUX",
+        "AGENT_FLEET_AGENT",
+    ];
+    crate::seat::PANE_MARKS
+        .into_iter()
+        .chain(more)
+        .filter_map(|k| Some((k.to_string(), var(k).filter(|v| !v.is_empty())?)))
+        .collect()
+}
+
+/// Whether a process with the marks `other` writes under the name of one with `mine`.
+fn same_name(mine: &BTreeMap<String, String>, other: &BTreeMap<String, String>) -> bool {
+    let both = |k: &str| mine.get(k).is_some_and(|v| other.get(k) == Some(v));
+    let session =
+        |m: &BTreeMap<String, String>| crate::agent_id::session_here(|k| m.get(k).cloned());
+    // `$TMUX` is `socket,pid,session`: the socket names the server.
+    let server = |m: &BTreeMap<String, String>| {
+        m.get("TMUX")
+            .and_then(|t| t.split(',').next())
+            .map(str::to_string)
+    };
+    both("AGENT_FLEET_AGENT")
+        || both("ORCA_PANE_KEY")
+        || (both("HERDR_PANE_ID") && session(mine) == session(other))
+        || (both("TMUX_PANE") && server(mine) == server(other))
+}
+
+/// Whether the process of `live` carries the marks of `held`'s. What cannot be read does not.
+fn carries(held: &Held, live: &Live) -> bool {
+    platform::environ(live.pid).is_some_and(|env| same_name(&held.marks, &marks(|k| var(&env, k))))
+}
+
+/// A live session that holds the conversation outside the pane, or writes as its agent.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Other {
     pub live: Live,
     /// The program moved the pane's session there itself; else a person started it.
     pub moved: bool,
+    /// Another conversation, which writes under this pane's name (#2617).
+    pub stranger: bool,
 }
 
 impl Other {
@@ -136,6 +178,7 @@ fn held_under(shell: u32, procs: &HashMap<u32, platform::Proc>) -> Result<Option
                 program: platform::program_path(pid)
                     .with_context(|| format!("pid {pid} tells no program"))?,
                 sees_shells: platform::environ(shell).is_some(),
+                marks: marks(var),
             }));
         }
     }
@@ -149,9 +192,13 @@ pub(crate) fn shows_list(screen: &str) -> bool {
         .any(|d| (d.lists)(screen))
 }
 
-/// Whether the conversation of `held` runs outside its pane now.
-pub(crate) fn elsewhere(held: &Held) -> bool {
-    matches!(ask(held, false), Answer::Still { elsewhere, .. } if !elsewhere.is_empty())
+/// Whether the conversation of `held` runs outside its pane now; `Err` when that is not known.
+pub(crate) fn elsewhere(held: &Held) -> Result<bool> {
+    match ask(held, false) {
+        Answer::Still { elsewhere, .. } => Ok(!elsewhere.is_empty()),
+        Answer::Ended => Ok(false),
+        Answer::Unknown(why) => bail!(why),
+    }
 }
 
 /// Ends what the program moved on, waiting `turn` for one that is in a turn, and proves that
@@ -166,7 +213,7 @@ pub(crate) async fn finish_off(
     let left = loop {
         let records = (detaching(held)?.records)(&held.folder)?;
         let in_turn = matches!(
-            judge(held, false, &records, runs),
+            judge(held, false, &records, runs, |l| carries(held, l)),
             Answer::Still { elsewhere, .. }
                 if elsewhere.iter().any(|o| o.moved && !o.live.at_rest)
         );
@@ -217,18 +264,28 @@ pub(crate) fn ask(held: &Held, at_shell: bool) -> Answer {
         Err(e) => return Answer::Unknown(format!("{e:#}")),
     };
     let pane = !at_shell && platform::started_exact(held.pid) == Some(held.started);
-    judge(held, pane, &records, runs)
+    judge(held, pane, &records, runs, |l| carries(held, l))
 }
 
-fn judge(held: &Held, pane: bool, records: &Records, runs: impl Fn(&Live) -> bool) -> Answer {
+fn judge(
+    held: &Held,
+    pane: bool,
+    records: &Records,
+    runs: impl Fn(&Live) -> bool,
+    carries: impl Fn(&Live) -> bool,
+) -> Answer {
     let ours = lineage(&held.session, records);
     let elsewhere: Vec<Other> = records
         .live
         .iter()
-        .filter(|l| l.pid != held.pid && ours.contains(&l.session) && runs(l))
-        .map(|l| Other {
-            live: l.clone(),
-            moved: l.session != held.session,
+        .filter(|l| l.pid != held.pid && runs(l))
+        .filter_map(|l| {
+            let stranger = !ours.contains(&l.session);
+            (!stranger || carries(l)).then(|| Other {
+                live: l.clone(),
+                moved: !stranger && l.session != held.session,
+                stranger,
+            })
         })
         .collect();
     match pane || !elsewhere.is_empty() {
@@ -269,7 +326,8 @@ fn shells(d: &Detaching, lineage: &HashSet<String>, sessions: &HashSet<u32>) -> 
     let procs = platform::processes();
     let mut found: HashMap<u32, Shell> = HashMap::new();
     for (&pid, p) in &procs {
-        if sessions.contains(&pid) {
+        // `rotate`'s own finishing process was started by the session it ends, and carries it.
+        if sessions.contains(&pid) || own(&procs, pid) {
             continue;
         }
         let Some(env) = platform::environ(pid) else {
@@ -296,6 +354,21 @@ fn shells(d: &Detaching, lineage: &HashSet<String>, sessions: &HashSet<u32>) -> 
     top
 }
 
+/// Whether `pid` is this process or one under it.
+fn own(procs: &HashMap<u32, platform::Proc>, pid: u32) -> bool {
+    let me = std::process::id();
+    let mut seen = HashSet::new();
+    let mut at = pid;
+    while seen.insert(at) {
+        if at == me {
+            return true;
+        }
+        let Some(p) = procs.get(&at) else { break };
+        at = p.ppid;
+    }
+    false
+}
+
 fn listed(shells: &[Shell]) -> String {
     let one = |s: &Shell| {
         let what: String = s.what.chars().take(80).collect();
@@ -304,11 +377,26 @@ fn listed(shells: &[Shell]) -> String {
     shells.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-const UNSEEN_SHELLS: &str = "a command the old session started may still run: its shells could \
-                             not be looked up on this machine";
+const UNSEEN: &str = "a command the old session started may still run, and another session may \
+                      write under its name: neither could be looked up on this machine";
+
+/// What could not be looked at for `held`, to be said beside "ended".
+pub(crate) fn unseen(held: &Held) -> Option<&'static str> {
+    (!held.sees_shells).then_some(UNSEEN)
+}
 
 /// Why nothing of `elsewhere` may be ended now, or `Ok`.
 fn may_end(elsewhere: &[Other], shells: &[Shell], now: SystemTime) -> Result<()> {
+    // Can be eased once a background session no longer takes the pane's name (#2619).
+    if let Some(o) = elsewhere.iter().find(|o| o.stranger) {
+        let name = o.name();
+        bail!(
+            "session {name} writes under this pane's name, so a new session would be a second one \
+             beside it. Claude Code gives every background session the pane of the one that \
+             started its daemon, so it may have been started anywhere. It is not the fleet's to \
+             end: look at its work, then: claude stop {name}"
+        );
+    }
     for o in elsewhere {
         if !o.moved || o.live.job.is_none() {
             bail!(
@@ -355,7 +443,7 @@ async fn run(held: &Held, d: &Detaching, command: &str, job: &str) {
 pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
     let d = detaching(held)?;
     let records = (d.records)(&held.folder)?;
-    let elsewhere = match judge(held, false, &records, runs) {
+    let elsewhere = match judge(held, false, &records, runs, |l| carries(held, l)) {
         Answer::Still { elsewhere, .. } => elsewhere,
         Answer::Ended => return Ok(Vec::new()),
         Answer::Unknown(why) => bail!(why),
@@ -369,9 +457,6 @@ pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
     let shells = shells(d, &lineage(&held.session, &records), &sessions);
     may_end(&elsewhere, &shells, SystemTime::now())?;
     let mut left = Vec::new();
-    if !held.sees_shells {
-        left.push(UNSEEN_SHELLS.to_string());
-    }
     for o in &elsewhere {
         let Some(job) = &o.live.job else { continue };
         run(held, d, d.stop, job).await;
@@ -385,10 +470,12 @@ pub(crate) async fn end(held: &Held) -> Result<Vec<String>> {
     }
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     loop {
-        match judge(held, false, &(d.records)(&held.folder)?, runs) {
+        let now = (d.records)(&held.folder)?;
+        match judge(held, false, &now, runs, |l| carries(held, l)) {
             Answer::Ended => return Ok(left),
             Answer::Unknown(why) => bail!(why),
             Answer::Still { elsewhere, .. } if tokio::time::Instant::now() >= deadline => {
+                may_end(&elsewhere, &[], SystemTime::now())?;
                 let names: Vec<&str> = elsewhere.iter().map(Other::name).collect();
                 bail!("session {} did not end", names.join(", "));
             }
