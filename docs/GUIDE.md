@@ -1651,7 +1651,7 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
-**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+**A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
 
 ```sh
@@ -1675,8 +1675,27 @@ line in `pane-tokens` beside the hub's log. Screen bytes cross your network as t
 carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
 an `https` hub address with the public certificate authorities only, and these two sockets take no
 proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
-`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
-have a command of its own.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing has a
+command of its own.
+
+**Typing** is turned on apart, on the same machine, once reading is on:
+
+```sh
+agent-fleet panes typing on     # says who can then type, and asks for a yes
+agent-fleet panes typing off
+```
+
+What is typed there can run any command on that machine, as you. Whoever holds the hub's shared
+token or a paired phone can then type, every agent on the hub's machine among them, and so can
+whoever controls the hub's machine. Whoever holds that machine's pane token can pose as it and read
+what is typed. Over plain HTTP it crosses the network readable. Text, paste, the arrow keys and the
+composer's message can be typed; no file can be sent, and there is no history or *Fit to this
+screen*. `panes off` ends typing with reading.
+
+`panes on` and `panes typing on` are a person's: they refuse when an agent of the fleet runs them,
+and `typing on` wants a terminal and a `yes`. That stops a mistake and an agent that follows its
+rules. It does not stop one that clears its environment and leaves its process tree, or writes
+`panes.toml` itself: do not count it as a guard. Turning off is open to anyone.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
