@@ -145,11 +145,10 @@ pub(crate) fn queues(s: &State) -> Vec<Queue<'_>> {
         let waiting: Vec<_> = (held.into_iter().flat_map(|r| &r.waiting))
             .map(|w| job(w.pid, w.since, w.cwd.as_deref(), w.scope.as_deref()))
             .collect();
-        // An older host counts them and names only the oldest.
-        let counted = said
-            .and_then(|h| h.heavy_running)
-            .filter(|_| jobs.is_none());
-        let count = counted.map_or(running.len(), |n| n as usize);
+        // The report names not every job: an older host only the oldest, a newer one the first
+        // twenty. It counts them all.
+        let counted = said.and_then(|h| h.heavy_running).map_or(0, |n| n as usize);
+        let count = counted.max(running.len());
         (count > 0 || !waiting.is_empty()).then(|| Queue {
             host,
             count,

@@ -837,6 +837,10 @@ pub(crate) fn harmless(scope: &str) -> String {
 /// The queue for the host's report (#2598): every running job and, when any waits, what holds the
 /// oldest. It only reads. `None` when a file of it cannot be read: a part would be a wrong count.
 /// `measure` is asked only when a job waits.
+/// How many running jobs a report names, as it goes into the log every minute; the count is
+/// `HostHealth.heavy_running`.
+const REPORTED_RUNNING: usize = 20;
+
 pub fn queue(
     root: &Path,
     rule: &Rule,
@@ -849,6 +853,7 @@ pub fn queue(
     run.sort_by_key(|j| (j.admitted, j.pid));
     let running = run
         .iter()
+        .take(REPORTED_RUNNING)
         .map(|j| HeavyJob {
             pid: j.pid,
             since: DateTime::from_timestamp(j.admitted, 0).unwrap_or_default(),
@@ -1338,6 +1343,24 @@ mod tests {
         ] {
             assert_eq!(harmless(line), shown, "{line}");
         }
+    }
+
+    #[test]
+    fn a_report_names_the_twenty_oldest_jobs_of_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let marks = dir(root).join("running");
+        std::fs::create_dir_all(&marks).unwrap();
+        let jobs: Vec<Sleeper> = (0..21).map(|_| Sleeper::new()).collect();
+        for (n, job) in jobs.iter().enumerate() {
+            let m = mark(job.pid(), "cargo test", "/w", at(50 - n as i64), "t");
+            std::fs::write(marks.join(job.pid().to_string()), m).unwrap();
+        }
+        let q = queue(root, &rule(), calm, 100).unwrap();
+        assert_eq!(q.running.len(), 20);
+        assert_eq!(q.running[0].pid, jobs[20].pid(), "oldest first");
+        assert!(q.running.iter().all(|j| j.pid != jobs[0].pid()), "youngest");
+        assert_eq!(running_count(root), Some(21));
     }
 
     #[test]

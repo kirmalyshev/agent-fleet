@@ -157,14 +157,15 @@ test('the heavy queue names each job, and a waiting agent shows its place (#2598
     const since = new Date(NOW - 180_000).toISOString();
     const job = (pid: number, scope: string, agent?: string) => ({pid, since, agent, scope});
     data.heavy = [{
-      host: 'studio', count: 3, oldest_only: false,
+      host: 'studio', count: 21, oldest_only: false,
       running: [job(1, 'cargo test', 'agent:studio/storefront/checkout-implementer-with-a-very-long-name'), job(2, 'bun run build', 'agent:mini/unplaced/export-helper'), job(3, 'cargo clippy')],
       waiting: Array.from({length: 12}, (_, i) => job(10 + i, 'cargo test', i === 2 ? idle : undefined)),
       next: 'The next one starts when the machine is less busy: load 2.41 a core now, under 2.00 needed.',
     }];
     await tab.reload();
     await tab.getByRole('heading', {name: 'Big jobs'}).waitFor();
-    await tab.getByText('studio: 3 run, 12 wait for the machine').waitFor();
+    await tab.getByText('studio: 21 run, 12 wait for the machine').waitFor();
+    await tab.getByText('and 18 more run').waitFor();
     await tab.getByText('under 2.00 needed').waitFor();
     await tab.getByText('and 7 more wait').waitFor();
     assert.equal(await tab.getByText('waits, place 6 of 12').count(), 0);

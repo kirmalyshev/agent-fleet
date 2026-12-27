@@ -88,7 +88,7 @@ export function ResourcesTab({title, board, filter, onFilter}: TabProps) {
                 <Words>{`${q.host}: ${q.count} run, ${q.waiting.length} wait for the machine`}</Words>
                 <Sheet rows={jobsOf(q)} columns={jobs} filter={filter} />
                 {moreOf(q) > 0 && <Dim>{`and ${moreOf(q)} more wait`}</Dim>}
-                {q.oldest_only && q.count > q.running.length && <Dim>This host names only the oldest running job.</Dim>}
+                {q.count > q.running.length && <Dim>{q.oldest_only ? 'This host names only the oldest running job.' : `and ${q.count - q.running.length} more run`}</Dim>}
                 {q.next && <Dim>{q.next}</Dim>}
               </VStack>
             ))}

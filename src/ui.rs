@@ -106,8 +106,11 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
         for (i, w) in q.waiting.iter().enumerate() {
             line(&format!("waits {}/{of}", i + 1), w);
         }
-        if q.oldest_only && q.count > q.running.len() {
+        let unnamed = q.count.saturating_sub(q.running.len());
+        if q.oldest_only && unnamed > 0 {
             let _ = writeln!(out, "  this host names only the oldest running job");
+        } else if unnamed > 0 {
+            let _ = writeln!(out, "  and {unnamed} more run");
         }
         if let Some(next) = q.next {
             let _ = writeln!(out, "  {next}");
@@ -2058,6 +2061,7 @@ mod tests {
         );
 
         let mut whole = health.clone();
+        whole["heavy_running"] = json!(3);
         whole["heavy"] = json!({"running": [
             {"pid": 1, "since": now, "cwd": "/w/b", "scope": "cargo test"},
             {"pid": 90, "since": now, "cwd": "/w/a", "scope": "bun test"},
@@ -2076,6 +2080,17 @@ mod tests {
         }
         assert!(out.contains("  next is held by memory"), "{out}");
         assert!(!out.contains("names only the oldest"), "{out}");
+
+        // A report names at most twenty running jobs and counts them all.
+        let mut capped = health.clone();
+        capped["heavy_running"] = json!(21);
+        capped["heavy"] = json!({"running": (1..=20)
+            .map(|pid| json!({"pid": pid, "since": now, "scope": "cargo test"}))
+            .collect::<Vec<_>>()});
+        say(&mut s, host, "host.health", capped);
+        let out = heavy(&s, now);
+        assert!(out.contains("HEAVY h: 21 run, 12 wait"), "{out}");
+        assert!(out.contains("  and 1 more run\n"), "{out}");
 
         // A later report without it clears it.
         say(&mut s, host, "host.health", health);
