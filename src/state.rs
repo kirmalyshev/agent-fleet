@@ -3023,8 +3023,10 @@ impl State {
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
             | Known::TaskLooked(_) => self.fold_goals(e, k),
-            // Decisions would grow the state for ever: `decisions::Book` reads them off the log.
-            Known::AnswerMarked(_)
+            // Decisions and what was said would grow the state for ever: they are read off the
+            // log.
+            Known::SaidKept(_)
+            | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
             | Known::DecisionRestored(_) => {}

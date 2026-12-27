@@ -216,9 +216,57 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
-/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
-pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
-    match crate::seat::read(data_dir) {
+/// How long a move of the coordinator may stand in one state before it is said.
+const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+/// A seated chat that the fleet does not list this long gets no tells and no cards.
+const CHAT_UNLISTED: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for
+/// it; or a move has stood still.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Vec<Finding> {
+    let since = || {
+        std::fs::metadata(crate::seat::path(data_dir))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    // Said beside what the seat says: nothing starts one while this stands (#2409).
+    let unproved = crate::ended::unproved::refusal(data_dir).map(|why| {
+        let file = crate::ended::unproved::path(data_dir);
+        finding(
+            "coordinator-unproved",
+            "coordinator",
+            format!("{why}. The record is in {}", file.display()),
+        )
+    });
+    let seat = match crate::seat::read(data_dir) {
+        crate::seat::Read::Seat(s)
+            if !matches!(s.at, crate::seat::At::Seated { .. })
+                && since().is_some_and(|age| age > MOVE_STUCK) =>
+        {
+            vec![finding(
+                "coordinator-move",
+                "coordinator",
+                "a move of the coordinator stands still: see coordinator-move.log in the data \
+                 folder. `agent-fleet coordinator move --to herdr` takes it back"
+                    .to_string(),
+            )]
+        }
+        crate::seat::Read::Seat(s)
+            if matches!(s.at, crate::seat::At::Seated { .. })
+                && !listed
+                && since().is_some_and(|age| age > CHAT_UNLISTED) =>
+        {
+            vec![finding(
+                "coordinator-unlisted",
+                "coordinator",
+                "the coordinator sits in a chat in T3 Code, and the fleet does not list it: it \
+                 gets no tells and no cards. Look that T3 Code is open and the chat is not \
+                 archived; `agent-fleet coordinator move --to herdr` brings it back"
+                    .to_string(),
+            )]
+        }
         crate::seat::Read::Unreadable(why) => vec![finding(
             "coordinator-seat",
             "coordinator",
@@ -228,7 +276,8 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
             ),
         )],
         _ => Vec::new(),
-    }
+    };
+    seat.into_iter().chain(unproved).collect()
 }
 
 /// `comeback`: the return after a crash waits for room (#2215).
@@ -8130,5 +8179,37 @@ profile = "devin"
             "{}",
             said.detail
         );
+    }
+
+    #[test]
+    fn a_seated_chat_that_stays_unlisted_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let seat = crate::seat::Seat {
+            version: 1,
+            attempt: "one".into(),
+            at: crate::seat::At::Seated {
+                place: crate::seat::Place {
+                    session: "s".into(),
+                    program: "claude".into(),
+                    url: "u".into(),
+                    token_file: "t".into(),
+                },
+                thread: "th".into(),
+            },
+        };
+        crate::seat::write(dir.path(), &seat).unwrap();
+        assert!(
+            coordinator_seat_findings(dir.path(), false).is_empty(),
+            "too soon"
+        );
+        let then = std::time::SystemTime::now() - CHAT_UNLISTED * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(crate::seat::path(dir.path()))
+            .and_then(|f| f.set_modified(then))
+            .unwrap();
+        let said = coordinator_seat_findings(dir.path(), false);
+        assert_eq!(said.len(), 1);
+        assert!(coordinator_seat_findings(dir.path(), true).is_empty());
     }
 }

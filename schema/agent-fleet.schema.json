@@ -4020,6 +4020,32 @@
           ],
           "type": "object"
         },
+        "SaidKept": {
+          "additionalProperties": false,
+          "description": "Words said in the pane of the agent that writes this (#2509), passwords and tokens masked\nbefore they leave the machine. The hub keeps `text` in a table of its own, so that it can be\nforgotten, and stores the event without it.",
+          "properties": {
+            "chars": {
+              "description": "The length of the masked text, in characters.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "speaker": {
+              "$ref": "#/$defs/Speaker"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "speaker",
+            "chars"
+          ],
+          "type": "object"
+        },
         "SpawnQueued": {
           "additionalProperties": false,
           "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
@@ -4282,6 +4308,21 @@
             "outcome"
           ],
           "type": "object"
+        },
+        "Speaker": {
+          "description": "Who spoke the words of a `said.kept`.",
+          "oneOf": [
+            {
+              "const": "person",
+              "description": "What a person typed in the agent's pane.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "The agent's answer to it.",
+              "type": "string"
+            }
+          ]
         },
         "StuckCause": {
           "description": "Why an agent is stuck, as its host reads it off the screen.",
@@ -7273,6 +7314,22 @@
             },
             "type": {
               "const": "decision.restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SaidKept"
+            },
+            "type": {
+              "const": "said.kept",
               "type": "string"
             }
           },

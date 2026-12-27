@@ -45,6 +45,7 @@ mod goals;
 mod link;
 mod panes;
 mod phones;
+mod said;
 mod wait;
 
 /// How many recent timings of a posted event the hub keeps for its percentiles.
@@ -653,6 +654,9 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
+        if matches!(e.body, Known::SaidKept(_)) {
+            return self.keep_said(e);
+        }
         if let Some(id) = self.refuses_note(&e)? {
             return Ok(Accepted {
                 id,
@@ -2812,6 +2816,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/decisions", get(get_decisions))
+        .route("/said", get(said::get_said))
+        .route("/said/forget", post(said::post_forget))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/assess", get(get_assess))
@@ -3603,6 +3609,7 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
+    said::prepare(&mut raw);
     let stamped = stamp_at_head(gh, &mut raw).await;
     let search = hub.lock().unwrap().to_search(&raw);
     let seen = match search {
@@ -3764,7 +3771,9 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
         state.hub = hub.runs.clone();
         state
     };
-    zipped_json(&headers, &state)
+    // For a caller that must run the same build as the hub (#2227).
+    let build = [("x-agent-fleet-build", crate::cmdline::build())];
+    (build, zipped_json(&headers, &state)).into_response()
 }
 
 fn zipped_json<T: Serialize>(headers: &HeaderMap, value: &T) -> Response {
