@@ -2544,13 +2544,21 @@ impl State {
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
             | Known::Handoff(_)
-            | Known::TaskRecord(_) => self.fold_tasks(e, k),
+            | Known::TaskRecord(_)
+            | Known::TaskDue(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Hub
+                    && d.kind == STILL_WAITING
+                    && e.re.is_none()
+                    && let Some(task) = &e.task
+                {
+                    self.note_due_ring(task, &d.to, ts);
+                }
                 if e.actor.kind == ActorKind::Host {
                     self.note_cards(d);
                 }
@@ -3035,6 +3043,7 @@ impl State {
             // Decisions and what was said would grow the state for ever: they are read off the
             // log.
             Known::SaidKept(_)
+            | Known::JournalNoted(_)
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)

@@ -2080,6 +2080,43 @@ async fn look_at_own_host_forever(hub: Shared) {
     }
 }
 
+/// How often the hub looks for due tasks.
+const DUE_POLL: Duration = Duration::from_secs(60);
+
+async fn ring_due_forever(hub: Shared) {
+    loop {
+        tokio::time::sleep(DUE_POLL).await;
+        hub.lock().unwrap().ring_due(chrono::Utc::now());
+    }
+}
+
+impl Hub {
+    /// Writes each ring a due task asks for (#2656). The hub is the one writer, so an owner on
+    /// any host hears it once; the fold reads back from the log who has.
+    fn ring_due(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        for ring in self.state.due_rings(now) {
+            let actor = event::Actor {
+                kind: ActorKind::Hub,
+                id: "hub".into(),
+            };
+            let tell = Known::MsgSent(event::MsgSent {
+                to: ring.to,
+                // Every host that runs rings it; with no `re` it marks no question as rung.
+                kind: crate::state::STILL_WAITING.into(),
+                reference: ring.task.clone(),
+                text: ring.text,
+                closes: Vec::new(),
+                group: None,
+            });
+            let mut e = event::Envelope::new(actor, ring.project, tell).task(ring.task);
+            e.ts = now;
+            if let Err(why) = self.append(e.into_event()) {
+                self.complain(format_args!("cannot ring a due task: {why:?}"));
+            }
+        }
+    }
+}
+
 async fn send_due_forever(hub: Shared) {
     loop {
         let all = {
@@ -2640,6 +2677,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    tokio::spawn(ring_due_forever(shared.clone()));
     tokio::spawn(look_at_own_host_forever(shared.clone()));
     book::start(&shared, db);
     tokio::spawn(read_tallies(shared.clone()));
@@ -8262,6 +8300,7 @@ console.log("ok");
         let chat = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("do it".into()),
             reason: "answered in chat".into(),
+            standing: None,
         });
         post(&mut h, lead, chat, Some(&card)).unwrap();
         assert_eq!(
@@ -8315,6 +8354,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8388,6 +8428,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(Into::into),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(who), "p", body).re(id);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -8501,6 +8542,7 @@ console.log("ok");
         let body = Known::AskWithdrawn(AskWithdrawn {
             answer: Some("yes".into()),
             reason: "r".into(),
+            standing: None,
         });
         let e = Envelope::new(agent(new), "p", body).re(&card);
         h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -8515,6 +8557,7 @@ console.log("ok");
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "stale".into(),
+                standing: None,
             }),
         )
         .re(ask);
@@ -9470,6 +9513,7 @@ console.log("ok");
             let body = Known::AskWithdrawn(AskWithdrawn {
                 answer: answer.map(str::to_string),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(by), "p", body).re(ask);
             h.submit(&serde_json::to_value(e).unwrap())
@@ -9715,6 +9759,7 @@ console.log("ok");
             let words = Known::AskWithdrawn(AskWithdrawn {
                 answer: Some("blue".into()),
                 reason: "r".into(),
+                standing: None,
             });
             let e = Envelope::new(agent(chat), "p", words).re(&card);
             h.submit(&serde_json::to_value(e).unwrap()).unwrap();
@@ -10936,5 +10981,74 @@ console.log("ok");
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
+    }
+
+    /// #2656: the hub rings a due task once, also after a restart over the same log, and its tell
+    /// marks no question as rung. A journal line changes nothing a ring or a wake reads.
+    #[test]
+    fn a_due_task_is_rung_once_also_after_a_restart_and_marks_no_ask_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        let actor = |id: &str| Actor {
+            kind: match id.starts_with("host:") {
+                true => ActorKind::Host,
+                false => ActorKind::Agent,
+            },
+            id: id.into(),
+        };
+        let post = |h: &mut Hub, id: &str, task: Option<&str>, data: Value| {
+            let body: Known = serde_json::from_value(data).unwrap();
+            let mut e = Envelope::new(actor(id), "p", body);
+            e.task = task.map(str::to_string);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        };
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        for agent in [root, lead] {
+            let up = json!({"type": "agent.up",
+                "data": {"agent": agent, "host": "h", "state": "idle"}});
+            post(&mut h, "host:h", None, up);
+        }
+        let role = json!({"type": "agent.role",
+            "data": {"agent": root, "level": "root-coordinator"}});
+        post(&mut h, root, None, role);
+        let task = Some("task:p/1");
+        let title = json!({"type": "task.created", "data": {"title": "renew"}});
+        post(&mut h, root, task, title);
+        let ask = json!({"type": "ask.raised", "data": {"question": "which?"}});
+        post(&mut h, lead, task, ask);
+        let before = h.state.clone();
+        let line = json!({"type": "journal.noted", "data": {"text": "a line"}});
+        post(&mut h, lead, task, line);
+        assert!(h.state.asks == before.asks && h.state.msgs() == before.msgs());
+        assert!(h.state.tasks == before.tasks);
+        let now = chrono::Utc::now();
+        let ago = (now - chrono::Duration::days(3)).to_rfc3339();
+        post(
+            &mut h,
+            root,
+            task,
+            json!({"type": "task.due", "data": {"due": ago}}),
+        );
+        let asks = h.state.asks.clone();
+        let events = h.events;
+        h.ring_due(now);
+        h.ring_due(now);
+        assert_eq!(h.events, events + 1);
+        assert_eq!(h.state.asks, asks, "no ask is taken as rung");
+        let tells: Vec<_> = h.state.msgs().into_values().cloned().collect();
+        assert!(
+            tells
+                .iter()
+                .any(|m| m.to == root && m.reference == "task:p/1"),
+            "{tells:?}"
+        );
+        drop(h);
+        let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+        // A clock that stepped back asks for a ring the log has.
+        h.ring_due(now - chrono::Duration::minutes(30));
+        assert_eq!(h.events, events + 1);
+        h.ring_due(now + chrono::Duration::days(1));
+        assert_eq!(h.events, events + 2);
     }
 }

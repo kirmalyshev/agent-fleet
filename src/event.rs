@@ -453,6 +453,10 @@ pub enum Known {
     TaskRecord(TaskRecord),
     #[serde(rename = "task.looked")]
     TaskLooked(TaskLooked),
+    #[serde(rename = "task.due")]
+    TaskDue(TaskDue),
+    #[serde(rename = "journal.noted")]
+    JournalNoted(JournalNoted),
     #[serde(rename = "answer.marked")]
     AnswerMarked(AnswerMarked),
     #[serde(rename = "decision.noted")]
@@ -746,6 +750,27 @@ pub struct TaskLooked {
     pub outcome: LookOutcome,
 }
 
+/// When the envelope's task is due (#2656); none: no longer. Written with a zone, any one, and
+/// kept in UTC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<DateTime<Utc>>,
+}
+
+/// One line of the journal (#2656): read off the log, never folded, and it rings nobody.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JournalNoted {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+}
+
+/// The most characters of one journal line.
+pub const MAX_JOURNAL: usize = 1000;
+
 /// Whether the answer `re` names is a decision, or only a question or a comment (#2130).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -787,6 +812,10 @@ pub struct DecisionNoted {
     /// The earlier decision, a note or an answer, that no longer holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<String>,
+    /// Whether it holds from now on, or answered one case (#2584); absent: not said. Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<bool>,
 }
 
 /// The person strikes out the note `re` names. It is not deleted.
@@ -2096,6 +2125,10 @@ pub struct AskWithdrawn {
     /// by itself. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Whether `answer` holds from now on, or answered one case (#2584); absent: not said. Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<bool>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
@@ -3411,6 +3444,8 @@ impl Known {
             Self::TaskGoalSet(_) => "task.goal",
             Self::TaskRecord(_) => "task.record",
             Self::TaskLooked(_) => "task.looked",
+            Self::TaskDue(_) => "task.due",
+            Self::JournalNoted(_) => "journal.noted",
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
@@ -3613,6 +3648,7 @@ impl Known {
             | Self::TaskLooked(_) => &[Agent],
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
+            Self::TaskDue(_) | Self::JournalNoted(_) => &[Agent, Human],
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
@@ -3646,6 +3682,7 @@ impl Known {
             Self::TaskLooked(d) => &d.goal,
             Self::GoalOrdered(d) => &d.goal,
             Self::DecisionNoted(d) => return d.goal.as_deref(),
+            Self::JournalNoted(d) => return d.goal.as_deref(),
             _ => return None,
         })
     }
@@ -3668,6 +3705,7 @@ impl Known {
                 | Self::TaskOrdered(_)
                 | Self::TaskLooked(_)
                 | Self::TaskRecord(_)
+                | Self::TaskDue(_)
         )
     }
 
@@ -3939,6 +3977,21 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{}: `{field}` is at most {max} {what}",
             e.body.type_name()
         )));
+    }
+    if let Known::JournalNoted(j) = &e.body {
+        if j.text.trim().is_empty() || j.text.chars().count() > MAX_JOURNAL {
+            return Err(Reject::BadRequest(format!(
+                "journal.noted: `text` is 1 to {MAX_JOURNAL} characters"
+            )));
+        }
+        // Refused, not rewritten: the writer checks before it spools, so it reaches no disk.
+        if crate::mask::mask(&j.text) != j.text {
+            return Err(Reject::BadRequest(
+                "journal.noted: `text` looks like it holds a password or a token: say it in \
+                 other words"
+                    .into(),
+            ));
+        }
     }
     // A host's escalation is about a cause, not one task (#567), and only a host writes one.
     let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
@@ -4610,6 +4663,27 @@ mod tests {
     }
 
     #[test]
+    fn a_note_and_an_answer_told_in_chat_read_standing_and_keep_the_old_shape() {
+        fn reads<T>(old: serde_json::Value, standing: fn(&T) -> Option<bool>)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let read: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(standing(&read), None);
+            assert_eq!(serde_json::to_value(&read).unwrap(), old);
+            let mut new = old;
+            new["standing"] = serde_json::json!(true);
+            let read: T = serde_json::from_value(new.clone()).unwrap();
+            assert_eq!(standing(&read), Some(true));
+            assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        }
+        let note = serde_json::json!({ "words": "w", "said": "chat" });
+        reads::<DecisionNoted>(note, |d| d.standing);
+        let back = serde_json::json!({ "reason": "r", "answer": "a" });
+        reads::<AskWithdrawn>(back, |d| d.standing);
+    }
+
+    #[test]
     fn committed_schema_is_current() {
         let committed = include_str!("../schema/agent-fleet.schema.json");
         let current = serde_json::to_string_pretty(&api_schema()).unwrap() + "\n";
@@ -4617,5 +4691,34 @@ mod tests {
             committed == current,
             "schema/agent-fleet.schema.json is stale: run `agent-fleet api schema > schema/agent-fleet.schema.json`"
         );
+    }
+
+    /// #2656: a journal line has a length, holds no password, and no due time comes without a zone.
+    #[test]
+    fn a_journal_line_is_bounded_and_refuses_what_looks_like_a_secret() {
+        let line = |text: &str| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            let body = Known::JournalNoted(JournalNoted {
+                text: text.into(),
+                goal: None,
+            });
+            parse_strict(&serde_json::to_value(Envelope::new(actor, "p", body)).unwrap())
+        };
+        assert!(line("released the key to the other desk").is_ok());
+        assert!(line(&"a ".repeat(MAX_JOURNAL / 2)).is_ok());
+        for refused in [
+            "",
+            "  ",
+            &"é".repeat(MAX_JOURNAL + 1),
+            "the password=hunter2 works",
+        ] {
+            assert!(
+                matches!(line(refused), Err(Reject::BadRequest(_))),
+                "{refused}"
+            );
+        }
     }
 }
