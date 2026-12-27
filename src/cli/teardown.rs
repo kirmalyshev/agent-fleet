@@ -149,7 +149,7 @@ pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 const GIVEUP_ANSWER: std::time::Duration = std::time::Duration::from_secs(14 * 60);
 
 /// `retire --worktree <path> --give-up --host <other>`: `giveup.requested`, and its result.
-async fn give_up_there(ctx: &Ctx, on: &str, wt: &str) -> Result<()> {
+async fn give_up_there(ctx: &Ctx, on: &str, wt: &str, card: Option<&str>) -> Result<()> {
     if !std::path::Path::new(wt).is_absolute() {
         bail!("{wt}: give the full path of the tree on {on}");
     }
@@ -182,7 +182,9 @@ async fn give_up_there(ctx: &Ctx, on: &str, wt: &str) -> Result<()> {
         host: on.into(),
         path: wt.into(),
     });
-    let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+    let mut asked = Envelope::new(by, &ctx.cli.project, body);
+    asked.re = card.map(str::to_string);
+    let id = ctx.write(asked).await?;
     eprintln!("asked {on}; waiting for its answer");
     let poll = std::time::Duration::from_secs(2);
     let Some(got) = wait_giveup(|| client.state(), &id, poll, GIVEUP_ANSWER).await? else {
@@ -410,8 +412,15 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     }
     delete_is_a_persons(*decide, person)?;
     if let Some(wt) = worktree {
+        // A card is carried out by the host, also this machine's own.
+        if let Some(card) = card {
+            let (true, Some(on)) = (*give_up, on) else {
+                bail!("--card with a folder takes --give-up and --host <its machine>");
+            };
+            return give_up_there(ctx, on, wt, Some(card)).await;
+        }
         if let Some(on) = on.as_ref().filter(|h| **h != ctx.host_name()) {
-            return give_up_there(ctx, on, wt).await;
+            return give_up_there(ctx, on, wt, None).await;
         }
         let state = ctx.state().await?;
         if !*give_up {

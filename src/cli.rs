@@ -882,8 +882,10 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
         pane_only: bool,
         /// The person's yes, which an agent needs: the card `ask retire` raised about this
-        /// agent, answered yes by a press. It serves one retire.
-        #[arg(long, value_name = "CARD", conflicts_with_all = ["worktree", "result", "pane_only"])]
+        /// agent, answered yes by a press. It serves one retire. With --worktree --give-up
+        /// --host: the card that asked to delete that one scratch folder of a gone agent; the
+        /// root coordinator alone, and the host checks the card and the folder.
+        #[arg(long, value_name = "CARD", conflicts_with_all = ["result", "pane_only"])]
         card: Option<String>,
     },
     /// Restart an agent's program (to apply an update) and resume the same session in the same
