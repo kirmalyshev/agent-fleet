@@ -57,20 +57,29 @@ pub fn offered_url(origin: &str) -> Option<String> {
 /// What a person runs to put their token in `file`. `bash` is named: `read -s` is not in `sh`.
 /// The token is in no argument, and a file that is there is not written over.
 pub fn token_command(file: &Path) -> String {
+    command(file, "set -C; ")
+}
+
+/// [`token_command`] for a file that holds a token the server refuses: it is written over.
+pub fn new_token_command(file: &Path) -> String {
+    command(file, "")
+}
+
+fn command(file: &Path, keep: &str) -> String {
     format!(
-        "bash -c 'umask 077; set -C; read -rsp \"token: \" T && echo && printf %s \"$T\" > \"$1\"' bash {}",
+        "bash -c 'umask 077; {keep}read -rsp \"token: \" T && echo && printf %s \"$T\" > \"$1\"' bash {}",
         crate::cmdline::sh_quote(&file.display().to_string())
     )
 }
 
-/// What the token of a server of `kind` may do and what that costs, neither way advised.
+/// What the token of a server of `kind` may do and what that costs.
 pub fn rights(kind: &str) -> &'static str {
     match kind {
         "gitlab" => {
-            "Scope `api`. A Developer's token merges only if the main branch lets Developers push, which opens it to every Developer of the project; a Maintainer's works with the usual protection, and can also change the project's settings"
+            "On GitLab, make the token with the scope `api`, as a Maintainer of the project. It can then also change the project's settings. A Developer's token works only if your main branch lets every Developer push"
         }
         _ => {
-            "Its account needs to read and write the project's code and to pass the protection rule of the base branch"
+            "The token's account needs to read and write the project's code, and to pass the protection rule of the base branch"
         }
     }
 }
