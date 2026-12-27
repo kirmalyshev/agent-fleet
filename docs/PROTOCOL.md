@@ -809,6 +809,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | Method | Path | |
 |---|---|---|
 | `POST` | `/events` | append one event; `200 {"id", "duplicate"}`, or `400/401/403/409/413/415/422/500` with `{"error"}` |
+| `POST` | `/events/batch` | `{"events": […]}`, many events in one request (#2676): `200 {"results": […]}`, one result for each line from the first, in order, each taken as a single post and checked against the ones before it, so a refused line stops nothing. A result has `status` and what `POST /events` would have answered, with the `id` that was sent on a refusal too (null for a line without one). Fewer results than lines: the hub stopped before a line that would answer `500`, after 100 lines, or once 3 s had passed (the first line is always taken); what has no result was not taken, so it is sent again. One wait for the commit for all of them; a commit that fails is `500` for the whole request, and sending it again is safe by id. A body over the limit of a single event (2 MB) is `413`, one with no `events` list `400`. A hub from before has no such route and answers `404` with no body |
 | `GET` | `/events?after=<id>&limit=<n>` | the log in arrival order after the given event, at most `limit` (default 1000); `410` if the cursor is not in the log |
 | `GET` | `/events?types=<a>,<b>` | the same, only the events of those types, through the index on the type (#1722). A hub from before answers every type, so the reader picks its own |
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
@@ -1740,8 +1741,8 @@ window over the agent's life; concurrent agents share it. A figure with no data 
   breakdown are in `host.health` itself; `agent-fleet ps` prints a HOSTS section with them and
   their pressure reasons, the board and TUI mark a host over a default limit red, and
   `agent-fleet doctor` reports a live host currently over one.
-- **Hub.** Uptime, memory, CPU, log size, followers, the time each recent `POST /events`
-  spent in the hub (lock wait included), and posts by outcome (accepted, duplicate, 400, 409…).
+- **Hub.** Uptime, memory, CPU, log size, followers, the time each recent posted event
+  (a line of a batch too) spent in the hub (lock wait included), and posts by outcome (accepted, duplicate, 400, 409…).
 
 `agent-fleet bench` runs a throwaway hub in-process and measures it with the same client the CLI
 uses: post latency alone and under contention, throughput, how far a follower lags a writer,

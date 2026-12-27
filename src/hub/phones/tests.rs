@@ -456,6 +456,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
         Some("the log itself, which agents and hosts write"),
     ),
     ("/events/stream", Some("the log as it grows")),
+    ("/events/batch", Some("agents and hosts write the log")),
     (
         "/state",
         Some("the whole state; the board has its own view"),
