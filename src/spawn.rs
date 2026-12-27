@@ -2119,6 +2119,19 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             crate::seat::MayStart::Yes => None,
             crate::seat::MayStart::No => Some(crate::seat::MOVED.to_string()),
             crate::seat::MayStart::Unreadable(why) => Some(why),
+            crate::seat::MayStart::Unproved(why) => {
+                // Nobody may be there to start another: the standing leads hear it, too.
+                for to in crate::rotate::failure_recipients(state, true) {
+                    let text = format!("spawn of the coordinator refused: {why}");
+                    if !host
+                        .tell_ref(to, "BLOCKED", "coordinator-unproved", text)
+                        .await
+                    {
+                        eprintln!("agent-fleet host: spawn {id}: the leads were not told");
+                    }
+                }
+                Some(why)
+            }
         };
         if let Some(why) = why {
             reject(host, id, sp, &why, state).await;

@@ -1,6 +1,7 @@
 //! Records and screens as Claude Code 2.1.358 writes them (#2409), and processes of this test
 //! in place of its own.
 
+use super::unproved;
 use super::*;
 use serde_json::Value;
 use std::process::{Child, Command};
@@ -490,4 +491,60 @@ async fn end_names_the_quiet_shells() {
             "{note}"
         );
     }
+}
+
+/// (a) ended, (b) in its own pane and nowhere else, (c) running outside it: what the gates of a
+/// start get from the list of unproved ends.
+#[test]
+fn the_list_of_unproved_ends_refuses_only_what_may_run_outside_its_pane() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    // Ended, as after a restart of the computer: the pid is another process's or nobody's.
+    unproved::add(data, &f.held(1000)).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(!unproved::path(data).exists(), "the entry is taken off");
+
+    let mut sits = f.held(std::process::id());
+    sits.started = crate::platform::started_exact(sits.pid).unwrap();
+    unproved::add(data, &sits).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(unproved::path(data).exists(), "the gate leaves the entry");
+    unproved::settle(data).unwrap();
+    assert!(!unproved::path(data).exists(), "its writer gives up");
+
+    // Moved to the background, and a second end that is proved: the first is not overwritten.
+    f.session(std::process::id(), A, "bg", "idle");
+    f.roster(&[(A, std::process::id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    let mut other = f.held(1001);
+    other.session = PERSON.into();
+    unproved::add(data, &other).unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    assert!(why.contains("look first with"), "{why}");
+    assert!(why.contains(unproved::FORGET), "{why}");
+    unproved::settle(data).unwrap();
+    assert!(unproved::refusal(data).is_some(), "giving up keeps it");
+    // `claude stop` was done: the next look takes it off, and no file is deleted by hand.
+    std::fs::remove_file(
+        f.0.path()
+            .join(format!("sessions/{}.json", std::process::id())),
+    )
+    .unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_refuses_is_not_written_over_and_a_person_takes_it_off() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    std::fs::write(unproved::path(data), "{").unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("unproved-coordinators.json"), "{why}");
+    assert!(unproved::add(data, &f.held(1000)).is_err());
+    assert_eq!(std::fs::read_to_string(unproved::path(data)).unwrap(), "{");
+    assert_eq!(unproved::forget(data).unwrap(), 1);
+    assert_eq!(unproved::refusal(data), None);
 }

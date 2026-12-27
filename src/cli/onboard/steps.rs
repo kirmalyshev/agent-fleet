@@ -1622,6 +1622,13 @@ async fn coordinator(
         say(good(format!("the coordinator is up ({id})")));
         return record_coordinator(ctx, panes, program, &id).await;
     }
+    // Before a pane is made: the start in it would refuse (#2409).
+    if let Some(why) = crate::ended::unproved::refusal(&ctx.paths.dir) {
+        return Err(Halt::failed_alone(
+            why,
+            "end what is named above, then run `agent-fleet setup` again",
+        ));
+    }
     let repos = fleet_config::registered(dir)?;
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
     let folder = rotate::coordinator_folder(dir)?.unwrap_or_else(|| checkout.clone());

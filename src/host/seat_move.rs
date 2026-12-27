@@ -214,6 +214,12 @@ impl super::Host {
             Step::StartHome => self.start_home(seat).await,
             Step::Done => {
                 *self.moving.home_tries.lock().unwrap() = Tries::default();
+                let old = notes.as_ref().and_then(|n| n.old.as_ref());
+                if let Some(held) = old.filter(|_| !facts.home_up)
+                    && let Err(e) = crate::ended::unproved::add(data, held)
+                {
+                    say(data, &format!("{e:#}"));
+                }
                 self.finish(seat).await?;
                 // Taken back after an `/exit`, the old one may leave a moment later.
                 match facts.home_up {
@@ -398,6 +404,15 @@ impl super::Host {
 
     /// Gives the move up where no coordinator may be left to hear it: the standing leads do.
     async fn no_successor(&self, seat: &Seat, why: &str) -> Result<()> {
+        // Noted before the leads are told, one of whom may start the next one (#2409).
+        let data = &self.cfg.data_dir;
+        let old = seat_move::noted(data).filter(|n| n.attempt == seat.attempt);
+        if let Some(held) = old.and_then(|n| n.old)
+            && let Err(e) = crate::ended::unproved::add(data, &held)
+                .and_then(|()| crate::ended::unproved::settle(data))
+        {
+            say(data, &format!("{e:#}"));
+        }
         say(
             &self.cfg.data_dir,
             &format!(
@@ -1365,6 +1380,9 @@ mod tests {
                     assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
                     // No bare start command: the old one may run beside what it starts.
                     assert!(log.contains("look first with: claude agents"), "{log}");
+                    // Kept, so that no later start runs beside it.
+                    let why = crate::ended::unproved::refusal(dir.path()).unwrap();
+                    assert!(why.contains("no second coordinator is started"), "{why}");
                 }
                 false => {
                     let Read::Seat(now) = now else {

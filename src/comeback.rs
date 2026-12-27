@@ -117,7 +117,7 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         Source::Coordinator => match &f.seat {
             MayStart::Yes => {}
             MayStart::No => return Stays("the coordinator sits in a chat".into()),
-            MayStart::Unreadable(why) => return Cannot(why.clone()),
+            MayStart::Unreadable(why) | MayStart::Unproved(why) => return Cannot(why.clone()),
         },
         Source::Profile { .. } => {}
     }

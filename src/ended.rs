@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+pub(crate) mod unproved;
+
+/// What a terminal program sets in its panes. A server started from a chat hands the chat's
+/// thread id on to every pane it opens, so who has one of these is in no chat.
+pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+
 /// A shell younger than this, or one that wrote output within it, still works.
 const SHELL_QUIET: Duration = Duration::from_secs(10 * 60);
 /// For a session told to stop to be gone from the records.
@@ -67,7 +73,7 @@ fn marks(var: impl Fn(&str) -> Option<String>) -> BTreeMap<String, String> {
         "TMUX",
         "AGENT_FLEET_AGENT",
     ];
-    crate::seat::PANE_MARKS
+    PANE_MARKS
         .into_iter()
         .chain(more)
         .filter_map(|k| Some((k.to_string(), var(k).filter(|v| !v.is_empty())?)))

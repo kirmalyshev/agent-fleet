@@ -1533,7 +1533,16 @@ If the old coordinator went to Claude Code's background (`←` on an empty promp
 rotate ends that session before it starts the new one. It starts none while that session is in a
 turn, while a shell it started is younger than 10 minutes or still writing, or while another
 background session writes under the coordinator's name, and says so at once:
-look with `claude agents`, end it or let it finish, and rotate again. `[coordinator] model` in the machine's
+look with `claude agents`, end it or let it finish, and rotate again.
+
+Where a rotation or a move ends with the old session not proved ended, the fleet notes it, and no
+coordinator is started while it may still run: not by `setup`, by `coordinator claude`, by the
+comeback after a restart or by a spawn of the root. The refusal names what runs and the command
+that ends it; once that is done, the next start goes through. A note that stays wrong, such as one
+a newer Claude Code can no longer answer for, is taken off by a person in their own terminal with
+`agent-fleet coordinator forget`; an agent is refused it. `doctor` shows the note while it stands.
+
+`[coordinator] model` in the machine's
 fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The root and a rotation start claude lean (#1162: no user MCP server, skill, plugin or CLAUDE.md);
 three optional keys in `[coordinator]` give some back, for those two starts only, never a spawned

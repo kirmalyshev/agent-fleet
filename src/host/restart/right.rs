@@ -276,7 +276,7 @@ impl Host {
             Source::Coordinator => match may_start_coordinator(&self.cfg.data_dir) {
                 MayStart::Yes => start.coordinator = true,
                 MayStart::No => return Ok(None),
-                MayStart::Unreadable(why) => return Err(why),
+                MayStart::Unreadable(why) | MayStart::Unproved(why) => return Err(why),
             },
             Source::Profile { profile, repo } => {
                 let prof = self.profile_checked(&record.kind, profile, repo)?;

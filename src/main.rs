@@ -639,6 +639,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
         }
         Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Forget),
+            ..
+        } => return cli::coordinator::forget(&ctx.paths.dir),
+        Cmd::Coordinator {
             cmd: Some(CoordinatorCmd::Claim { word }),
             ..
         } => return cli::coordinator_move::claim(&ctx, word).await,

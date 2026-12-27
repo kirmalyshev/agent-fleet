@@ -375,9 +375,7 @@ pub(crate) fn claimed(data_dir: &Path, attempt: &str) -> Option<String> {
 /// The coordinator's name, in the chat as in a pane.
 pub(crate) const COORDINATOR: &str = "coordinator";
 
-/// What a terminal program sets in its panes. A server started from a chat hands the chat's
-/// thread id on to every pane it opens, so who has one of these is in no chat.
-pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+pub(crate) use crate::ended::PANE_MARKS;
 
 static MARKED: OnceLock<()> = OnceLock::new();
 
@@ -561,6 +559,8 @@ pub(crate) enum MayStart {
     No,
     /// Nobody can know: start nothing, and say why.
     Unreadable(String),
+    /// An earlier coordinator may still run: start nothing, and say why.
+    Unproved(String),
 }
 
 /// Set on the host's own start of a coordinator on the way back: the move's attempt.
@@ -570,12 +570,12 @@ pub(crate) const ATTEMPT_ENV: &str = "AGENT_FLEET_MOVE_ATTEMPT";
 /// passes, which names the move's `attempt`: a second one by hand would run beside it.
 pub(crate) fn refuse_start_by_command(data_dir: &Path, attempt: Option<&str>) -> Result<()> {
     match read(data_dir) {
-        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => Ok(()),
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => nothing_unproved(data_dir),
         Read::Seat(Seat {
             at: At::Returning { .. },
             attempt: now,
             ..
-        }) if attempt == Some(now.as_str()) => Ok(()),
+        }) if attempt == Some(now.as_str()) => nothing_unproved(data_dir),
         Read::Seat(Seat {
             at: At::Returning { .. },
             ..
@@ -585,15 +585,56 @@ pub(crate) fn refuse_start_by_command(data_dir: &Path, attempt: Option<&str>) ->
     }
 }
 
+/// Refused while an earlier coordinator may still hold its conversation (#2409).
+fn nothing_unproved(data_dir: &Path) -> Result<()> {
+    match crate::ended::unproved::refusal(data_dir) {
+        Some(why) => bail!("{why}: nothing was started"),
+        None => Ok(()),
+    }
+}
+
 /// What is said of a coordinator that is not in a pane.
 pub(crate) const MOVED: &str = "the coordinator sits in a chat in T3 Code, or is on its way there";
 pub(crate) const WAY_BACK: &str = "`agent-fleet coordinator move --to herdr` brings it back";
 
 pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
     match read(data_dir) {
-        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => MayStart::Yes,
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => {
+            crate::ended::unproved::refusal(data_dir).map_or(MayStart::Yes, MayStart::Unproved)
+        }
         Read::Seat(_) => MayStart::No,
         Read::Unreadable(why) => MayStart::Unreadable(why),
+    }
+}
+
+#[cfg(test)]
+mod unproved_tests {
+    use super::*;
+
+    /// Both gates every start goes through (#2409). A program that keeps no records cannot be
+    /// asked, so its end stays not known.
+    #[test]
+    fn both_gates_refuse_while_an_earlier_coordinator_is_not_proved_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert!(refuse_start_by_command(data, None).is_ok());
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: chrono::Utc::now(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data, &held).unwrap();
+        let why = format!("{:#}", refuse_start_by_command(data, None).unwrap_err());
+        assert!(why.ends_with("nothing was started"), "{why}");
+        assert!(matches!(may_start_coordinator(data), MayStart::Unproved(_)));
+        crate::ended::unproved::forget(data).unwrap();
+        assert_eq!(may_start_coordinator(data), MayStart::Yes);
     }
 }
 

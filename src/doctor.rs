@@ -192,7 +192,16 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
             .ok()
             .and_then(|t| t.elapsed().ok())
     };
-    match crate::seat::read(data_dir) {
+    // Said beside what the seat says: nothing starts one while this stands (#2409).
+    let unproved = crate::ended::unproved::refusal(data_dir).map(|why| {
+        let file = crate::ended::unproved::path(data_dir);
+        finding(
+            "coordinator-unproved",
+            "coordinator",
+            format!("{why}. The record is in {}", file.display()),
+        )
+    });
+    let seat = match crate::seat::read(data_dir) {
         crate::seat::Read::Seat(s)
             if !matches!(s.at, crate::seat::At::Seated { .. })
                 && since().is_some_and(|age| age > MOVE_STUCK) =>
@@ -228,7 +237,8 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Ve
             ),
         )],
         _ => Vec::new(),
-    }
+    };
+    seat.into_iter().chain(unproved).collect()
 }
 
 /// `comeback`: the return after a crash waits for room (#2215).

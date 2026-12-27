@@ -974,6 +974,7 @@ pub async fn finish(
             steps: None,
             folder: None,
             tells: None,
+            data: None,
         },
     )
     .await
@@ -989,6 +990,8 @@ pub struct FinishWatch<'a> {
     pub folder: Option<Folder<'a>>,
     /// The fleet's tells by id: a doorbell of one left unsent in the box is the fleet's own.
     pub tells: Option<&'a std::collections::BTreeSet<String>>,
+    /// The data folder, where the old session is noted until it is proved ended (#2409).
+    pub data: Option<&'a Path>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1011,6 +1014,12 @@ pub async fn finish_watched(
     watch: FinishWatch<'_>,
 ) -> Result<Option<String>> {
     let done = swap(sock, pane, name, start, w, watch).await;
+    // Given up: an old session still in its pane, or ended, is noted no longer.
+    if let (Err(_), Some(data)) = (&done, watch.data)
+        && let Err(e) = ended::unproved::settle(data)
+    {
+        eprintln!("agent-fleet: rotate: {e:#}");
+    }
     match &done {
         Ok(_) if backup.exists() => {
             let back = backup.with_extension("used");
@@ -1313,6 +1322,7 @@ async fn swap(
         steps,
         folder,
         tells,
+        data,
     } = watch;
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
@@ -1361,6 +1371,12 @@ async fn swap(
         "tell the old session apart before /exit; it was not told to exit and is still the \
          coordinator",
     )?;
+    // Noted before anything could leave its end unproved: this process may die at any step.
+    if let (Some(data), Some(held)) = (data, &held) {
+        ended::unproved::add(data, held).context(
+            "note the old session; it was not told to exit and is still the coordinator",
+        )?;
+    }
     // What had to be left of it, said once the new session is up.
     let mut left = Vec::new();
     if held.is_none() {
@@ -1451,6 +1467,12 @@ async fn swap(
     // Those waits can take minutes, and a session may have begun meanwhile: look once more.
     left.extend(still_ended(held.as_ref(), pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
+    // The last look before the start: the old one is proved ended.
+    if let (Some(data), Some(held)) = (data, &held)
+        && let Err(e) = ended::unproved::remove(data, held)
+    {
+        eprintln!("agent-fleet: rotate: {e:#}");
+    }
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
     for try_n in 1..=START_TRIES {
@@ -2755,6 +2777,7 @@ mod tests {
                 steps: Some(&step_tx),
                 folder: None,
                 tells: None,
+                data: None,
             },
         )
         .await
@@ -3798,6 +3821,15 @@ mod tests {
     /// The waits between the proof and the start take minutes: a session may begin meanwhile.
     #[tokio::test]
     async fn a_session_that_begins_after_the_proof_stops_the_start() {
+        after_the_proof(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_that_proves_the_old_one_ended_keeps_no_note_of_it() {
+        after_the_proof(false).await;
+    }
+
+    async fn after_the_proof(begins: bool) {
         // Both carry the pane's name. `read` ends by itself when its pipe closes.
         let dir = tempfile::tempdir().unwrap();
         let records = dir.path().join("claude");
@@ -3834,7 +3866,7 @@ mod tests {
         let roster = records.join("daemon/roster.json");
         tokio::spawn(async move {
             while let Some((step, done)) = steps.recv().await {
-                if step == Step::OldGone {
+                if step == Step::OldGone && begins {
                     let worker = json!({ "sessionId": "late", "replPid": late_pid,
                         "startedAt": Utc::now().timestamp_millis(),
                         "dispatch": { "source": "shell" } });
@@ -3848,13 +3880,21 @@ mod tests {
         });
         let watch = FinishWatch {
             steps: Some(&tx),
+            data: Some(dir.path()),
             ..FinishWatch::default()
         };
         let backup = rotating_path(d.path());
 
-        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
-            .await
-            .unwrap_err();
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let noted = crate::ended::unproved::path(dir.path()).exists();
+        if !begins {
+            done.unwrap();
+            assert!(!noted, "taken off before the start");
+            drop(late);
+            return;
+        }
+        assert!(noted, "a later start is to ask");
+        let why = done.unwrap_err();
 
         assert!(why.is::<AtShell>(), "{why:#}");
         assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");

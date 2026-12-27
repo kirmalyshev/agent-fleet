@@ -1245,6 +1245,9 @@ pub(crate) enum CoordinatorCmd {
         #[arg(long, hide = true, value_name = "PANE")]
         finish: Option<String>,
     },
+    /// Take off the record of an earlier coordinator that may still run, where it can never be
+    /// read as ended. A person types it at a terminal; until then no coordinator is started.
+    Forget,
     /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
     /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
     Tick {

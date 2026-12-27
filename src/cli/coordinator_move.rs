@@ -420,7 +420,7 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
 }
 
 /// The move is a person's: it lets the fleet act in their T3 Code once, and T3 Code asks nobody.
-fn person_at_a_terminal() -> Result<()> {
+pub(crate) fn person_at_a_terminal() -> Result<()> {
     let agent = ["CLAUDECODE", "AGENT_FLEET_AGENT"]
         .iter()
         .any(|k| std::env::var_os(k).is_some());
