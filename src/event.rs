@@ -766,6 +766,10 @@ pub struct DecisionNoted {
     /// The earlier decision, a note or an answer, that no longer holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<String>,
+    /// Whether it holds from now on, or answered one case (#2584); absent: not said. Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<bool>,
 }
 
 /// The person strikes out the note `re` names. It is not deleted.
@@ -2062,6 +2066,10 @@ pub struct AskWithdrawn {
     /// by itself. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Whether `answer` holds from now on, or answered one case (#2584); absent: not said. Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<bool>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, saved at the press and not sent yet
@@ -4566,6 +4574,27 @@ mod tests {
         let r: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
         assert!(r.mcp.is_empty());
         assert_eq!(serde_json::to_value(&r).unwrap(), old);
+    }
+
+    #[test]
+    fn a_note_and_an_answer_told_in_chat_read_standing_and_keep_the_old_shape() {
+        fn reads<T>(old: serde_json::Value, standing: fn(&T) -> Option<bool>)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let read: T = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(standing(&read), None);
+            assert_eq!(serde_json::to_value(&read).unwrap(), old);
+            let mut new = old;
+            new["standing"] = serde_json::json!(true);
+            let read: T = serde_json::from_value(new.clone()).unwrap();
+            assert_eq!(standing(&read), Some(true));
+            assert_eq!(serde_json::to_value(&read).unwrap(), new);
+        }
+        let note = serde_json::json!({ "words": "w", "said": "chat" });
+        reads::<DecisionNoted>(note, |d| d.standing);
+        let back = serde_json::json!({ "reason": "r", "answer": "a" });
+        reads::<AskWithdrawn>(back, |d| d.standing);
     }
 
     #[test]

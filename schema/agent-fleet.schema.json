@@ -739,6 +739,13 @@
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether `answer` holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1111,6 +1118,13 @@
             "said": {
               "description": "`chat`, or the id of the Start new text.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether it holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "words": {
               "type": "string"
