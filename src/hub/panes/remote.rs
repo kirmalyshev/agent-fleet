@@ -20,7 +20,9 @@ use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
 /// How long a host has to dial the view's socket.
 const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-const NOT_BUILT: &str = "Typing there is not built yet.";
+const NOT_BUILT: &str = "You cannot type there yet.";
+/// How long after its socket went a host is expected back: the list sends nobody to turn it on.
+const AWAY: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// The hosts that are connected, and the views on their way or open.
 #[derive(Default)]
@@ -28,7 +30,22 @@ pub(in crate::hub) struct Remote {
     hosts: BTreeMap<String, Control>,
     waiting: BTreeMap<String, Waiting>,
     views: BTreeMap<String, usize>,
+    /// When a host's socket went.
+    left: BTreeMap<String, Instant>,
+    /// When this hub started: every host counts as just gone then.
+    started: Option<Instant>,
     last: u64,
+}
+
+/// What the list says of a host's panes.
+#[derive(Debug, PartialEq)]
+pub(super) enum Offered {
+    /// Connected, or expected back.
+    Now,
+    /// It has a pane token and has not been here for a while.
+    Away,
+    /// It has no pane token.
+    Never,
 }
 
 struct Control {
@@ -43,8 +60,25 @@ struct Waiting {
 }
 
 impl Remote {
+    pub(in crate::hub) fn start(&mut self) {
+        self.started = Some(Instant::now());
+    }
+
+    #[cfg(test)]
     pub(super) fn has(&self, host: &str) -> bool {
         self.hosts.contains_key(host)
+    }
+
+    /// `named`: `pane-tokens` has a line for it.
+    pub(super) fn offered(&self, host: &str, named: bool) -> Offered {
+        let went = self.left.get(host).or(self.started.as_ref());
+        if self.hosts.contains_key(host) || (named && went.is_some_and(|t| t.elapsed() < AWAY)) {
+            Offered::Now
+        } else if named {
+            Offered::Away
+        } else {
+            Offered::Never
+        }
     }
 }
 
@@ -131,6 +165,7 @@ pub(super) fn commands(host: &str, instance: Option<&str>) -> [Value; 2] {
     let file = "panes.token";
     [
         json!({
+            "says": format!("To read it here: makes the file {file}"),
             "machine": "the hub's machine",
             "command": format!(
                 "agent-fleet{fleet} mint-token {} --out {file}",
@@ -138,6 +173,7 @@ pub(super) fn commands(host: &str, instance: Option<&str>) -> [Value; 2] {
             ),
         }),
         json!({
+            "says": format!("Carry {file} to {host} first, then"),
             "machine": host,
             "command": format!("agent-fleet{fleet} panes on {file}"),
         }),
@@ -477,6 +513,7 @@ async fn controlled(
     let mut held = hub.lock().unwrap();
     if held.remote.hosts.get(&host).is_some_and(|c| c.n == n) {
         held.remote.hosts.remove(&host);
+        held.remote.left.insert(host.clone(), Instant::now());
         // Their views hear at once that no socket will come.
         held.remote.waiting.retain(|_, w| w.host != host);
         eprintln!("agent-fleet hub: host {host} offers its panes no more");

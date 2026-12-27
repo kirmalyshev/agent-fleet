@@ -95,6 +95,7 @@ fn the_script_runs_every_file_with_a_live_tmux_test() {
         ("tests/setup_tmux.rs", "--test setup_tmux"),
         ("tests/remote_pane.rs", "--test remote_pane"),
         ("tests/two_hosts.rs", "--test two_hosts"),
+        ("tests/watch.rs", "--test watch"),
     ];
     for file in String::from_utf8(out.stdout).unwrap().lines() {
         // These two only read the workflows.

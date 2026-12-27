@@ -20,6 +20,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
 mod board;
 mod made;
+mod proof;
 mod run;
 mod session;
 mod skill;

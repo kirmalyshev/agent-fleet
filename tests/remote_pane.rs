@@ -242,10 +242,14 @@ impl Fleet {
     }
 
     fn offered(&self, what: &str) {
+        // The list alone does not say it: it waits a while for a host that left.
+        let offers = "hub: host far offers its panes";
         self.until(what, || {
-            self.seat(COORD)
-                .filter(|s| s["reason"].is_null())
-                .map(|_| ())
+            let logs = self.logs();
+            let last = &logs[logs.rfind(offers)?..];
+            let gone = last[offers.len()..].starts_with(" no more");
+            let seat = self.seat(COORD)?;
+            (!gone && seat["reason"].is_null()).then_some(())
         });
     }
 

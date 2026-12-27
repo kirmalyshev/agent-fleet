@@ -276,18 +276,14 @@ pub(crate) mod stage {
     pub const ME: &str = "agent:h/s/me";
 
     pub struct Stage {
+        /// Ends the server, however the test ends. Before `dir`: the socket is in it.
+        _watch: crate::test_watch::Watch,
         pub dir: tempfile::TempDir,
         pub scratch: PathBuf,
         pub tree: PathBuf,
         pub socket: PathBuf,
         pub server: u32,
         pub stand_in: u32,
-    }
-
-    impl Drop for Stage {
-        fn drop(&mut self) {
-            tmux(&self.socket, &self.tree, &["kill-server"]);
-        }
     }
 
     /// Runs tmux with a clean environment, so the server carries no mark of whoever tests.
@@ -357,6 +353,9 @@ pub(crate) mod stage {
         } else {
             scratch.join("t.sock")
         };
+        let watch = crate::test_watch::Watch::new();
+        watch.tmux(&socket);
+        watch.folder(&root);
         let run = format!("exec '{}' '{}'", program.display(), script.display());
         tmux(&socket, &tree, &["new-session", "-d", "-s", "s", &run]);
         let server: u32 = tmux(&socket, &tree, &["display", "-p", "#{pid}"])
@@ -376,6 +375,7 @@ pub(crate) mod stage {
             socket,
             server,
             stand_in,
+            _watch: watch,
         }
     }
 }

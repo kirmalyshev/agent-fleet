@@ -2583,7 +2583,11 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 }
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
-    hub.lock().unwrap().pane_tokens = tokens.panes.clone();
+    {
+        let mut held = hub.lock().unwrap();
+        held.pane_tokens = tokens.panes.clone();
+        held.remote.start();
+    }
     let ping = panes::Ping(hub.lock().unwrap().local.ping);
     let tokens = Arc::new(tokens);
     let links = Arc::new(link::Links::default());
@@ -8913,6 +8917,54 @@ console.log("ok");
                 .contains(&format!("answered from the chat {chat}:"))
         );
         assert!(h.state.closed_how(&id).unwrap().contains("blue"));
+    }
+
+    /// #2151: setup's test leaves the list of chats once its report names a card, and stays
+    /// out once the card is answered; a report that names none is listed.
+    #[test]
+    fn a_setup_test_told_as_a_card_is_not_listed_too() {
+        let mut h = hub();
+        let (root, chat) = ("agent:h/s/root", "agent:h/chat/setuptestab");
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let now = chrono::Utc::now();
+        let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent(from), "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let listed = |h: &Hub| {
+            let chats = h.given(chrono::Utc::now());
+            chats["chats"]["tasks"].as_array().map_or(0, Vec::len)
+        };
+        let text = crate::state::chat_task_text("o/r", "read it", None);
+        let to = event::COORDINATOR;
+        let task = tell(&mut h, chat, to, BOARD_TASK, "chat:setuptestab", &text);
+        assert_eq!(listed(&h), 1);
+        let body = json!({ "question": "Right?", "rule": "setup's test" });
+        let body = Known::AskRaised(serde_json::from_value(body).unwrap());
+        let e = Envelope::new(agent(root), "p", body).task("task:p/1");
+        let card = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        tell(&mut h, root, event::BOARD_ACTOR, "DONE", &task, &card);
+        assert!(h.given(now).get("chats").is_none(), "the card alone");
+        let other = tell(&mut h, chat, to, BOARD_TASK, "chat:setuptestab", &text);
+        tell(
+            &mut h,
+            root,
+            event::BOARD_ACTOR,
+            "DONE",
+            &other,
+            "it failed",
+        );
+        assert_eq!(listed(&h), 1);
     }
 
     /// #2192: the board's list of chats, and "This was not me".

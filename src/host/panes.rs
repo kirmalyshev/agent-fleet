@@ -88,12 +88,18 @@ async fn offer(host: Arc<Host>, instance: String) {
             continue;
         };
         if only.is_none() {
-            only = crate::lock::try_lock(&offer.config_dir.join("panes.lock"))
-                .ok()
-                .flatten();
-            if only.is_none() {
-                tokio::time::sleep(CHECK).await;
-                continue;
+            match claim(&offer.config_dir) {
+                Ok(held) => only = Some(held),
+                Err(why) => {
+                    // Hosts of one machine share `panes-link`: the one that offers writes it,
+                    // so this one says its wait there only where nothing else is said.
+                    let link = std::fs::read_to_string(data_dir.join(LINK));
+                    if why != ANOTHER || link.map_or(true, |l| l == "off") {
+                        note(&data_dir, &why, &mut said);
+                    }
+                    tokio::time::sleep(CHECK).await;
+                    continue;
+                }
             }
         }
         let (why, pause) = match connect(&offer, "/host/panes", &token).await {
@@ -134,6 +140,17 @@ async fn offer(host: Arc<Host>, instance: String) {
 }
 
 /// Writes how the link stands for `doctor`, and says a change once in the log.
+const ANOTHER: &str = "another host of this machine shows its panes";
+
+/// The one place among the hosts of this config folder, or why this one does not have it.
+fn claim(config_dir: &Path) -> Result<crate::lock::Held, String> {
+    match crate::lock::try_lock(&config_dir.join("panes.lock")) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => Err(ANOTHER.into()),
+        Err(e) => Err(format!("cannot take the panes lock: {e:#}")),
+    }
+}
+
 fn note(data_dir: &Path, how: &str, said: &mut String) {
     if said != how {
         let file = data_dir.join(LINK);
@@ -371,6 +388,18 @@ mod tests {
             said.starts_with("stopped until the host restarts"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_made_is_not_another_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = claim(dir.path()).unwrap();
+        assert_eq!(claim(dir.path()).err().unwrap(), ANOTHER);
+        drop(held);
+        // A file where the folder would be.
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let why = claim(&dir.path().join("file")).err().unwrap();
+        assert!(why.starts_with("cannot take the panes lock"), "{why}");
     }
 
     #[test]
