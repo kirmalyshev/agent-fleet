@@ -9,6 +9,8 @@
 // ---- With the board: `board.goals`. A hub that sends none has no Goals tab. ----
 
 export type GoalsBoard = {
+  /** The hub's words on why the decisions cannot be read; absent else, also while they are being read. */
+  decisionsFailed?: string;
   /** Open, proposed and closing goals, in the order of "By project": in a project first all that
    *  waits for the person, then the proposed, then the rest. */
   rows: GoalRow[];
@@ -69,7 +71,8 @@ export type GoalRow = {
 
 export type GoalProject = {
   name: string;
-  decisions: {open: number; made: number};
+  /** `made` is absent while the hub still reads its decision book: draw no number. */
+  decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};
   reached: number;
 };
@@ -103,6 +106,7 @@ export type Compare = {text?: {was: Run[]; now: Run[]}; known?: {was: Run[]; now
 export type Words = {version: number; text: string; known?: string};
 
 export type GoalPage = {
+  decisionsFailed?: string;
   id: string;
   project: string;
   phase: 'proposed' | 'open' | 'closing' | 'reached' | 'dropped';
@@ -131,9 +135,10 @@ export type GoalPage = {
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
   /** Grouped and ordered by the hub. */
   tasks: GoalTask[];
-  /** The newest three, and how many there are. From the log, as every `Decision`. */
-  decisions: Decision[];
-  decisionsAll: number;
+  /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
+   *  while the hub still reads its decision book. */
+  decisions?: Decision[];
+  decisionsAll?: number;
 };
 
 export type GoalTask = {
@@ -176,6 +181,8 @@ export type Decision = {
   words: string;
   /** Written down by an agent; absent: the person's press on a card. */
   noted?: {by: string; said: 'chat' | 'start'};
+  /** A lead's answer to its team (`who=leads`): the agent id. */
+  answeredBy?: string;
   at: string;
   /** Only when it is not the goal's current version. */
   version?: number;

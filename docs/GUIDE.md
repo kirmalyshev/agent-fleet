@@ -509,6 +509,11 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
 | `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
 
+Before these, the host fast-forwards a connected checkout that is only behind its default
+branch, so a script merged since runs. It does so only on the default branch, with nothing
+uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
+process working in it. Else it leaves the checkout and tells the repository's lead once a head.
+
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
@@ -1572,6 +1577,29 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
+**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+the hub's shows no terminal until its owner turns that on, per machine:
+
+```sh
+# on the hub's machine
+agent-fleet mint-token panes:<that host's name> --out panes.token
+# copy panes.token to the other machine, and there
+agent-fleet panes on panes.token
+```
+
+The running host picks it up by itself. `agent-fleet panes off` there ends open views within a
+second (a view waiting on a stalled line notices when the line moves, or after 30 s, and nothing
+more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
+holds the hub's shared token or a paired phone then sees the screens of that machine's coordinator
+and leads, with whatever stands on them, secrets included. The token posts nothing and reads
+nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
+line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
+carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
+an `https` hub address with the public certificate authorities only, and these two sockets take no
+proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
+have a command of its own.
+
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
 line and the button sends. A message goes whole, as one paste and then Enter, with the paths of its
@@ -2125,9 +2153,15 @@ branch, so a PR cannot change the rules that route it).
    it with `agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, which logs the
    `review.verdict` the gate reads and posts the `VERDICT:` comment as the trail. The host
    spawns the reviewer when the worker's profile in fleet.toml carries `review = "sonnet"`
-   (or another reviewer profile). Any other reviewer started by hand with `agent-fleet spawn`
-   is an ordinary implementer, and its review and verdict do not count until it is named. `agent-fleet spawn
-   <owner/repo> --reviews <owner/repo>#<pr>` starts a reviewer and names it in one step. Without the event,
+   (or another reviewer profile). A profile without `review` gets no host reviewer at `READY`
+   and `merge` owes it no review: a lead or the root decides. Any other reviewer started by hand
+   with `agent-fleet spawn` is an ordinary implementer, and its review and verdict do not count
+   until it is named. `agent-fleet spawn <owner/repo> --reviews <owner/repo>#<pr>` starts a
+   reviewer and names it in one step. The legacy `reviewer` one, spawned in the PR's repository
+   and not named, may give the verdict and nothing more, and only at the commit its task title
+   names by at least 8 characters (`--title "review #<pr> at <sha>"`). Its posted review does not
+   count: where the worker's profile has `review`, `merge` still waits for that reviewer.
+   Without the event,
    or if the head has moved, `merge` refuses; the PR's own implementer cannot give it.
    A lead or the root can name the reviewer itself with `agent-fleet reviewer
    <owner/repo>#<pr> <agent>`: logged, never the PR's author or the one naming, and it holds
@@ -2284,7 +2318,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table. Run it where the hub runs |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
 | `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
