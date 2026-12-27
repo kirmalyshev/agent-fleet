@@ -1159,16 +1159,28 @@ pub fn bun_findings(
 }
 
 /// A hold is loud from the first day (#2003): the machine takes nothing newer until it is let go.
-fn held_finding(host: &str, hold: &crate::event::HeldRelease, now: DateTime<Utc>) -> Finding {
+/// `runs` is the commit the host reports: a hold it has not reached is not said as reached.
+fn held_finding(
+    host: &str,
+    hold: &crate::event::HeldRelease,
+    runs: Option<&str>,
+    now: DateTime<Utc>,
+) -> Finding {
+    let release = &hold.release;
+    let commit = crate::update::short(Some(&hold.commit));
+    let since = ago(now, hold.since);
+    let detail = if runs == Some(hold.commit.as_str()) {
+        format!("held at release {release} ({commit}) since {since} ago: it takes no other")
+    } else {
+        let runs = crate::update::short(runs);
+        format!(
+            "is to be held at release {release} ({commit}) since {since} ago, but runs {runs}: not taken yet; the reason is in the host's log"
+        )
+    };
     finding(
         "update",
         format!("host:{host}"),
-        format!(
-            "held at release {} ({}) since {} ago: it takes no other; take `hold` out of [update] in its fleet.toml to let go",
-            hold.release,
-            crate::update::short(Some(&hold.commit)),
-            ago(now, hold.since)
-        ),
+        format!("{detail}; take `hold` out of [update] in its fleet.toml to let go"),
     )
 }
 
@@ -1180,11 +1192,13 @@ pub fn hold_findings(
     dir: &std::path::Path,
     now: DateTime<Utc>,
 ) -> Option<Finding> {
-    if s.hosts.get(host).is_some_and(|h| h.held.is_some()) {
+    let known = s.hosts.get(host);
+    if known.is_some_and(|h| h.held.is_some()) {
         return None;
     }
     let hold = crate::fleet_config::update_config(dir).ok()?.hold?;
-    Some(held_finding(host, &hold, now))
+    let runs = known.and_then(|h| h.commit.as_deref());
+    Some(held_finding(host, &hold, runs, now))
 }
 
 /// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
@@ -2353,7 +2367,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             continue;
         }
         if let Some(hold) = &h.held {
-            out.push(held_finding(name, hold, now));
+            out.push(held_finding(name, hold, h.commit.as_deref(), now));
         }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
             && m.swap_used > limit
@@ -3317,6 +3331,64 @@ mod tests {
         assert_eq!(with(&|h| h.ts = now - HOST_LIVE - Duration::seconds(1)), 0);
         assert_eq!(with(&|h| h.mux_down = Some("down".into())), 0);
         assert_eq!(with(&|h| h.away = Some("away".into())), 0);
+    }
+
+    /// #2003: a hold not reached is not said as reached, from the report and from the file.
+    #[test]
+    fn a_hold_says_whether_the_host_runs_what_it_holds() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let commit = "a".repeat(40);
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "[update]\nhold = {{ release = \"0.1.5\", commit = \"{commit}\", since = \"2026-12-04T11:00:00Z\" }}\n"
+        );
+        std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+        let hold = crate::fleet_config::update_config(dir.path()).unwrap().hold;
+        for (runs, words) in [
+            (Some(commit.clone()), "held at release 0.1.5 (aaaaaaa)"),
+            (
+                Some("b".repeat(40)),
+                "but runs bbbbbbb: not taken yet; the reason is in the host's log",
+            ),
+            (None, "but runs unknown: not taken yet"),
+        ] {
+            let mut host = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                away: None,
+                claude_untrusted: None,
+                commit: runs,
+                behind_since: None,
+                held: None,
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                heavy: None,
+                homebrew: false,
+                ts: now,
+                started: None,
+                programs: Vec::new(),
+            };
+            let mut s = State::default();
+            s.hosts.insert("h".into(), host.clone());
+            let file = hold_findings(&s, "h", dir.path(), now).unwrap().detail;
+            assert!(file.contains(words), "{file}");
+            host.held = hold.clone();
+            s.hosts.insert("h".into(), host);
+            assert_eq!(hold_findings(&s, "h", dir.path(), now), None);
+            let reported = findings(&s, now);
+            let reported = reported.iter().find(|f| f.subject == "host:h").unwrap();
+            assert_eq!(reported.detail, file);
+        }
     }
 
     #[test]

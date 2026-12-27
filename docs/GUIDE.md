@@ -889,7 +889,8 @@ names and the time to the machine's `fleet.toml`:
 hold = { release = "0.1.5", commit = "<40 hex characters>", since = "2026-12-27T10:00:00Z" }
 ```
 
-The host builds and takes that release within 5 minutes and nothing newer until you remove the
+The host looks within 5 minutes, then builds that release, which takes as long as a build does,
+and takes nothing newer until you remove the
 line ([details](PROTOCOL.md#self-update)). `doctor` there says the machine is held, and for how
 long.
 A host started by hand stays down after an update.
