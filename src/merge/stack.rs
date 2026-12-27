@@ -307,7 +307,7 @@ pub(crate) async fn gather(
         }
     }
     let built = built_files(s, &base).await?;
-    let stale = behind(s, &base, &built, &mut ready, say).await?;
+    let stale = behind(s, &base, &built, &mut ready).await?;
     let (ready, rebuild) = one_page(ready, &built, &stale, say);
     let mut taken = order(ready, max, &built, say);
     let mut queue = rebuild;
@@ -340,15 +340,13 @@ fn changes_built(c: &Candidate, built: &[String]) -> bool {
 }
 
 /// Which PRs with built files are behind the base's last commit that changed one: merged, such a
-/// head may give built files that match no source (#2006). One that also conflicts elsewhere is
-/// taken out of `ready`, as no rebuild helps it. A head moved past its READY also waits for
-/// every required check GitHub has yet to list.
+/// head may give built files that match no source (#2006). A current head moved past its READY also
+/// waits for every required check GitHub has yet to list.
 async fn behind(
     s: &Setup<'_>,
     base: &str,
     built: &[String],
-    ready: &mut Vec<Candidate>,
-    say: &(dyn Fn(String) + Sync),
+    ready: &mut [Candidate],
 ) -> Result<BTreeSet<u64>> {
     let mut stale = BTreeSet::new();
     let pages: Vec<u64> = ready
@@ -909,7 +907,6 @@ impl<H: Hub> Runner<'_, H> {
         self.stack.clear();
         for &pr in prs {
             let sha = self.sha_of(pr)?;
-            let a = self.s.ask(pr, &sha, &state);
             // Git's answer alone: a PR with built files holds the base's own (`behind`).
             let tree = rebuild::git_merge_tree(&self.co, &sha, &prev).await;
             let tree = match tree.and_then(|(t, conflicts)| match conflicts.as_slice() {
@@ -1844,8 +1841,6 @@ esac
                 false => Reducer::Untouched,
             },
             updated: false,
-            waits: None,
-            listed: Vec::new(),
             waits: None,
             listed: Vec::new(),
         };
