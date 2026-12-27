@@ -2406,6 +2406,7 @@ mod tests {
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         ] {
             let ownership = Envelope::new(
