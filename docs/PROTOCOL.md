@@ -2522,7 +2522,11 @@ the host re-reads it each minute.
   no commit only a reflog holds and no linked worktree, and no other module in `modules/`. Any
   other layout (a git dir in the checkout or elsewhere, a deinited or removed module, anything
   unknown) keeps the whole clone with that reason. A submodule checkout whose clone is not
-  around it stays unproven.
+  around it stays unproven. Where only ignored files stand in the way, the clone's or a
+  submodule's, they are compared with those of a connected checkout of the same remote, a
+  submodule's with the same submodule checked out there (#2567): equal ones are not unique;
+  one that differs, is only in the copy or cannot be compared keeps it, named with that word
+  and never its contents.
   A plain copy of a connected repository (#1956: no `.git`) is judged too. A directory is one
   when at least two of its files are as in the repository's `origin/HEAD` (or in a pushed commit
   that the notes name: a directory's name, or a file of at most 64 KiB at the top of the
