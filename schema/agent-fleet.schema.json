@@ -1293,6 +1293,10 @@
             }
           ]
         },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
+        },
         "FreedKinds": {
           "additionalProperties": false,
           "description": "Bytes freed of each kind; a kind left out freed none.",
@@ -1896,6 +1900,62 @@
             }
           ]
         },
+        "HeavyJob": {
+          "additionalProperties": false,
+          "properties": {
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scope": {
+              "description": "Its command line.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "description": "When it was admitted.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "since"
+          ],
+          "type": "object"
+        },
+        "HeavyQueue": {
+          "additionalProperties": false,
+          "description": "What runs in a machine's heavy queue, and what holds the next job (#2598).",
+          "properties": {
+            "next": {
+              "description": "Why the oldest waiter does not start: the load, the memory or the gap between starts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "running": {
+              "items": {
+                "$ref": "#/$defs/HeavyJob"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "running"
+          ],
+          "type": "object"
+        },
         "HostError": {
           "additionalProperties": false,
           "description": "One failure behind a `HostStats` counter. No text of a message, a screen or a multiplexer's\nanswer goes in it.",
@@ -1987,6 +2047,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "heavy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeavyQueue"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The machine's heavy queue beyond its oldest job, which the `heavy` resource names (#2598).\nNo host writes it yet: the hub and every host must read it first."
             },
             "heavy_running": {
               "description": "How many jobs of the machine's heavy queue run now (#1646); absent from an older host,\none with no `[heavy]` section, or one that could not count.",
@@ -2860,6 +2931,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [
@@ -8615,6 +8697,10 @@
           },
           "type": "object"
         },
+        "ForgeTitle": {
+          "description": "A title as a forge gives it: a stranger's words, on a public repository. It is cleaned and\ncut where it is read, and it has no `Display`: the board's page is the one reader, so it can\nreach no ring, brief or prompt by being formatted into one.",
+          "type": "string"
+        },
         "GateRun": {
           "description": "A gate run, keyed in `State.gates` by its `gate.started` event id.",
           "oneOf": [
@@ -9277,6 +9363,62 @@
             }
           ]
         },
+        "HeavyJob": {
+          "additionalProperties": false,
+          "properties": {
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scope": {
+              "description": "Its command line.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "description": "When it was admitted.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pid",
+            "since"
+          ],
+          "type": "object"
+        },
+        "HeavyQueue": {
+          "additionalProperties": false,
+          "description": "What runs in a machine's heavy queue, and what holds the next job (#2598).",
+          "properties": {
+            "next": {
+              "description": "Why the oldest waiter does not start: the load, the memory or the gap between starts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "running": {
+              "items": {
+                "$ref": "#/$defs/HeavyJob"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "running"
+          ],
+          "type": "object"
+        },
         "Hog": {
           "description": "A hot process group's record, one value with named states: `Hot` while the group's last\nreport qualifies, `Stopped` once the host's stop path has stopped every proved-orphan\nmember — terminal for that start, kept for display. A cleared group leaves no record.\n`hog_next` is the transition table; the wire shape is `HogWire`'s.",
           "properties": {
@@ -9391,6 +9533,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "heavy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeavyQueue"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The heavy queue as its last `host.health` said it (#2598); a report without it clears it."
             },
             "heavy_running": {
               "description": "Running heavy jobs, as its last `host.health` said (#1646); a report without it clears it.",
@@ -11805,6 +11958,17 @@
             },
             "state": {
               "$ref": "#/$defs/PrPhase"
+            },
+            "title": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ForgeTitle"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
             }
           },
           "required": [

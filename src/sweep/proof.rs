@@ -926,6 +926,7 @@ pub(crate) async fn stays(
     checkouts: &[PathBuf],
     pr_head: PrHead,
     until: tokio::time::Instant,
+    goes: &str,
 ) -> String {
     let at = folder.to_path_buf();
     let connected = checkouts.to_vec();
@@ -936,9 +937,10 @@ pub(crate) async fn stays(
         let work = of_work(&repos.found, &at, &temp, &connected);
         let mut loose = Vec::new();
         secret_files(&at, &at, &repos.found, &mut loose);
-        (size, repos, work, loose)
+        let local = without_remote(&at, &repos.found, &work, until.into_std());
+        (size, repos, work, loose, local)
     });
-    let (size, repos, work, mut loose) = match tokio::time::timeout_at(until, looked).await {
+    let (size, repos, work, mut loose, local) = match tokio::time::timeout_at(until, looked).await {
         Ok(Ok(found)) => found,
         _ => return format!("{}: not looked at in time", folder.display()),
     };
@@ -970,7 +972,7 @@ pub(crate) async fn stays(
             false => at.display().to_string(),
         };
         let fate = match verdict.fails {
-            None => "goes",
+            None => goes,
             Some(_) => "stays",
         };
         out.push_str(&format!("; {at} {fate}: {}", verdict.line()));
@@ -982,7 +984,53 @@ pub(crate) async fn stays(
     if rubbish > 0 {
         out.push_str(&format!("; {rubbish} test repositories"));
     }
+    match local {
+        Some(local) if local.is_empty() => {}
+        Some(local) => out.push_str(&format!(
+            "; {} with no remote and over {BEGUN} commits, taken for tests': {}",
+            local.len(),
+            named(&local)
+        )),
+        None => out.push_str("; repositories with no remote: not counted"),
+    }
     out
+}
+
+/// A repository with more commits than this and no remote is counted: a test makes fewer.
+const BEGUN: usize = 10;
+
+/// The repositories of `found` taken for tests' that have no remote and more than `BEGUN`
+/// commits: one an agent began by hand would look so. `None`: not all were looked at by `until`.
+fn without_remote(
+    root: &Path,
+    found: &[PathBuf],
+    work: &[PathBuf],
+    until: Instant,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for repo in found.iter().filter(|r| !work.contains(r)) {
+        if Instant::now() >= until {
+            return None;
+        }
+        let dot = repo.join(".git");
+        // Read before git is asked: thousands of tests' repositories have a short log.
+        let long = std::fs::read_to_string(dot.join("logs/HEAD"))
+            .is_ok_and(|log| log.lines().count() > BEGUN);
+        if !long || !repos::remotes(&dot).is_ok_and(|r| r.is_empty()) {
+            continue;
+        }
+        let count = ["rev-list", "--all", "--count"];
+        let out_of = crate::git::untrusted(repo, &count).output().ok()?;
+        let commits: usize = String::from_utf8_lossy(&out_of.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if commits > BEGUN {
+            let rel = repo.strip_prefix(root).unwrap_or(repo);
+            out.push(rel.to_string_lossy().into_owned());
+        }
+    }
+    Some(out)
 }
 
 /// The scratchpads the running processes of `agent` record. Asked before its pane closes.
@@ -1049,7 +1097,12 @@ pub(crate) async fn left(
     }
     let mut lines = Vec::new();
     for folder in &folders {
-        lines.push(stays(folder, checkouts, pr_head, until).await);
+        // The temp dir is emptied at the pane's close; a scratchpad elsewhere by the sweep.
+        let goes = match Some(folder) == temp.as_ref() {
+            true => "goes",
+            false => "goes with the sweep",
+        };
+        lines.push(stays(folder, checkouts, pr_head, until, goes).await);
     }
     lines.extend(
         trees
@@ -1308,10 +1361,10 @@ mod tests {
         put(&at.join("f"), "x");
     }
 
-    #[tokio::test]
-    async fn a_thousand_test_repositories_go_and_the_one_clone_with_work_stays() {
+    /// The gits a pass over a scratch with `n` test repositories and one clone with work starts.
+    async fn gits_with(n: usize) -> usize {
         let f = Fixture::new();
-        for n in 0..1000 {
+        for n in 0..n {
             let inside = f.scratch.join(format!("t/{n}/origin"));
             rubbish(
                 &f.scratch.join(format!("t/{n}/co")),
@@ -1321,16 +1374,29 @@ mod tests {
         let work = f.clone_of("review");
         git(&work, &["commit", "-q", "--allow-empty", "-m", "mine"]);
         put(&f.scratch.join("notes"), "loose");
-        let started = Instant::now();
         let held = repos::set_aside(&f.scratch, &repos::temp_roots(&f.base))
             .unwrap()
             .unwrap();
         assert!(held.starts_with(f.base.join(repos::HELD).join("s")));
+        // Other tests run beside this one: only what was started under this one's root.
+        let root = f.base.parent().unwrap().to_path_buf();
+        let started = || {
+            let all = crate::git::STARTED.lock().unwrap();
+            all.iter().filter(|d| d.starts_with(&root)).count()
+        };
+        let before = started();
         let got = f.settle(&held, no_pr).await;
-        assert!(started.elapsed() < Duration::from_secs(20));
-        assert_eq!((got.kept.len(), got.rubbish), (1, 1000));
+        assert_eq!((got.kept.len(), got.rubbish), (1, n));
         assert!(held.join("review/.git").is_dir());
         assert!(!held.join("t").exists() && !held.join("notes").exists());
+        started() - before
+    }
+
+    #[tokio::test]
+    async fn the_gits_of_a_pass_do_not_grow_with_the_test_repositories() {
+        let few = gits_with(10).await;
+        assert!(few > 0);
+        assert_eq!(gits_with(100).await, few);
     }
 
     #[tokio::test]
@@ -1534,12 +1600,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sweep_removes_a_clone_with_an_equal_env_file_and_keeps_a_differing_one() {
+        let f = Fixture::new();
+        let root = f.base.join("claude");
+        let pad = root.join("s/abc/scratchpad");
+        std::fs::create_dir_all(&pad).unwrap();
+        let (equal, differs) = (pad.join("equal"), pad.join("differs"));
+        for (at, env) in [(&equal, "K=1"), (&differs, "K=2")] {
+            let name = at.file_name().unwrap().to_str().unwrap();
+            git(&pad, &["clone", "-q", f.origin.to_str().unwrap(), name]);
+            put(&at.join(".env"), env);
+            private_and_old(&root, at);
+        }
+        let mut rep = Report::default();
+        let checkouts = std::slice::from_ref(&f.checkout);
+        super::super::sweep_scratch_clones(&root, checkouts, idle(), no_pr, &mut rep).await;
+        assert!(!equal.exists() && differs.exists(), "{rep:?}");
+        let why = rep.kept[0].2.to_string();
+        assert!(why.starts_with("has ignored files. Seen now: "), "{why}");
+        assert!(
+            why.contains(".env differs") && !why.contains("K=2"),
+            "{why}"
+        );
+    }
+
+    /// As the sweep's walk asks: folders no one else may write in, untouched for days.
+    fn private_and_old(root: &Path, clone: &Path) {
+        let run = |prog: &str, args: &[&str], at: &Path| {
+            let ok = std::process::Command::new(prog).args(args).arg(at).status();
+            assert!(ok.unwrap().success());
+        };
+        run("chmod", &["-R", "go-w"], root);
+        for f in ["", ".git", ".git/HEAD", ".git/index", ".git/logs/HEAD"] {
+            run("touch", &["-c", "-t", "202001010000"], &clone.join(f));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retire_leaves_a_proven_clone_to_the_sweep_and_counts_local_ones() {
+        let f = Fixture::new();
+        let pad = f.base.join("pad");
+        std::fs::create_dir_all(&pad).unwrap();
+        git(&pad, &["clone", "-q", f.origin.to_str().unwrap(), "proven"]);
+        put(&pad.join("proven/.env"), "K=1");
+        let begun = pad.join("begun");
+        git(&pad, &["init", "-q", "begun"]);
+        for n in 0..11 {
+            git(
+                &begun,
+                &["commit", "-q", "--allow-empty", "-m", &n.to_string()],
+            );
+        }
+        let until = tokio::time::Instant::now() + RETIRE_LIMIT;
+        let checkouts = std::slice::from_ref(&f.checkout);
+        let said = stays(&pad, checkouts, no_pr, until, "goes with the sweep").await;
+        assert!(
+            said.contains("; proven goes with the sweep: env files: .env equal;"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("with no remote and over 10 commits, taken for tests': begun"),
+            "{said}"
+        );
+        assert!(pad.join("proven").exists() && begun.exists());
+    }
+
+    #[tokio::test]
+    async fn the_floor_takes_what_a_kept_repository_built_and_nothing_committed() {
+        let f = Fixture::new();
+        let held = f.base.join(repos::HELD).join("s/dv-1@1");
+        std::fs::create_dir_all(&held).unwrap();
+        git(&held, &["clone", "-q", f.origin.to_str().unwrap(), "kept"]);
+        let kept = held.join("kept");
+        put(&kept.join("target/o"), "built");
+        put(&kept.join("node_modules/o"), "not ignored here");
+        let got = super::super::floor_candidates(None, Some(&f.base), &[], &[]);
+        let got: Vec<PathBuf> = got.into_iter().map(|c| c.path).collect();
+        assert_eq!(got, [kept.join("target")]);
+    }
+
+    #[tokio::test]
     async fn a_retire_names_what_it_leaves_env_files_first() {
         let f = Fixture::new();
         put(&f.clone_of("copy").join(".env"), "K=9");
         put(&f.scratch.join("x/prod.pem"), "p");
         let until = tokio::time::Instant::now() + RETIRE_LIMIT;
-        let said = stays(&f.scratch, std::slice::from_ref(&f.checkout), no_pr, until).await;
+        let said = stays(
+            &f.scratch,
+            std::slice::from_ref(&f.checkout),
+            no_pr,
+            until,
+            "goes",
+        )
+        .await;
         assert!(
             said.contains("; env or secret files outside repositories: x/prod.pem"),
             "{said}"
