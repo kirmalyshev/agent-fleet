@@ -414,6 +414,26 @@ account that manages the project may read, so the two are not compared. The serv
 still hold at the push, and its refusal is shown as it words it; a branch that requires a review
 is merged by a person. A fleet older than this one ignores `required_jobs` and merges nothing there.
 
+### A repository on GitLab
+
+So far the fleet only reads it: `dev prs` lists its open merge requests with their conflicts and
+jobs. Agents do not open, review or merge them yet.
+
+```toml
+[forge."group/app"]
+kind = "gitlab"
+url = "https://gitlab.example.org/group/app"   # the server and the project's path
+token_file = "~/.config/agent-fleet/gitlab-token"
+```
+
+The token needs the scope `read_api` and at least the role Reporter. `token_file` is read as for
+OneDev above, `agent-fleet doctor` checks it, and it names what a merge by the fleet will not do as
+the project is set: required squash, fast-forward only, merge trains. A job that failed reads as
+red even where its pipeline passes without it (`allow_failure`); a manual job nobody started, and
+that the pipeline does not wait for, is left out. A merge request from a fork shows no checks. A
+GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
+`url` is read as the project's.
+
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
 

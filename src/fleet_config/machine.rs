@@ -678,7 +678,7 @@ pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
-/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
+/// by [`forge_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -704,8 +704,8 @@ pub struct ForgeServer {
     pub required_jobs: Option<Vec<String>>,
 }
 
-/// The `[forge."owner/repo"]` entries of kind `onedev`.
-pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+/// The `[forge."owner/repo"]` entries of `kind`, a kind of server.
+pub fn forge_entries(dir: &Path, kind: &str) -> Result<BTreeMap<String, ForgeServer>> {
     let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
         return Ok(Default::default());
     };
@@ -714,7 +714,7 @@ pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries
         .into_iter()
-        .filter(|(_, e)| e.kind == "onedev")
+        .filter(|(_, e)| e.kind == kind)
         .collect())
 }
 
