@@ -13,9 +13,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{CHECK, Input, STALLED, Seat, Sent, replaced};
+use super::{CHECK, STALLED, Seat, replaced};
 use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
+use crate::pane_input::{Input, Sent, refused};
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
 /// How long a host has to dial the view's socket.
@@ -476,7 +477,7 @@ async fn live(
                                 }
                                 None
                             }
-                            Err(why) => Some(super::refused(&why)),
+                            Err(why) => Some(refused(&why)),
                         },
                     };
                     if let Some(answer) = answer

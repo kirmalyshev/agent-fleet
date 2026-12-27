@@ -1,6 +1,9 @@
 //! This machine's panes, read on the hub's board (#2500), when its owner turned it on in
 //! `panes.toml`. The host dials the hub with a pane token, proves seat, life and pane itself from
-//! its own fold and its own multiplexer, and sends the screen. It types nothing.
+//! its own fold and its own multiplexer, and sends the screen.
+//!
+//! It types only where the owner turned typing on too, and asks that at each write, of its own
+//! files, fold and multiplexer: what the hub or the page says of it counts for nothing.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,13 +13,16 @@ use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error, Message, http};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::Host;
+use crate::event::AgentState;
 use crate::mux::view::{Output, View, sessions};
+use crate::pane_input::{self, Gate, Input, Sent, Took, Typist, refused};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -267,10 +273,118 @@ async fn send(socket: &mut Socket, text: String) -> Option<()> {
         .ok()
 }
 
-/// What this side answers to the browser's words: nothing here types.
+/// The typing of one view. Dropped with it, and what still waits to be typed with it: nothing
+/// is written after its view ended.
+struct Typing {
+    inputs: mpsc::Sender<(Input, Option<u64>)>,
+    answers: mpsc::Receiver<String>,
+    _task: tokio::task::JoinSet<()>,
+    agent: String,
+    /// Whether the log has said that somebody types.
+    said: bool,
+}
+
+impl Typing {
+    fn new(offer: &Offer, open: &Open, token: &str, target: &View, name: &str) -> Self {
+        let (inputs, queued) = mpsc::channel(1024);
+        let (out, answers) = mpsc::channel(16);
+        let pane = Pane {
+            offer: offer.clone(),
+            agent: open.agent.clone(),
+            life: open.life.clone(),
+            token: token.to_string(),
+            target: target.clone(),
+            name: name.to_string(),
+        };
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(pane_input::type_in(pane, queued, out));
+        Self {
+            inputs,
+            answers,
+            _task: task,
+            agent: open.agent.clone(),
+            said: false,
+        }
+    }
+
+    /// `Err`: the view ends, rather than leave an input out.
+    fn input(&mut self, text: &str) -> Result<(), String> {
+        let Ok(Sent { n, input }) = serde_json::from_str(text) else {
+            return Ok(());
+        };
+        // For the machine's owner: who types is never unseen, and what is typed never logged.
+        if !std::mem::replace(&mut self.said, true) {
+            eprintln!(
+                "agent-fleet host: {} is typed into from the board",
+                self.agent
+            );
+        }
+        self.inputs
+            .try_send((input, n))
+            .map_err(|_| "it was typed faster than the pane takes it".into())
+    }
+}
+
+/// The pane a view types into, and what each write asks first.
+struct Pane {
+    offer: Offer,
+    agent: String,
+    life: String,
+    token: String,
+    target: View,
+    name: String,
+}
+
+impl Gate for Pane {
+    async fn may(&self) -> Result<(), String> {
+        let dir = &self.offer.config_dir;
+        if !remote_pane::typing(dir) || allowed(dir).as_deref() != Some(&self.token) {
+            return Err("its owner turned typing off".into());
+        }
+        let view = self.offer.host.view();
+        let view = view.map_err(|_| "this machine cannot read its fleet".to_string())?;
+        let same = view.state.board_seats().contains(&self.agent.as_str())
+            && (view.state.agents.get(&self.agent)).is_some_and(|a| a.life == self.life);
+        if !same {
+            return Err("the agent is down or was replaced".into());
+        }
+        // Last, right before the write: text must never reach a shell or a new occupant.
+        self.target.occupied(Some(&self.name)).await
+    }
+
+    fn blocked(&self) -> bool {
+        self.offer.host.view().is_ok_and(|v| {
+            (v.state.agents.get(&self.agent)).is_some_and(|a| a.state == AgentState::Blocked)
+        })
+    }
+
+    /// A file's path is the hub's machine's: none is here.
+    fn file(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+impl Typist for Pane {
+    /// Words, keys and the composer's message: whatever else arrives is refused here too.
+    async fn take(&self, input: Input) -> Took {
+        match input {
+            Input::Text { .. } | Input::Paste { .. } | Input::Key { .. } => {}
+            Input::Send { ref files, .. } if files.is_empty() => {}
+            Input::Probe => return Took::Quiet,
+            Input::Send { .. }
+            | Input::File { .. }
+            | Input::History { .. }
+            | Input::Fit { .. }
+            | Input::Release => return Took::Answer(refused("that is not done there")),
+        }
+        pane_input::write(self, &self.target, input).await
+    }
+}
+
+/// What this side answers to the browser's words on a view that does not type.
 fn refusal(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
-    let mut said = json!({ "type": "refused", "reason": "typing there is not built yet" });
+    let mut said = json!({ "type": "refused", "reason": "typing is not turned on there" });
     if !v["n"].is_null() {
         said["n"] = v["n"].clone();
     }
@@ -295,7 +409,16 @@ async fn view(offer: Offer, open: Open, token: String) {
         "agent-fleet host: a view of {} opened on the board",
         open.agent
     );
-    let end = show(&offer, &open, &token, &target, &name, &mut socket).await;
+    let types = remote_pane::typing(&offer.config_dir);
+    let typing = types.then(|| Typing::new(&offer, &open, &token, &target, &name));
+    // Before any frame: the hub takes it as the view's first word or not at all.
+    if types {
+        let said = json!({ "type": "typing", "on": true }).to_string();
+        if send(&mut socket, said).await.is_none() {
+            return;
+        }
+    }
+    let end = show(&offer, &open, &token, &target, &name, &mut socket, typing).await;
     if let Some((why, is_final)) = end {
         let _ = send(&mut socket, gone(&why, is_final)).await;
     }
@@ -311,7 +434,9 @@ async fn show(
     target: &View,
     name: &str,
     socket: &mut Socket,
+    mut typing: Option<Typing>,
 ) -> Option<(String, bool)> {
+    let types = typing.is_some();
     let mut size = match target.size(remote_pane::tty_size).await {
         Ok(s) => s,
         Err(why) => return Some((why, true)),
@@ -330,6 +455,11 @@ async fn show(
                 _ = check.tick() => {
                     if allowed(&offer.config_dir).as_deref() != Some(token) {
                         return Some(("its owner turned it off".into(), true));
+                    }
+                    // Not final: the page comes back and finds the pane as it now is.
+                    if remote_pane::typing(&offer.config_dir) != types {
+                        let how = if types { "off" } else { "on" };
+                        return Some((format!("its owner turned typing {how}"), false));
                     }
                     if heard.elapsed() > SILENT {
                         return None;
@@ -354,6 +484,9 @@ async fn show(
                         Err(why) => return Some((why, true)),
                     }
                 }
+                Some(said) = async { typing.as_mut()?.answers.recv().await } => {
+                    send(socket, said).await?;
+                }
                 said = stream.next() => match said {
                     Output::Frame(frame) => send(socket, frame).await?,
                     Output::Gone(why) => return Some((why, true)),
@@ -361,11 +494,18 @@ async fn show(
                 said = socket.next() => {
                     heard = tokio::time::Instant::now();
                     match said {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Some(refused) = refusal(&text) {
-                                send(socket, refused).await?;
+                        Some(Ok(Message::Text(text))) => match &mut typing {
+                            None => {
+                                if let Some(refused) = refusal(&text) {
+                                    send(socket, refused).await?;
+                                }
                             }
-                        }
+                            Some(typing) => {
+                                if let Err(why) = typing.input(&text) {
+                                    return Some((why, false));
+                                }
+                            }
+                        },
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
                         Some(Ok(_)) => {}
                     }
@@ -440,6 +580,44 @@ mod tests {
     }
 
     #[test]
+    fn typing_is_on_only_by_its_own_word_beside_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let typing = || remote_pane::typing(dir.path());
+        let write = |text: &str| {
+            std::fs::write(dir.path().join(remote_pane::SETTING), text).unwrap();
+        };
+        assert!(!typing(), "off by default");
+        assert!(
+            remote_pane::turn_typing(dir.path(), true).is_err(),
+            "reading first"
+        );
+        let from = dir.path().join("given");
+        std::fs::write(&from, "abc\n").unwrap();
+        remote_pane::turn(dir.path(), Some(&from)).unwrap();
+        assert!(!typing(), "reading does not type");
+        remote_pane::turn_typing(dir.path(), true).unwrap();
+        assert!(typing());
+        remote_pane::turn_typing(dir.path(), false).unwrap();
+        assert!(!typing());
+        assert_eq!(allowed(dir.path()).as_deref(), Some("abc"), "it reads on");
+        for text in [
+            "remote = \"type\"\n",
+            "remote = \"type\"\ntyping = \"on\"\n",
+            "remote = \"off\"\ntyping = \"on\"\n",
+            "typing = \"on\"\n",
+            "remote = \"read\"\ntyping = true\n",
+            "remote = \"read\"\ntyping = \"yes\"\n",
+        ] {
+            write(text);
+            assert!(!typing(), "{text}");
+        }
+        remote_pane::turn_typing(dir.path(), true).unwrap();
+        // Turned on again or off, reading drops the word: typing is chosen again.
+        remote_pane::turn(dir.path(), Some(&from)).unwrap();
+        assert!(!typing());
+    }
+
+    #[test]
     fn nothing_is_offered_until_both_halves_are_there() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(allowed(dir.path()), None);
@@ -459,7 +637,8 @@ mod tests {
         std::fs::write(dir.path().join(remote_pane::SETTING), "remote = \"type\"\n").unwrap();
         assert_eq!(allowed(dir.path()).as_deref(), Some("abc"));
         let said = remote_pane::missing(dir.path(), data.path());
-        assert!(said[0].contains("a command of its own"), "{said:?}");
+        assert!(said[0].contains("panes typing on"), "{said:?}");
+        assert!(!remote_pane::typing(dir.path()), "\"type\" never types");
         remote_pane::turn(dir.path(), None).unwrap();
         assert_eq!(allowed(dir.path()), None);
     }
