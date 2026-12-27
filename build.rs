@@ -20,7 +20,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AGENT_FLEET_RELEASE");
     let tags = git(&["tag", "--points-at", "HEAD"]).unwrap_or_default();
     let cargo = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    let version = version::named(given.as_deref(), &tags, &cargo).unwrap_or_else(|e| panic!("{e}"));
+    // A shallow clone or an archive has none to show.
+    let before = git(&["tag", "--merged", "HEAD"]).unwrap_or_default();
+    let version =
+        version::named(given.as_deref(), &tags, &before, &cargo).unwrap_or_else(|e| panic!("{e}"));
     println!("cargo:rustc-env=AGENT_FLEET_VERSION_NAME={version}");
     let Some(sha) = git(&["rev-parse", "HEAD"]) else {
         println!("cargo:rustc-env=AGENT_FLEET_VERSION={version}");
