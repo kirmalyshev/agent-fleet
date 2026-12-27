@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""herdr's unit: wait while a server holds the session's socket, then become the server.
+
+A server is absent only when the connect says so: no file, or refused (a stale file). A server
+that hangs still has its socket, so a connect that succeeds or times out is a server. Anything
+else not understood counts as a server too: never a second one on doubt."""
+import os
+import socket
+import sys
+import time
+
+herdr, session, sock = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def absent():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(2)
+    try:
+        s.connect(sock)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+    return False
+
+
+said = False
+while not absent():
+    if not said:
+        print("a server holds the socket: waiting", flush=True)
+        said = True
+    time.sleep(2)
+print("no server: starting one", flush=True)
+args = [herdr] + ([] if session == "default" else ["--session", session]) + ["server"]
+os.execv(herdr, args)

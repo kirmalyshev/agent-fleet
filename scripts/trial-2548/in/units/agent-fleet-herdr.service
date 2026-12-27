@@ -1,0 +1,22 @@
+[Unit]
+Description=herdr server of the fleet's session
+After=user@1000.service
+Wants=user@1000.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=t
+ExecStart=/usr/local/bin/wait-then-serve /usr/local/bin/herdr @SESSION@ @SOCKET@
+Environment="PATH=@PATH@" "LANG=C.UTF-8" "XDG_RUNTIME_DIR=/run/user/1000" "SHELL=/bin/bash"
+Restart=always
+RestartSec=2
+KillMode=@KILL@
+OOMPolicy=continue
+TasksMax=infinity
+# A pane of today has this many; a system unit starts with 1024.
+LimitNOFILE=1048576
+UMask=0002
+
+[Install]
+WantedBy=multi-user.target

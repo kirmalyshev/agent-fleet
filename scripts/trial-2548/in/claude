@@ -1,0 +1,3 @@
+#!/bin/sh
+# The argv of an npm install, `node <path>/claude`, which the fleet reads as claude.
+exec /usr/local/lib/standin/node /usr/local/lib/standin/claude "$@"

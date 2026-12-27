@@ -1,0 +1,22 @@
+[Unit]
+Description=agent-fleet host
+After=agent-fleet-hub.service agent-fleet-herdr.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=t
+ExecStart=/usr/local/bin/agent-fleet host --session @SESSION@ --herdr-socket @SOCKET@ --host-name rig
+Environment="PATH=@PATH@" "LANG=C.UTF-8" "XDG_RUNTIME_DIR=/run/user/1000"
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=300
+KillMode=process
+OOMPolicy=continue
+# As a pane of today: a system unit starts with 1024 open files.
+LimitNOFILE=1048576
+UMask=0002
+
+[Install]
+WantedBy=multi-user.target

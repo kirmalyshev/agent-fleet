@@ -1,0 +1,22 @@
+[Unit]
+Description=agent-fleet hub
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=t
+ExecStart=/usr/local/bin/agent-fleet hub
+Environment="PATH=@PATH@" "LANG=C.UTF-8"
+Restart=always
+RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=300
+OOMPolicy=continue
+# As a pane of today: a system unit starts with 1024 open files.
+LimitNOFILE=1048576
+UMask=0002
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

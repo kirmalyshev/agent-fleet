@@ -1,0 +1,10 @@
+# Stands for a database beside the fleet: it holds memory and must never be the one ended.
+[Unit]
+Description=stand-in database
+
+[Service]
+ExecStart=/usr/bin/python3 -c "x=bytearray(200<<20); x[::4096]=b'1'*len(x[::4096]); import time; time.sleep(10**9)"
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
