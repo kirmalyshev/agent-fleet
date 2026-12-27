@@ -797,6 +797,10 @@ pub struct HeavyConfig {
     /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// A self-update waits behind every job and gives way when memory runs short, as on a
+    /// machine with no load ceiling. A binary from before this key refuses the whole file.
+    #[serde(default)]
+    pub update_last: bool,
 }
 
 /// The default ceiling: none. A load ceiling cannot keep bursty jobs apart — on a 16-core host
@@ -826,6 +830,7 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
         .map(|h| {
             h.check()?;
             Ok(crate::heavy::Rule {
+                update_last: h.update_last,
                 max_load_per_core: h.max_load_per_core,
                 min_memory_free: crate::state::Limits::default().min_memory_free,
             })

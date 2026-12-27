@@ -288,6 +288,7 @@ mod tests {
 
     const GB: u64 = 1 << 30;
     const RULE: Rule = Rule {
+        update_last: false,
         max_load_per_core: 2.0,
         min_memory_free: 8 * GB,
     };
