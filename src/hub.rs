@@ -3188,9 +3188,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = hub.goals_board(now) {
-        put(&mut body, b",\"goals\":", &goals)?;
-    }
+    put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
     if hub.pane_message_field {
         put(&mut body, b",\"pane_message_field\":", &true)?;
     }
@@ -4598,6 +4596,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             })
         };
         assert!(post(&mut h, wait("#1")).is_err());
@@ -6711,6 +6710,16 @@ mod tests {
             let body: Value = board.send().await.unwrap().json().await.unwrap();
             assert_eq!(body.get("pane_message_field"), set.then_some(&json!(true)));
         }
+    }
+
+    /// #2655: a page that gets no `goals` says the hub is older than goals.
+    #[tokio::test]
+    async fn the_board_of_a_fleet_with_no_goal_still_sends_goals() {
+        let (base, http) = board_server(hub()).await;
+        let board = http.get(format!("{base}/board")).bearer_auth("tok");
+        let body: Value = board.send().await.unwrap().json().await.unwrap();
+        assert_eq!(body["goals"]["rows"], json!([]));
+        assert_eq!(body["goals"]["counts"]["goals"], 0);
     }
 
     #[tokio::test]
