@@ -3057,7 +3057,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -12384,7 +12384,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
