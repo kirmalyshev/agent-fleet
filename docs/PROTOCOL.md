@@ -3197,6 +3197,20 @@ its agent is retired or gone: down past the window, not away for a moment). An `
 CLI call. A kept one, one marked as a live agent's, a login shell and whatever `kill` never
 signals stay; a retire ends the retiring agent's own keeps, as for its other processes.
 
+A multiplexer (`tmux`, `screen`, `zellij`, `abduco`, `dtach`) is otherwise spared by its name,
+everywhere. One exception, in a later pass of the host and never inside a retire: a `tmux` server
+reparented and standing in the scratch of an agent the hub's state says a retire removed, with
+none of its name up, goes with what runs under it when all of this holds. The kernel says the
+socket it listens on lies in that scratch and nothing is connected to it, and no other `tmux`
+process is on it by its arguments and environment (those only say no). Each process under it is a
+waiting shell, a program whose file lies in that scratch, or a program the kernel says is a
+listed shell, not deleted, whose `argv[1]` is a script there: that argument is what the process
+says of itself, so it proves less than the kernel's file. Each, the server too, is this user's, identified by pid and start, its environment read,
+no service's, under no keep, and claimed by no live agent: job mark, pane mark, detached job
+record or live tree. Otherwise the whole server stays and the host's log names it and why. The
+hub drops a retire 24 h after its request: a server found later is named, not ended. Where the
+system does not tell which socket a process listens on (macOS), every such server stays.
+
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
 main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
