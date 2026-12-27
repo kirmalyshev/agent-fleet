@@ -1756,6 +1756,7 @@ mod tests {
 
     fn roomy() -> crate::heavy::Measure {
         crate::heavy::Measure {
+            cores: 16,
             load_per_core: 0.0,
             memory_free: Some(64 << 30),
             memory_total: 64 << 30,

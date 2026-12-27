@@ -2390,10 +2390,12 @@ const RETRY: Duration = Duration::from_secs(60);
 /// binary that cannot start would leave no hub.
 async fn followable(exe: &Path) -> Result<(), Refusal> {
     // A Homebrew install has no clone: the version orders two builds.
-    let clone = Path::new(crate::update::CLONE);
+    let clone = crate::update::clone_dir();
     followable_with(
         exe,
-        crate::cmdline::homebrew().is_none().then_some(clone),
+        crate::cmdline::homebrew()
+            .is_none()
+            .then_some(clone.as_path()),
         crate::cmdline::COMMIT,
         CHECK_LIMIT,
     )

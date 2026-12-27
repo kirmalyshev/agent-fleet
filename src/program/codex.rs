@@ -83,7 +83,7 @@ pub(super) const LINES: Lines = Lines {
 };
 
 /// Its box has no rule around it: it ends at the first blank line.
-fn typed(ansi: &str) -> Option<bool> {
+fn typed(ansi: &str) -> Option<String> {
     let start = |plain: &[String]| plain.iter().rposition(|l| l.trim_start().starts_with('›'));
     draft(ansi, &['›'], start, |l| l.trim().is_empty())
 }

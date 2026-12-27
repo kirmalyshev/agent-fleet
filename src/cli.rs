@@ -12,6 +12,7 @@ pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
 pub(crate) mod onboard;
+pub(crate) mod panes;
 pub(crate) mod peek;
 pub(crate) mod phones;
 pub(crate) mod prs;
@@ -100,6 +101,20 @@ pub(crate) enum PanesCmd {
     /// machine; the running host picks it up by itself.
     On { token_file: PathBuf },
     /// No longer. Open views end within a second.
+    Off,
+    /// Whether the board may type into them too. Off until turned on, after reading.
+    Typing {
+        #[command(subcommand)]
+        cmd: TypingCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TypingCmd {
+    /// Let the board type into this machine's coordinator and leads. It says who can then type
+    /// and asks for a `yes`, in a terminal of your own.
+    On,
+    /// No longer. Reading stays as it is.
     Off,
 }
 
