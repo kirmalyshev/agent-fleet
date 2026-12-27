@@ -1505,8 +1505,9 @@ fn too_full_line(fleet: &FleetConfig, state: &State, host: &str) -> Option<Strin
         "This computer is too full for a first agent: {:.1} GB of disk are free, {:.1} GB are \
          needed. What you ask for waits up to {} hours, and starts by itself if there is room \
          by then.",
-        free as f64 / 1e9,
-        needed as f64 / 1e9,
+        // Down and up: a disk a little short never reads as having what is needed.
+        (free / 100_000_000) as f64 / 10.0,
+        needed.div_ceil(100_000_000) as f64 / 10.0,
         queued::MAX_WAIT.num_hours()
     ))
 }
@@ -2447,8 +2448,6 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A window's name and an asker's id come from other programs: neither may draw over the
-    /// question that follows.
     #[test]
     fn a_full_disk_is_said_and_one_with_room_is_not() {
         let fleet = FleetConfig::parse(&crate::setup::fleet_toml(&["claude"])).unwrap();
@@ -2465,9 +2464,13 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("up to 2 hours"), "{line}");
+        let close = with(9_960_000_000).unwrap();
+        assert!(close.contains("9.9 GB of disk are free"), "{close}");
         assert_eq!(with(10_000_000_000), None);
     }
 
+    /// A window's name and an asker's id come from other programs: neither may draw over the
+    /// question that follows.
     #[test]
     fn which_coordinator_shows_what_would_draw_on_the_terminal() {
         use crate::event::{Actor, ActorKind, Envelope, Known};
