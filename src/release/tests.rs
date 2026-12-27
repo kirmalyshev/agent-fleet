@@ -108,6 +108,8 @@ impl Fleet {
                     };
                     json!({"name": name, "conclusion": ended})
                 }));
+                // A run made again counts by its newest attempt: only a view that names none is
+                // answered, which is what GitHub answers with that one.
                 format!(
                     "\"run view {i} --json jobs\") echo '{}' ;;\n",
                     json!({ "jobs": jobs })
@@ -219,8 +221,6 @@ async fn a_named_commit_is_released_only_with_every_check_and_the_mac() {
         (old_workflow.as_str(), "success"),
         (docs.as_str(), "success"),
     ];
-    // A run made again counts by its newest attempt: the fake `gh` answers only a view that names
-    // none, which is what GitHub answers with that one.
     // Not the newest: the one that was named.
     let r = f.plan_of(Some(&green), &rust, &[]).await.unwrap();
     assert_eq!((r.commit, r.version.as_str()), (green.clone(), "0.1.2"));
