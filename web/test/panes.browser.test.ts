@@ -203,7 +203,6 @@ test('the light theme colours the terminal for a light screen, and the dark one 
 /** One more write at the pane's own size. */
 const writes = (text: string) => JSON.stringify({type: 'terminal.frame', width: 223, height: 30, bytes: Buffer.from(text).toString('base64')});
 
-// A program that prints what its terminal answered a colour query sets that colour (#1850).
 test('the terminal made anew under the one who types keeps the keys: the system turns dark (#2719)', () =>
   hub.open('#tab=kanban&token=good', {...DESK, colorScheme: 'light'}, async page => {
     const pane = await live(page);
@@ -220,6 +219,7 @@ test('the terminal made anew under the one who types keeps the keys: the system 
     assert.deepEqual(pane.said.flatMap(m => ((m as {type: string}).type === 'text' ? [(m as {text: string}).text] : [])), ['g', 'i']);
   }));
 
+// A program that prints what its terminal answered a colour query sets that colour (#1850).
 test('a colour the program sets is not taken: the theme keeps both, so text stays readable', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     const pane = await live(page);
