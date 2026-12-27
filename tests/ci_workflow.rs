@@ -680,6 +680,9 @@ fn setup_runs_beside_the_host_install_on_the_test_cache() {
         setup.contains("      with:\n        of: test\n        config: .github/cargo-test.toml\n")
     );
     assert!(setup.contains("      run: scripts/ci-test.sh elsewhere\n"));
+    // Files with live tmux tests run here: tmux is installed, and missing it fails them.
+    assert!(setup.contains("    - name: Install tmux\n"));
+    assert!(setup.contains("        AGENT_FLEET_REQUIRE_TMUX: \"1\"\n"));
     assert!(!setup.contains("\n    needs:") && !setup.contains("\n    if:"));
     assert!(!job(&text, "host-install").contains("setup-e2e"));
 }

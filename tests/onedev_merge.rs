@@ -128,6 +128,8 @@ impl Fleet {
             ("AGENT_FLEET_TOKEN_FILE", path("token")),
             ("AGENT_FLEET_HUB", format!("http://{}", self.addr)),
             ("AGENT_FLEET_HOST", "h".into()),
+            // A preview that stays wrong is read 5 times: the pauses are what this shortens.
+            ("AGENT_FLEET_TEST_TICK_MS", "10".into()),
         ]
     }
 
