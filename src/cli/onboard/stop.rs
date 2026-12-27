@@ -9,6 +9,17 @@ use super::run::Journal;
 use super::{Fleet, Hub, look_at_fleet, named};
 use crate::cli::ctx::Ctx;
 
+/// What a stop says to do after `next`.
+#[derive(Debug)]
+enum Then {
+    /// A plain `setup`.
+    Setup,
+    /// This command, where a plain `setup` would not do.
+    Run(String),
+    /// Nothing: `next` names its own command.
+    Nothing,
+}
+
 /// Why a run cannot go on, carried up as its error.
 #[derive(Debug)]
 pub(super) struct Halt {
@@ -16,10 +27,7 @@ pub(super) struct Halt {
     person: bool,
     what: String,
     next: String,
-    /// The command to run when that is done, where a plain `setup` would not do.
-    again: Option<String>,
-    /// `next` is the whole of what to do: nothing is added.
-    alone: bool,
+    then: Then,
 }
 
 impl Halt {
@@ -37,8 +45,7 @@ impl Halt {
             person: false,
             what: what.into(),
             next: next.into(),
-            again: None,
-            alone: true,
+            then: Then::Nothing,
         })
     }
 
@@ -52,8 +59,7 @@ impl Halt {
             person: true,
             what: what.into(),
             next: next.into(),
-            again: Some(again),
-            alone: false,
+            then: Then::Run(again),
         })
     }
 
@@ -62,8 +68,7 @@ impl Halt {
             person,
             what: what.into(),
             next: next.into(),
-            again: None,
-            alone: false,
+            then: Then::Setup,
         })
     }
 }
@@ -166,7 +171,7 @@ fn render(halt: &Halt, here: &[String]) -> String {
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
-    if halt.again.is_none() && !halt.alone {
+    if matches!(halt.then, Then::Setup) {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
     }
     out
@@ -180,8 +185,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         next: "fix what is named above; if it is not clear, show all of this to someone who \
                can help"
             .into(),
-        again: None,
-        alone: false,
+        then: Then::Setup,
     });
     let token_file = ctx.cli.token_file.clone();
     let token = std::fs::read_to_string(token_file.unwrap_or_else(|| ctx.paths.token()));
@@ -200,7 +204,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
     let said = render(&halt, &here);
     print!("{}", named(&clean(said)));
     // As it was given, so not passed through `named`.
-    if let Some(command) = &halt.again {
+    if let Then::Run(command) = &halt.then {
         println!(
             "  Then run the same command again:\n    {}",
             clean(command.clone())
@@ -257,8 +261,7 @@ mod tests {
             person: false,
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
-            again: None,
-            alone: false,
+            then: Then::Setup,
         };
         let said = render(&halt, &[]);
         let tea = in_fleet(&said, "tea");
@@ -278,8 +281,7 @@ mod tests {
     #[test]
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
-            again: None,
-            alone: false,
+            then: Then::Setup,
             person,
             what: "w".into(),
             next: "n1\nn2".into(),
@@ -292,7 +294,7 @@ mod tests {
         );
         assert!(render(&halt(true), &[]).contains("What needs you:\n  w"));
         let alone = Halt {
-            alone: true,
+            then: Then::Nothing,
             ..halt(false)
         };
         assert!(render(&alone, &[]).ends_with("  n1\n  n2\n"));
