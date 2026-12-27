@@ -1226,9 +1226,10 @@ impl Host {
     /// spawned it, else the root coordinator): the changes it found and the command that decides
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
-        let lead = self.view().ok().and_then(|v| {
-            crate::state::find_spawn(&v.state, agent).map(|sp| crate::state::lead_now(&v.state, sp))
-        });
+        let lead = self
+            .view()
+            .ok()
+            .and_then(|v| crate::state::lead_of_agent(&v.state, agent));
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
             None => repo.to_string(),
