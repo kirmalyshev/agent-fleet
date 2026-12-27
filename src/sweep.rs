@@ -2148,7 +2148,8 @@ async fn judge_or_prove(
     pr_head: PrHead,
 ) -> Result<String, Keep> {
     match judge_clone(dir, pad, pr_head).await {
-        Err(why) if why == Keep::work(IGNORED) => {}
+        // A submodule's too, worded under its name.
+        Err(why) if why.to_string().ends_with(IGNORED) => {}
         judged => return judged,
     }
     let verdict = prover.judge(dir, &BTreeSet::new()).await;
@@ -2205,7 +2206,7 @@ async fn scratch_merge(dir: &Path) -> Result<bool, Keep> {
 /// own `modules/`, clean, pushed, with no stash and no commit only a reflog holds, and no
 /// other module in there. Any other layout keeps the clone: each has a place of its own for
 /// unique work. `Err` names what keeps it.
-async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
+async fn judge_submodules(dir: &Path, checkout: Option<&Path>) -> Result<(), Keep> {
     let modules = dir.join(".git/modules");
     let home = std::fs::canonicalize(&modules).ok();
     let mut checked_out = BTreeSet::new();
@@ -2217,7 +2218,9 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
                 return Err(Keep::unproven("an unreadable index entry"));
             };
             let name = at.join(path);
-            let gitdir = judge_submodule(&dir.join(&name), home.as_deref())
+            let sub = dir.join(&name);
+            let theirs = checkout.map(|c| (c.join(&name), dir));
+            let gitdir = judge_submodule(&sub, home.as_deref(), theirs)
                 .await
                 .map_err(|why| why.within(&format!("submodule {}: ", name.display())))?;
             checked_out.insert(gitdir);
@@ -2253,8 +2256,14 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
 }
 
 /// The git dir of the submodule checked out at `sub`, when it is the standard layout under
-/// `modules` and holds no unique work.
-async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, Keep> {
+/// `modules` and holds no unique work. Its ignored files are compared with `theirs`, the same
+/// submodule of a connected checkout and the clone it may not lie in (#2567); without one they
+/// keep it.
+async fn judge_submodule(
+    sub: &Path,
+    modules: Option<&Path>,
+    theirs: Option<(PathBuf, &Path)>,
+) -> Result<PathBuf, Keep> {
     match std::fs::symlink_metadata(sub.join(".git")) {
         Ok(m) if m.is_file() => {}
         Ok(m) if m.is_dir() => return Err(Keep::plain("keeps its git dir in its checkout")),
@@ -2270,7 +2279,11 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
     if scratchpad::in_progress(&gitdir) {
         return Err(Keep::work(Phrase::Rebase.text()));
     }
-    only_build_output_ignored(sub, Phrase::Uncommitted).await?;
+    // Changes are listed before ignored files: this one says there are only those.
+    let ignored = match only_build_output_ignored(sub, Phrase::Uncommitted).await {
+        Err(why) if why == Keep::work(IGNORED) => true,
+        other => other.map(|()| false)?,
+    };
     let on = ask(sub, &["branch", "-r", "--contains", "HEAD"]).await?;
     if on.trim().is_empty() {
         return Err(Keep::work(Phrase::Unpushed.text()));
@@ -2288,6 +2301,20 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
     ];
     if ask(sub, &ahead).await?.trim() != "0" {
         return Err(Keep::work(Phrase::Reflog.text()));
+    }
+    if ignored {
+        let same = theirs.and_then(|(theirs, clone)| {
+            let theirs = std::fs::canonicalize(theirs).ok()?;
+            let outside = !theirs.starts_with(std::fs::canonicalize(clone).ok()?);
+            (outside && theirs.join(".git").exists()).then_some(theirs)
+        });
+        let Some(same) = same else {
+            return Err(Keep::work(IGNORED));
+        };
+        if let Some(why) = proof::compare_ignored(sub, &same).await.1 {
+            // Names and how they compare, never what is in them.
+            return Err(Keep::work(IGNORED).seen_now(&why));
+        }
     }
     Ok(gitdir)
 }
@@ -2334,7 +2361,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
         ));
     }
     // Before the clone's own status, which would call a submodule's work the clone's.
-    judge_submodules(dir).await?;
+    judge_submodules(dir, None).await?;
     only_build_output_ignored(dir, Phrase::Dirty).await?;
     if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err(Keep::work("has a stash"));
