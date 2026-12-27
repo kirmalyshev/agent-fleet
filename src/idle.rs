@@ -139,6 +139,22 @@ fn tasks_ended(s: &State, id: &str) -> bool {
     mine.peek().is_some() && mine.all(|t| t.state().is_terminal())
 }
 
+/// What `IDLE` says keeps an agent whose every task has ended (#2784): the first reason of the
+/// list the rule itself asks. Open tasks it names already.
+fn kept_now(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -> Option<String> {
+    use crate::recommend::Keep;
+    let mine = |t: &&crate::state::Task| t.owner_or_finisher() == Some(id);
+    let ended = s.superseded(id).is_some() || s.tasks.values().any(|t| mine(&t));
+    if !ended || s.tasks.values().filter(mine).any(|t| !t.state().is_terminal()) {
+        return None;
+    }
+    let first = ended_keeps(s, id, a, now).into_iter().next()?;
+    Some(match (&first, s.told.get(id)) {
+        (Keep::UnansweredTell, Some(at)) => format!("{first} ({} ago)", ago(now, *at)),
+        _ => first.to_string(),
+    })
+}
+
 /// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
 /// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
 /// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
@@ -445,11 +461,11 @@ pub fn due(
                     if is_lead {
                         format!("{name} {}: {what}", ago(now, a.since))
                     } else {
-                        format!(
-                            "{name} {}: {what} — {}",
-                            ago(now, a.since),
-                            s.how_it_closes(id, Some(c.auto_retire))
-                        )
+                        let how = s.how_it_closes(id, Some(c.auto_retire));
+                        let kept = kept_now(s, id, a, now)
+                            .map(|why| format!("; kept now: {why}"))
+                            .unwrap_or_default();
+                        format!("{name} {}: {what} — {how}{kept}", ago(now, a.since))
                     },
                 )
             }
