@@ -2374,7 +2374,6 @@ async fn steps(
     journal: &mut Journal,
 ) -> Result<()> {
     let person = remote_board::person_reads();
-    merge_mode::given(answers.merges.as_deref())?;
     let said = |what| answers.agreed.contains(&what);
     if said(Agreed::CoordinatorInT3Code) && said(Agreed::CoordinatorInHerdr) {
         return Err(Halt::failed(

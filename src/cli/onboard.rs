@@ -581,6 +581,7 @@ pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
 /// `agent-fleet setup`, and with `--remove`.
 pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Result<()> {
     FLEET.get_or_init(|| ctx.cli.instance.clone());
+    merge_mode::given(answers.merges.as_deref())?;
     if remove {
         let dir = fleet_config::machine_dir(&ctx.cli.instance);
         let dir = dir.ok_or_else(|| anyhow::anyhow!("no user config dir"))?;

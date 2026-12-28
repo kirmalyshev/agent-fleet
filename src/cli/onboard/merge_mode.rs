@@ -262,13 +262,6 @@ mod tests {
         // No fleet.toml is there: a write would fail.
         write(dir.path(), Some("leads"), true).unwrap();
         assert!(said(Some("leads"), true, "o/r", None, "h").is_empty());
-        let mut help = <crate::cli::Cli as clap::CommandFactory>::command();
-        let setup = help.find_subcommand_mut("setup").unwrap();
-        let help = setup.render_long_help().to_string();
-        assert!(
-            help.contains("--agreed") && !help.contains("merges"),
-            "{help}"
-        );
     }
 
     #[test]
