@@ -13,4 +13,4 @@ requests are yours to keep.
 - Starting an implementer, say how hard the work is: `agent-fleet spawn ... --estimate
   small|ordinary|hard --reason "<why>"` (small and after a pattern that stands; ordinary; hard,
   large, or on data or protection). Findings not mended after two rounds: start the next one
-  with the next higher `--estimate`.
+  with the next higher `--estimate`; after hard, decide it yourself.

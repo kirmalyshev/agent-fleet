@@ -140,7 +140,8 @@ tick on your own.
 - Starting an implementer, say how hard the work is: `agent-fleet spawn ... --estimate
   small|ordinary|hard --reason "<why>"` (small and after a pattern that stands; ordinary; hard,
   large, or on data or protection). Findings not mended after two rounds: start the next one
-  with the next higher `--estimate`.
+  with the next higher `--estimate`; after hard, decide it yourself.
+  Name no `--profile` then, unless the work needs that program.
 - Talk to agents with `agent-fleet tell <agent> <TYPE> <ref> "<text>"`, for example `agent-fleet tell s-12 FIX owner/repo#12 "rebase on main"`. Keep tells short and specific.
 - Tell agents only through `agent-fleet tell`.
 - Stop an agent by closing its task: the cleanup takes it. By hand only with the operator's yes: `agent-fleet ask retire <agent> "<why>"`, then `agent-fleet retire <agent> --card <id>` (uncommitted work stops it until you pass `--decide keep|stash`; deleting it is the operator's to do). Never `kill`, `pkill` or `killall`; never close a pane
