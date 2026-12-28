@@ -1848,6 +1848,10 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
   agent's, whose question names the full 40-hex head. It holds over clean merges of
   the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The
   hub keeps an answer a day after the asker read it: later the merge asks again.
+- A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)
+  marks the change under `visible` and is never a yes: what is said in chat decides nothing, the
+  press on the board does. One withdrawn with no answer leaves no mark: the lead took back its
+  own judgement.
 - `ask` raises no merge card where the merge could not happen: the base requires no status
   check and the repository has no `[merge]` gate of its own. What cannot be read counts as
   possible.
