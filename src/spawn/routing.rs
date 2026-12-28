@@ -116,6 +116,19 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// No profile of the role's class is free (#2823): `agent-fleet spawn` queues it as over limits,
+/// but in the queue only this entry waits, for another class may have a seat.
+#[derive(Debug)]
+pub struct ClassHeld(pub String);
+
+impl std::fmt::Display for ClassHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClassHeld {}
+
 /// The only hosts that could take the spawn cannot start an agent (#1644): refused at once;
 /// one already queued waits.
 #[derive(Debug)]
@@ -381,8 +394,8 @@ pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
 }
 
 /// Every profile of `class` is out of quota, at its cap or held: the queue keeps the spawn.
-fn held(class: Class, why: &[String]) -> OverLimits {
-    OverLimits(format!(
+fn held(class: Class, why: &[String]) -> ClassHeld {
+    ClassHeld(format!(
         "no profile of class {} is free now ({})",
         word(class),
         why.join("; ")
@@ -765,7 +778,7 @@ mod tests {
         held(&mut s, "big");
         assert_eq!(pick(&plain, &s, "x", None, None).unwrap().profile, "mid");
         let e = pick(&classed, &s, "x", Some(Estimate::Hard), None).unwrap_err();
-        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        assert!(e.downcast_ref::<ClassHeld>().is_some(), "{e:#}");
 
         // The plain default rule with no profile of the class gives the class's list, a reader
         // too; a class that names none that is there is a plain refusal.
