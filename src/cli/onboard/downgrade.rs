@@ -200,9 +200,9 @@ enum Theirs {
         keys: Vec<String>,
         /// No `brief`, and more than an addition: refused for that alone.
         no_brief: bool,
-        /// Such a file without its own profiles or rules: that release takes none from the
-        /// machine's file.
-        nothing_to_start: bool,
+        /// What a file that is more than an addition lacks of its own `profiles` and `rules`:
+        /// that release takes none from the machine's file.
+        lacks: Option<&'static str>,
     },
     Unreadable,
 }
@@ -230,13 +230,19 @@ fn theirs(text: &str) -> Option<Theirs> {
         .map(|p| named(p))
         .collect();
     keys.dedup();
-    let no_brief =
-        !t.is_empty() && !t.contains_key("brief") && !crate::fleet_config::is_addition(text);
-    let nothing_to_start = no_brief && !(t.contains_key("profiles") && t.contains_key("rules"));
-    (!keys.is_empty() || no_brief).then_some(Theirs::Refused {
+    let whole = !crate::fleet_config::is_addition(text);
+    let no_brief = whole && !t.contains_key("brief");
+    let lacks = match (t.contains_key("profiles"), t.contains_key("rules")) {
+        _ if !whole => None,
+        (false, false) => Some("profiles and rules"),
+        (false, true) => Some("profiles"),
+        (true, false) => Some("rules"),
+        (true, true) => None,
+    };
+    (!keys.is_empty() || no_brief || lacks.is_some()).then_some(Theirs::Refused {
         keys,
         no_brief,
-        nothing_to_start,
+        lacks,
     })
 }
 
@@ -316,20 +322,19 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
             Theirs::Refused {
                 keys,
                 no_brief,
-                nothing_to_start,
+                lacks,
             } => {
                 if !keys.is_empty() {
                     out += &format!("  {file}: take out {}\n", keys.join(", "));
                 }
                 if *no_brief {
-                    out += &format!("  {file}: no `brief`, so {OLDER} refuses it");
-                    if *nothing_to_start {
-                        out += &format!(
-                            "; and without profiles and rules of its own, {OLDER} has nothing to \
-                             start an agent with there"
-                        );
-                    }
-                    out += "\n";
+                    out += &format!("  {file}: no `brief`, so {OLDER} refuses it\n");
+                }
+                if let Some(what) = lacks {
+                    out += &format!(
+                        "  {file}: no {what} of its own, so {OLDER} has nothing to start an \
+                         agent with there\n"
+                    );
                 }
             }
         }
@@ -588,7 +593,8 @@ kind = "claude"
         at(COSTS);
         at("/r/fleet.toml: take out [merge] mode\n");
         at("/s/fleet.toml: cannot be read");
-        at("/t/fleet.toml: no `brief`, so 0.1.10 refuses it; and without profiles");
+        at("/t/fleet.toml: no `brief`, so 0.1.10 refuses it\n");
+        at("/t/fleet.toml: no profiles and rules of its own");
         assert!(said.ends_with("Nothing is changed.\n"));
         let other = report(&all, false, "dev");
         for command in ["rules", "prepare-downgrade", "coordinator", "setup"] {
