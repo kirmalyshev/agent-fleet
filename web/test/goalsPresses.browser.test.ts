@@ -21,8 +21,7 @@ for (const options of [PHONE, COMPUTER]) {
   const {width} = options.viewport;
   test(`reword at ${width} px: a press that fails says so, and the retry is the same press`, () =>
     at(goal, options, async (tab, sent, answer) => {
-      await tab.getByRole('button', {name: 'Change', exact: true}).click();
-      await tab.getByRole('menuitem', {name: 'Reword'}).click();
+      await tab.getByRole('button', {name: 'Reword'}).click();
       assert.equal(await tab.getByRole('button', {name: 'Save'}).isDisabled(), true);
       await tab.getByLabel('How we will know it').fill('In under a minute.');
       await tab.getByLabel('Why (you can leave it empty)').fill('Faster');
@@ -130,7 +129,7 @@ test('a question is answered on the goal’s page with the Inbox’s card, Undo 
 test('on a phone a question opens its screen, and Back returns to the goal', () =>
   at(goal, PHONE, async tab => {
     await tab.getByRole('link', {name: /What should the order button say/}).click();
-    await tab.getByRole('button', {name: 'Back', exact: true}).click();
+    await tab.getByRole('button', {name: 'Inbox', exact: true}).click();
     await tab.getByRole('button', {name: 'Change', exact: true}).waitFor();
     assert.match(tab.url(), /#goals\/goal/);
   }));
@@ -196,12 +195,11 @@ test('“Not a goal” whose reply was lost: once the hub shows that it holds it
 
 test('a phone’s menu rows are a finger high, and a failed window keeps Save in the screen', () =>
   at(goal, {...PHONE, viewport: {width: 390, height: 560}}, async (tab, _sent, answer) => {
-    await tab.getByRole('button', {name: 'Change', exact: true}).click();
-    await tab.getByRole('menuitem', {name: 'Reword'}).waitFor();
+    await tab.getByRole('button', {name: 'Reword'}).waitFor();
     // The menu grows out of its button: measured once it has its size.
     await tab.waitForTimeout(600);
     for (const row of await tab.getByRole('menuitem').all()) assert.ok((await row.boundingBox())!.height >= 44, String((await row.boundingBox())!.height));
-    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByRole('button', {name: 'Reword'}).click();
     await tab.getByLabel('How we will know it').fill('In under a minute.');
     answer(500, {error: 'the log is locked'});
     const save = tab.getByRole('button', {name: 'Save'});
@@ -226,8 +224,7 @@ test('rewording a proposed goal accepts it with the same press', () =>
 
 test('words that come while the window is open are shown, and the press stands on the ones it opened with', () =>
   at(goal, COMPUTER, async (tab, sent, answer) => {
-    await tab.getByRole('button', {name: 'Change', exact: true}).click();
-    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByRole('button', {name: 'Reword'}).click();
     await tab.getByLabel('What should be true in the end').fill('My own words.');
     const theirs = {version: 4, text: 'The lead’s words.', known: page.words.known};
     page = {...page, words: {...page.words, ...theirs, by: 'agent:studio/acme/checkout-lead'}};
@@ -272,8 +269,7 @@ test('the lead’s words about a close show when no task is left', () => {
 test('a goal whose lead is gone promises the lead nothing, and says the coordinator was told', () => {
   page = {...page, lead: {...page.lead!, gone: true}};
   return at(goal, COMPUTER, async (tab, _sent, answer) => {
-    await tab.getByRole('button', {name: 'Change', exact: true}).click();
-    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByRole('button', {name: 'Reword'}).click();
     await tab.getByLabel('What should be true in the end').fill('My own words.');
     assert.equal(await tab.getByText('the lead is told', {exact: false}).count(), 0);
     answer(200, {now: new Date().toISOString(), said: 'coordinator'});
@@ -284,8 +280,7 @@ test('a goal whose lead is gone promises the lead nothing, and says the coordina
 
 // Words typed beside a goal or a note are kept as a card's draft is (#2724).
 const reword = async (tab: Page) => {
-  await tab.getByRole('button', {name: 'Change', exact: true}).click();
-  await tab.getByRole('menuitem', {name: 'Reword'}).click();
+  await tab.getByRole('button', {name: 'Reword'}).click();
 };
 const holds = async (tab: Page, label: string) => tab.getByLabel(label).inputValue();
 /** Waits for the hub's answer to have been taken in: the request alone says nothing of it. */

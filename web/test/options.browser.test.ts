@@ -54,7 +54,7 @@ async function open(width: number, options: string[], run: (page: Page, hub: Hub
 
 const box = async (l: Locator) => (await still(l.page()), (await l.boundingBox())!);
 const options = (card: Locator, of: string[]) => of.map(o => card.getByRole('listitem').filter({has: card.page().getByText(o.split(' — ')[0], {exact: true})}));
-const send = (card: Locator) => card.getByRole('button', {name: 'Send', exact: true});
+const send = (card: Locator) => card.getByRole('button', {name: 'Send my words'});
 
 suite('the options of a question', {concurrency: availableParallelism()}, () => {
   for (const width of WIDTHS) {
@@ -77,8 +77,8 @@ suite('the options of a question', {concurrency: availableParallelism()}, () => 
           assert.ok(end <= field.y, `ends at ${end}, the field starts at ${field.y}`);
           for (const text of of.flatMap(o => o.split(' — '))) await card.getByText(text, {exact: true}).waitFor();
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'no sideways scroll');
-          // Nothing but `+` stands beside Send.
-          assert.equal(await card.locator('.astryx-chat-composer').getByRole('button').count(), 2);
+          // Nothing but `+` stands in the field's box: "Send my words" is under it.
+          assert.equal(await card.locator('.astryx-chat-composer').getByRole('button').count(), 1);
           await send(card).waitFor();
         }));
     }

@@ -77,7 +77,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'GivenGoalLine' | 'Lightbox' | 'CommandMenu'>; width?: number}> = {
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'NewGoals' | 'GivenGoalLine' | 'Lightbox' | 'CommandMenu'>; width?: number}> = {
   tree: {View: 'TreeTab'},
   agents: {View: 'Agents'},
   worktrees: {View: 'WorktreesTab'},

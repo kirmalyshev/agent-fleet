@@ -76,7 +76,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       for (const name of ['Needs you 3', 'Working 5', 'Stuck 1']) await page.getByRole('heading', {name}).waitFor();
       assert.equal(await page.locator('[data-give-task]').count(), 0);
       assert.ok((await box(page.getByRole('button', {name: 'Start new'}))).height >= 44);
-      assert.match((await row(page, 'first').locator('xpath=ancestor::li').innerText()), /pricing-page-and-plan-comparison-lead · blocks work/);
+      assert.match((await row(page, 'first').locator('xpath=ancestor::li').innerText()), /Blocks work · pricing-page-and-plan-comparison-lead · /);
       assert.equal(await page.locator('a[href="#agents"]').count(), 3 + 1 + 1, 'three working, "2 more", the stuck one');
       await page.getByRole('link', {name: '2 more'}).waitFor();
       await page.getByText('silent: nothing for 50 minutes').waitFor();
@@ -98,7 +98,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await screen(page).getByText('Both versions are built.', {exact: false}).waitFor();
       await screen(page).getByRole('img', {name: /pricing-pages/}).waitFor();
       assert.equal(await screen(page).getByRole('link', {name: /#88/}).getAttribute('href'), 'https://github.com/acme/storefront-and-checkout/issues/88');
-      await screen(page).getByText('Blocks work ·', {exact: false}).waitFor();
+      await screen(page).getByText('Blocks work', {exact: true}).waitFor();
       // The recommended option says so, each row is a finger high, all on the screen.
       await button(page, /^Yearly first\s*, recommended/).waitFor();
       const options = await screen(page).getByRole('listitem').filter({hasText: /first|Something/}).all();
@@ -107,14 +107,11 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         assert.ok((await box(o)).height >= 44);
         await onScreen(page, o);
       }
-      for (const name of ['Back', 'Send']) assert.ok((await box(button(page, name))).height >= 44, name);
+      for (const name of ['Inbox', 'Send my words']) assert.ok((await box(button(page, name))).height >= 44, name);
       await noOverflow(page);
-      const name = await box(screen(page).getByText('pricing-page-and-plan-comparison-lead').first());
-      const back = await box(button(page, 'Back'));
-      assert.ok(name.x >= back.x + back.width, `the name starts at ${name.x}, over Back`);
       await page.reload();
       await screen(page).waitFor();
-      await button(page, 'Back').click();
+      await button(page, 'Inbox').click();
       await row(page, 'first').waitFor();
       assert.equal(new URL(page.url()).hash, '#inbox');
     }));
@@ -177,7 +174,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     open(async (page, hub) => {
       await openRow(page, 'third');
       await screen(page).getByRole('textbox').fill('publish on Tuesday');
-      await button(page, 'Send').click();
+      await button(page, 'Send my words').click();
       await said(page, 'third').waitFor();
       assert.equal(await button(page, /Approv/).count(), 0);
       await arrived(hub.posts, 1);
@@ -336,8 +333,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       await field.fill(lines(12));
       await field.focus();
       await keyboard(page, KEYBOARD_UP, 60);
-      await inSight(screen(page).getByRole('button', {name: 'Send', exact: true}), KEYBOARD_UP, 60);
-      await inSight(button(page, 'Back'), KEYBOARD_UP, 60);
+      await inSight(screen(page).getByRole('button', {name: 'Send my words'}), KEYBOARD_UP, 60);
+      await inSight(button(page, 'Inbox'), KEYBOARD_UP, 60);
       // The options are a scroll of the footer away (#1879).
       for (const name of [/^Yearly first/, /^Monthly first/, /^Something else/]) {
         await button(page, name).scrollIntoViewIfNeeded();

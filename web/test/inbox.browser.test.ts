@@ -264,6 +264,13 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.posts[1].answer, 'later');
     }));
 
+  test('typed words are said to go with a pressed option', () =>
+    open(async page => {
+      await card(page, 'first').getByText('Press one to answer:').waitFor();
+      await card(page, 'first').getByRole('textbox').fill('after the backup');
+      await card(page, 'first').getByText('Press one to answer. Your words below go with it:').waitFor();
+    }));
+
   test('line 6: each card names the lead with its work, or says none is named', () =>
     open(async page => {
       const first = card(page, 'first');

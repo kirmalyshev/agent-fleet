@@ -30,7 +30,9 @@ export type GoalsBoard = {
   /** "Goals that wait for you". Questions are not here: they are the Inbox's cards. */
   waiting: InboxWait[];
   /** "New goals, written by a lead". */
-  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
+  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string; /** The project lead's check of these words. */ checked?: {by: string; words?: string}}[];
+  /** Questions the coordinator was reminded of and has not answered, the oldest first. */
+  unanswered?: {id: string; by: string; to: string; question: string; since: string}[];
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
   /** "What you told your leads": the ones the person has not seen, newest first. */
@@ -121,6 +123,7 @@ export const GOAL_PATHS = {
   /** "23 more questions were answered by leads": asked only on "Show them". */
   byLeads: (project: string) => `/board/goals/decisions?project=${encodeURIComponent(project)}&who=leads`,
   notes: '/board/goals/notes',
+  rules: (project: string) => `/board/goals/rules?project=${encodeURIComponent(project)}`,
   noGoal: (project: string) => `/board/goals/none?project=${encodeURIComponent(project)}`,
   reached: (project: string) => `/board/goals/reached?project=${encodeURIComponent(project)}`,
 } as const;
@@ -164,8 +167,17 @@ export type GoalPage = {
   tasks: GoalTask[];
   /** The goal's own links, the first added first; absent when it has none. */
   links?: {url: string; title?: string; role?: 'source' | 'related'}[];
-  /** The hub writes links: "Add a link" shows. */
-  canLink?: boolean;
+  /** Its way, one step each; absent or empty where there is none to draw. */
+  steps?: {is: 'proposed' | 'checked' | 'yes' | 'open' | 'close'; mark: 'done' | 'now' | 'later'; by?: string; at?: string}[];
+  projectLead?: Lead;
+  /** The project's repository is connected on the hub: there is a Rules screen. */
+  rules?: true;
+  /** Open questions of the goal's tasks that an agent answers. */
+  between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
+  /** The ones an agent answered, the newest first. */
+  decided?: {id: string; words: string; by: string; at: string; why?: string}[];
+  /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
+  writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
    *  while the hub still reads its decision book. */
   decisions?: Decision[];
@@ -297,3 +309,14 @@ export type GoalPress = {press: string} & (
 
 /** 409: `error` says why (a moved "New goal" with tasks or changed words names what is under it); `newest` are the words as they are now, where the press stood on older ones. */
 export type GoalRefusal = {error: string; now: string; newest?: Words};
+
+/** `GET /board/goals/rules`. */
+export type Rules = {
+  project: string;
+  /** `[merge] mode`; absent where none is set. */
+  mode?: {word: 'ask' | 'visible' | 'leads' | 'never'; from: 'repository' | 'yours'};
+  /** The repository's own mode, looser than yours, so not taken. */
+  asked?: 'ask' | 'visible' | 'leads' | 'never';
+  rows: {decision: string; who: string; source: 'Built in' | 'Default'}[];
+  writes: boolean;
+};
