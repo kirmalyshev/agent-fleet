@@ -1819,7 +1819,7 @@ It picks who goes next and stops nothing that runs.
   after them. Work on no goal stands last in its project when the project is placed, and has no
   place otherwise.
 - `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
-  changes nothing: `goal order` and `task order` do.
+  changes nothing: `goal before` and `task before` do.
 
 ## A second reading
 
