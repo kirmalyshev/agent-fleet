@@ -65,8 +65,25 @@ pub struct Decision {
     pub profile: String,
     pub host: String,
     pub level: Level,
+    /// The class the profile was chosen by, where `[classes]` chose.
+    pub class: Option<Class>,
     /// Every step of the decision.
     pub why: String,
+}
+
+/// What `spawn.requested` records of a choice by role: nothing until `on`, as an older hub or
+/// host reads neither (`writers::WRITERS_ON`).
+pub fn recorded(
+    class: Option<Class>,
+    estimate: Option<Estimate>,
+    role: Option<Role>,
+    on: bool,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        class.filter(|_| on).map(word),
+        estimate.filter(|_| on).map(word),
+        role.filter(|_| on).map(word),
+    )
 }
 
 /// `--profile`/`--host`/`--level` overrides from the CLI.
@@ -612,6 +629,7 @@ pub fn decide(
                 profile,
                 host,
                 level,
+                class: classed,
                 why: why.join("; "),
             });
         }
@@ -680,6 +698,7 @@ pub fn decide(
         profile,
         host,
         level,
+        class: classed,
         why: why.join("; "),
     })
 }
@@ -705,6 +724,19 @@ mod tests {
     #[test]
     fn the_pr_form_of_a_forge_that_numbers_apart_is_no_spawn_target() {
         assert!(parse_target("team/app#pr2").is_err());
+    }
+
+    #[test]
+    fn nothing_of_a_role_is_recorded_until_the_writers_are_on() {
+        let (c, e) = (Some(Class::Strong), Some(Estimate::Hard));
+        let r = Some(Role::Reader);
+        assert_eq!(recorded(c, e, r, false), (None, None, None));
+        let all = (
+            Some("strong".into()),
+            Some("hard".into()),
+            Some("reader".into()),
+        );
+        assert_eq!(recorded(c, e, r, true), all);
     }
 
     /// A rule listing two classes, a single account's rule, and no `[classes]` at all.

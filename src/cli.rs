@@ -340,6 +340,13 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
+    /// Before going back to an older release: what to do on this machine, in order. `--apply`
+    /// takes the settings that release refuses out of fleet.toml; only a person may.
+    PrepareDowngrade {
+        /// Take those settings out; the file as it was is kept beside it.
+        #[arg(long)]
+        apply: bool,
+    },
     /// From the installed program to a working board: writes the settings, starts the hub and
     /// the host in panes, connects a repository, starts the coordinator and opens the board.
     /// Does only what is not done yet, so run it again after a restart. Never installs or signs

@@ -15922,6 +15922,13 @@
               },
               "type": "array"
             },
+            "role": {
+              "description": "The role its spawn named, kept here as the spawn record goes long before these days do\n(#2823).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "task": {
               "type": [
                 "string",

@@ -588,6 +588,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     {
         return cli::onboard::chat_skill(&cli.instance, *remove);
     }
+    if let Cmd::PrepareDowngrade { apply } = cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        let ctx = Ctx { cli, paths };
+        return cli::onboard::prepare_downgrade(&ctx, apply).await;
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
@@ -650,6 +655,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::PrepareDowngrade { .. }
         | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
