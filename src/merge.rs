@@ -3506,6 +3506,8 @@ esac
         let agent = format!("agent:h/s/{name}");
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
                 name: name.clone(),
                 agent,
                 host: "h".into(),

@@ -118,6 +118,9 @@ pub struct Task {
     /// The goal it hangs on (#2130).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<super::goals::TaskGoal>,
+    /// `task.linked` (#2823), the first added first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<super::goals::Link>,
     /// Who wrote its `task.created`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
@@ -206,6 +209,9 @@ impl Serialize for Task {
         }
         if let Some(goal) = &self.goal {
             out.serialize_entry("goal", goal)?;
+        }
+        if !self.links.is_empty() {
+            out.serialize_entry("links", &self.links)?;
         }
         if let Some(by) = &self.created_by {
             out.serialize_entry("created_by", by)?;
@@ -322,6 +328,8 @@ struct TaskJson {
     #[serde(default)]
     goal: Option<super::goals::TaskGoal>,
     #[serde(default)]
+    links: Vec<super::goals::Link>,
+    #[serde(default)]
     created_by: Option<String>,
     #[serde(default)]
     record: Option<crate::event::TaskRecord>,
@@ -354,6 +362,7 @@ impl<'de> Deserialize<'de> for Task {
             handoffs: t.handoffs,
             before: t.before,
             goal: t.goal,
+            links: t.links,
             created_by: t.created_by,
             record: t.record,
             due: t.due,
@@ -543,6 +552,7 @@ pub(crate) fn task_for_test(
     since: DateTime<Utc>,
 ) -> Task {
     Task {
+        links: Vec::new(),
         project: project.into(),
         title: title.into(),
         url: None,
@@ -1455,6 +1465,7 @@ impl State {
             handoffs: Vec::new(),
             before: None,
             goal: None,
+            links: Vec::new(),
             created_by: None,
             record: None,
             due: None,
@@ -1481,6 +1492,11 @@ impl State {
     pub(super) fn fold_tasks(&mut self, e: &Event, k: &Known) {
         let ts = e.ts;
         match k {
+            Known::TaskLinked(d) => {
+                if let Some(t) = e.task.as_ref().and_then(|id| self.tasks.get_mut(id)) {
+                    super::goals::set_link(&mut t.links, &d.url, d.title.as_deref(), d.removed);
+                }
+            }
             Known::TaskCreated(d) => {
                 // A task still titled with its id takes the title from the next `task.created`;
                 // once it has another title, a racing duplicate does not rename it.

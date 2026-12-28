@@ -1222,6 +1222,8 @@ After posting the review comment and before closing the task, record its evidenc
         pr,
         sha: sha.to_string(),
         request: SpawnRequested {
+            class: None,
+            estimate: None,
             branch,
             name,
             agent,

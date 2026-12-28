@@ -3603,6 +3603,8 @@ pub(crate) mod tests {
     #[test]
     fn reducer_tracks_and_prunes_spawns() {
         let req = |_id: &str| SpawnRequested {
+            class: None,
+            estimate: None,
             expect: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
@@ -3904,6 +3906,8 @@ profile = "devin"
 
     pub(crate) fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
+            class: None,
+            estimate: None,
             expect: None,
             name: "dv-7".into(),
             agent: "agent:h/s/dv-7".into(),

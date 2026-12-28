@@ -69,6 +69,11 @@ pub struct Answered {
     /// The agent that answered (#1750); `None`: the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// `ask.answered`'s `rule` and `why` (#2823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A question for a lead that one card to the operator passes on (#1750).
@@ -269,6 +274,8 @@ impl AskState {
                 hold: None,
                 avoidable: None,
                 by: Some((*agent).into()),
+                rule: d.rule.clone(),
+                why: d.why.clone(),
             })),
             (_, AskMove::Answered { agent: Some(_), .. }) => None,
             (AskState::Pending(p), AskMove::Answered { d, at, .. })
@@ -285,6 +292,8 @@ impl AskState {
                     hold: Some(p.hold.clone()),
                     avoidable: d.avoidable,
                     by: None,
+                    rule: d.rule.clone(),
+                    why: d.why.clone(),
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -315,6 +324,8 @@ impl AskState {
                 hold: None,
                 avoidable: d.avoidable,
                 by: None,
+                rule: d.rule.clone(),
+                why: d.why.clone(),
             })),
             (
                 AskState::Open(ask)
@@ -1356,6 +1367,8 @@ mod tests {
             let mut e = by(
                 who,
                 Known::AskAnswered(AskAnswered {
+                    rule: None,
+                    why: None,
                     avoidable: None,
                     answer: "a".into(),
                     approve,
@@ -2048,6 +2061,8 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "b".into(),
                 approve: false,
@@ -2112,6 +2127,8 @@ mod tests {
         let mut ans = ev(
             ActorKind::Human,
             Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "b".into(),
                 approve: false,
@@ -2144,6 +2161,8 @@ mod tests {
             ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    rule: None,
+                    why: None,
                     avoidable: None,
                     answer: answer.into(),
                     approve: false,
@@ -2261,6 +2280,8 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            rule: None,
+            why: None,
             by: None,
             avoidable: None,
             ask: ask.clone(),
@@ -2329,6 +2350,8 @@ mod tests {
             until,
         };
         let answered = |answer: &str| AskAnswered {
+            rule: None,
+            why: None,
             avoidable: None,
             answer: answer.into(),
             approve: false,
@@ -2518,6 +2541,8 @@ mod tests {
             &ev(
                 ActorKind::Human,
                 Known::AskAnswered(AskAnswered {
+                    rule: None,
+                    why: None,
                     avoidable: None,
                     answer: "a".into(),
                     approve: false,
@@ -2597,6 +2622,8 @@ mod tests {
         let sent = |answer: &str, avoidable: bool| {
             human(
                 Known::AskAnswered(AskAnswered {
+                    rule: None,
+                    why: None,
                     answer: answer.into(),
                     approve: false,
                     approves: None,

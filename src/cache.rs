@@ -455,6 +455,8 @@ pub(crate) mod tests {
         let session = agent.rsplit('/').nth(1).unwrap().to_string();
         crate::state::Spawn::requested(
             SpawnRequested {
+                class: None,
+                estimate: None,
                 name,
                 agent: agent.into(),
                 host: host.into(),

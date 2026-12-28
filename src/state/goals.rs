@@ -46,9 +46,49 @@ pub struct Goal {
     /// The Start new text it was written from (the `re` of its `goal.created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// `goal.linked` (#2823), the first added first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     /// The placed ones of its open tasks, the first first (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<Place>,
+}
+
+/// How many links one goal or task keeps.
+pub const MAX_LINKS: usize = 20;
+
+/// One link of a goal or a task (#2823).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Link {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Only a web address: the board shows it as a link.
+fn web_address(url: &str) -> bool {
+    ["http://", "https://"]
+        .iter()
+        .any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// Adds `url`, takes its new title, or with `removed` takes it away. One past `MAX_LINKS` is
+/// not taken.
+pub(super) fn set_link(links: &mut Vec<Link>, url: &str, title: Option<&str>, removed: bool) {
+    if removed {
+        links.retain(|l| l.url != url);
+        return;
+    }
+    if !web_address(url) {
+        return;
+    }
+    let title = title.map(str::to_string);
+    if let Some(l) = links.iter_mut().find(|l| l.url == url) {
+        l.title = title.or(l.title.take());
+    } else if links.len() < MAX_LINKS {
+        let url = url.to_string();
+        links.push(Link { url, title });
+    }
 }
 
 /// What a version of a goal's words keeps once a newer one stands.
@@ -163,6 +203,15 @@ pub struct Closing {
     pub reached: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<String>,
+    /// The project lead's `goal.checked` (#2823). It goes with the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Checked {
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// Table 1. `Reached` and `Dropped` are left only by a reopening that names their close.
@@ -197,6 +246,11 @@ pub enum PhaseEvent<'a> {
     Return {
         re: &'a str,
         actor: &'a str,
+    },
+    /// `goal.checked`, by the project lead: that it is one is the caller's to check.
+    Check {
+        re: &'a str,
+        check: Checked,
     },
     Close {
         re: Option<&'a str>,
@@ -239,6 +293,12 @@ impl GoalPhase {
                 if *re == c.id && (by.person || *actor == c.by) =>
             {
                 Self::Open
+            }
+            (Self::Closing(c), E::Check { re, check }) if *re == c.id && c.checked.is_none() => {
+                Self::Closing(Closing {
+                    checked: Some(check.clone()),
+                    ..c.clone()
+                })
             }
             (
                 Self::Closing(c),
@@ -763,7 +823,7 @@ impl State {
     }
 
     /// How `actor` stands to `goal` (none: a goal that is not made yet).
-    fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
+    pub(super) fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
         let agent = actor.kind == ActorKind::Agent;
         let id = actor.id.as_str();
         By {
@@ -832,6 +892,7 @@ impl State {
                 },
                 answers,
                 asked: Asked::None,
+                links: Vec::new(),
                 said: None,
                 waits: BTreeMap::new(),
                 versions: vec![Version {
@@ -851,6 +912,23 @@ impl State {
     fn goal_for(&mut self, id: &str, e: &Event) -> Option<(&mut Goal, By)> {
         let by = self.goal_by(&e.actor, self.goals.get(id));
         Some((self.goals.get_mut(id)?, by))
+    }
+
+    /// Only the named lead of the goal's project checks it.
+    fn goal_checked(&mut self, e: &Event, d: &crate::event::GoalChecked) {
+        let leads = |g: &Goal| self.project_leads.get(&g.project) == Some(&e.actor.id);
+        if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(leads) {
+            return;
+        }
+        let check = Checked {
+            by: e.actor.id.clone(),
+            at: e.ts,
+        };
+        if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(e.re.as_deref())
+            && let Some(next) = g.phase.next(&PhaseEvent::Check { re, check }, by)
+        {
+            g.phase = next;
+        }
     }
 
     pub(super) fn fold_goals(&mut self, e: &Event, k: &Known) {
@@ -978,6 +1056,7 @@ impl State {
                     at: e.ts,
                     reached: d.reached.clone(),
                     left: d.left.clone(),
+                    checked: None,
                 };
                 if let Some((g, by)) = self.goal_for(&d.goal, e) {
                     g.propose_close(closing, by);
@@ -1012,6 +1091,13 @@ impl State {
             Known::TaskGoalSet(d) => self.set_task_goal(e, d.goal.as_deref()),
             Known::TaskLooked(d) => self.task_looked(e, d),
             Known::GoalOrdered(_) | Known::TaskOrdered(_) => self.set_order(e, k),
+            Known::GoalChecked(d) => self.goal_checked(e, d),
+            Known::GoalLinked(d) => {
+                if let Some((g, _)) = self.goal_for(&d.goal, e) {
+                    set_link(&mut g.links, &d.url, d.title.as_deref(), d.removed);
+                }
+            }
+            Known::ProjectOrdered(d) => self.order_project(e, d),
             _ => {}
         }
     }
