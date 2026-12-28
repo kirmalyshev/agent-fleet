@@ -1832,14 +1832,15 @@ never changes the rules of its own check.
 - `also = "<file>"`: added to the reviewer's brief, whichever brief is used.
 - `readers = N`: `agent-fleet merge` asks, on top of the lead's `READY`, for posted reviews
   (`review.posted`) of N agents, none the PR's author nor the lead who wrote the `READY`, at the
-  head or at a sha the head is carried from. The refusal says how many are missing and who has
+  head or at a sha the head is carried from. The fleet's own reviewer is one of the N, and a post
+  counts whatever it found: the lead's `READY` answers the findings. The refusal says how many are missing and who has
   read. The fleet still starts one reviewer; the others are started by hand
   (`agent-fleet spawn <repo> --reviews <repo>#<n> --name <name>`); `review-posted` tells such a
   one that its post is recorded. A new `READY` that opens a new review drops the extra readers'
   posts, also after a clean merge of the base: they read again. `--skip-review` waives it as it
   does the review.
 - `one_more_for = ["<glob>", ...]`: one reader more where the PR changes such a path (`*` is any
-  run of characters).
+  run of characters). With no `readers` that means two.
 
 ## Who says yes to a merge
 
