@@ -94,14 +94,18 @@ fn given_with(word: Option<&str>, on: bool) -> Result<Option<&'static str>> {
     }
 }
 
+/// Whether this run is an agent's of a fleet that is there, its coordinator's too.
+pub(crate) async fn an_agents(ctx: &Ctx) -> Result<bool> {
+    // This machine's own files first: they answer without a hub.
+    Ok(no_persons_place(&ctx.paths.dir)
+        || remote_board::fleet_agent_here(ctx).await?
+        || is_coordinator(ctx).await?)
+}
+
 /// Refuses an agent of a fleet that is there, its coordinator too. The program cannot prove who
 /// typed the flag; an agent of the fleet it knows.
 pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
-    // This machine's own files first: they answer without a hub.
-    let agent = no_persons_place(&ctx.paths.dir)
-        || remote_board::fleet_agent_here(ctx).await?
-        || is_coordinator(ctx).await?;
-    match agent {
+    match an_agents(ctx).await? {
         true => Err(Halt::told(
             "an agent asked for another merge mode",
             super::named(&format!("{REFUSED_AGENT} {word}\n")),

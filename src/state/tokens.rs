@@ -25,6 +25,10 @@ pub struct TokenEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     pub host: String,
+    /// The role its spawn named, kept here as the spawn record goes long before these days do
+    /// (#2823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default)]
     pub models: Vec<TokenCount>,
     /// Why the counts are partial, as of the newest report; empty when they are whole.
@@ -230,8 +234,12 @@ impl State {
                 if e.actor.kind != crate::event::ActorKind::Host
                     || e.actor.id != format!("host:{}", d.host) => {}
             Known::TokensUsed(d) => {
+                let role = self
+                    .spawn_of(&d.agent)
+                    .and_then(|sp| sp.request.role.clone());
                 let day = self.tokens.days.entry(d.day).or_default();
                 let into = entry(day, &d.agent, e.task.as_deref(), &d.host);
+                into.role = role.or(into.role.take());
                 into.gaps = d.gaps.iter().copied().collect();
                 into.keep_larger(d.models.iter().map(TokenCount::from));
                 while self.tokens.days.len() > TOKEN_DAYS {

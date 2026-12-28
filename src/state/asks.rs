@@ -205,6 +205,13 @@ pub struct Answered {
     pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// The `ask.answered` this is, by which a `decision.claimed` names it (#2823); `None`: kept
+    /// before that was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// When the person first said that the decision was theirs to make (#2823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<DateTime<Utc>>,
 }
 
 /// A question for a lead that one card to the operator passes on (#1750).
@@ -407,6 +414,8 @@ impl AskState {
                 by: Some((*agent).into()),
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
             })),
             (_, AskMove::Answered { agent: Some(_), .. }) => None,
             (AskState::Pending(p), AskMove::Answered { d, at, .. })
@@ -425,6 +434,8 @@ impl AskState {
                     by: None,
                     rule: d.rule.clone(),
                     why: d.why.clone(),
+                    event: None,
+                    claimed_at: None,
                 }))
             }
             // The tell of the answer in force may still be acked meanwhile.
@@ -457,6 +468,8 @@ impl AskState {
                 by: None,
                 rule: d.rule.clone(),
                 why: d.why.clone(),
+                event: None,
+                claimed_at: None,
             })),
             (
                 AskState::Open(ask)
@@ -1454,9 +1467,24 @@ impl State {
                         (self.asks.get(re)).is_some_and(|a| self.may_answer(w, a.ask()))
                     })
                     && let Some(ask) = self.asks.get_mut(re)
-                    && let Some(next) = ask.next(&AskMove::Answered { d, agent, at: ts })
+                    && let Some(mut next) = ask.next(&AskMove::Answered { d, agent, at: ts })
                 {
+                    if let AskState::Answered(a) = &mut next {
+                        a.event = Some(e.id.clone());
+                    }
                     *ask = next;
+                }
+            }
+            // The first claim counts; one of an answer that is not kept changes nothing.
+            Known::DecisionClaimed(_) if e.actor.kind == ActorKind::Human => {
+                let claimed = self.asks.values_mut().find_map(|ask| match ask {
+                    AskState::Answered(a) if a.event.is_some() && a.event == e.re => Some(a),
+                    _ => None,
+                });
+                if let Some(a) = claimed
+                    && a.by.is_some()
+                {
+                    a.claimed_at.get_or_insert(ts);
                 }
             }
             Known::AskWithdrawn(d) => {
@@ -1602,6 +1630,56 @@ mod tests {
             context: None,
             cause: None,
         }
+    }
+
+    /// #2823: `decision.claimed` marks the answer it names, once, and only a lead's.
+    #[test]
+    fn a_claimed_decision_marks_a_leads_answer_once_and_no_other() {
+        let at = |mut e: Event, m: i64| {
+            e.ts = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(m);
+            e
+        };
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        let mut card = agent_ev(Known::AskRaised(AskRaised {
+            addressee: Some(lead.into()),
+            ..raised("which?")
+        }));
+        card.actor.id = "agent:h/s/a".into();
+        let card = at(card.into_event(), 1);
+        s.apply(&card);
+        let mut answer = ev(
+            ActorKind::Agent,
+            Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
+                avoidable: None,
+                answer: "this one".into(),
+                approve: false,
+                approves: None,
+                msg: "m".into(),
+            }),
+        );
+        answer.actor.id = lead.into();
+        answer.re = Some(card.id.clone());
+        let answer = at(answer.into_event(), 2);
+        s.apply(&answer);
+        let claim = |re: &str, kind, m| {
+            let mut claim = ev(kind, Known::DecisionClaimed(Default::default()));
+            claim.re = Some(re.into());
+            at(claim.into_event(), m)
+        };
+        let claimed = |s: &State| s.asks[&card.id].answered().unwrap().claimed_at;
+        let before = s.clone();
+        s.apply(&claim(&card.id, ActorKind::Human, 3));
+        s.apply(&claim("unknown", ActorKind::Human, 3));
+        s.apply(&claim(&answer.id, ActorKind::Agent, 3));
+        assert_eq!(s.asks, before.asks, "none of these names a claim");
+        s.apply(&claim(&answer.id, ActorKind::Human, 4));
+        let first = claimed(&s);
+        assert_eq!(first, Some(at(answer.clone(), 4).ts));
+        s.apply(&claim(&answer.id, ActorKind::Human, 5));
+        assert_eq!(claimed(&s), first);
     }
 
     #[test]
@@ -2998,6 +3076,8 @@ mod tests {
         let open = s.asks[&raised.id].clone();
         let ask = open.ask().clone();
         let given = |answer: &str, msg: &str, hold: Option<AnswerHold>| Answered {
+            event: None,
+            claimed_at: None,
             rule: None,
             why: None,
             by: None,

@@ -441,9 +441,16 @@ pub fn handoff_request(
     };
     let agent = id_of(&name);
     Ok(SpawnRequested {
-        class: None,
-        estimate: None,
-        role: None,
+        // The successor does the same work in the same role (#2823), by another profile's
+        // class where it takes one.
+        class: (old.class.is_some() || crate::writers::WRITERS_ON)
+            .then(|| cfg.successors_class(old.class.as_deref(), to))
+            .flatten(),
+        estimate: old.estimate.clone(),
+        role: old.role.clone().or_else(|| {
+            let role = crate::fleet_config::Role::of(level, false);
+            crate::writers::WRITERS_ON.then(|| crate::fleet_config::word(role))
+        }),
         expect: old.expect,
         name: name.clone(),
         agent,
