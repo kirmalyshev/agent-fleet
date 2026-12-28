@@ -1573,6 +1573,15 @@ fn only_the_named_project_lead_checks_a_proposed_goal() {
     );
     assert_eq!(l.goal().phase, GoalPhase::Open);
     assert!(check(l.goal()).is_some());
+    let yes = l.goal().versions.last().unwrap().accepted_at;
+    assert_eq!(yes, Some(l.at));
+    let mut old = serde_json::to_value(&l.s).unwrap();
+    old["goals"][G]["versions"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("accepted_at");
+    let old: State = serde_json::from_value(old).unwrap();
+    assert_eq!(old.goals[G].versions[1].accepted_at, None);
     l.refused(OTHER, checked(2), None, None);
     l.by(PERSON, project_lead(None));
     assert!(l.s.project_leads.is_empty());

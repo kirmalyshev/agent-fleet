@@ -7662,8 +7662,7 @@ console.log("ok");
                 recommendation: None,
                 context: None,
                 cause: None,
-                rung_lead: false,
-                rung_root: false,
+                reminder: Default::default(),
                 since: now,
             }),
         );
