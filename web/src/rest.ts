@@ -33,7 +33,7 @@ export type Stats = {
     doorbells?: {sent: number; delivered: number; read_unrung: number; pending: number; lost: number; closed?: number; lost_tells?: LostTell[]; retried: number; total_ms: Percentiles; react_ms: Percentiles};
     hosts?: Record<string, {last?: HostCounts | null}>;
   };
-  hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
+  hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}; /** The machine's `[tells] quiet_to_leads` is on. */ quiet_to_leads?: boolean};
 };
 type Lead = {n: number; p50?: number | null; p90?: number | null};
 /** A PR that waits, as `src/flow.rs` sends it. A hub from before sends no title, author or reviewer. */

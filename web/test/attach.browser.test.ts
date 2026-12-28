@@ -48,7 +48,7 @@ async function open(run: (page: Page, hub: Hub, uploads: Uploads) => Promise<voi
 const card = (page: Page, id = 'first') => page.locator(`[data-card="${id}"]`);
 const notes = {name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('words')};
 const field = (page: Page) => card(page).getByRole('textbox');
-const send = (page: Page) => card(page).getByRole('button', {name: 'Send', exact: true});
+const send = (page: Page) => card(page).getByRole('button', {name: 'Send my words'});
 const done = (page: Page, n = 0) => page.locator('[data-attached="done"]').nth(n).waitFor();
 
 /** `+`, its menu, and the system's file window. */

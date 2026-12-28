@@ -103,9 +103,44 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
 /// `checkout` and the `machine`'s settings have it: `Some(None)` where none is set, `None` where
 /// that cannot be read.
 pub(crate) fn mode_of(repo: &str, checkout: &Path, machine: &Path) -> Option<Option<String>> {
-    let under = super::machine_config(Some(machine), repo).ok()?;
-    let theirs = on_base(checkout).and_then(|src| super::of_base(&src, &under).ok());
-    Some(theirs.unwrap_or(under).mode)
+    modes(repo, checkout, machine).ok().map(|m| m.held)
+}
+
+/// What [`mode_of`] answers, with where it comes from: the words as the files have them.
+pub(crate) struct Modes {
+    pub held: Option<String>,
+    /// The machine's settings alone.
+    pub yours: Option<String>,
+    /// The repository's file alone, on its default branch.
+    pub theirs: Option<String>,
+    /// The machine's own section for this repository has a `mode`: the person has said which.
+    pub own: bool,
+    /// Why the repository's file is not read; `held` is then `yours`.
+    pub unread: Option<anyhow::Error>,
+}
+
+pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Result<Modes> {
+    let under = super::machine_config(Some(machine), repo)?;
+    let yours = under.mode.clone();
+    let section = under.under.section.as_ref();
+    let own = section.is_some_and(|s| s.contains_key("mode"));
+    let read = on_base(checkout).map(|src| {
+        let table = super::merge_table(&src)?;
+        let theirs = table.get("mode").and_then(toml::Value::as_str);
+        anyhow::Ok((super::of_base(&src, &under)?.mode, theirs.map(String::from)))
+    });
+    let (held, theirs, unread) = match read {
+        Some(Ok((held, theirs))) => (held, theirs, None),
+        Some(Err(e)) => (yours.clone(), None, Some(e)),
+        None => (yours.clone(), None, None),
+    };
+    Ok(Modes {
+        held,
+        yours,
+        theirs,
+        own,
+        unread,
+    })
 }
 
 /// `[decide]` is read and nothing acts on it yet (#2823): who sets it is told so.
