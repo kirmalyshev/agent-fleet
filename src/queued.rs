@@ -238,7 +238,10 @@ pub(crate) fn ordered<'a>(
         let (repo, issue) = target.rsplit_once('#').unwrap_or((target, ""));
         let task = (issue.parse().ok()).map(|n| crate::state::task_id(repo, n));
         let args = &q.request.args;
-        let reviewer = args.iter().any(|a| a == "--profile=reviewer")
+        // `--reviews` needs no `--profile` (#2823): the documented form of a review.
+        let reviewer = args
+            .iter()
+            .any(|a| a == "--profile=reviewer" || a == "--reviews" || a.starts_with("--reviews="))
             || args.windows(2).any(|w| w == ["--profile", "reviewer"]);
         let rank = Rank {
             class: match reviewer {
@@ -821,6 +824,24 @@ mod tests {
         assert_eq!(place(&s, "review", now), Some(1));
         let later = now + Duration::minutes(10);
         assert_eq!(place(&s, "review", later), Some(2));
+    }
+
+    /// `spawn <repo> --reviews <pr>` names no profile, and is a review all the same (#2823).
+    #[test]
+    fn a_review_asked_with_reviews_and_no_profile_goes_first_too() {
+        let now = Utc::now();
+        for form in [&["--reviews", "o/r#2"][..], &["--reviews=o/r#2"]] {
+            let mut s = State::default();
+            s.queued
+                .insert("work".into(), queued("box", "agent:box/s/l", 20, now));
+            let mut review = queued("box", "agent:box/s/l", 1, now);
+            review
+                .request
+                .args
+                .extend(form.iter().map(|a| a.to_string()));
+            s.queued.insert("review".into(), review);
+            assert_eq!(place(&s, "review", now), Some(1), "{form:?}");
+        }
     }
 
     #[test]

@@ -14084,6 +14084,49 @@ env = { API_KEY = "sk-made-up-env" }"#,
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
     }
 
+    /// #2823: the retry of a spawn whose class is held exits as one that cannot start, and the
+    /// younger one, of another class, starts in the same pass.
+    #[tokio::test]
+    async fn a_queued_spawn_held_by_its_class_lets_the_one_behind_it_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        let ran = dir.path().join("ran");
+        crate::write_script(
+            &exe,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *o/r#1*) exit 69;; esac\necho \"$*\" >> {}\n",
+                ran.display()
+            ),
+        );
+        let mut s = State::default();
+        for (id, n, estimate) in [("Q1", 1, "hard"), ("Q2", 2, "ordinary")] {
+            s.queued.insert(
+                id.into(),
+                crate::queued::Queued {
+                    request: crate::event::SpawnQueued {
+                        target: format!("o/r#{n}"),
+                        args: ["spawn", &format!("o/r#{n}"), "--estimate", estimate]
+                            .map(String::from)
+                            .to_vec(),
+                        host: host.cfg.host.clone(),
+                        dir: dir.path().display().to_string(),
+                        reason: "class".into(),
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    since: Utc::now() - chrono::Duration::minutes(10 - n),
+                    phase: crate::queued::Phase::default(),
+                    tell_sent: false,
+                },
+            );
+        }
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let ran = std::fs::read_to_string(&ran).unwrap();
+        assert!(ran.contains("o/r#2"), "{ran}");
+    }
+
     /// #1644: a retry whose target cannot start an agent stays queued, and holds up no
     /// younger one.
     #[tokio::test]

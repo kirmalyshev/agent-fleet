@@ -391,7 +391,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
     // stands in for it.
     let unlimited = match &decided {
-        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() => spawn::decide(
+        Err(e) if waits_for_room(e) => spawn::decide(
             &cfg,
             &issue,
             &overrides,
@@ -420,12 +420,12 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let d = match decided {
         Ok(d) => d,
-        // Queued already: it waits for the multiplexer, as it waits for room.
-        Err(e) if e.downcast_ref::<spawn::CannotStart>().is_some() && queued.is_some() => {
+        // Queued already, and only this entry waits: for a multiplexer, or for a seat of its class.
+        Err(e) if queued.is_some() && waits_alone(&e) => {
             eprintln!("{e:#}");
             std::process::exit(queued::EXIT_CANNOT_START);
         }
-        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
+        Err(e) if waits_for_room(&e) && !*dry_run => {
             if *no_queue {
                 eprintln!("agent-fleet: {e:#}");
                 std::process::exit(queued::EXIT_OVER_LIMITS);
@@ -1024,6 +1024,32 @@ fn sends_to_the_operator(text: &str) -> bool {
             .iter()
             .any(|no| before.ends_with(no))
     })
+}
+
+/// A spawn that is queued and not refused: its machine is full, or its class is.
+fn waits_for_room(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<spawn::OverLimits>().is_some()
+        || e.downcast_ref::<spawn::ClassHeld>().is_some()
+}
+
+/// A queued spawn that waits and lets younger ones be tried. A machine over its limits is not
+/// one: that ends the queue's pass.
+fn waits_alone(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<spawn::CannotStart>().is_some()
+        || e.downcast_ref::<spawn::ClassHeld>().is_some()
+}
+
+#[cfg(test)]
+mod waits_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_class_waits_alone_and_a_full_machine_ends_the_pass() {
+        let held = anyhow::Error::from(spawn::ClassHeld("x".into()));
+        assert!(waits_alone(&held) && waits_for_room(&held));
+        let full = anyhow::Error::from(spawn::OverLimits("x".into()));
+        assert!(!waits_alone(&full) && waits_for_room(&full));
+    }
 }
 
 #[cfg(test)]
