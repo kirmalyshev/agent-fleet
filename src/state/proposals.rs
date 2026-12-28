@@ -145,3 +145,117 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at() -> DateTime<Utc> {
+        "2026-01-05T10:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn the_table_lists_every_legal_move_and_no_other() {
+        let at = at();
+        let states = [
+            WorkProposalState::Made,
+            WorkProposalState::Accepted {
+                goal: None,
+                task: None,
+                by: "a".into(),
+                at,
+            },
+            WorkProposalState::Declined {
+                why: None,
+                by: "a".into(),
+                at,
+            },
+            WorkProposalState::Ended {
+                outcome: "done".into(),
+                goal: None,
+                task: None,
+                at,
+            },
+        ];
+        let moves = [
+            ProposalMove::Accept {
+                goal: None,
+                task: None,
+                by: "a",
+                at,
+            },
+            ProposalMove::Decline {
+                why: None,
+                by: "a",
+                at,
+            },
+            ProposalMove::End {
+                outcome: "done",
+                at,
+            },
+        ];
+        // (from, move) -> to
+        let legal = [(0, 0, 1), (0, 1, 2), (1, 2, 3)];
+        for (from, state) in states.iter().enumerate() {
+            for (m, step) in moves.iter().enumerate() {
+                let want = (legal.iter())
+                    .find(|(f, v, _)| (*f, *v) == (from, m))
+                    .map(|(_, _, to)| states[*to].clone());
+                assert_eq!(state.next(step), want, "{from} {m}");
+            }
+        }
+    }
+
+    /// #2823: the four events fold into one proposal, which the snapshot keeps.
+    #[test]
+    fn a_proposal_is_made_accepted_and_ended() {
+        use crate::event::*;
+        let mut s = State::default();
+        let say = |s: &mut State, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            s.apply(&Envelope::new(actor, "p", body).into_event());
+        };
+        say(
+            &mut s,
+            Known::ProposalMade(ProposalMade {
+                proposal: "one".into(),
+                project: "p".into(),
+                text: "cache the build".into(),
+                gain: Some("ten minutes".into()),
+                cost: None,
+            }),
+        );
+        say(
+            &mut s,
+            Known::ProposalAccepted(ProposalAccepted {
+                proposal: "one".into(),
+                goal: None,
+                task: Some("task:p/1".into()),
+            }),
+        );
+        say(
+            &mut s,
+            Known::ProposalDeclined(ProposalDeclined {
+                proposal: "one".into(),
+                why: None,
+            }),
+        );
+        say(
+            &mut s,
+            Known::ProposalEnded(ProposalEnded {
+                proposal: "one".into(),
+                outcome: "eight minutes".into(),
+            }),
+        );
+        assert!(matches!(
+            &s.proposals["one"].state,
+            WorkProposalState::Ended { task: Some(t), .. } if t == "task:p/1"
+        ));
+        let v = serde_json::to_value(&s).unwrap();
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(back.proposals, s.proposals);
+    }
+}

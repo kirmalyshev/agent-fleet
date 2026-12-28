@@ -210,6 +210,9 @@ impl Serialize for Task {
         if let Some(goal) = &self.goal {
             out.serialize_entry("goal", goal)?;
         }
+        if !self.links.is_empty() {
+            out.serialize_entry("links", &self.links)?;
+        }
         if let Some(by) = &self.created_by {
             out.serialize_entry("created_by", by)?;
         }

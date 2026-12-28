@@ -4309,6 +4309,23 @@ pub fn api_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #2823: an answer and a spawn written before the new fields read as before, and are written
+    /// as before.
+    #[test]
+    fn an_answer_and_a_spawn_of_the_old_shape_are_read() {
+        let old = serde_json::json!({"answer": "yes", "msg": "m"});
+        let a: AskAnswered = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((&a.rule, &a.why), (&None, &None));
+        assert_eq!(serde_json::to_value(&a).unwrap(), old);
+        let old = serde_json::json!({
+            "name": "n", "agent": "agent:h/s/n", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "w"
+        });
+        let s: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((&s.class, &s.estimate), (&None, &None));
+        assert_eq!(serde_json::to_value(&s).unwrap(), old);
+    }
+
     /// #2823: every kind is placed, and only these four wait.
     #[test]
     fn every_tell_kind_rings_or_waits() {

@@ -626,6 +626,20 @@
             "msg": {
               "description": "The `msg.sent` that carries the answer to the asker.",
               "type": "string"
+            },
+            "rule": {
+              "description": "The row of the table of who decides what by which the answerer decided (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "description": "One sentence: why that rule (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1590,6 +1604,19 @@
           ],
           "type": "object"
         },
+        "GoalChecked": {
+          "additionalProperties": false,
+          "description": "The project lead read the proposal to close that `re` names and finds the goal reached. The\nperson still confirms (#2823). Read now, written once every host reads it.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
         "GoalCloseProposed": {
           "additionalProperties": false,
           "description": "The goal's lead says it is reached. Its event id names the proposal.",
@@ -1710,6 +1737,32 @@
           "required": [
             "goal",
             "lead"
+          ],
+          "type": "object"
+        },
+        "GoalLinked": {
+          "additionalProperties": false,
+          "description": "One more link on a goal, or with `removed` one less (#2823). Read now, written once every\nhost reads it.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "removed": {
+              "type": "boolean"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "url"
           ],
           "type": "object"
         },
@@ -3477,6 +3530,137 @@
           ],
           "type": "object"
         },
+        "ProjectLead": {
+          "additionalProperties": false,
+          "description": "Who leads a project above the leads of its goals (#2823). No `lead`: nobody is named. Read\nnow, written once every host reads it.",
+          "properties": {
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
+          ],
+          "type": "object"
+        },
+        "ProjectOrdered": {
+          "additionalProperties": false,
+          "description": "Put `project` before `before`, or last of the placed projects (#2823). Read now, written once\nevery host reads it.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
+          ],
+          "type": "object"
+        },
+        "ProposalAccepted": {
+          "additionalProperties": false,
+          "description": "A proposal is taken: the goal or the task it became, if one is named.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proposal": {
+              "type": "string"
+            },
+            "task": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalDeclined": {
+          "additionalProperties": false,
+          "properties": {
+            "proposal": {
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalEnded": {
+          "additionalProperties": false,
+          "description": "What came of an accepted proposal.",
+          "properties": {
+            "outcome": {
+              "type": "string"
+            },
+            "proposal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "ProposalMade": {
+          "additionalProperties": false,
+          "description": "An agent proposes work (#2823); `proposal` names it from here on. Read now, written once every\nhost reads it, as are the three events that follow it.",
+          "properties": {
+            "cost": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gain": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "proposal": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "project",
+            "text"
+          ],
+          "type": "object"
+        },
         "QuotaWindow": {
           "additionalProperties": false,
           "description": "One quota window: `used_pct` of the limit spent, resetting at `resets_at`.",
@@ -4150,6 +4334,20 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "class": {
+              "description": "The kind of work the requester named; the profile is chosen by it (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "estimate": {
+              "description": "How hard the requester judged the work to be (#2823); how long it may stay open is\n`expect`. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "anyOf": [
                 {
@@ -4648,6 +4846,28 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "TaskLinked": {
+          "additionalProperties": false,
+          "description": "`goal.linked` for the envelope's task.",
+          "properties": {
+            "removed": {
+              "type": "boolean"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
           "type": "object"
         },
         "TaskLooked": {
@@ -7481,6 +7701,150 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectLead"
+            },
+            "type": {
+              "const": "lead.project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChecked"
+            },
+            "type": {
+              "const": "goal.checked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectOrdered"
+            },
+            "type": {
+              "const": "project.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalLinked"
+            },
+            "type": {
+              "const": "goal.linked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskLinked"
+            },
+            "type": {
+              "const": "task.linked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalMade"
+            },
+            "type": {
+              "const": "proposal.made",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalAccepted"
+            },
+            "type": {
+              "const": "proposal.accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalDeclined"
+            },
+            "type": {
+              "const": "proposal.declined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalEnded"
+            },
+            "type": {
+              "const": "proposal.ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -7788,6 +8152,19 @@
             "msg": {
               "description": "The `msg.sent` that carries the answer to the asker.",
               "type": "string"
+            },
+            "rule": {
+              "description": "`ask.answered`'s `rule` and `why` (#2823).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -8384,6 +8761,22 @@
             }
           ]
         },
+        "Checked": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "CiHistory": {
           "description": "One repository's: `base` then `recent`, oldest first, one entry per head.",
           "properties": {
@@ -8495,6 +8888,17 @@
             },
             "by": {
               "type": "string"
+            },
+            "checked": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Checked"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project lead's `goal.checked` (#2823). It goes with the proposal."
             },
             "id": {
               "description": "The `goal.close_proposed`.",
@@ -9275,6 +9679,13 @@
             },
             "asked": {
               "$ref": "#/$defs/Asked"
+            },
+            "links": {
+              "description": "`goal.linked` (#2823), the first added first.",
+              "items": {
+                "$ref": "#/$defs/Link"
+              },
+              "type": "array"
             },
             "made": {
               "format": "date-time",
@@ -10767,6 +11178,24 @@
             "root-coordinator"
           ],
           "type": "string"
+        },
+        "Link": {
+          "description": "One link of a goal or a task (#2823).",
+          "properties": {
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
         },
         "Linked": {
           "properties": {
@@ -14328,6 +14757,20 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "class": {
+              "description": "The kind of work the requester named; the profile is chosen by it (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "estimate": {
+              "description": "How hard the requester judged the work to be (#2823); how long it may stay open is\n`expect`. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "anyOf": [
                 {
@@ -14969,6 +15412,13 @@
                 "string",
                 "null"
               ]
+            },
+            "links": {
+              "description": "`task.linked` (#2823), the first added first.",
+              "items": {
+                "$ref": "#/$defs/Link"
+              },
+              "type": "array"
             },
             "owner": {
               "description": "Compatibility view of the current owner, or the owner a finished task had.",
@@ -16002,6 +16452,156 @@
           ],
           "type": "object"
         },
+        "WorkProposal": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "cost": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gain": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/WorkProposalState"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project",
+            "text",
+            "by",
+            "at",
+            "state"
+          ],
+          "type": "object"
+        },
+        "WorkProposalState": {
+          "description": "`Declined` and `Ended` are not left: what is proposed again is a new proposal.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "made",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "goal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "const": "accepted",
+                  "type": "string"
+                },
+                "task": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "declined",
+                  "type": "string"
+                },
+                "why": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "goal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "ended",
+                  "type": "string"
+                },
+                "task": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "outcome",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Worktree": {
           "properties": {
             "orphaned": {
@@ -16647,12 +17247,33 @@
           "title": "456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is",
           "type": "object"
         },
+        "project_leads": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Who was named to lead each project (`lead.project`, #2823), by project.",
+          "type": "object"
+        },
+        "project_order": {
+          "description": "The projects somebody placed (`project.ordered`, #2823), the first first.",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "type": "array"
+        },
         "proofs": {
           "additionalProperties": {
             "$ref": "#/$defs/ProcProof"
           },
           "default": {},
           "description": "Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The\nrecord is one explicit state machine: scan proof (killable or report-only), keep or\nservice claim, or an `Unproved` tombstone that refuses a late event of its attempt.",
+          "type": "object"
+        },
+        "proposals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkProposal"
+          },
+          "description": "What was proposed and what came of it (#2823), by the proposal's name.",
           "type": "object"
         },
         "prs": {
