@@ -2596,7 +2596,8 @@ impl State {
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
             | Known::AnswerHeld(_)
-            | Known::AnswerUndone(_) => self.fold_asks(e, k),
+            | Known::AnswerUndone(_)
+            | Known::DecisionClaimed(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
                 if e.actor.kind == ActorKind::Hub
                     && d.kind == STILL_WAITING
@@ -3108,8 +3109,7 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_)
-            | Known::DecisionClaimed(_) => {}
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its

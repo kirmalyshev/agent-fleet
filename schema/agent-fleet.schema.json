@@ -8200,6 +8200,21 @@
                 "null"
               ]
             },
+            "claimed_at": {
+              "description": "When the person first said that the decision was theirs to make (#2823).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "event": {
+              "description": "The `ask.answered` this is, by which a `decision.claimed` names it (#2823); `None`: kept\nbefore that was recorded.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "hold": {
               "anyOf": [
                 {
