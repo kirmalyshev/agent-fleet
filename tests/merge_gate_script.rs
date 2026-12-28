@@ -1799,3 +1799,48 @@ fn the_gate_refuses_a_body_without_its_lines_before_anything_is_built() {
     let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
     assert!(ok, "{err}");
 }
+
+/// Git names a diff's files from the root, so a run by hand in a folder must look there too.
+#[test]
+fn what_is_owed_is_the_same_from_a_folder_of_the_repository() {
+    let t = tempfile::tempdir().unwrap();
+    git(t.path(), &["init", "-q", "-b", "main"]);
+    let base = commit(t.path(), "base.txt", "1");
+    for d in ["src", "web"] {
+        std::fs::create_dir(t.path().join(d)).unwrap();
+    }
+    commit(t.path(), "src/retire.rs", "fn refuse_it() {}\n");
+    let (ok, said) = owes(&t.path().join("web"), &base, &[]);
+    assert!(ok, "{said}");
+    assert_eq!(asked(&said), ["removed later"], "{said}");
+}
+
+/// A batch blames a PR only for a refusal that holds `tripped on the merge result`.
+#[test]
+fn a_stack_refused_for_a_body_names_its_pr_in_words_a_batch_blames_by() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    let base = git(&work, &["rev-parse", "main"]);
+    let mut tip = base.clone();
+    let mut stack = Vec::new();
+    for (n, file) in [(7, "c.txt"), (8, "src/stats.rs")] {
+        git(&work, &["checkout", "-q", "-B", "s", "main"]);
+        std::fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
+        let head = commit(&work, file, "x");
+        let to = format!("s:refs/pull/{n}/head");
+        git(&work, &["push", "-q", "-f", "origin", &to]);
+        git(&work, &["checkout", "-q", "main"]);
+        let tree = git(&work, &["merge-tree", "--write-tree", &tip, &head]);
+        tip = git(&work, &["commit-tree", &tree, "-p", &tip, "-m", "batch"]);
+        stack.push(format!("{n}:{head}"));
+    }
+    let stack = stack.join(" ");
+    let env = [("AGENT_FLEET_MERGE_STACK", stack.as_str())];
+    let (ok, err) = gate_with(t.path(), &work, &tip, &base, &env);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("what #8 owes tripped on the merge result"),
+        "{err}"
+    );
+    assert!(!err.contains("#7"), "{err}");
+}

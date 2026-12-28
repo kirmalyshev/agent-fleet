@@ -81,7 +81,7 @@ owes_of() {
         [ -n "${1-}" ] || [ "$paths" != '^src/.*\.rs$' ] || continue
         for f in $(echo "$files" | grep -E "$paths" || :); do
             [ -z "$added" ] || [ -z "${1-}" ] ||
-                git diff --no-renames -U0 "$1" "$2" -- "$f" </dev/null |
+                git diff --no-renames -U0 "$1" "$2" -- ":(top)$f" </dev/null |
                 sed -n '/^+++ /d; s/^+//p' | grep -Eq "$added" || continue
             for k in $keys; do printf '%s\t%s\n' "$k" "$f"; done
         done
@@ -753,7 +753,8 @@ owes_gate() {
     missing=$(printf '%s\n' "$said_" | owes_missing "$owed" /dev/stdin)
     [ -z "$missing" ] || {
         printf 'the body of #%s lacks:\n%s\n' "$1" "$missing" >&2
-        fail "#$1 does not say what it owes (above): add a line \`<name>: <answer>\` for each to its body, \`none, <reason>\` where nothing is owed; by hand: scripts/merge-gate.sh --owes --pr $1"
+        # A batch blames a PR by the words `tripped on the merge result` (src/merge/stack.rs).
+        fail "what #$1 owes tripped on the merge result: its body does not say it (above): add a line \`<name>: <answer>\` for each to its body, \`none, <reason>\` where nothing is owed; by hand: scripts/merge-gate.sh --owes --pr $1"
     }
 }
 if [ -z "$stack" ]; then
