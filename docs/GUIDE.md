@@ -1779,8 +1779,8 @@ claude statusline hook reports and tells the coordinator to rotate once it cross
 It also tells it after 3 automatic compactions in one session, once its turn is over. The
 domain-leads are asked to hand themselves over by the same two rules, one at a time; their default
 is 250000. (`[coordinator] force_lead_handover` would have a host hand over a lead that does not do
-it itself. It is off, and was tried on throwaway fleets only: leave it off until issue
-[#2847](https://github.com/kirmalyshev/agent-fleet/issues/2847) is mended.) A value set
+it itself. It is off, and was tried on throwaway fleets only, never on a fleet at work: leave it
+off until a release says otherwise.) A value set
 in the machine's fleet.toml counts for both, and a repository's own
 `.agent-fleet/fleet.toml` may set the key for its leads, which then wins over the machine's. A
 file that holds only that key adds to the machine's; a binary from before refuses it, so add it

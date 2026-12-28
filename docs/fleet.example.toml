@@ -125,8 +125,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # rest for an hour is handed over by its host, unless something
 #                                # of it would be lost. Off unless set. An older binary refuses the
 #                                # whole file: remove it before a rollback. It is off, and was
-#                                # tried on throwaway fleets only: leave it off until issue #2847
-#                                # is mended
+#                                # tried on throwaway fleets only, never on a fleet at work:
+#                                # leave it off until a release says otherwise
 # rotate_at_tokens = 200000      # context tokens at which the host asks the coordinator to rotate
 #                                # and domain-leads to hand over; default 150000 for the
 #                                # coordinator, 250000 for a lead. A repository's own fleet.toml
