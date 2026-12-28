@@ -29,7 +29,21 @@ async function inWeb() {
   await driver.switchContext(found);
 }
 const page = script => driver.execute(script);
-const until = (script, what, timeout = 60000) => driver.waitUntil(() => page(script).catch(() => false), {timeout, interval: 500, timeoutMsg: what});
+// The iOS driver can lose the page when a navigation moves it to another process: the app's log and
+// the pictures had the board up while the driver saw none, for two minutes. So what is not seen is
+// pictured, the web view attached anew and looked for once more, briefly: what was there all along
+// is seen at once, and what is not there still fails. Each time is counted on its step.
+let attachedAnew = 0;
+const look = async (script, what, timeout, interval) => {
+  const wait = ms => driver.waitUntil(() => page(script).catch(() => false), {timeout: ms, interval, timeoutMsg: what});
+  return wait(timeout).catch(async () => {
+    console.log(`not seen, attaching the web view anew: ${what}`);
+    // The picture leaves the web view's context and enters it anew.
+    await picture(`not-seen-${++attachedAnew}`);
+    return wait(10000);
+  });
+};
+const until = (script, what, timeout = 60000) => look(script, what, timeout, 500);
 const onScreen = (id, timeout) => until(`return location.hostname !== '127.0.0.1' && document.getElementById('${id}')?.hidden === false`, `never on #${id}`, timeout);
 const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
@@ -89,11 +103,13 @@ const restart = async () => {
 };
 const results = [];
 async function step(name, run) {
+  const anew = attachedAnew;
   try {
     results.push({name, ok: true, note: await run()});
   } catch (e) {
     results.push({name, ok: false, note: String(e.message).slice(0, 800)});
   }
+  if (attachedAnew > anew) results.at(-1).attachedAnew = attachedAnew - anew;
   console.log(JSON.stringify(results.at(-1)));
   writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
   await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
@@ -248,27 +264,19 @@ await step('05-both-are-there-after-a-restart', async () => {
 });
 // From the press to the board drawn with its rows: an upper bound, by the time one look takes.
 // And its parts: the press to the navigation's start, and from there to the board drawn.
-// The iOS driver can lose the page when a navigation moves it to another process (the app's log had
-// the board up and asking while the driver saw none). A board not seen is pictured, the web view
-// attached anew and looked at once more: `again`, and such a time is no measurement.
-const drawn = async (press, name) => {
+// `again`: seen only after the web view was attached anew, so the time is no measurement.
+const drawn = async press => {
   const from = await page(`const at = Date.now(); ${press}; return at`);
   const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
-  const look = () => driver.waitUntil(() => page(`return ${seen} ? [Date.now(), performance.timeOrigin] : null`).catch(() => null), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'});
-  let again = false;
-  const [at, began] = await look().catch(async () => {
-    again = true;
-    // The picture leaves the web view's context and enters it anew.
-    await picture(`not-seen-${name}`);
-    return look();
-  });
-  return {again, all: at - from, asked: Math.round(began - from), loaded: Math.round(at - began)};
+  const anew = attachedAnew;
+  const [at, began] = await look(`return ${seen} ? [Date.now(), performance.timeOrigin] : null`, 'the board was not drawn', 60000, 30);
+  return {again: attachedAnew > anew, all: at - from, asked: Math.round(began - from), loaded: Math.round(at - began)};
 };
 // The element of the page that scrolls; how far it can differs from screen to screen.
 const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   try {
-    const {all: first} = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`, 'first');
+    const {all: first} = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
     console.log(`first load ${first} ms`);
     const words = 'A made-up task';
     await (await driver.$('textarea')).setValue(words);
@@ -285,7 +293,7 @@ await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
     const unseen = [];
     for (let go = 0; go < 10; go++) {
       await toHubs();
-      const {again, all, asked, loaded} = await drawn(`document.getElementById('back').click()`, go + 1);
+      const {again, all, asked, loaded} = await drawn(`document.getElementById('back').click()`);
       if (again) {
         unseen.push(go + 1);
         console.log(`back ${go + 1}: seen only after the web view was attached anew`);
