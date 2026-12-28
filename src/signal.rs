@@ -646,7 +646,6 @@ fn with_context(out: Option<String>, text: &str) -> String {
     .to_string()
 }
 
-/// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
 /// Beside the read cursor `said/<agent>`: written when a person typed in the pane.
 pub(crate) fn heard_file(cursor: &Path) -> std::path::PathBuf {
     let mut name = cursor.as_os_str().to_owned();
@@ -654,6 +653,7 @@ pub(crate) fn heard_file(cursor: &Path) -> std::path::PathBuf {
     name.into()
 }
 
+/// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
 pub(crate) fn file_part(name: &str) -> String {
     name.chars()
         .map(|c| {

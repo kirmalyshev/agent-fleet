@@ -4678,7 +4678,17 @@ compactions and all of this holds:
 What cannot be read refuses: a program that cannot tell a person's words from others (only one
 with that read is ever handed over), a pane whose screen cannot be read, no turn of the lead read
 for a person's words since it read the ask. The replacement is told that there is no handover
-note. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
+note.
+
+All of it is asked three times: by the pass that writes the request, by the host right before it
+starts the replacement (refused: the request is answered failed, and a later pass may ask again),
+and right before anything of the old lead is ended (refused: its pane stays open for good, and the
+lead above is told why). That a request is a forced one is a file of the host, `forced/<request
+id>` in its data dir; a mark that cannot be read counts as there. A handover somebody asked for
+is checked none of these times.
+
+The person-typed read runs only in a herdr pane, so under tmux or another multiplexer nothing is
+ever handed over by force. A scratch host runs this pass. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
 the machine knows it (an older one refuses the whole file), and take it out before a rollback.
 
 ### fleet.toml per key

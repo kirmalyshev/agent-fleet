@@ -1604,8 +1604,10 @@ impl Host {
                     if self.cfg.scratch.is_none() {
                         self.quota_once(&mut quotas).await;
                         self.rotate_once(&mut rotate_cfg_warned).await;
-                        self.force_handovers().await;
                     }
+                    // A scratch host too: it acts on its own panes and disposable checkouts,
+                    // and it is where the trials of this run.
+                    self.force_handovers().await;
                 }
             }
         }

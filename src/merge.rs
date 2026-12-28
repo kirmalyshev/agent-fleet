@@ -1808,15 +1808,14 @@ async fn main_gate(
     )
 }
 
-/// The required checks, waited on while they run. All that `base` requires must be listed:
-/// GitHub lists a check once its job exists, and one that needs other jobs comes late.
-///
 /// Why the machine-wide gate alone merges nothing in a repository that had no gate (#2823).
 pub(crate) const NO_PROOF_BY_AN_INHERITED_GATE: &str = "no required checks, and the [merge] gate \
     is only the machine-wide one: nothing proves the head. To merge by the gate alone, write `gate` \
     into [merge.repos.\"owner/repo\"] of the machine's fleet.toml, or into [merge] of the \
     repository's";
 
+/// The required checks, waited on while they run. All that `base` requires must be listed:
+/// GitHub lists a check once its job exists, and one that needs other jobs comes late.
 /// `merge`: whether a `[merge] gate` of the repository's own already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
 ///
