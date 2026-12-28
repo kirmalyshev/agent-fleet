@@ -95,7 +95,7 @@ fn given_with(word: Option<&str>, on: bool) -> Result<Option<&'static str>> {
 }
 
 /// Whether this run is an agent's of a fleet that is there, its coordinator's too.
-pub(super) async fn an_agents(ctx: &Ctx) -> Result<bool> {
+pub(crate) async fn an_agents(ctx: &Ctx) -> Result<bool> {
     // This machine's own files first: they answer without a hub.
     Ok(no_persons_place(&ctx.paths.dir)
         || remote_board::fleet_agent_here(ctx).await?

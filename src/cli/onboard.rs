@@ -37,6 +37,7 @@ mod stop;
 mod units;
 
 pub(crate) use downgrade::prepare_downgrade;
+pub(crate) use merge_mode::an_agents;
 pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 

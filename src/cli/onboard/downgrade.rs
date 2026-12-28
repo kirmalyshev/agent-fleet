@@ -196,8 +196,26 @@ struct Found {
 
 #[derive(Debug, PartialEq)]
 enum Theirs {
-    Has(Vec<String>),
+    Refused {
+        keys: Vec<String>,
+        /// No `brief`, and more than an addition: refused for that alone.
+        no_brief: bool,
+        /// Such a file without its own profiles or rules: that release takes none from the
+        /// machine's file.
+        nothing_to_start: bool,
+    },
     Unreadable,
+}
+
+/// The key at `path` as a person finds it; `[classes]`, `[roles]` and `[decide]` go whole.
+fn named(path: &[String]) -> String {
+    match path {
+        [whole, ..] if ["classes", "roles", "decide"].contains(&whole.as_str()) => {
+            format!("[{whole}]")
+        }
+        [table @ .., key] if !table.is_empty() => format!("[{}] {key}", table.join(".")),
+        _ => path.join("."),
+    }
 }
 
 /// What an older release refuses in a repository's fleet.toml, `text`.
@@ -209,10 +227,17 @@ fn theirs(text: &str) -> Option<Theirs> {
     leaves(&t, &mut Vec::new(), &mut paths);
     let mut keys: Vec<String> = (paths.iter())
         .filter(|p| refused(p))
-        .map(|p| format!("[{}]", p[0]))
+        .map(|p| named(p))
         .collect();
     keys.dedup();
-    (!keys.is_empty()).then_some(Theirs::Has(keys))
+    let no_brief =
+        !t.is_empty() && !t.contains_key("brief") && !crate::fleet_config::is_addition(text);
+    let nothing_to_start = no_brief && !(t.contains_key("profiles") && t.contains_key("rules"));
+    (!keys.is_empty() || no_brief).then_some(Theirs::Refused {
+        keys,
+        no_brief,
+        nothing_to_start,
+    })
 }
 
 /// The fleet.toml of `checkout` as it stands and as its base branch has it: a review and a
@@ -235,36 +260,24 @@ fn repo_files(checkout: &Path) -> Vec<(String, Theirs)> {
         .collect()
 }
 
-const FIRST: &str = "Do all of it before the older program starts: with some of these keys its \
-                     host does not start, and its hub runs without your fleet.toml, on defaults, \
-                     and says nothing.";
+const FIRST: &str = "This command does not install the older version. Do all of this before \
+                     0.1.10 (or older) starts: with some of these keys its host does not start, \
+                     and its hub runs without your fleet.toml, on defaults, and says nothing.";
 
 const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
 
-/// The report: every step that applies, in the order to take them.
-fn report(f: &Found, applied: bool) -> String {
+/// The report: every step that applies, in the order to take them, each command naming the
+/// fleet `instance`.
+fn report(f: &Found, applied: bool, instance: &str) -> String {
     let mut steps: Vec<String> = Vec::new();
-    if f.chat {
-        steps.push(
-            "agent-fleet coordinator move --to herdr\n   an older version does not see the chat \
-             and may start a second coordinator"
-                .into(),
-        );
-    }
-    if f.services {
-        steps.push(
-            "agent-fleet setup --no-service\n   an older setup does not know the services, and \
-             its --remove leaves them running"
-                .into(),
-        );
-    }
     if f.rules {
         steps.push(
-            "agent-fleet rules --undo --all\n   an older release does not read rules.md".into(),
+            "Run: agent-fleet rules --undo --all\n   an older release does not read rules.md"
+                .into(),
         );
     }
     if !f.gone.is_empty() && !applied {
-        let mut s = String::from("agent-fleet prepare-downgrade --apply\n");
+        let mut s = String::from("Run: agent-fleet prepare-downgrade --apply\n");
         for choice in &f.choices {
             s += &format!(
                 "   Your merge choice, \"{choice}\", goes too: {OLDER} does not know it. There a \
@@ -284,29 +297,66 @@ fn report(f: &Found, applied: bool) -> String {
             true => "Still to do",
             false => "Before this machine goes back",
         };
-        out += &format!("{head} to {OLDER} or older, in this order. {FIRST}\n");
+        out += &format!("{head} to {OLDER} or older, in this order:\n");
         for (n, s) in steps.iter().enumerate() {
             out += &format!("{}. {s}\n", n + 1);
         }
     }
     if !f.repos.is_empty() {
         out += &format!(
-            "Files of a repository, which this command does not change; take these out in the \
-             repository before the older program starts, as {OLDER} and older refuse them too:\n"
+            "Files of a repository, which this command does not change; mend these in the \
+             repository, as {OLDER} and older refuse them:\n"
         );
     }
     for (file, what) in &f.repos {
-        out += &match what {
-            Theirs::Has(keys) => format!("  {file}: {}\n", keys.join(", ")),
-            Theirs::Unreadable => format!("  {file}: cannot be read, so look at it yourself\n"),
-        };
+        match what {
+            Theirs::Unreadable => {
+                out += &format!("  {file}: cannot be read, so look at it yourself\n")
+            }
+            Theirs::Refused {
+                keys,
+                no_brief,
+                nothing_to_start,
+            } => {
+                if !keys.is_empty() {
+                    out += &format!("  {file}: take out {}\n", keys.join(", "));
+                }
+                if *no_brief {
+                    out += &format!("  {file}: no `brief`, so {OLDER} refuses it");
+                    if *nothing_to_start {
+                        out += &format!(
+                            "; and without profiles and rules of its own, {OLDER} has nothing to \
+                             start an agent with there"
+                        );
+                    }
+                    out += "\n";
+                }
+            }
+        }
     }
-    if out.is_empty() {
-        out = format!("{}: nothing an older release refuses.\n", f.file.display());
-    } else if !applied {
+    let needed = !out.is_empty();
+    // 0.1.10 reads the seat file and the services record as this version writes them.
+    if f.chat || f.services {
+        out += &format!("Only if you go back further than {OLDER}:\n");
+        if f.chat {
+            out += "  Run: agent-fleet coordinator move --to herdr\n     an older version does \
+                    not see the chat and may start a second coordinator\n";
+        }
+        if f.services {
+            out += "  Run: agent-fleet setup --no-service\n     an older setup does not know the \
+                    services, and its --remove leaves them running\n";
+        }
+    }
+    if !needed {
+        out = format!("{}: nothing {OLDER} refuses.\n{out}", f.file.display());
+    }
+    if !out.starts_with(&f.file.display().to_string()) {
+        out = format!("{FIRST}\n{out}");
+    }
+    if (needed || f.chat || f.services) && !applied {
         out += "Nothing is changed.\n";
     }
-    out
+    crate::cli::remote_board::in_fleet(&out, instance)
 }
 
 /// Whether a `rules --take` of this machine is not undone: `file` lists one, or cannot be read.
@@ -353,7 +403,20 @@ fn look(ctx: &Ctx, dir: &Path) -> Result<(Found, String, String)> {
 /// through a link to the file it points to. Returns where `src` is kept.
 fn replace(file: &Path, src: &str, new: &str) -> Result<PathBuf> {
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let real = std::fs::canonicalize(file).with_context(|| format!("{}", file.display()))?;
+    // Both new files have the rights of fleet.toml: a person may have closed it to others.
+    let rights = std::fs::metadata(&real)?.permissions();
+    let make = |at: &Path, body: &str| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(rights.mode())
+            .open(at)?;
+        // The mode at open is narrowed by the umask.
+        f.set_permissions(rights.clone())?;
+        f.write_all(body.as_bytes())
+    };
     let mut n = 1;
     let kept = loop {
         let mut name = file.as_os_str().to_owned();
@@ -362,23 +425,15 @@ fn replace(file: &Path, src: &str, new: &str) -> Result<PathBuf> {
             name.push(format!(".{n}"));
         }
         let kept = PathBuf::from(name);
-        let open = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&kept);
-        match open {
-            Ok(mut f) => {
-                f.write_all(src.as_bytes())
-                    .with_context(|| format!("write {}", kept.display()))?;
-                break kept;
-            }
+        match make(&kept, src) {
+            Ok(()) => break kept,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-            Err(e) => return Err(e).with_context(|| format!("create {}", kept.display())),
+            Err(e) => return Err(e).with_context(|| format!("write {}", kept.display())),
         }
     };
     let tmp = real.with_extension("toml.tmp");
-    std::fs::write(&tmp, new).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::metadata(&real)?.permissions())?;
+    let _ = std::fs::remove_file(&tmp);
+    make(&tmp, new).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, &real).with_context(|| format!("replace {}", real.display()))?;
     Ok(kept)
 }
@@ -388,21 +443,24 @@ pub(crate) async fn prepare_downgrade(ctx: &Ctx, apply: bool) -> Result<()> {
         .context("no config dir on this machine")?;
     let (found, src, new) = look(ctx, &dir)?;
     if !apply || found.gone.is_empty() {
-        print!("{}", report(&found, false));
+        print!("{}", report(&found, false, &ctx.cli.instance));
         return Ok(());
     }
     if super::merge_mode::an_agents(ctx).await? {
-        bail!(
-            "an agent of the fleet does not take these keys out: a merge choice goes with them. \
-             The person runs, in a terminal of their own: agent-fleet prepare-downgrade --apply"
-        );
+        let refusal = "an agent of the fleet does not take these keys out: a merge choice goes \
+                       with them. The person runs, in a terminal of their own: agent-fleet \
+                       prepare-downgrade --apply";
+        bail!(crate::cli::remote_board::in_fleet(
+            refusal,
+            &ctx.cli.instance
+        ));
     }
     let kept = replace(&found.file, &src, &new)?;
     let file = found.file.display();
     println!("Taken out of {file}. {COSTS}");
     println!("The way back: cp '{}' '{file}'", kept.display());
     println!("Every other line and comment is as it was.");
-    let left = report(&found, true);
+    let left = report(&found, true, &ctx.cli.instance);
     if found.chat || found.services || found.rules || !found.repos.is_empty() {
         print!("{left}");
     }
@@ -498,8 +556,8 @@ kind = "claude"
             ..Default::default()
         };
         assert_eq!(
-            report(&none, false),
-            "/c/fleet.toml: nothing an older release refuses.\n"
+            report(&none, false, "default"),
+            "/c/fleet.toml: nothing 0.1.10 refuses.\n"
         );
         let all = Found {
             file,
@@ -511,22 +569,39 @@ kind = "claude"
             repos: vec![
                 (
                     "/r/fleet.toml".into(),
-                    theirs("[roles]\nreader = \"cheap\"").unwrap(),
+                    theirs("brief = \"b\"\n[merge]\nmode = \"ask\"\ngate = \"g\"").unwrap(),
                 ),
                 ("/s/fleet.toml".into(), theirs("[roles").unwrap()),
+                (
+                    "/t/fleet.toml".into(),
+                    theirs("[merge]\ngate = \"g\"").unwrap(),
+                ),
             ],
         };
-        let said = report(&all, false);
+        let said = report(&all, false, "default");
         let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
-        assert!(at("move --to herdr") < at("--no-service"));
-        assert!(at("--no-service") < at("rules --undo --all"));
+        assert!(at("does not install") < at("rules --undo --all"));
         assert!(at("rules --undo --all") < at("prepare-downgrade --apply"));
         assert!(at("goes too") < at("0.1.10 and older refuse"));
+        assert!(at("further than 0.1.10") < at("move --to herdr"));
+        assert!(at("move --to herdr") < at("--no-service"));
         at(COSTS);
-        at("before the older program starts");
-        at("/r/fleet.toml: [roles]");
+        at("/r/fleet.toml: take out [merge] mode\n");
         at("/s/fleet.toml: cannot be read");
+        at("/t/fleet.toml: no `brief`, so 0.1.10 refuses it; and without profiles");
         assert!(said.ends_with("Nothing is changed.\n"));
+        let other = report(&all, false, "dev");
+        for command in ["rules", "prepare-downgrade", "coordinator", "setup"] {
+            assert!(
+                other.contains(&format!("agent-fleet --instance dev {command}")),
+                "{command}: {other}"
+            );
+        }
+        assert_eq!(
+            theirs("ready = \"make\""),
+            None,
+            "an addition needs no brief"
+        );
     }
 
     #[test]
