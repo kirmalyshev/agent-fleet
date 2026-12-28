@@ -1674,3 +1674,28 @@ fn links_and_the_order_of_projects_are_read() {
     assert!(old.project_leads.is_empty() && old.project_order.is_empty());
     assert!(old.goals[G].links.is_empty() && old.tasks[T].links.is_empty());
 }
+
+/// #2823: a project lead handed over without the name checks under its new id, and nobody
+/// checks a goal the successor answers for itself.
+#[test]
+fn a_successor_of_the_project_lead_checks_in_its_place() {
+    const NEXT: &str = "agent:h/s/next";
+    let mut l = Log::new();
+    l.by(ROOT, created(G, true));
+    l.by(ROOT, project_lead(Some(OTHER)));
+    l.s.renamed.clear();
+    l.s.successors.insert(OTHER.into(), NEXT.into());
+    assert_eq!(l.s.goal_checker(l.goal()).as_deref(), Some(NEXT));
+    l.by(
+        NEXT,
+        Known::GoalChecked(GoalChecked {
+            goal: G.into(),
+            version: 1,
+            words: None,
+        }),
+    );
+    let checked = l.goal().versions[0].checked.as_ref();
+    assert_eq!(checked.map(|c| c.by.as_str()), Some(NEXT));
+    l.by(ROOT, given(OTHER));
+    assert_eq!(l.s.goal_checker(l.goal()), None);
+}

@@ -13737,7 +13737,7 @@
           "type": "object"
         },
         "Reminder": {
-          "description": "The reminders of a question: the one it waits on once, then the root coordinator once.\n`tell` carries the question as it was last put: its fate (`MailState`) says when the term\nbegins.",
+          "description": "The reminders of a question: the one it waits on once, then the project lead where one is\nnamed above that one (#2823), then the root coordinator once.\n`tell` carries the question as it was last put: its fate (`MailState`) says when the term\nbegins.",
           "oneOf": [
             {
               "properties": {
@@ -13784,10 +13784,46 @@
               "type": "object"
             },
             {
+              "description": "The project lead was rung too.",
               "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "at_step": {
+                  "const": "raised",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step",
+                "tell",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The root coordinator was rung. `None` both: read from the flags of an older binary.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "at_step": {
                   "const": "escalated",
                   "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

@@ -2866,6 +2866,7 @@ chmod +x "$root/bin/agent-fleet"
             pid: job,
             scope,
             cwd: "/w",
+            who: "",
             token: "other",
             passed: Default::default(),
             overdue: false,

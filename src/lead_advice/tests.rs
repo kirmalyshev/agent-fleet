@@ -246,6 +246,9 @@ fn a_lead_with_no_report_and_no_task_for_a_day_is_not_needed() {
     let mut s = team();
     put(&mut s, 10, "host:h", "agent.down", json!({"agent": DV}));
     assert_eq!(idle_since(&s, LEAD, at(60)), None);
+    let mut project = s.clone();
+    project.project_leads.insert("p".into(), LEAD.into());
+    assert_eq!(idle_since(&project, LEAD, at(2 * 24 * 60)), None);
     let since = idle_since(&s, LEAD, at(2 * 24 * 60)).unwrap();
     assert!(since <= at(10));
     let out = render(

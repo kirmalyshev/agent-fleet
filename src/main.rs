@@ -31,6 +31,7 @@ mod cmdline;
 mod comeback;
 mod context_snapshot;
 mod daemon_log;
+mod decide;
 mod dev;
 mod devin;
 mod did;
@@ -74,10 +75,12 @@ mod pane_input;
 mod pane_setup;
 mod pane_shell;
 mod peers;
+mod per_pr;
 mod platform;
 mod pr_lifecycle;
 mod presence;
 mod prices;
+mod priority;
 mod program;
 mod proof;
 mod provider;
@@ -98,6 +101,7 @@ mod retire_state;
 mod returns;
 mod review;
 mod right;
+mod roles;
 mod room;
 mod rotate;
 mod run_mode;
@@ -522,7 +526,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
+    if let Cmd::Init | Cmd::Rules { .. } | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
@@ -639,6 +643,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
@@ -838,6 +843,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
+            }
+            // A copy of a shipped text that nobody edited follows the program (#2823).
+            if let Some(dir) = config_dir.as_deref() {
+                for line in shipped::renew(dir) {
+                    eprintln!("agent-fleet host: {line}");
+                }
             }
             let mut port = mux::for_host(
                 kind,
@@ -1200,11 +1211,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let events = client.all_events().await?;
                 let days = since.map_or(7, |s| s.unsigned_abs().div_ceil(86_400));
                 let today = chrono::Utc::now().date_naive();
-                let v = stats::per_pr(&events, &state, today, days);
+                let v = per_pr::per_pr(&events, &state, today, days);
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {
-                    print!("{}", stats::render_per_pr(&v));
+                    print!("{}", per_pr::render(&v));
                 }
             } else if *tokens {
                 let state = client.state().await?;
@@ -1844,6 +1855,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
+        Cmd::Priority { json } => {
+            let state = ctx.state().await?;
+            if *json {
+                let v = cli::priority::listed(&state, now);
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                let v = cli::priority::listed(&state, now);
+                print!("{}", cli::priority::render(&v));
+            }
+        }
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, link, .. } => {
@@ -1940,6 +1961,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let command = || crate::platform::class_command(prog.as_ref(), lower);
             // The admitted job's processes carry the token its running mark records.
             let token = ulid::Ulid::new().to_string();
+            // The name the queue ranks its ticket by (`priority`): no hub is asked.
+            let who = match &heavy_rule {
+                Some(_) => ctx.me().await.map(|a| a.id).unwrap_or_default(),
+                None => String::new(),
+            };
             if !*detach {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
@@ -1954,6 +1980,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &who,
                         &token,
                         &crate::heavy::measure,
                         &mut register,
@@ -2019,6 +2046,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &who,
                         &token,
                         &crate::heavy::measure,
                         &mut spawn_it,

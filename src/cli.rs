@@ -18,6 +18,7 @@ pub(crate) mod panes;
 pub(crate) mod peek;
 pub(crate) mod peers;
 pub(crate) mod phones;
+pub(crate) mod priority;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod said;
@@ -203,7 +204,7 @@ pub(crate) enum Cmd {
         #[arg(long = "stall-min", default_value_t = spawn::STALL_MIN)]
         stall_min: u64,
         /// Minutes an idle agent's BLOCKED/QUESTION may go unanswered before its lead is re-rung.
-        #[arg(long = "waiting-min", default_value_t = 10)]
+        #[arg(long = "waiting-min", default_value_t = crate::state::WAITING_MIN)]
         waiting_min: u64,
         /// Act on a stuck agent — Enter/Escape/continue keystrokes and handoffs. Off, the
         /// host only classifies, records `agent.stuck`, and tells the lead.
@@ -280,6 +281,16 @@ pub(crate) enum Cmd {
         /// Only this host.
         #[arg(long)]
         host: Option<String>,
+    },
+    /// The rules of this fleet's agents: which copies in the settings folder were edited.
+    /// `--show` prints the finished text a role starts with. It changes nothing.
+    Rules {
+        /// The role whose text to print.
+        #[arg(long, value_enum)]
+        show: Option<RoleName>,
+        /// With the addition of this repository (`owner/repo`), from its default branch.
+        #[arg(long, requires = "show")]
+        repo: Option<String>,
     },
     /// What the next release would be: the newest commit of `origin/main` whose checks all
     /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
@@ -1204,6 +1215,12 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
     },
+    /// The one order the queues go by: the open tasks of goals, the first first, and what
+    /// waits now. Changed with `goal order` and `task order`.
+    Priority {
+        #[arg(long)]
+        json: bool,
+    },
     /// The folded state.
     State {
         #[arg(long, required = true)]
@@ -1323,6 +1340,15 @@ pub(crate) enum ApiCmd {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
+}
+
+/// The roles `rules --show` prints.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum RoleName {
+    Implementer,
+    GoalLead,
+    ProjectLead,
+    Coordinator,
 }
 
 #[derive(Subcommand)]

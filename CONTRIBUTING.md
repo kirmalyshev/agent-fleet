@@ -128,6 +128,7 @@ installers goes there.
 | `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
 | `src/state/proposals.rs` | The reducer's proposals (#2823): what was proposed, its transition table and what came of it. |
+| `src/decide.rs` | Who decides what (#2823): the one table behind `ask`'s refusals, the words at the end of a turn and the chat's closing rules. |
 | `src/state/load.rs` | What waits on each lead (#2009): a direct report's `READY`, `PLAN`, question, blocker or card until a reply settles it (`GO`, `CHANGES`, `ANSWER`, `MERGED`, the lead's verdict, a merge, a closed card; a verdict or a merge finds it by the implementer or by the `ref`), without the time the report worked; what waits on the operator is left out. And the areas each lead's trees change. |
 | `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
@@ -291,6 +292,8 @@ installers goes there.
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
 | `src/leftovers.rs` | Worktrees nobody owns (#1830): the host asks the likely maker, then their lead, and keeps one card a host for the rest. |
 | `src/leftovers/card.rs` | #2797: a person's yes on a card to one scratch folder of a gone agent, checked and carried out by the host. |
+| `src/priority.rs` | The one order of what waits (#2823): the rank, pure, and the last known ranks on disk for the heavy queue. `src/cli/priority.rs`: `agent-fleet priority`. |
+| `src/per_pr.rs` | `stats --per-pr`: tells and tokens per merged PR, per UTC day; pure. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
@@ -325,6 +328,7 @@ installers goes there.
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/context_snapshot.rs` | The context size of a claude session as its status line last said it: one file per agent, for the host and the hooks. |
+| `src/roles.rs` | The text a role starts with (#2823): `agents/<role>.md`, the machine's `rules.md`, the repository's `.agent-fleet/rules.md` of its default branch. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge (and the lock that says so), and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
@@ -355,7 +359,7 @@ installers goes there.
 | `src/tui.rs` | The operator's screen. |
 | `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
-| `src/stats.rs`, `src/bench.rs` | Metrics read off the log (`stats --log`, and `stats --per-pr`: tells and tokens per merged PR), and the hub load test. |
+| `src/stats.rs`, `src/bench.rs` | Metrics read off the log (`stats --log`), and the hub load test. |
 | `src/board-csp.txt` | The board page's content security policy, one line with no newline: the hub sends it, the web tests' fake hubs read it |
 | `src/cleanup_watch.rs` | The daily look at a repository's own cleanup (#1891): the verdicts, the offer's state table and the card; pure. The host runs the scripts (`src/host/disk.rs`). |
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |

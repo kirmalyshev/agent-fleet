@@ -235,7 +235,13 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 
 **Due tasks and the journal** (#2656). A task's due time is what the newest `task.due` left on it. From that time on, while the task is open, the hub looks once a minute and writes one `msg.sent` from the actor `hub`, kind `STILL-WAITING`, `ref` = the task, no `re`, for each whole day of 24 hours past the due time: not calendar days. It goes to the task's owner, also one whose task only its own end released; else (given up with `task.unassigned`, retired, gone for an hour, a person, a pane outside the fleet tree) to the task's lead; else to the coordinator; with none of them up, to nobody yet. One that is away for a shorter time, or starting, is waited for. A blocked task is rung too, with what blocks it. The task keeps the newest day rung and who heard it, read from these tells, so nobody hears a day twice, also after a restart or with a clock that stepped back; after a time with no hub, only the day it is by then is rung. A new due time, or another recipient, is another ring. A task that ends is rung no more and keeps its due time: reopened, it is due as before and rings at once. The journal is read off the log, newest first, by day (UTC), author, task or goal; it is not in the state, and it rings and wakes nobody.
 
-**Reminders of a question** (#2823). `State.asks.<id>.reminder` says how far they are: `asked` (nobody reminded; `tell` is the tell that puts the question, the `ASK` with the ask as its `ref` or in its words), `reminded` (`tell`, the reminder, and `at`), `escalated` (the root coordinator has it; no more). No `reminder` is `asked` with no tell known. The term begins when that tell was delivered (its own mail state; no second table), and begins again when a turn of the one rung ends: it does not run while that agent works. Three terms after the question, or after the first reminder, it is over whatever the tell and the turn say. `rung_lead` and `rung_root` are written beside it for one release, so a binary rolled back rings nothing twice, and a state without `reminder` is what they mean.
+**Three lead levels** (#2823). Where the coordinator or the person named a lead for a project (`lead.project`), it stands between the lead of a piece of work and the coordinator: a question whose addressee is down waits on it; left unanswered after the addressee's reminder it is rung next, then the coordinator; it may answer any question of its project that is for an agent; it alone checks a proposed goal (`goal.checked`), except one it answers for itself; and `leads` does not call it unneeded. Where the addressee already is the project lead, nothing is added. Nobody is named until a writer of `lead.project` exists, so questions go lead, coordinator.
+
+**Merge answers** (#2823). An answered ask stays in the state for 24 h after its answer was read. One with the rule `merge approval` whose `reference` is a pull request the state holds open stays as long as that pull request is open, read or not, so a no is not forgotten; it goes with the pull request. So does one withdrawn with the operator's words; one withdrawn with none goes as any other.
+
+**Who decides what** (#2823, `src/decide.rs`). One table. `ask` raises no card to the operator under a lead's rule (`code design`, `pull request size`, `cleanup`, `starting agents`, `test environment`): the refusal says to decide it or ask the coordinator. The `Stop` check of a lead adds the table to its refusal. A lead or coordinator of a program whose `Stop` cannot be refused (`Program::stop_check`) is told it instead by its host, once in each of its lives after its first turn: a `CARD` tell, `ref` `who-decides`.
+
+**Reminders of a question** (#2823). `State.asks.<id>.reminder` says how far they are: `asked` (nobody reminded; `tell` is the tell that puts the question, the `ASK` with the ask as its `ref` or in its words), `reminded` (`tell`, the reminder, and `at`), `raised` (the project lead was rung too; `tell`, `at`), `escalated` (the root coordinator has it; no more; `tell` and `at` of that ring, which a state read from the flags alone has not). The root coordinator counts as silent on a question (`State::coordinator_silent_since`) once it had it for a term: after the second ring, or after a reminder where the question waits on it; the term there is the default of `--waiting-min`. No `reminder` is `asked` with no tell known. The term begins when that tell was delivered (its own mail state; no second table), and begins again when a turn of the one rung ends: it does not run while that agent works. Three terms after the question, or after the first reminder, it is over whatever the tell and the turn say. `rung_lead` and `rung_root` are written beside it for one release, so a binary rolled back rings nothing twice, and a state without `reminder` is what they mean.
 
 **A repeated question** (#2509). Before `agent-fleet ask` raises, it shows the earlier questions of the task and `GET /decisions` for the question's words. A card to the operator is not raised when the same question was already answered, when the same question is open on the task, or when the task had an answered card within an hour: any on an issue's task, one that shares two words on a lead's own standing task (one withdrawn with no answer not counted); `--new-fact '<what changed>'` gets past both and stands on the card as a `New fact:` line of its `context`. With no state or no hub it raises. An operator's answer that says only that it was decided ("already decided" or "уже решили" and the like, a `why` after it at most) also writes an `FYI` tell to the first one up above the asker, who finds the decision and answers; the asker's next question on that task within 15 minutes (on a standing task: one that shares two words with it or speaks of it), without `--new-fact`, gets that one as its `addressee`. No new event type or field.
 
@@ -1786,6 +1792,31 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   (the TUI does not), and then takes the replica, so that what it sends is spooled and what it
   checks is checked.
 
+## The one order
+
+One order drives the heavy queue, the spawn queue, the members of a batch merge and the offers
+of work (`src/priority.rs`): a merge gate first; then what has waited 30 minutes, oldest first;
+then reviewers; then the place of the work in [the order of goals and tasks](#goals); then age.
+It picks who goes next and stops nothing that runs.
+
+- A heavy ticket names its agent (`AGENT_FLEET_AGENT`) on its 8th line. A gate is ranked as the
+  pull request its command names, by the tasks of that PR's implementer; another ticket by the
+  tasks its agent holds; a reviewer as `review`. While a gate runs, a waiting one ranks as other
+  work, so gates stay one at a time.
+- The queue asks no hub: each host writes the ranks of its agents and the open PRs to
+  `<data root>/heavy.ranks/<instance>.json` at each pass over its spawn queue, and every waiter
+  reads them. A hub that is down leaves the last known ranks; with none the order is by age. A
+  binary from before reads no ranks and goes by age.
+- A queued spawn is ranked by the task of its issue, and as `review` when it was asked with the
+  `reviewer` profile.
+- `merge --batch` keeps `Fixes-main` first and `--only`'s own order; after them the order
+  stands before the age of the `READY`.
+- Projects come before goals: those placed by `project.ordered` in their order, the others
+  after them. Work on no goal stands last in its project when the project is placed, and has no
+  place otherwise.
+- `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
+  changes nothing: `goal order` and `task order` do.
+
 ## Metrics
 
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival
@@ -1914,7 +1945,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
-  `heavy.flock`, every 5 s. The oldest live ticket goes first, but for the merge gate (a ticket whose
+  `heavy.flock`, every 5 s. Tickets go in [the one order](#the-one-order); with no ranks and no
+  goal order, the oldest live ticket goes first, but for the merge gate (a ticket whose
   command is `agent-fleet merge …`, #2224): with memory free it goes ahead of the others, one at
   a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The gate
   whose turn it is starts under a load ceiling 1.0 a core higher than the machine's, while no gate runs and
@@ -4711,6 +4743,19 @@ is checked none of these times.
 The person-typed read runs only in a herdr pane, so under tmux or another multiplexer nothing is
 ever handed over by force. A scratch host runs this pass. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
 the machine knows it (an older one refuses the whole file), and take it out before a rollback.
+
+### The text a role starts with
+
+An agent's brief is followed by three layers, put together at each start (`spawn`, a handover, a
+standing lead the host starts): the program's text for its role (`agents/implementer.md`,
+`goal-lead.md` for an implementation-lead, `project-lead.md` for a domain-lead), the operator's
+`rules.md` in the settings folder, and `.agent-fleet/rules.md` of the repository, read from its
+default branch alone (`origin/HEAD`, else the local `main` or `master`; never a working tree). A
+`rules.md` with only headings and comments says nothing. The coordinator's prompt is
+`coordinator.md` followed by the operator's `rules.md`. The layers are words to an agent; no guard
+moves. A host renews at start a `brief.md` or `coordinator.md` that is byte for byte a text once
+shipped; an edited copy stays in full force. `agent-fleet rules` says which copies were edited,
+and `rules --show <role>` prints a role's finished text.
 
 ### fleet.toml per key
 

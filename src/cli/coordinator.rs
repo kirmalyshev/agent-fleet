@@ -235,6 +235,12 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 println!("{repo:<30} {}  {said}", co.display());
             }
         }
+        Cmd::Rules { show, repo } => {
+            print!(
+                "{}",
+                rules_text(&cli.instance, &dir, *show, repo.as_deref())?
+            );
+        }
         Cmd::Repo {
             cmd: RepoCmd::Rules { repo },
         } => {
@@ -2413,4 +2419,75 @@ fn ask(question: &str, default: &str) -> Result<String> {
     std::io::stdin().read_line(&mut said)?;
     let said = said.trim();
     Ok(if said.is_empty() { default } else { said }.to_string())
+}
+
+/// `agent-fleet rules`: the copies of the shipped texts, or with `show` the text a role starts
+/// with, its task's `@@` places unfilled.
+fn rules_text(
+    instance: &str,
+    dir: &std::path::Path,
+    show: Option<crate::cli::RoleName>,
+    repo: Option<&str>,
+) -> anyhow::Result<String> {
+    use crate::cli::RoleName;
+    use crate::event::Level;
+    let Some(role) = show else {
+        let mut out = format!("The rules of this fleet's agents, in {}\n\n", dir.display());
+        let mut own = false;
+        for (name, edited, lacks) in crate::shipped::copies(dir) {
+            let said = match edited {
+                true => "edited.",
+                false => "never edited: the program renews it by itself",
+            };
+            out.push_str(&format!("  {name:<16} {said}\n"));
+            if lacks > 0 {
+                out.push_str(&format!(
+                    "  {:<16} {lacks} parts of the program's text are not in your copy.\n",
+                    ""
+                ));
+            }
+            own |= edited;
+        }
+        if own || crate::roles::operators(dir)?.is_some() {
+            out.push_str(
+                "\nWhere both speak of one thing, yours counts. Only money, access, customer data \
+                 and\nthe like are always asked of you, whatever your parts say.\n",
+            );
+        }
+        return Ok(out);
+    };
+    let level = match role {
+        RoleName::Coordinator => {
+            let prompt = crate::setup::coordinator_prompt(dir)?;
+            return Ok(format!(
+                "{}\n",
+                crate::setup::with_rules(dir, prompt)?.trim_end()
+            ));
+        }
+        RoleName::Implementer => Level::Implementer,
+        RoleName::GoalLead => Level::ImplementationLead,
+        RoleName::ProjectLead => Level::DomainLead,
+    };
+    let checkout = match repo {
+        Some(r) => Some(
+            crate::fleet_config::registered(dir)?
+                .remove(r)
+                .with_context(|| format!("{r} is not connected: agent-fleet repo ls"))?,
+        ),
+        None => None,
+    };
+    let brief = match repo {
+        Some(r) => {
+            let (cfg, cfg_dir) = crate::fleet_config::find_for(instance, r)?;
+            std::fs::read_to_string(cfg_dir.join(&cfg.brief))?
+        }
+        None => match std::fs::read_to_string(dir.join("brief.md")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::setup::BRIEF.to_string(),
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let brief = crate::setup::with_card_rule(crate::brief::brief_body(&brief).to_string());
+    let standing = matches!(role, RoleName::ProjectLead);
+    crate::roles::with_role(brief, level, standing, Some(dir), checkout.as_deref())
 }
