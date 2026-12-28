@@ -352,6 +352,9 @@ pub(crate) fn worker_profile<'a>(
 pub struct Repo {
     pub cfg: FleetConfig,
     pub brief: Option<String>,
+    /// The `[review] also` files, the machine's and the base branch's: added to whatever brief is
+    /// used.
+    pub also: Vec<String>,
     /// The connected checkout on this host: scanned worktrees whose main checkout is this path
     /// belong to the repository, so one still at the PR head can be borrowed even when the
     /// author's spawn record is gone (#713).
@@ -1200,10 +1203,15 @@ fn want(
     let template = repo.brief.as_deref().unwrap_or(GENERIC);
     let mut brief = render(template, &vals)
         .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
+    for also in &repo.also {
+        brief.push_str("\n\n");
+        brief.push_str(also);
+    }
     if let Some(old) = read_before(s, slug, pr, sha) {
         brief.push_str(&format!(
             "\n\nThis pull request was already reviewed at {old}: review only what changed since \
-             (`git diff {old} {sha}`), and the first review stands for the rest. Where {old} is no \
+             (`git diff {old} {sha}`), say of each finding of that first review whether it is \
+             settled, and the first review stands for the rest. Where {old} is no \
              ancestor of {sha}, review it whole."
         ));
     }
@@ -1280,6 +1288,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     // One that only adds to the machine's file holds no profiles: the working tree's load reads
     // both.
     let at_base = show("fleet.toml");
+    let at_base_src = at_base.clone();
     let adds = at_base
         .as_deref()
         .is_some_and(crate::fleet_config::is_addition);
@@ -1336,10 +1345,38 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
                 .with_context(|| format!("read review_brief {f:?}"))?,
         ),
     };
+    let mut also = Vec::new();
+    let of = |src: &str| crate::fleet_config::ReviewAsks::of(src).map(|a| a.also);
+    if let Some(m) = machine
+        && let Ok(src) = std::fs::read_to_string(m.join("fleet.toml"))
+        && let Some(f) = of(&src)?
+    {
+        let f = m.join(f);
+        also.push(
+            std::fs::read_to_string(&f).with_context(|| format!("read [review] also {f:?}"))?,
+        );
+    }
+    if let Some(src) = &at_base_src
+        && let Some(f) = of(src)?
+    {
+        let text = show(&f);
+        also.push(text.ok_or_else(|| anyhow!("[review] also: git show {base}:.agent-fleet/{f}"))?);
+    }
+    // With no base file the working tree's own counts, as for the brief.
+    if at_base_src.is_none()
+        && let Some(d) = cfg_dir.as_deref().filter(|d| Some(*d) != machine)
+        && let Ok(src) = std::fs::read_to_string(d.join("fleet.toml"))
+        && let Some(f) = of(&src)?
+    {
+        let f = d.join(f);
+        let text = std::fs::read_to_string(&f);
+        also.push(text.with_context(|| format!("read [review] also {f:?}"))?);
+    }
     Ok((
         Repo {
             cfg,
             brief,
+            also,
             dir: dir.to_path_buf(),
         },
         note,
@@ -1968,6 +2005,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(toml).unwrap(),
                 brief: brief.map(Into::into),
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         )])
@@ -2509,9 +2547,6 @@ mod tests {
         assert!(handoffs(&s, "h", "s").is_empty());
     }
 
-    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
-    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
-    /// leaves the cold spawn of `due` as it was.
     /// #2823: a cold reviewer of a PR already reviewed starts from that review's sha.
     #[test]
     fn a_second_reading_starts_from_the_last_recorded_review() {
@@ -2523,6 +2558,9 @@ mod tests {
         assert_eq!(read_before(&s, "o/r", 12, SHA), None);
     }
 
+    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
+    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
+    /// leaves the cold spawn of `due` as it was.
     #[test]
     fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
         const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
@@ -3467,6 +3505,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(TOML).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3552,6 +3591,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(&pinned).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3583,6 +3623,7 @@ mod tests {
                 cfg: FleetConfig::parse(&TOML.replace("prefix = \"s-\"", "prefix = \"p-\""))
                     .unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3603,6 +3644,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(TOML).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -4441,6 +4483,35 @@ mod tests {
         sh(&co, &["fetch", "-q", "origin"]);
         let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
         assert!(e.contains("review_brief: git show"), "{e}");
+    }
+
+    /// #2823: the machine's `also` and the base's both count, and a missing one is said.
+    #[test]
+    fn review_also_of_both_files_is_read_and_a_missing_one_is_said() {
+        let d = tempfile::tempdir().unwrap();
+        let (co, machine) = (d.path().join("co"), d.path().join("machine"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), "[review]\nalso = \"mine.md\"\n").unwrap();
+        std::fs::write(machine.join("mine.md"), "of the machine").unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let toml = format!("{TOML}\n[review]\nalso = \"theirs.md\"\n");
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let push = || {
+            sh(&co, &["add", "."]);
+            sh(&co, &["commit", "-q", "-m", "review"]);
+            sh(&co, &["push", "-q", "origin", "main"]);
+            sh(&co, &["fetch", "-q", "origin"]);
+        };
+        push();
+        let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
+        assert!(e.contains("[review] also: git show"), "{e}");
+        std::fs::write(co.join(".agent-fleet/theirs.md"), "of the base").unwrap();
+        push();
+        let (repo, _) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(repo.also, ["of the machine", "of the base"]);
     }
 
     #[test]

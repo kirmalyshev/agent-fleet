@@ -105,7 +105,8 @@ for (const options of WIDTHS) {
 test('links: one row for each role, only web addresses, and "Add a link" only where the hub writes', () => {
   const link = (url: string, title?: string, role?: 'source' | 'related') => ({url, title, role});
   page = {...goalPage(), links: [link('https://example.com/87', 'GitHub #87'), link('https://example.com/214', 'Linear SHOP-214', 'source'), link('http://example.com/bare'), link('javascript:alert(1)', 'Never')]};
-  return open(`#goals/${CHECKOUT}`, COMPUTER, async tab => {
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
     await tab.getByRole('heading', {name: 'Links 3'}).waitFor();
     const rows = await tab.locator('li', {has: tab.getByRole('link', {name: /GitHub|SHOP|bare/})}).allInnerTexts();
     assert.deepEqual(rows.map(r => r.split(/\s/)[0]), ['Source', 'Related']);
@@ -117,7 +118,8 @@ test('links: one row for each role, only web addresses, and "Add a link" only wh
 
 test('links: "Add a link" shows where the hub says that it writes them', () => {
   page = {...goalPage(), canLink: true};
-  return open(`#goals/${CHECKOUT}`, COMPUTER, async tab => {
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
     await tab.getByRole('button', {name: 'Add a link'}).waitFor();
     await tab.getByRole('heading', {name: 'Links 0'}).waitFor();
   });

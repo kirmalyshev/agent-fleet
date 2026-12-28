@@ -1806,7 +1806,7 @@ async fn docker_prune_with(
 }
 
 /// Whether `*` globs `pat` (any run of characters, also none) matches the whole of `name`.
-fn glob_match(pat: &str, name: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, name: &str) -> bool {
     match pat.split_once('*') {
         None => pat == name,
         Some((lit, rest)) => name.strip_prefix(lit).is_some_and(|tail| {

@@ -120,6 +120,30 @@ fn review_post_outcome(
         }
         _ => {}
     }
+    // Another's review already settled this sha: an independent agent's post still counts for
+    // `[review] readers` (#2823).
+    let extra = open.is_some_and(|o| {
+        let mine = |p: &crate::pr_lifecycle::ReviewPost| {
+            p.by == me && p.findings == findings && same_sha(&p.sha, sha)
+        };
+        let settled = matches!(&o.review, ReviewState::Reviewed { sha: at, by, .. }
+                if by != me && same_sha(at, sha))
+            || o.recorded_reviews
+                .iter()
+                .any(|p| p.by != me && same_sha(&p.sha, sha));
+        let worker = o.ready.as_ref().map_or("", |r| r.worker.as_str());
+        settled
+            && o.review_posts.iter().any(mine)
+            && crate::pr_lifecycle::independent_reviewer(o, me, worker)
+            && !crate::pr_lifecycle::lead_author(o, me)
+    });
+    if extra {
+        return Ok(Some(
+            "recorded; this sha already has its review, so yours counts only where [review] \
+             readers or one_more_for asks for more"
+                .into(),
+        ));
+    }
     let cfg = cfg();
     Err(format!(
         "the review does not count at {}: {}; the lead or the root may give the verdict",
@@ -952,6 +976,42 @@ mod tests {
             verdict_by("agent:h/s/lead", Some(("agent:h/s/rv", 0))),
             "lead, on the review by rv (0 findings)"
         );
+    }
+
+    /// #2823: an extra reader of a sha already reviewed is recorded, not refused; the PR's
+    /// implementer and a lead who authored it are no extra readers.
+    #[test]
+    fn an_extra_readers_post_is_recorded_and_an_authors_is_refused() {
+        use crate::pr_lifecycle::{OpenPr, ReviewPost, ReviewState};
+        let sha = "01234567".repeat(5);
+        let now = chrono::Utc::now();
+        let (first, extra) = ("agent:h/s/rv-a", "agent:h/s/rv-b");
+        let (author, lead) = ("agent:h/s/dv-7", "agent:h/s/lead");
+        let post = |by: &str| ReviewPost {
+            sha: sha.clone(),
+            findings: 1,
+            by: by.into(),
+            at: now,
+        };
+        let open = OpenPr {
+            review: ReviewState::Reviewed {
+                sha: sha.clone(),
+                findings: 0,
+                by: first.into(),
+                at: now,
+            },
+            implementer_predecessors: vec![author.into()],
+            lead_authors: vec![lead.into()],
+            review_posts: [extra, author, lead].map(post).into(),
+            ..Default::default()
+        };
+        let said = |by: &str| review_post_outcome(Some(&open), by, &sha, 1, || None);
+        let note = said(extra).unwrap().unwrap();
+        assert!(note.starts_with("recorded;"), "{note}");
+        for by in [author, lead] {
+            let e = said(by).unwrap_err();
+            assert!(e.contains("does not count"), "{by}: {e}");
+        }
     }
 
     /// #704: a refusal says which reviewer the lifecycle names — or that none is owed because
