@@ -565,6 +565,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         unreachable!()
     };
     match cmd {
+        TaskCmd::Link {
+            task,
+            url,
+            title,
+            source,
+            remove,
+        } => {
+            let link = writes::NewLink::of(url, title.as_deref(), *source, *remove);
+            return writes::task_link(ctx, &ctx.task_id(task), link).await;
+        }
         TaskCmd::Add {
             task,
             title,

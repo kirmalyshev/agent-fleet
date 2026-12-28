@@ -1749,6 +1749,22 @@ pub(crate) enum TaskCmd {
         task: String,
         before: Option<String>,
     },
+    /// Add a link to a task, or with --remove take one away. Any agent.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Link {
+        task: String,
+        url: String,
+        /// What it is (at most 100 characters).
+        #[arg(long)]
+        title: Option<String>,
+        /// Where the work came from; without it the link is only related. Given again, a
+        /// link takes this title and role.
+        #[arg(long)]
+        source: bool,
+        /// Take the link away.
+        #[arg(long, conflicts_with_all = ["title", "source"])]
+        remove: bool,
+    },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
         task: String,

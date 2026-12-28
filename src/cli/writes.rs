@@ -8,7 +8,7 @@ use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, projects, too_long};
 use crate::decide;
 use crate::event::{
-    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
+    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead, TaskLinked,
 };
 use crate::presence::Life;
 use crate::state::{GoalPhase, Link, MAX_LINKS, State, is_lead_level, web_address};
@@ -302,6 +302,37 @@ pub(crate) async fn goal_link(ctx: &Ctx, goal: &str, link: NewLink) -> Result<()
     Ok(())
 }
 
+/// The task by the id it has now, with what `task link` writes on it.
+fn task_linked(
+    state: &State,
+    me: &Actor,
+    task: &str,
+    link: NewLink,
+) -> Result<(String, TaskLinked)> {
+    let id = state.renamed_to(task).map_or(task, String::as_str);
+    let Some(t) = state.tasks.get(id) else {
+        bail!("no {task}");
+    };
+    may_link(me, id, &t.links, &link)?;
+    let body = TaskLinked {
+        url: link.url,
+        title: link.title,
+        role: link.role,
+        removed: link.removed,
+    };
+    Ok((id.into(), body))
+}
+
+pub(crate) async fn task_link(ctx: &Ctx, task: &str, link: NewLink) -> Result<()> {
+    writers::require("a task's link")?;
+    let (me, state) = read(ctx).await?;
+    let (id, body) = task_linked(&state, &me, task, link)?;
+    let e = Envelope::new(me, ctx.project_of(&id), Known::TaskLinked(body)).task(&id);
+    send(ctx, e).await?;
+    println!("task.linked {id}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +536,23 @@ mod tests {
             link("https://a.example", false),
         );
         assert_eq!(none.unwrap_err().to_string(), "no goal:x");
+    }
+
+    #[test]
+    fn any_agent_links_a_task_there_is() {
+        let mut s = fleet();
+        let made = Envelope::new(
+            agent(LEAD),
+            "p",
+            known("task.created", json!({"title": "t"})),
+        );
+        s.apply(&made.task("task:p/1").into_event());
+        let url = "https://a.example";
+        let (id, body) = task_linked(&s, &agent(WORKER), "task:p/1", link(url, false)).unwrap();
+        let written = Envelope::new(agent(WORKER), "p", Known::TaskLinked(body));
+        s.apply(&written.task(id).into_event());
+        assert_eq!(s.tasks["task:p/1"].links[0].url, url);
+        let none = task_linked(&s, &agent(WORKER), "task:p/2", link(url, false));
+        assert_eq!(why(none.map(|(id, _)| id)), "no task:p/2");
     }
 }
