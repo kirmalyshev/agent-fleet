@@ -93,6 +93,7 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
         );
     }
     out.extend(mode_findings(checkouts, machine));
+    out.extend(decide_findings(checkouts, machine));
     out
 }
 
@@ -103,6 +104,24 @@ pub(crate) fn mode_of(repo: &str, checkout: &Path, machine: &Path) -> Option<Opt
     let under = super::machine_config(Some(machine), repo).ok()?;
     let theirs = on_base(checkout).and_then(|src| super::of_base(&src, &under).ok());
     Some(theirs.unwrap_or(under).mode)
+}
+
+/// `[decide]` is read and nothing acts on it yet (#2823): who sets it is told so.
+fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+    let sets = |src: String| {
+        src.parse::<toml::Table>()
+            .is_ok_and(|t| t.contains_key("decide"))
+    };
+    let said = "[decide] is read and has no effect in this release";
+    let wide = std::fs::read_to_string(machine.join("fleet.toml")).is_ok_and(sets);
+    let mut out: Vec<Finding> = (wide.then(|| finding("fleet-rules", "decide", said.into())))
+        .into_iter()
+        .collect();
+    let theirs = checkouts
+        .iter()
+        .filter(|(_, dir)| on_base(dir).is_some_and(sets));
+    out.extend(theirs.map(|(repo, _)| finding("fleet-rules", repo, said.into())));
+    out
 }
 
 /// `merge-mode`: a `[merge] mode` this program does not know, and the repositories with none.
@@ -151,6 +170,15 @@ fn on_base(checkout: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_decide_table_is_said_to_have_no_effect() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(super::decide_findings(&Default::default(), d.path()).is_empty());
+        std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = 7\n").unwrap();
+        let found = super::decide_findings(&Default::default(), d.path());
+        assert!(found[0].detail.contains("has no effect"), "{found:?}");
+    }
+
     use super::*;
 
     #[test]

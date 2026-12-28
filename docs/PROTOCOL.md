@@ -1823,6 +1823,13 @@ A standing reviewer handed a new sha reads only the delta (`review.handoff`). A 
 cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
 `git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
 
+## Who decides what, in fleet.toml
+
+`[decide]` with `user_sees`, `deploy`, `test_server` and `code`, each `"you"` or `"lead"`: read in
+the machine's and a repository's file, per key, and without effect in this release (`doctor` says
+so). A repository's file cannot make `"lead"` of what the machine's says `"you"` of. An unknown
+word or key loads.
+
 ## What a repository adds to the check
 
 `[review]` in `fleet.toml`, read now and written by nothing yet. The machine's file and the base

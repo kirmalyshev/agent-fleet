@@ -207,6 +207,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub t3code: Option<T3Config>,
+    /// `[decide]`: `user_sees`, `deploy`, `test_server`, `code` = `"you"` or `"lead"` (#2823).
+    /// Read, with no effect yet: any word and any other key load.
+    #[allow(dead_code)] // nothing decides by it in this release
+    #[serde(default)]
+    pub decide: BTreeMap<String, toml::Value>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,

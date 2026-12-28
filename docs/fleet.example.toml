@@ -417,6 +417,13 @@ profile = ["devin", "sonnet", "haiku"]
 # ios = true                     # measure Xcode/simulator/Maestro/Playwright caches; treat
 #                                #   xcodebuild, simctl, maestro, idb, xctest, WDA as device tools
 
+# [decide]                       # who decides what (#2823): "you" or "lead". Read, and without
+#                                # effect in this release. An older binary refuses the whole file
+# user_sees = "you"              # what a user sees: screens, texts
+# deploy = "lead"
+# test_server = "lead"           # a shared test server, a rollout
+# code = "lead"                  # code design, size of a pull request, cleanup, starting agents
+
 # Repositories connected on this machine: "owner/repo" = "<checkout>". Edit with
 # `agent-fleet repo add <owner/repo> [<dir>]` and `agent-fleet repo rm <owner/repo>`; the host
 # re-reads this table at each spawn and each scan, so no restart is needed.
