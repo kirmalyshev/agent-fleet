@@ -90,7 +90,9 @@ fn with_no_terminal_setup_stops_once_for_the_server_and_then_says_what_it_lacks(
         "under Jobs",
         "--required-job <name>",
     ] {
-        assert!(first.contains(part), "no {part:?} in:\n{first}");
+        // The lines are wrapped wherever a width falls.
+        let flat = first.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(part), "no {part:?} in:\n{first}");
     }
 
     let port = url.split(':').nth(2).unwrap().split('/').next().unwrap();

@@ -161,6 +161,24 @@ fn offered(checkout: &Path) -> Option<String> {
     forge::origin(checkout).and_then(|o| connect::offered_url(&o))
 }
 
+/// `text` in lines of at most 100 columns, four of them the indent of a `!` line's own words.
+fn wrapped(text: &str) -> String {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = lines.len() - 1;
+        let line = &mut lines[last];
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= 96 {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines.join("\n    ")
+}
+
 /// The `!` lines of the end of a run while `slug`'s server cannot be worked with, or merges
 /// nothing yet. The run is a good one all the same.
 pub(super) async fn server_lines(dir: &Path, slug: &str) -> Result<Vec<Line>> {
@@ -187,10 +205,10 @@ pub(super) async fn server_lines(dir: &Path, slug: &str) -> Result<Vec<Line>> {
     };
     let paste = |command: String| {
         format!(
-            "    In a terminal of your own, not in this chat: paste this line, press Enter, \
+            "    In your own terminal, not in an agent's chat: paste this line, press Enter, \
              paste the token,\n    press Enter. Nothing shows while you paste.\n\n    \
-             {command}\n\n    {}.",
-            connect::rights(&entry.kind)
+             {command}\n\n    {}",
+            wrapped(&format!("{}.", connect::rights(&entry.kind)))
         )
     };
     let mut out = Vec::new();
@@ -226,10 +244,12 @@ pub(super) async fn server_lines(dir: &Path, slug: &str) -> Result<Vec<Line>> {
     // Named by itself: a command at the start of a line gets no `--instance` from the render.
     let program = named(": agent-fleet ");
     let program = program.trim_start_matches(": ");
+    let why = wrapped(&format!(
+        "Your fleet does not merge in this project yet: it has not been told which checks must \
+         be green first. {stand} When you know their names:"
+    ));
     out.push(note(format!(
-        "Your fleet does not merge in this project yet: it has not been told which checks \
-         must be\n    green first. {stand} When you know their names:\n      {program}repo add \
-         {} {} --forge {} --url {} --required-job <name>",
+        "{why}\n      {program}repo add {} {} --forge {} --url {} --required-job <name>",
         sh_quote(slug),
         sh_quote(&checkout.to_string_lossy()),
         entry.kind,
