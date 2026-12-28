@@ -1494,7 +1494,13 @@ impl State {
         match k {
             Known::TaskLinked(d) => {
                 if let Some(t) = e.task.as_ref().and_then(|id| self.tasks.get_mut(id)) {
-                    super::goals::set_link(&mut t.links, &d.url, d.title.as_deref(), d.removed);
+                    super::goals::set_link(
+                        &mut t.links,
+                        &d.url,
+                        d.title.as_deref(),
+                        d.role,
+                        d.removed,
+                    );
                 }
             }
             Known::TaskCreated(d) => {

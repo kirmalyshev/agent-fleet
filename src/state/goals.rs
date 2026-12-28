@@ -8,7 +8,7 @@
 use super::*;
 use crate::event::{
     Actor, BOARD_ACTOR, GoalChangeProposed, GoalChanged, GoalClosed, GoalCreated, GoalOutcome,
-    LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
+    LinkRole, LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
 };
 
 mod marks;
@@ -63,6 +63,8 @@ pub struct Link {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
 }
 
 /// Only a web address: the board shows it as a link.
@@ -72,9 +74,15 @@ fn web_address(url: &str) -> bool {
         .any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
 }
 
-/// Adds `url`, takes its new title, or with `removed` takes it away. One past `MAX_LINKS` is
+/// Adds `url`, takes its new title and role, or with `removed` takes it away. One past `MAX_LINKS` is
 /// not taken.
-pub(super) fn set_link(links: &mut Vec<Link>, url: &str, title: Option<&str>, removed: bool) {
+pub(super) fn set_link(
+    links: &mut Vec<Link>,
+    url: &str,
+    title: Option<&str>,
+    role: LinkRole,
+    removed: bool,
+) {
     if removed {
         links.retain(|l| l.url != url);
         return;
@@ -85,9 +93,10 @@ pub(super) fn set_link(links: &mut Vec<Link>, url: &str, title: Option<&str>, re
     let title = title.map(str::to_string);
     if let Some(l) = links.iter_mut().find(|l| l.url == url) {
         l.title = title.or(l.title.take());
+        l.role = role;
     } else if links.len() < MAX_LINKS {
         let url = url.to_string();
-        links.push(Link { url, title });
+        links.push(Link { url, title, role });
     }
 }
 
@@ -103,6 +112,9 @@ pub struct Version {
     /// The person said yes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
+    /// The project lead's `goal.checked` of this version (#2823). A new version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
 }
 
 /// The current version of a goal's words.
@@ -203,15 +215,14 @@ pub struct Closing {
     pub reached: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<String>,
-    /// The project lead's `goal.checked` (#2823). It goes with the proposal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked: Option<Checked>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Checked {
     pub by: String,
     pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
 }
 
 /// Table 1. `Reached` and `Dropped` are left only by a reopening that names their close.
@@ -248,10 +259,7 @@ pub enum PhaseEvent<'a> {
         actor: &'a str,
     },
     /// `goal.checked`, by the project lead: that it is one is the caller's to check.
-    Check {
-        re: &'a str,
-        check: Checked,
-    },
+    Check,
     Close {
         re: Option<&'a str>,
         outcome: GoalOutcome,
@@ -294,12 +302,7 @@ impl GoalPhase {
             {
                 Self::Open
             }
-            (Self::Closing(c), E::Check { re, check }) if *re == c.id && c.checked.is_none() => {
-                Self::Closing(Closing {
-                    checked: Some(check.clone()),
-                    ..c.clone()
-                })
-            }
+            (Self::Proposed, E::Check) => Self::Proposed,
             (
                 Self::Closing(c),
                 E::Close {
@@ -541,6 +544,7 @@ impl Goal {
             at: words.at,
             why: words.why.clone(),
             accepted: false,
+            checked: None,
         });
         self.words = GoalWords {
             version: self.words.version + 1,
@@ -901,6 +905,7 @@ impl State {
                     at: e.ts,
                     why: None,
                     accepted: false,
+                    checked: None,
                 }],
                 start: e.re.clone(),
                 order: Vec::new(),
@@ -914,20 +919,23 @@ impl State {
         Some((self.goals.get_mut(id)?, by))
     }
 
-    /// Only the named lead of the goal's project checks it.
+    /// Only the named lead of the goal's project checks it, the version that stands, once.
     fn goal_checked(&mut self, e: &Event, d: &crate::event::GoalChecked) {
-        let leads = |g: &Goal| self.project_leads.get(&g.project) == Some(&e.actor.id);
-        if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(leads) {
+        let lead = |g: &Goal| self.project_leads.get(&g.project) == Some(&e.actor.id);
+        if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(lead) {
             return;
         }
-        let check = Checked {
-            by: e.actor.id.clone(),
-            at: e.ts,
-        };
-        if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(e.re.as_deref())
-            && let Some(next) = g.phase.next(&PhaseEvent::Check { re, check }, by)
+        if let Some((g, by)) = self.goal_for(&d.goal, e)
+            && d.version == g.words.version
+            && g.phase.next(&PhaseEvent::Check, by).is_some()
+            && let Some(v) = g.versions.last_mut()
+            && v.checked.is_none()
         {
-            g.phase = next;
+            v.checked = Some(Checked {
+                by: e.actor.id.clone(),
+                at: e.ts,
+                words: d.words.clone(),
+            });
         }
     }
 
@@ -1056,7 +1064,6 @@ impl State {
                     at: e.ts,
                     reached: d.reached.clone(),
                     left: d.left.clone(),
-                    checked: None,
                 };
                 if let Some((g, by)) = self.goal_for(&d.goal, e) {
                     g.propose_close(closing, by);
@@ -1094,7 +1101,7 @@ impl State {
             Known::GoalChecked(d) => self.goal_checked(e, d),
             Known::GoalLinked(d) => {
                 if let Some((g, _)) = self.goal_for(&d.goal, e) {
-                    set_link(&mut g.links, &d.url, d.title.as_deref(), d.removed);
+                    set_link(&mut g.links, &d.url, d.title.as_deref(), d.role, d.removed);
                 }
             }
             Known::ProjectOrdered(d) => self.order_project(e, d),
