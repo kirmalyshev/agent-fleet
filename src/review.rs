@@ -629,6 +629,14 @@ fn named_word(
     }
 }
 
+/// The sha of the newest recorded review of an open PR that is not `sha`: what a second reading
+/// starts from (#2823).
+fn read_before<'a>(s: &'a State, slug: &str, pr: u64, sha: &str) -> Option<&'a str> {
+    let reviews = &s.open_pr(slug, pr)?.recorded_reviews;
+    let last = reviews.last()?;
+    (!crate::pr_lifecycle::same_sha(&last.sha, sha)).then_some(last.sha.as_str())
+}
+
 /// The handoffs this host owes: a PR whose review is `Due` at a new sha, whose worker is this
 /// host's, and whose last reviewer is still up here (working, idle or done; no retire asked, not
 /// blocked or unreadable), and whose earlier spawn is still on record. Anything else is the
@@ -1190,8 +1198,15 @@ fn want(
         vals.insert(k.into(), v.into());
     }
     let template = repo.brief.as_deref().unwrap_or(GENERIC);
-    let brief = render(template, &vals)
+    let mut brief = render(template, &vals)
         .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
+    if let Some(old) = read_before(s, slug, pr, sha) {
+        brief.push_str(&format!(
+            "\n\nThis pull request was already reviewed at {old}: review only what changed since \
+             (`git diff {old} {sha}`), and the first review stands for the rest. Where {old} is no \
+             ancestor of {sha}, review it whole."
+        ));
+    }
     // A custom brief written before @@TREE@@ existed still describes the borrowed-tree case; in a
     // fresh tree it must first learn how to reach the PR's commit.
     let brief = if place.fresh && !template.contains("@@TREE@@") {
@@ -2497,6 +2512,17 @@ mod tests {
     /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
     /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
     /// leaves the cold spawn of `due` as it was.
+    /// #2823: a cold reviewer of a PR already reviewed starts from that review's sha.
+    #[test]
+    fn a_second_reading_starts_from_the_last_recorded_review() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let none = worker("devin");
+        assert_eq!(read_before(&none, "o/r", 12, NEW), None);
+        let (s, ..) = standing();
+        assert_eq!(read_before(&s, "o/r", 12, NEW), Some(SHA));
+        assert_eq!(read_before(&s, "o/r", 12, SHA), None);
+    }
+
     #[test]
     fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
         const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";

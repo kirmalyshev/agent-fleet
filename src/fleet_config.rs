@@ -299,12 +299,50 @@ pub struct MergeConfig {
     #[serde(skip)]
     // lint-allow(wire): never read from a file and never written.
     pub gate_inherited: bool,
+    /// Who says yes to a merge (#2823): `ask`, `visible`, `leads` or `never`, read by
+    /// `mode()`. Absent: no program holds anyone to it. Read now, written by nothing yet: an
+    /// older binary refuses the whole `[merge]` with it.
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Who says yes to a merge, the looser first: a stricter one compares greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MergeMode {
+    /// The lead of the work, with the proofs.
+    Leads,
+    /// The operator for what users see, the lead for the rest.
+    Visible,
+    /// The operator, for that pull request at that head.
+    Ask,
+    /// The fleet merges nothing.
+    Never,
+}
+
+impl MergeMode {
+    /// A word this binary does not know is the careful mode.
+    pub fn of(word: &str) -> Self {
+        match word {
+            "leads" => Self::Leads,
+            "visible" => Self::Visible,
+            "never" => Self::Never,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn known(word: &str) -> bool {
+        ["ask", "visible", "leads", "never"].contains(&word)
+    }
 }
 
 impl MergeConfig {
     /// Whether the gate alone proves a head of a repository that requires no check.
     pub(crate) fn gate_proves(&self) -> bool {
         self.gate.is_some() && !self.gate_inherited
+    }
+
+    pub(crate) fn mode(&self) -> Option<MergeMode> {
+        self.mode.as_deref().map(MergeMode::of)
     }
 }
 

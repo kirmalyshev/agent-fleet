@@ -28,6 +28,8 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod mode;
+pub(crate) use mode::no_card_here;
 mod old_runs;
 mod rebuild;
 pub(crate) mod rules;
@@ -2228,6 +2230,8 @@ pub(crate) async fn run_detaching(
         mut proven,
         ..
     } = admit(a, &pr, say).await?;
+    // Before the gate, so that a merge nobody may make costs none.
+    mode::hold(a, &cfg.merge, a.hub, &pr.base, &head, &mut proven, say).await?;
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -2314,6 +2318,20 @@ pub(crate) async fn run_detaching(
         .await
         .and_then(|state| brake(a, state.as_ref()))
         .map_err(|e| with_retry(e, a, pushed, &head))?;
+    // The mode as the base branch has it now (#2823), and the yes as the hub has it now.
+    let latest = mode::again(a, &pr.base, &cfg.merge).await?;
+    let latest_state = last_state(a).await?;
+    mode::hold(
+        a,
+        &latest,
+        latest_state.as_ref(),
+        &pr.base,
+        &head,
+        &mut proven,
+        say,
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
     // Only the approved head: a push since then fails it.
     let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
     // One that failed or gave no answer may still have merged it: only the forge showing that
@@ -2716,6 +2734,7 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "pr view 7 -R o/r --json baseRefName --jq .baseRefName") echo main ;;
   "api repos/o/r/branches/"*) cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
   "api repos/o/r/rules/branches/"*) echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
@@ -4882,40 +4901,40 @@ prefix = \"s-\"
         assert!(!f.calls().contains("pr merge"));
     }
 
+    fn pair(f: &Fake) -> PathBuf {
+        let dir = f.dir.path();
+        let co = dir.join("checkout");
+        sh(dir, &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir(&co).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        co
+    }
+    // On feat: commit the approved sha, advance main, merge it back, push the PR head.
+    fn approved_at_x(f: &Fake, co: &Path, build: &dyn Fn(&Path)) -> (String, String) {
+        let x = {
+            sh(co, &["checkout", "-q", "-B", "feat", "main"]);
+            sh(co, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            sh(co, &["rev-parse", "HEAD"])
+        };
+        sh(co, &["checkout", "-q", "main"]);
+        sh(co, &["commit", "-q", "--allow-empty", "-m", "m1"]);
+        sh(co, &["push", "-q", "-f", "origin", "main"]);
+        sh(co, &["checkout", "-q", "feat"]);
+        build(co);
+        let h = sh(co, &["rev-parse", "HEAD"]);
+        sh(co, &["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"]);
+        sh(co, &["checkout", "-q", "main"]);
+        f.put("head", &h);
+        (h, x)
+    }
+
     #[tokio::test]
     async fn a_ready_at_another_sha_carries_only_across_clean_merges_of_the_base() {
         // `checkout` is a working clone of the bare `origin`: `main` and the PR head
         // (`pull/7/head`) are pushed to it, so `carried` has real objects to walk.
-        let pair = |f: &Fake| -> PathBuf {
-            let dir = f.dir.path();
-            let co = dir.join("checkout");
-            sh(dir, &["init", "-q", "--bare", "origin"]);
-            std::fs::create_dir(&co).unwrap();
-            sh(&co, &["init", "-q", "-b", "main"]);
-            sh(&co, &["remote", "add", "origin", "../origin"]);
-            sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
-            sh(&co, &["push", "-q", "origin", "main"]);
-            co
-        };
-        // On feat: commit the approved sha, advance main, merge it back, push the PR head.
-        let approved_at_x = |f: &Fake, co: &Path, build: &dyn Fn(&Path)| {
-            let x = {
-                sh(co, &["checkout", "-q", "-B", "feat", "main"]);
-                sh(co, &["commit", "-q", "--allow-empty", "-m", "x"]);
-                sh(co, &["rev-parse", "HEAD"])
-            };
-            sh(co, &["checkout", "-q", "main"]);
-            sh(co, &["commit", "-q", "--allow-empty", "-m", "m1"]);
-            sh(co, &["push", "-q", "-f", "origin", "main"]);
-            sh(co, &["checkout", "-q", "feat"]);
-            build(co);
-            let h = sh(co, &["rev-parse", "HEAD"]);
-            sh(co, &["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"]);
-            sh(co, &["checkout", "-q", "main"]);
-            f.put("head", &h);
-            (h, x)
-        };
-
         // A READY at X counts at a head that is only X plus a clean merge of main.
         let f = Fake::new();
         let co = pair(&f);
@@ -5080,6 +5099,130 @@ prefix = \"s-\"
             .await;
         assert!(r.is_err());
         assert!(!f.calls().contains("pr merge"));
+    }
+
+    /// `state` with the operator's answer to a card of `rule` about o/r#7 at `head`.
+    fn with_card(
+        mut state: crate::state::State,
+        head: &str,
+        approve: bool,
+        rule: &str,
+    ) -> crate::state::State {
+        let question = format!("Merge o/r#7 at {head}?");
+        let events = [
+            serde_json::json!({"id": "a1", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                "type": "ask.raised",
+                "data": {"question": question, "reference": "o/r#7", "rule": rule}}),
+            serde_json::json!({"id": "a2", "re": "a1",
+                "actor": {"kind": "human", "id": "human:op"}, "type": "ask.answered",
+                "data": {"answer": "yes", "approve": approve, "approves": question, "msg": "m1"}}),
+        ];
+        for mut e in events {
+            e["v"] = 1.into();
+            e["ts"] = "2026-12-01T00:00:00Z".into();
+            e["project"] = "p".into();
+            state.apply(&serde_json::from_value(e).unwrap());
+        }
+        state
+    }
+
+    /// #2823: under `visible` a merge card marks the change: a commit of the PR's own after it
+    /// needs a new yes; a clean merge of the base carries the yes.
+    #[tokio::test]
+    async fn a_merge_card_under_visible_holds_the_later_heads() {
+        let own: &[&str] = &["commit", "-q", "--allow-empty", "-m", "own"];
+        let clean: &[&str] = &["merge", "-q", "--no-edit", "main"];
+        for (step, approve, passes) in
+            [(own, false, false), (own, true, false), (clean, true, true)]
+        {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let co = pair(&f);
+            let (h, x) = approved_at_x(&f, &co, &|co| {
+                sh(co, step);
+            });
+            let state = with_card(verdict_state(&h), &x, approve, "merge approval");
+            let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
+            assert_eq!(
+                r.is_ok(),
+                passes,
+                "{step:?} {approve}: {:?} {said:?}",
+                r.err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_merge_card_where_nothing_could_prove_the_merge() {
+        let off = r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#;
+        let why = async |branch: Option<&str>, toml: &str| {
+            let f = Fake::new();
+            if let Some(b) = branch {
+                f.put("branch", b);
+            }
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &(kept + toml));
+            let gh = f.dir.path().join("gh").display().to_string();
+            no_card_here(&gh, "o/r", 7, &f.machine).await
+        };
+        assert!(
+            why(Some(off), "")
+                .await
+                .unwrap()
+                .contains("requires no status check")
+        );
+        assert_eq!(why(Some(off), "[merge]\ngate = \"gate.sh\"\n").await, None);
+        assert_eq!(why(None, "").await, None);
+        assert_eq!(why(Some("not json"), "").await, None);
+    }
+
+    /// #2823: the mode of the base adds the operator's yes, and `never` merges nothing.
+    #[tokio::test]
+    async fn the_merge_mode_asks_for_the_operators_yes() {
+        let under = |mode: &str| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[merge]\nmode = \"{mode}\"\n"));
+            f
+        };
+        let answered = |head: &str, approve: bool| {
+            with_card(verdict_state(H), head, approve, "merge approval")
+        };
+        for (mode, says) in [
+            ("never", "does not merge"),
+            ("ask", "needs the operator's yes"),
+            ("someday", "needs the operator's yes"),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run(H, None).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{mode}: {e}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
+        for (mode, state) in [
+            ("leads", verdict_state(H)),
+            ("visible", verdict_state(H)),
+            ("ask", answered(H, true)),
+        ] {
+            let f = under(mode);
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_ok(), "{mode}: {:?} {said:?}", r.err());
+        }
+        for (mode, state) in [
+            ("ask", answered(H, false)),
+            ("visible", answered(H, false)),
+            ("ask", answered(&"9".repeat(40), true)),
+            ("ask", with_card(verdict_state(H), H, true, "a picture")),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_err(), "{mode}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
     }
 
     #[tokio::test]
