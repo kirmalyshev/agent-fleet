@@ -5,6 +5,8 @@
 # AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>. Use it as `[merge] gate = "scripts/merge-gate.sh"` in
 # the machine fleet.toml of the merging host (the repository has no fleet.toml gate of its own).
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
+# A PR whose body lacks a line for what its files owe (#2836, `owes_table` below) is refused before
+# anything is built; `merge-gate.sh --owes` says the same by hand, for a plan or a branch.
 # It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result, and
 # for a change of the board page webkit-gate.sh (#2113), which needs Bun, docker and an image.
 # Then `cargo clippy --all-targets` and a short check (#2696): the tests of the changed files and
@@ -36,6 +38,121 @@
 # PR head but the tip of the batch's stack on the base tip, one commit per PR in that order: the
 # gate fetches and checks every head, tests the tip as it is and prints `passed tree <tree>`.
 set -eu
+
+# What a change owes (#2836): each question is asked only where the change touches its subject, and
+# the file that asked is named. One table, for the plan, the pull request and the gate:
+# `<lines>;<paths>;<added line>`, the last two extended regexps, an empty one for any change.
+# tests/ and test modules in files of their own ask nothing.
+owes_table() {
+    cat <<'TABLE'
+onboarding documents;^docs/fleet\.example\.toml$;
+onboarding documents;^src/.*\.rs$;#\[(arg|command)\(
+onboarding documents roll-back;^src/fleet_config(\.rs$|/);^[[:space:]]*(pub(\([a-z]+\))? )?[a-z_0-9]+: [A-Z_a-z<(&].*,$|#\[serde\((default|rename|alias)
+onboarding analyses;^(agents/[^/]*\.md|docs/brief\.example\.md|src/merge/rules\.rs)$;
+diagram documents;^src/(setup\.rs|cli/onboard(\.rs$|/));"[^"]*[A-Za-z]+ [A-Za-z]+ [A-Za-z]+
+diagram documents;^(web/src|src/board-app)/.*\.(tsx|ts|js)$;>[A-Z][a-z]+( [a-z]+)+|['"`][A-Z][a-z]+( [a-z]+)+[.?:'"`]
+statistics;^src/(stats\.rs|per_pr\.rs|event\.rs)$;
+statistics;^src/state(\.rs$|/);Known::
+analyses;^src/(roles|decide|priority|spawn/routing|merge/mode|merge/readers)\.rs$;
+roll-back;^schema/.*\.json$;
+roll-back;^src/.*\.rs$;#\[serde\((default|rename|alias|tag|skip_serializing_if)
+removed-later;^src/(retire|sweep|kill|leftovers|tmpdir|merge)(\.rs$|/);(fn [a-z_]*refus|Refus[a-z]*[({:]|"[^"]*(refused|not removed|not merged|is kept|held))
+mac;^src/platform(\.rs$|/);
+TABLE
+}
+owes_question() {
+    case $1 in
+        onboarding) echo "what a new fleet is asked, told and given, and how a fleet that exists gets it" ;;
+        diagram) echo "a picture beside what a person must understand or choose, and the operator's yes with its link" ;;
+        statistics) echo "which numbers change their meaning, from which day" ;;
+        analyses) echo "whether the way of an analysis and of a proposed improvement still holds" ;;
+        documents) echo "README, START, FIRST-DAY, USE, GUIDE: changed here, or in the draft that goes with the release" ;;
+        roll-back) echo "the wire rule, a roll back with the last release's program, \`replay: expected\`" ;;
+        removed-later) echo "what removes later what a new refusal leaves waiting" ;;
+        mac) echo "where it was seen on a Mac, or that it was not" ;;
+    esac
+}
+# `<line>\t<file>` for each line owed by the files on stdin, with the first file that asked. With $1
+# and $2, two commits, a row's added line must be in the file's diff; without them the path asks,
+# and a row for any Rust file says nothing.
+owes_of() {
+    files=$(grep -Ev '^tests/|/tests(\.rs$|/)' || :)
+    owes_table | while IFS=';' read -r keys paths added; do
+        [ -n "${1-}" ] || [ "$paths" != '^src/.*\.rs$' ] || continue
+        for f in $(echo "$files" | grep -E "$paths" || :); do
+            [ -z "$added" ] || [ -z "${1-}" ] ||
+                git diff --no-renames -U0 "$1" "$2" -- ":(top)$f" </dev/null |
+                sed -n '/^+++ /d; s/^+//p' | grep -Eq "$added" || continue
+            for k in $keys; do printf '%s\t%s\n' "$k" "$f"; done
+        done
+    done | awk -F'\t' '!seen[$1]++'
+}
+# The lines that the body in the file $2 lacks of what is owed ($1, as `owes_of` prints it). A line
+# is `<name>: <answer>`, a list mark or bold around the name allowed. Refused: no line, an empty
+# one, and `none` with no reason. Whether a reason is good is the reader's to judge.
+owes_missing() {
+    text=$(tr -d '\r' <"$2" | tr '[:upper:]' '[:lower:]')
+    echo "$1" | while IFS="$(printf '\t')" read -r k f; do
+        [ -n "$k" ] || continue
+        name=$(echo "$k" | tr '-' ' ')
+        said=$(printf '%s\n' "$text" |
+            sed -n "s/^[[:space:]]*\([-*+] \)\{0,1\}[*_]*$name[*_]*:[*_]*\(.*\)/=\2/p")
+        if [ -z "$said" ]; then
+            why_="no line"
+        elif echo "$said" | grep -Eq '^=[[:space:]]*$'; then
+            why_="an empty line"
+        elif echo "$said" | grep -Eq '^=[[:space:]]*none[[:space:][:punct:]]*$'; then
+            why_="none with no reason"
+        else
+            continue
+        fi
+        echo "  $name: $why_ (asked by $f): $(owes_question "$k")"
+    done
+}
+# By hand, read only: `--owes <path>...` for a plan; `--owes [--body <file>]` for this branch against
+# origin/main; `--owes --pr <n>` for a pull request. Exit 1 when a line is missing.
+owes_by_hand() {
+    body=
+    pr_=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --body) body=${2:?--body <file>}; shift 2 ;;
+            --pr) pr_=${2:?--pr <number>}; shift 2 ;;
+            -*) echo "merge-gate.sh --owes [--body <file>] [--pr <n>] [<path>...]" >&2; exit 2 ;;
+            *) break ;;
+        esac
+    done
+    if [ $# -gt 0 ]; then
+        owed=$(printf '%s\n' "$@" | owes_of)
+    else
+        tip=HEAD
+        if [ -n "$pr_" ]; then
+            git fetch -q origin "refs/pull/$pr_/head"
+            tip=$(git rev-parse FETCH_HEAD)
+            body=$(mktemp)
+            trap 'rm -f "$body"' EXIT
+            gh pr view "$pr_" --json body --jq .body >"$body"
+        fi
+        from_=$(git merge-base "${AGENT_FLEET_MERGE_BASE:-origin/main}" "$tip")
+        owed=$(git diff --no-renames --name-only "$from_" "$tip" | owes_of "$from_" "$tip")
+    fi
+    [ $# -eq 0 ] ||
+        echo "by the paths alone; a new command or flag, or a serde field, in any file owes onboarding, documents or roll back too" >&2
+    if [ -z "$body" ]; then
+        echo "$owed" | while IFS="$(printf '\t')" read -r k f; do
+            [ -z "$k" ] || echo "$(echo "$k" | tr '-' ' '): asked by $f: $(owes_question "$k")"
+        done
+        return 0
+    fi
+    missing=$(owes_missing "$owed" "$body")
+    [ -z "$missing" ] || { printf 'the body lacks:\n%s\n' "$missing"; return 1; }
+    echo "the body answers every line owed"
+}
+if [ "${1-}" = --owes ]; then
+    shift
+    owes_by_hand "$@"
+    exit
+fi
 
 head=${1:?usage: merge-gate.sh <head sha>}
 pr=${AGENT_FLEET_MERGE_PR:?AGENT_FLEET_MERGE_PR is not set}
@@ -622,6 +739,33 @@ else
     git -c user.name=merge-gate -c user.email=merge-gate@localhost \
         merge -q --no-ff --no-edit "$head" >/dev/null ||
         fail "#$n does not merge cleanly into $base_tip"
+fi
+
+# What the change owes (#2836), before anything is built: each PR's body answers for its own files.
+# By the base's own table, so a PR cannot take a row from its own check.
+# owes_gate <pr> <from> <to>
+owes_gate() {
+    owed=$(git diff --no-renames --name-only "$2" "$3" | owes_of "$2" "$3")
+    [ -n "$owed" ] || return 0
+    step "what #$1 owes: $(echo "$owed" | cut -f1 | tr '\n' ' ')"
+    said_=$(gh pr view "$1" --repo "${pr%#*}" --json body --jq .body </dev/null) ||
+        fail "cannot read the body of #$1"
+    missing=$(printf '%s\n' "$said_" | owes_missing "$owed" /dev/stdin)
+    [ -z "$missing" ] || {
+        printf 'the body of #%s lacks:\n%s\n' "$1" "$missing" >&2
+        # A batch blames a PR by the words `tripped on the merge result` (src/merge/stack.rs).
+        fail "what #$1 owes tripped on the merge result: its body does not say it (above): add a line \`<name>: <answer>\` for each to its body, \`none, <reason>\` where nothing is owed; by hand: scripts/merge-gate.sh --owes --pr $1"
+    }
+}
+if [ -z "$stack" ]; then
+    owes_gate "$n" "$base_tip" HEAD
+else
+    commits=$(git rev-list --reverse --first-parent "$base_tip..$head")
+    for m in $stack; do
+        c=$(echo "$commits" | head -n 1)
+        commits=$(echo "$commits" | tail -n +2)
+        owes_gate "${m%%:*}" "$c^" "$c"
+    done
 fi
 
 # The reducer replay (#1052). What it is run for: the list in the base tip and the one in the merge
