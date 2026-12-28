@@ -1809,6 +1809,12 @@ It picks who goes next and stops nothing that runs.
 - `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
   changes nothing: `goal order` and `task order` do.
 
+## A second reading
+
+A standing reviewer handed a new sha reads only the delta (`review.handoff`). A reviewer started
+cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
+`git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
+
 ## Who says yes to a merge
 
 `[merge] mode` in `fleet.toml`, per key like the rest of `[merge]`, read from the PR's base
