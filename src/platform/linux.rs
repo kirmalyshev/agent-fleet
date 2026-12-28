@@ -703,6 +703,12 @@ pub(crate) mod groups {
     }
 }
 
+pub fn mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    let s = rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+    (s.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(s.stx_mnt_id)
+}
+
 /// An `O_PATH` handle opens a folder with no rights on it, and its `/proc` entry changes what is
 /// open, not whatever the name leads to by then.
 pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
@@ -892,5 +898,15 @@ mod socket_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(seen(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proc_is_another_mount_than_the_root() {
+        use std::os::fd::AsFd as _;
+        let id = |at: &str| super::mount_id(std::fs::File::open(at).unwrap().as_fd()).unwrap();
+        assert_ne!(id("/"), id("/proc"));
     }
 }

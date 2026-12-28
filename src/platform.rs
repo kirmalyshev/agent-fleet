@@ -345,6 +345,10 @@ pub(crate) const REPLACE_SHELL: &str = "s=$(ps -o comm= -p $$) && s=${s#-} && \
 /// it has none. Never through a link, and only on a folder `owner` owns.
 pub(crate) use os::open_to_owner;
 
+/// The id of the mount the open folder `fd` is on, which tells a bind mount of the same disk
+/// apart; `None` where the system does not say.
+pub(crate) use os::mount_id;
+
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a
 /// filesystem anything; empty if it cannot be read.
 pub(crate) use os::mounts;
