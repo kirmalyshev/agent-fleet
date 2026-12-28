@@ -222,6 +222,28 @@ for (const [label, mode] of [['Allow it', 'leads'], ['Keep mine', 'visible']] as
   });
 }
 
+test('“This was mine to decide” is offered where the hub says it takes, and goes once taken', () => {
+  const d = {words: 'In three pull requests', by: agent('shop-lead'), at: new Date().toISOString()};
+  const before = {...goalPage(), writes: true};
+  page = {...before, decided: [{...d, id: 'd1', claimable: true}, {...d, id: 'd2'}]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: {do?: string; ask?: string}[] = [];
+    await tab.route('**/board/goals', route => {
+      posted.push(route.request().postDataJSON());
+      page = {...before, decided: [{...d, id: 'd1'}, {...d, id: 'd2'}]};
+      return route.fulfill({json: {}});
+    });
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    const press = tab.getByRole('button', {name: 'This was mine to decide'});
+    await press.waitFor();
+    assert.equal(await press.count(), 1);
+    await press.click();
+    await tab.clock.runFor(4000);
+    await press.waitFor({state: 'detached'});
+    assert.deepEqual(posted.map(p => [p.do, p.ask]), [['claim', 'd1']]);
+  });
+});
+
 test('rules the hub cannot read say the hub’s reason', () => {
   rules = undefined;
   return open('#tab=goals&token=good', COMPUTER, async tab => {

@@ -29,7 +29,7 @@ use crate::event::{
     over_goal_limit,
 };
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
-use crate::state::{Goal, GoalPhase, State};
+use crate::state::{AskState, Goal, GoalPhase, State};
 
 /// How many presses are remembered, so a retried one is taken once.
 const PRESSES_KEPT: usize = 512;
@@ -157,6 +157,10 @@ enum Action {
     IsDecision {
         answer: String,
     },
+    /// "This was mine to decide", on a question a lead answered.
+    Claim {
+        ask: String,
+    },
     /// The person saw these notes: they are not new any more. No event: a note in the hub's
     /// store, for every screen.
     Seen {
@@ -209,6 +213,7 @@ impl Action {
             | Self::Strike { .. }
             | Self::Undo { .. }
             | Self::IsDecision { .. }
+            | Self::Claim { .. }
             | Self::Seen { .. }
             | Self::Tell { .. } => None,
         }
@@ -392,6 +397,9 @@ impl Hub {
             Action::Given { given, to } => return self.press_given(given, to, &p.press, now),
             Action::Strike { note } => return self.press_strike(note, &p.press, now),
             Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
+            Action::Claim { ask } => {
+                return self.press_claim(ask, &p.press, now, crate::writers::WRITERS_ON);
+            }
             Action::Seen { notes } => return self.press_seen(notes, now),
             Action::Tell { note, words } => {
                 return self.press_tell(note, words, &p.press, now);
@@ -630,6 +638,7 @@ impl Hub {
             | Action::Strike { .. }
             | Action::Undo { .. }
             | Action::IsDecision { .. }
+            | Action::Claim { .. }
             | Action::Seen { .. }
             | Action::Tell { .. } => {
                 unreachable!("answered above")
@@ -824,6 +833,48 @@ impl Hub {
         }
         self.clear_notes(notes)?;
         Ok(json!({ "now": now }))
+    }
+
+    /// The answer a lead gave was the person's to give: `decision.claimed` on it, and a tell to
+    /// the lead who decided and to the project lead. It undoes nothing by itself. `on` is
+    /// [`crate::writers::WRITERS_ON`].
+    fn press_claim(
+        &mut self,
+        ask: &str,
+        press: &str,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        let answered = self.state.asks.get(ask).and_then(|a| match a {
+            AskState::Answered(a) => Some(a),
+            _ => None,
+        });
+        let Some((a, by, re)) = answered.and_then(|a| Some((a, a.by.clone()?, a.event.clone()?)))
+        else {
+            return Err(conflict("this answer is not kept any more"));
+        };
+        if a.claimed_at.is_some() {
+            return Err(conflict("you said that of this decision already"));
+        }
+        let project = a.ask.project.clone();
+        let text = format!(
+            "The person says this decision was theirs to make: {}. Do not start more on it; \
+             bring them the choice as a card.",
+            a.ask.question
+        );
+        let mut to = vec![by];
+        to.extend(self.state.project_lead(&project).filter(|l| *l != to[0]));
+        let claimed = Known::DecisionClaimed(Default::default());
+        let mut events = vec![checked(event(&project, now, claimed, Some(&re)))?];
+        for to in &to {
+            let tell = fyi(to.clone(), press, text.clone());
+            events.push(checked(event(&project, now, tell, None))?);
+        }
+        self.append_all(events)?;
+        Ok(told(now, to))
     }
 
     fn press_tell(

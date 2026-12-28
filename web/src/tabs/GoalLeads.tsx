@@ -1,5 +1,6 @@
 // What a goal's page says about its way and its leads (#2823): the steps, the questions the leads
 // answer among themselves, and what they decided.
+import {Failed, usePress} from './GoalActs.tsx';
 import {useRef, useLayoutEffect, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
@@ -178,8 +179,19 @@ export function BetweenLeads({between, board, skew, askedAt}: {between: GoalPage
   );
 }
 
-export function DecidedByLeads({decided, writes, now}: {decided: GoalPage['decided']; writes?: boolean; now: number}) {
+/** The row's one press; it goes with the next reading of the page. */
+function Claim({ask, token}: {ask: string; token: string}) {
   const {isMobile} = useAppShellMobile();
+  const press = usePress(token);
+  return (
+    <>
+      <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="This was mine to decide" isDisabled={press.isOff} onClick={() => void press.send({do: 'claim', ask})} />
+      <Failed press={press} />
+    </>
+  );
+}
+
+export function DecidedByLeads({decided, writes, token, now}: {decided: GoalPage['decided']; writes?: boolean; token: string; now: number}) {
   if (!decided?.length) return null;
   const rows: ReactNode = decided.map(d => (
     <ListItem
@@ -189,8 +201,7 @@ export function DecidedByLeads({decided, writes, now}: {decided: GoalPage['decid
       description={
         <VStack gap={1.5} hAlign="start">
           <Dim>{`${short(d.by)}, ${ago(d.at, now)}.${d.why ? ` ${d.why}` : ''}`}</Dim>
-          {/* TODO(second pull request): the press that writes it. */}
-          {writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="This was mine to decide" />}
+          {writes && d.claimable && <Claim ask={d.id} token={token} />}
         </VStack>
       }
     />

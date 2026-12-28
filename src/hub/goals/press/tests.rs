@@ -895,3 +895,55 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     let again = press(&mut h, "p1", now(), not_a_goal());
     assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
 }
+
+#[test]
+fn a_leads_decision_is_claimed_once_and_those_who_made_it_hear() {
+    let mut h = hub();
+    let worker = "agent:h/s/w";
+    let raised = json!({ "question": "Keep the old form", "addressee": LEAD });
+    let actor = |id: &str| crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: id.into(),
+    };
+    let body = Known::AskRaised(serde_json::from_value(raised).unwrap());
+    let mut e = Envelope::new(actor(worker), "project:p", body).task("task:p/1");
+    e.ts = now();
+    let ask = e.id.clone();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    let answered = json!({ "answer": "yes", "msg": "m" });
+    let body = Known::AskAnswered(serde_json::from_value(answered).unwrap());
+    let mut e = Envelope::new(actor(LEAD), "project:p", body);
+    (e.ts, e.re) = (now(), Some(ask.clone()));
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+    h.state
+        .project_leads
+        .insert("project:p".into(), ROOT.into());
+
+    assert!(
+        h.press_claim(&ask, "p1", now(), false).is_err(),
+        "switch off"
+    );
+    let got = h.press_claim(&ask, "p1", now(), true).unwrap();
+    assert_eq!(got["told"], json!([LEAD, ROOT]));
+    let AskState::Answered(kept) = &h.state.asks[&ask] else {
+        panic!("answered");
+    };
+    assert_eq!(kept.claimed_at, Some(now()));
+    let heard = h.state.mail.values();
+    let heard: Vec<_> = (heard.filter(|m| m.msg.reference == format!("{PRESS_REF}p1")))
+        .map(|m| m.msg.text.as_str())
+        .collect();
+    assert_eq!(heard.len(), 2);
+    assert!(
+        heard[0].contains("theirs to make: Keep the old form. Do not"),
+        "{heard:?}"
+    );
+    assert_eq!(
+        why(h.press_claim(&ask, "p2", now(), true)),
+        "you said that of this decision already"
+    );
+    assert_eq!(
+        why(h.press_claim("unknown", "p3", now(), true)),
+        "this answer is not kept any more"
+    );
+}
