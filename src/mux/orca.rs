@@ -292,6 +292,30 @@ impl Orca {
         shells_of(&memory, &list)
     }
 
+    /// The shell of terminal `handle`: the one its creation named, else the one Orca's memory
+    /// report has on its pane key, as after a restart of this host.
+    async fn shell_pid(&self, handle: &str) -> Option<u32> {
+        let known = self.shells.lock().unwrap().get(handle).copied();
+        if known.is_some() {
+            return known;
+        }
+        let list = self
+            .run(&["terminal", "list", "--limit", "1000"])
+            .await
+            .ok()?;
+        let at = list["terminals"]
+            .as_array()?
+            .iter()
+            .find(|t| t["handle"].as_str() == Some(handle))?;
+        let key = format!("{}:{}", at["tabId"].as_str()?, at["leafId"].as_str()?);
+        let memory = self.run(&["diagnostics", "memory"]).await.ok()?;
+        let shells = shells_of(&memory, &list).ok()?;
+        shells
+            .into_iter()
+            .find(|(_, k, _)| *k == key)
+            .map(|(pid, ..)| pid)
+    }
+
     async fn pane(&self, target: &str) -> Result<(String, Pane)> {
         let panes = self.panes().await?;
         find(&panes, target)
@@ -620,6 +644,11 @@ impl Orca {
             }
             "agent.prompt" => {
                 let (h, _) = self.pane(&s("target")).await?;
+                let Some(shell) = self.shell_pid(&h).await else {
+                    let why = "agent_not_ready: Orca tells no shell pid for the terminal";
+                    return Err(NotTaken(why.into()).into());
+                };
+                crate::mux::tmux::agent_runs(shell).await?;
                 self.send(&h, &s("text"), true).await?;
                 // Typed: a failed wait from here on is not `NotTaken`, or a ring is typed twice.
                 if p["wait"].is_object() {
@@ -1006,12 +1035,64 @@ pub(crate) mod tests {
         assert!(e.downcast_ref::<NotTaken>().is_some(), "nothing was typed");
     }
 
+    /// A process named `name` that stands for what a terminal's shell runs.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn start(dir: &Path, name: &str) -> Running {
+            let program = dir.join(name);
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+            let mut c = std::process::Command::new(program);
+            Running(c.args(["-c", "sleep 30; :"]).spawn().unwrap())
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// #2851: the agent's program has ended and its shell is left, or no shell is known:
+    /// nothing is sent.
+    #[tokio::test]
+    async fn a_prompt_for_a_terminal_at_its_shell_sends_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let o = stub(d.path());
+        three(d.path());
+        answer(d.path(), "terminal-send", json!({}));
+        let shell = Running::start(d.path(), "zz-shell");
+        for known in [true, false] {
+            if known {
+                o.shells
+                    .lock()
+                    .unwrap()
+                    .insert("term_busy".into(), shell.0.id());
+            } else {
+                o.shells.lock().unwrap().clear();
+            }
+            let prompt = json!({ "target": "w-2", "text": "echo x" });
+            let e = o.call("agent.prompt", prompt).await.unwrap_err();
+            assert!(e.downcast_ref::<NotTaken>().is_some(), "{e:#}");
+        }
+        let sent = calls(d.path())
+            .iter()
+            .any(|c| c.iter().any(|a| a == "send"));
+        assert!(!sent, "nothing was sent");
+    }
+
     #[tokio::test]
     async fn a_prompt_is_typed_with_enter_and_waits_for_the_state_it_asks() {
         let d = tempfile::tempdir().unwrap();
         let o = stub(d.path());
         three(d.path());
         answer(d.path(), "terminal-send", json!({}));
+        let program = Running::start(d.path(), "claude");
+        o.shells
+            .lock()
+            .unwrap()
+            .insert("term_busy".into(), program.0.id());
         o.call(
             "agent.prompt",
             json!({ "target": "w-2", "text": "[agent-fleet a→w-2] INFO x",
@@ -1158,6 +1239,15 @@ pub(crate) mod tests {
             "terminal-list",
             json!({ "ok": false, "error": { "code": "runtime_unavailable", "message": "gone" } }),
         );
+        let program = Running::start(d.path(), "claude");
+        o.shells
+            .lock()
+            .unwrap()
+            .insert("term_busy".into(), program.0.id());
+        o.shells
+            .lock()
+            .unwrap()
+            .insert("term_idle".into(), program.0.id());
         let e = o
             .call(
                 "agent.prompt",

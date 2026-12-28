@@ -109,6 +109,19 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
     agent_proc(t, pid).map(|(_, kind)| kind)
 }
 
+/// Asked right before keys that end in Enter (#2851): a program that just ended leaves its
+/// shell in the pane, and the text would run there. The question the Panes tab asks.
+pub(super) async fn agent_runs(shell: u32) -> Result<()> {
+    let table = tokio::task::spawn_blocking(crate::kill::names).await;
+    let Some(table) = table.ok().and_then(Result::ok) else {
+        return Err(NotTaken("agent_not_ready: the processes cannot be read".into()).into());
+    };
+    match agent_in(&table, shell) {
+        Some(_) => Ok(()),
+        None => Err(NotTaken("agent_not_ready: no agent program runs in the pane".into()).into()),
+    }
+}
+
 /// `agent_in`, with the agent's own pid.
 fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     let agent = |p: u32| {
@@ -1189,6 +1202,7 @@ impl Tmux {
             }
             "agent.prompt" => {
                 let (r, before) = self.pane(&s("target")).await?;
+                agent_runs(r.pid).await?;
                 self.type_text(&r.id, &s("text")).await?;
                 // Typed: a failure from here on is not `NotTaken`, or a ring is typed twice.
                 self.run(&["send-keys", "-t", &r.id, "Enter"])
@@ -1691,6 +1705,27 @@ mod tests {
         let panes = poll.await.unwrap().unwrap();
         assert!(!panes.contains_key(&pane), "it is gone");
         assert_eq!(panes.len(), 1, "the other pane stays");
+    }
+
+    /// #2851: the agent's program has ended and its shell is left: nothing is typed there.
+    #[tokio::test]
+    async fn a_prompt_for_a_pane_at_its_shell_types_nothing() {
+        let Some(srv) = Server::start() else { return };
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let pane = srv.tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", "exec /bin/sh"]);
+        let pane = pane.trim().to_string();
+        let e = srv
+            .tmux
+            .call(
+                "agent.prompt",
+                json!({ "target": pane, "text": "echo zz-shell" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.downcast_ref::<NotTaken>().is_some(), "{e:#}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let screen = srv.tmux(&["capture-pane", "-p", "-t", &pane]);
+        assert!(!screen.contains("zz-shell"), "typed into a shell: {screen}");
     }
 
     /// #729: two windows of one exact name — a close would have to guess which, so it is
