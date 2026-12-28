@@ -262,7 +262,8 @@ pub(crate) fn over_machine(
     let theirs = retire_table(machine.get("retire"));
     let mut ours = retire_table(repo.get("retire"));
     for (name, value) in &theirs {
-        if ours.contains_key(name) {
+        // `by_agents` is the machine's alone, read from its own file: no repository gains it.
+        if name == "by_agents" || ours.contains_key(name) {
             continue;
         }
         let key = format!("retire.{name}");
@@ -523,5 +524,13 @@ mod tests {
         let (got, found) = over_machine(&Table::new(), &machine, Path::new("/m"), false);
         assert_eq!(got["orphan_pr"]["days"].as_integer(), Some(1));
         assert!(held(&found).is_empty());
+    }
+
+    #[test]
+    fn the_machines_leave_to_retire_is_no_repositorys_gain() {
+        let machine = table("[retire]\nby_agents = true\n");
+        let (got, found) = over_machine(&Table::new(), &machine, Path::new("/m"), false);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(!got.contains_key("retire"), "{got:?}");
     }
 }
