@@ -31,6 +31,7 @@ mod cmdline;
 mod comeback;
 mod context_snapshot;
 mod daemon_log;
+mod decide;
 mod dev;
 mod devin;
 mod did;

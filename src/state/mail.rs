@@ -479,7 +479,7 @@ pub enum TellRaise {
 /// What a tell that brings a question to a lead says of it (#1750).
 pub fn how_to_answer(id: &str) -> String {
     format!(
-        "[ask {id}: `agent-fleet ask answer {id} \"<text>\"`; only the operator can decide it: `agent-fleet ask <task> \"<question>\" --passes {id} --rule <rule> --why <why>`]"
+        "[ask {id}: `agent-fleet ask answer {id} \"<text>\"`; if it is not yours to decide and is the operator's (money, access, publishing, customer data, production, a weaker guard, lost work, a goal, what users see): `agent-fleet ask <task> \"<question>\" --passes {id} --rule <rule> --why <why>`]"
     )
 }
 

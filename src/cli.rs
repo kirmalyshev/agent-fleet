@@ -204,7 +204,7 @@ pub(crate) enum Cmd {
         #[arg(long = "stall-min", default_value_t = spawn::STALL_MIN)]
         stall_min: u64,
         /// Minutes an idle agent's BLOCKED/QUESTION may go unanswered before its lead is re-rung.
-        #[arg(long = "waiting-min", default_value_t = 10)]
+        #[arg(long = "waiting-min", default_value_t = crate::state::WAITING_MIN)]
         waiting_min: u64,
         /// Act on a stuck agent — Enter/Escape/continue keystrokes and handoffs. Off, the
         /// host only classifies, records `agent.stuck`, and tells the lead.
