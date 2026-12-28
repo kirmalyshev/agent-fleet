@@ -696,7 +696,7 @@ fn whose_unsaid(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                     to: id.clone(),
                     kind: TellKind::Card.wire().into(),
                     reference: "who-decides".into(),
-                    text: crate::decide::whose_it_is(),
+                    text: crate::decide::whose_it_is(s.is_root(id)),
                     closes: Vec::new(),
                     group: None,
                 },

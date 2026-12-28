@@ -140,10 +140,22 @@ impl State {
         pr_where(reference, text, |repo| !self.numbers_apart(repo))
     }
 
+    /// The repository and number a reference that is one pull request and nothing else names:
+    /// `<repo>#pr<n>`, or `<repo>#<n>` where the two are not numbered apart.
+    pub(crate) fn referred_pr<'a>(&self, reference: &'a str) -> Option<(&'a str, u64)> {
+        let (repo, n) = reference.split_once('#')?;
+        let n = match n.get(..2).filter(|p| p.eq_ignore_ascii_case("pr")) {
+            Some(_) => &n[2..],
+            None => (!self.numbers_apart(repo)).then_some(n)?,
+        };
+        let number: u64 = n.parse().ok()?;
+        (n.bytes().all(|c| c.is_ascii_digit()) && !n.starts_with('0')).then_some((repo, number))
+    }
+
     /// Whether `reference` is the pull request `<repo>#<pr>`.
     pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
-        reference.eq_ignore_ascii_case(&format!("{repo}#pr{pr}"))
-            || !self.numbers_apart(repo) && reference.eq_ignore_ascii_case(&format!("{repo}#{pr}"))
+        self.referred_pr(reference)
+            .is_some_and(|(r, n)| n == pr && r.eq_ignore_ascii_case(repo))
     }
 
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
