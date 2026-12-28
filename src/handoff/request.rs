@@ -203,7 +203,11 @@ pub(crate) fn name_pending_tell(
 /// domain lead (the `ROTATE` it gets names none it must), its own again.
 pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) -> Option<String> {
     to.map(str::to_string)
-        .or_else(|| cfg.profiles.get(own).and_then(|p| p.fallback.clone()))
+        .or_else(|| {
+            // A fallback keeps the class of the role (#2823).
+            let next = cfg.profiles.get(own).and_then(|p| p.fallback.clone());
+            next.filter(|f| cfg.same_class(own, f))
+        })
         .or_else(|| lead.then(|| own.to_string()))
 }
 
@@ -1888,6 +1892,28 @@ mod tests {
         )
         .unwrap();
         assert!(out.brief.contains("HANDOFF from renamed:"), "{}", out.brief);
+    }
+
+    /// #2823: without `--to` a fallback is taken only within the class of the role.
+    #[test]
+    fn a_handoffs_fallback_keeps_the_class() {
+        let toml = |classes: &str| {
+            FleetConfig::parse(&format!(
+                "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\nfallback = \"mid\"\n[profiles.mid]\nkind = \"claude\"\n[[rules]]\nprofile = \"big\"\n{classes}"
+            ))
+            .unwrap()
+        };
+        let to = |c: &FleetConfig, lead| handoff_to(c, "big", None, lead);
+        assert_eq!(to(&toml(""), false).as_deref(), Some("mid"));
+        let within = toml("[classes]\nstrong = [\"big\", \"mid\"]\n");
+        assert_eq!(to(&within, false).as_deref(), Some("mid"));
+        let out = toml("[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n");
+        assert_eq!(to(&out, false), None);
+        assert_eq!(
+            to(&out, true).as_deref(),
+            Some("big"),
+            "a lead keeps its own"
+        );
     }
 
     /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.

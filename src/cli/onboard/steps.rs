@@ -2157,6 +2157,8 @@ async fn coordinator(
                                 "root-coordinator",
                                 "--profile",
                                 &profile,
+                                "--reason",
+                                "the coordinator's profile, chosen at setup",
                                 "--as",
                                 &me,
                             ],

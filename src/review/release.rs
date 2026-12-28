@@ -289,6 +289,7 @@ fn fixes(
             match prof
                 .fallback
                 .as_ref()
+                .filter(|f| repo.cfg.same_class(&sp.request.profile, f))
                 .filter(|f| repo.cfg.profiles.get(*f).is_some_and(|p| !blocked(p)))
             {
                 Some(f) => f.clone(),

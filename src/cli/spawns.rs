@@ -97,6 +97,8 @@ pub(crate) async fn sample_agent(
         profile: profile.as_deref(),
         host: None,
         level: None,
+        reason: profile.is_some().then_some("the person named it"),
+        ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
     println!(
@@ -158,6 +160,8 @@ fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) 
         profile,
         "--host",
         host,
+        "--reason",
+        "what the person agreed to",
         "--no-queue",
     ];
     Ok(Cli::try_parse_from(args)?.cmd)
@@ -291,6 +295,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile,
         host,
         level,
+        role,
+        estimate,
+        reason,
         expect,
         kind,
         set,
@@ -342,9 +349,19 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
+    // #2823: where a role has its model, another one is taken with a reason.
+    // What the program runs again by itself needs none.
+    if reason.is_none() && queued.is_none() {
+        if estimate.is_some() {
+            bail!("--estimate is a judgement: say why with --reason \"<why>\"");
+        }
+        if !cfg.classes.is_empty() && profile.is_some() {
+            bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+        }
+    }
     let profile = profile
         .as_deref()
-        .or_else(|| reviews.is_some().then_some("reviewer"));
+        .or_else(|| reviews.as_ref().and_then(|_| cfg.default_reviewer()));
     if reviews.is_some()
         && let Some(p) = profile
         && !cfg.profiles.contains_key(p)
@@ -361,6 +378,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile,
         host: host.as_deref(),
         level: *level,
+        role: *role,
+        estimate: *estimate,
+        reason: reason.as_deref(),
+        reviews: reviews.is_some(),
     };
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
     // Before anything is written, a queue entry included: a review that would not count starts no
