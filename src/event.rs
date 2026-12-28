@@ -540,6 +540,7 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
             .or_else(|| long("lead", d.lead.as_deref()?, MAX_NAMED_ID)),
         Known::ProjectOrdered(d) => long("project", &d.project, MAX_GOAL_NAME)
             .or_else(|| long("before", d.before.as_deref()?, MAX_GOAL_NAME)),
+        Known::GoalChecked(d) => words("words", &d.words),
         Known::GoalLinked(d) => long("url", &d.url, MAX_LINK)
             .or_else(|| long("title", d.title.as_deref()?, MAX_GOAL_NAME)),
         Known::TaskLinked(d) => long("url", &d.url, MAX_LINK)
@@ -579,12 +580,16 @@ pub struct ProjectLead {
     pub lead: Option<String>,
 }
 
-/// The project lead read the proposal to close that `re` names and finds the goal reached. The
-/// person still confirms (#2823). Read now, written once every host reads it.
+/// The project lead read the proposed goal and finds it fit for the person's yes (#2823):
+/// `version` of its words, and in `words` what was seen. It opens nothing. Read now, written once
+/// every host reads it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GoalChecked {
     pub goal: String,
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
 }
 
 /// Put `project` before `before`, or last of the placed projects (#2823). Read now, written once
@@ -597,6 +602,22 @@ pub struct ProjectOrdered {
     pub before: Option<String>,
 }
 
+/// What a link is to its goal or task: where it came from, or anything else that belongs to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRole {
+    Source,
+    #[default]
+    Related,
+}
+
+impl LinkRole {
+    /// Not written, so that a link without a role reads as before.
+    pub fn is_related(&self) -> bool {
+        *self == Self::Related
+    }
+}
+
 /// One more link on a goal, or with `removed` one less (#2823). Read now, written once every
 /// host reads it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -606,6 +627,8 @@ pub struct GoalLinked {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
 }
@@ -617,6 +640,8 @@ pub struct TaskLinked {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
 }
@@ -3980,8 +4005,7 @@ impl Known {
     fn needs_re(&self) -> bool {
         matches!(
             self,
-            Self::GoalChecked(_)
-                | Self::BlockerResolved(_)
+            Self::BlockerResolved(_)
                 | Self::AskAnswered(_)
                 | Self::AskWithdrawn(_)
                 | Self::AnswerHeld(_)

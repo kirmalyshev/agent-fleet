@@ -309,7 +309,6 @@ fn actors() -> [(&'static str, By); 6] {
 
 fn closing() -> Closing {
     Closing {
-        checked: None,
         id: "c2".into(),
         version: 1,
         by: LEAD.into(),
@@ -376,26 +375,7 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
                 actor: LEAD,
             },
         ),
-        (
-            "check",
-            E::Check {
-                re: "c2",
-                check: Checked {
-                    by: OTHER.into(),
-                    at,
-                },
-            },
-        ),
-        (
-            "late check",
-            E::Check {
-                re: "c1",
-                check: Checked {
-                    by: OTHER.into(),
-                    at,
-                },
-            },
-        ),
+        ("check", E::Check),
         ("reach", close(None, Reached)),
         ("drop", close(None, Dropped)),
         ("reach c2", close(Some("c2"), Reached)),
@@ -420,7 +400,7 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("closing", "given", "open", PR),
         ("open", "propose", "closing", L),
         // Who is the project lead is the fold's to check, not the table's.
-        ("closing", "check", "closing", ANY),
+        ("proposed", "check", "proposed", ANY),
         ("closing", "return", "open", P),
         ("closing", "return by writer", "open", ANY),
         ("open", "reach", "reached", P),
@@ -1555,38 +1535,45 @@ fn project_lead(lead: Option<&str>) -> Known {
     })
 }
 
-/// #2823: a proposal to close is checked by the named project lead alone, once.
+/// #2823: a proposed goal is checked by the named project lead alone, the standing version of
+/// its words, once; new words take the check away, and the person's yes does not.
 #[test]
-fn only_the_named_project_lead_checks_a_proposal_to_close() {
-    let mut l = Log::with_goal();
+fn only_the_named_project_lead_checks_a_proposed_goal() {
+    let mut l = Log::new();
+    l.by(ROOT, created(G, true));
+    let checked = |version| {
+        Known::GoalChecked(GoalChecked {
+            goal: G.into(),
+            version,
+            words: Some("fits the project".into()),
+        })
+    };
+    l.refused(OTHER, checked(1), None, None);
     l.refused(OTHER, project_lead(Some(OTHER)), None, None);
     l.by(ROOT, project_lead(Some(OTHER)));
-    assert_eq!(l.s.project_leads.get("p").map(String::as_str), Some(OTHER));
+    l.refused(LEAD, checked(1), None, None);
+    l.refused(OTHER, checked(2), None, None);
+    let check = |g: &Goal| g.versions.last().unwrap().checked.clone();
+    l.by(OTHER, checked(1));
+    let first = check(l.goal()).unwrap();
+    assert_eq!(first.by, OTHER);
+    assert_eq!(first.words.as_deref(), Some("fits the project"));
+    assert_eq!(l.goal().phase, GoalPhase::Proposed, "it opens nothing");
+    l.refused(OTHER, checked(1), None, None);
+    l.by(PERSON, changed(1, Some("Checks end in five minutes"), None));
+    assert_eq!(check(l.goal()), None);
+    l.refused(OTHER, checked(1), None, None);
+    l.by(OTHER, checked(2));
     l.by(
-        LEAD,
-        Known::GoalConfirmed(GoalConfirmed {
+        PERSON,
+        Known::GoalAccepted(GoalAccepted {
             goal: G.into(),
-            version: 1,
+            version: 2,
         }),
     );
-    let close = l.by(
-        LEAD,
-        Known::GoalCloseProposed(GoalCloseProposed {
-            goal: G.into(),
-            version: 1,
-            reached: vec!["done".into()],
-            left: None,
-        }),
-    );
-    let checked = || Known::GoalChecked(GoalChecked { goal: G.into() });
-    l.refused(LEAD, checked(), None, Some(&close));
-    l.refused(OTHER, checked(), None, Some("an older one"));
-    l.re(OTHER, checked(), &close);
-    let GoalPhase::Closing(c) = &l.goal().phase else {
-        panic!("{:?}", l.goal().phase)
-    };
-    assert_eq!(c.checked.as_ref().map(|c| c.by.as_str()), Some(OTHER));
-    l.refused(OTHER, checked(), None, Some(&close));
+    assert_eq!(l.goal().phase, GoalPhase::Open);
+    assert!(check(l.goal()).is_some());
+    l.refused(OTHER, checked(2), None, None);
     l.by(PERSON, project_lead(None));
     assert!(l.s.project_leads.is_empty());
 }
@@ -1601,6 +1588,7 @@ fn links_and_the_order_of_projects_are_read() {
             goal: G.into(),
             url: url.into(),
             title: title.map(str::to_string),
+            role: LinkRole::Related,
             removed,
         })
     };
@@ -1616,12 +1604,31 @@ fn links_and_the_order_of_projects_are_read() {
     let one = vec![Link {
         url: U1.into(),
         title: Some("one".into()),
+        role: LinkRole::Related,
     }];
     assert_eq!(l.goal().links, one);
+    // The same address with another role takes it, and without one is related again.
+    let sourced = |role| {
+        Known::GoalLinked(GoalLinked {
+            goal: G.into(),
+            url: U1.into(),
+            title: None,
+            role,
+            removed: false,
+        })
+    };
+    l.by(LEAD, sourced(LinkRole::Source));
+    assert_eq!(l.goal().links[0].role, LinkRole::Source);
+    let wire = serde_json::to_value(l.goal()).unwrap();
+    assert_eq!(wire["links"][0]["role"], "source");
+    l.by(LEAD, sourced(LinkRole::Related));
+    let wire = serde_json::to_value(l.goal()).unwrap();
+    assert_eq!(wire["links"][0].get("role"), None);
     l.task(T, ROOT);
     let body = Known::TaskLinked(TaskLinked {
         url: U1.into(),
         title: Some("one".into()),
+        role: LinkRole::Related,
         removed: false,
     });
     l.say(WORKER, body, Some(T), None);

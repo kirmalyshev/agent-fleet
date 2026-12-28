@@ -1606,14 +1606,26 @@
         },
         "GoalChecked": {
           "additionalProperties": false,
-          "description": "The project lead read the proposal to close that `re` names and finds the goal reached. The\nperson still confirms (#2823). Read now, written once every host reads it.",
+          "description": "The project lead read the proposed goal and finds it fit for the person's yes (#2823):\n`version` of its words, and in `words` what was seen. It opens nothing. Read now, written once\nevery host reads it.",
           "properties": {
             "goal": {
               "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
-            "goal"
+            "goal",
+            "version"
           ],
           "type": "object"
         },
@@ -1749,6 +1761,9 @@
             },
             "removed": {
               "type": "boolean"
+            },
+            "role": {
+              "$ref": "#/$defs/LinkRole"
             },
             "title": {
               "type": [
@@ -2557,6 +2572,14 @@
             "implementation-lead",
             "domain-lead",
             "root-coordinator"
+          ],
+          "type": "string"
+        },
+        "LinkRole": {
+          "description": "What a link is to its goal or task: where it came from, or anything else that belongs to it.",
+          "enum": [
+            "source",
+            "related"
           ],
           "type": "string"
         },
@@ -4854,6 +4877,9 @@
           "properties": {
             "removed": {
               "type": "boolean"
+            },
+            "role": {
+              "$ref": "#/$defs/LinkRole"
             },
             "title": {
               "type": [
@@ -8769,6 +8795,12 @@
             },
             "by": {
               "type": "string"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -8888,17 +8920,6 @@
             },
             "by": {
               "type": "string"
-            },
-            "checked": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Checked"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The project lead's `goal.checked` (#2823). It goes with the proposal."
             },
             "id": {
               "description": "The `goal.close_proposed`.",
@@ -11182,6 +11203,9 @@
         "Link": {
           "description": "One link of a goal or a task (#2823).",
           "properties": {
+            "role": {
+              "$ref": "#/$defs/LinkRole"
+            },
             "title": {
               "type": [
                 "string",
@@ -11196,6 +11220,14 @@
             "url"
           ],
           "type": "object"
+        },
+        "LinkRole": {
+          "description": "What a link is to its goal or task: where it came from, or anything else that belongs to it.",
+          "enum": [
+            "source",
+            "related"
+          ],
+          "type": "string"
         },
         "Linked": {
           "properties": {
@@ -16180,6 +16212,17 @@
             },
             "by": {
               "type": "string"
+            },
+            "checked": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Checked"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project lead's `goal.checked` of this version (#2823). A new version has none."
             },
             "from": {
               "description": "The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.",

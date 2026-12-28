@@ -212,9 +212,9 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.closed` | goal, outcome (`reached` `dropped`), why? | re? = the `goal.close_proposed` | agent, human |
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
 |  | `goal.ordered` | goal, before? — the goal stands before that one, or with none last of the placed goals ([Goals](#goals)). By the coordinator or the person; the hub refuses (409) anyone else and a move the order cannot take |  | agent, human |
-|  | `goal.checked` | goal — the project lead named for the goal's project finds it reached; kept on the proposal to close until it goes, and the person still confirms. Read; no writer yet (#2823). | re = the `goal.close_proposed` | agent |
-|  | `goal.linked` | goal, url (`http://` or `https://`, at most 500), title? (at most 100), removed? — a link added (the same url again takes the new title), or taken away; at most 20 are kept. Read; no writer yet (#2823). |  | agent, human |
-|  | `task.linked` | url, title?, removed? — the same for the envelope's task. Read; no writer yet (#2823). | task | agent, human |
+|  | `goal.checked` | goal, version, words? (at most 500) — the project lead named for the goal's project finds a `proposed` goal fit for the person's yes. Only of the version that stands, once; kept on that version, so new words take it away and the person's yes does not. It opens nothing. Read; no writer yet (#2823). |  | agent |
+|  | `goal.linked` | goal, url (`http://` or `https://`, at most 500), title? (at most 100), role? (`source`: where it came from; `related`, the value when absent), removed? — a link added (the same url again takes the new title and role), or taken away; at most 20 are kept. Read; no writer yet (#2823). |  | agent, human |
+|  | `task.linked` | url, title?, role?, removed? — the same for the envelope's task. Read; no writer yet (#2823). | task | agent, human |
 |  | `project.ordered` | project, before? — the project stands before that one, or with none last of the placed; by the coordinator or the person, and an agent moves nothing past one the person placed. Read; no writer yet (#2823). |  | agent, human |
 |  | `lead.project` | project (at most 100), lead? (at most 200; none: nobody) — who leads the project above its goals' leads, kept in `State.project_leads`. Folds only from the coordinator or the person. Read; no writer yet (#2823). |  | agent, human |
 | proposals | `proposal.made` | proposal (its name, at most 100), project, text, gain?, cost? — work an agent proposes; a second one of the same name changes nothing. Read; no writer yet (#2823). |  | agent |
@@ -570,11 +570,11 @@ The phase. A new version keeps a goal `proposed` or `open`, and puts a `closing`
 | none | `goal.created` (`proposed`) | the coordinator | proposed |
 | none | `goal.created` | the person, the coordinator, a lead | open |
 | proposed | `goal.accepted` | the person | open |
+| proposed, not checked | `goal.checked` of the version that stands | the project lead named for the goal's project | proposed, checked |
 | proposed | `goal.closed` `dropped` | the person, the coordinator | dropped |
 | open | `goal.close_proposed` of the current version, no change waiting | the lead that confirmed it | closing |
 | closing | `goal.closed` naming this proposal | the person | reached or dropped |
 | closing | `goal.returned` naming this proposal | the person, its writer | open |
-| closing, not checked | `goal.checked` naming this proposal | the project lead named for the goal's project | closing, checked |
 | open, closing | `goal.closed` naming none | the person | reached or dropped |
 | reached, dropped | `goal.reopened` naming that close | the person | open |
 
