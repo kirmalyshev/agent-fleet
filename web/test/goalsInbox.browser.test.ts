@@ -58,6 +58,25 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a proposed goal is a card of the Inbox where the hub sends it, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      board = {...board, inbox: []};
+      board.goals!.counts.proposed = 1;
+      board.goals!.proposed = [{id: 'goal:orders', project: 'storefront', text: 'Orders reach the warehouse by themselves', known: 'every paid order is there within one minute.', version: 1, by: agent('orders-lead'), at: new Date().toISOString()}];
+      if (name === 'a phone') {
+        await tab.getByRole('link', {name: /New goal: Orders reach the warehouse/}).waitFor();
+        await tab.getByText('Written by orders-lead · 0 min').waitFor();
+      } else {
+        await tab.getByRole('button', {name: 'Yes, start'}).waitFor();
+        for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', '1 goal waits for you. What blocks work comes first.']) await tab.getByText(words).first().waitFor();
+        for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
+      }
+      assert.equal(await tab.getByText('proposed goal waits for your yes', {exact: false}).count(), 0);
+      await fits(tab);
+    }));
+}
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>

@@ -223,12 +223,12 @@ export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; p
   );
 }
 
-export function Accept({goal, token, isQuiet}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean}) {
+export function Accept({goal, token, isQuiet, label = 'Accept'}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean; label?: string}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (
     <>
-      <Button size={isMobile ? 'md' : 'sm'} variant={isQuiet ? 'secondary' : 'primary'} label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
+      <Button size={isMobile ? 'md' : 'sm'} variant={isQuiet ? 'secondary' : 'primary'} label={label} isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
       <Failed press={press} />
     </>
   );

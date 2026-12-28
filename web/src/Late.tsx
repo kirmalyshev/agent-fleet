@@ -54,6 +54,8 @@ export function useInboxGoals(board: Board, token: string, skew: number) {
     proposed,
     failed,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
+    /** A card for each proposed goal, among the questions. */
+    cards: goals && late ? <late.NewGoals goals={goals} token={token} now={Date.now() + skew} /> : null,
     under: (given: Given) => (given.goal && late ? <late.GivenGoalLine given={given} goal={given.goal} goals={goals!} token={token} /> : null),
   };
 }

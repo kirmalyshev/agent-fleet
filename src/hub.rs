@@ -575,6 +575,10 @@ impl Hub {
             vitals["cannot_write_since"] = json!(since);
         }
         vitals["db_bytes"] = json!(self.store.bytes()?);
+        // The Doorbells tab's words about what waits differ with it.
+        if self.quiet_tells {
+            vitals["quiet_to_leads"] = json!(true);
+        }
         Ok(vitals)
     }
 

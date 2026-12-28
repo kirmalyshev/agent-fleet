@@ -7,17 +7,17 @@ import {firstSteps} from './firstSteps.ts';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft, ChevronRight} from 'lucide-react';
 import {AnswerCard} from './AnswerCard.tsx';
 import {folded} from './answers.ts';
 import {age, hasHosts, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask, SentTasks} from './GiveTask.tsx';
+import {Name} from './Name.tsx';
+import {goalAddress, spelled} from './goalsView.ts';
 import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
@@ -26,7 +26,7 @@ import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {useInboxGoals} from './Late.tsx';
-import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+import {Answered, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -64,7 +64,7 @@ function Group({title, count, mark, children}: {title: string; count?: number; m
   );
 }
 
-function Row({to, mark, state, label, description, since}: {to: string; mark: Mark; state: string; label: string; description: string; since?: string}) {
+function Row({to, mark, state, label, description, since}: {to: string; mark: Mark; state: string; label: string; description: ReactNode; since?: string}) {
   return (
     <ListItem
       href={to}
@@ -131,10 +131,18 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         mark={item.gone && !item.blocks ? 'down' : 'asking'}
         state={item.gone && !item.blocks ? 'the asker is gone' : 'needs you'}
         label={heading(item)}
-        description={[short(item.lead?.agent ?? item.ask.by), item.blocks && 'blocks work', mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
-        since={ago(item.ask.since, skew)}
+        description={
+          <>
+            {item.blocks && <><span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>Blocks work</span>{' · '}</>}
+            {[short(item.ask.by), spelled(item.ask.since, Date.now() + skew), mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
+          </>
+        }
       />
     ));
+  const goals = board.goals?.proposed ?? [];
+  const goalRows = goals.map(goal => (
+    <Row key={goal.id} to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`Written by ${short(goal.by)} · ${spelled(goal.at, Date.now() + skew)}`} />
+  ));
   const groups: [string, Item[], Mark?][] = [
     ['Needs you', open(now), 'asking'],
     ['Not urgent', open(later)],
@@ -170,15 +178,17 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
       ) : (
         !waiting && !onGoals.waiting && !onGoals.proposed && !onGoals.failed && <Text color="secondary">Nothing is waiting for you.</Text>
       )}
-      {groups.map(
-        ([title, items, mark]) =>
-          items.length > 0 && (
-            <Group key={title} title={title} count={items.length} mark={mark}>
-              {rows(items)}
-            </Group>
-          ),
-      )}
+      {groups.map(([title, items, mark]) => {
+        const more = mark ? goalRows : [];
+        return items.length + more.length > 0 && (
+          <Group key={title} title={title} count={items.length + more.length} mark={mark}>
+            {rows(items)}
+            {more}
+          </Group>
+        );
+      })}
       {onGoals.sections}
+      {waiting + goals.length > 0 && <Text type="supporting" color="secondary" display="block">Press a line to open it and answer.</Text>}
       {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
         <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
       )}
@@ -239,24 +249,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
           header={
             <LayoutHeader padding={2}>
               <HStack gap={2} vAlign="center">
-                <IconButton label="Back" variant="secondary" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
-                <StackItem size="fill" style={{minWidth: 0}}>
-                  {/* Stretched, so a long name is cut inside its column and never lies over Back. */}
-                  <VStack gap={0} style={{textAlign: 'center'}}>
-                    <HStack gap={1} hAlign="center" vAlign="center">
-                      <AskerMark item={item} board={board} />
-                      <Text weight="semibold" display="block" maxLines={1}>{short(lead?.agent ?? ask.by)}</Text>
-                    </HStack>
-                    <Text type="supporting" color="secondary" hasTabularNumbers>
-                      {item.blocks && !answer && (
-                        <><Token size="sm" color="orange" label="Blocks work" />{' · '}</>
-                      )}
-                      {`${ago(ask.since, skew)} ago`}
-                    </Text>
-                  </VStack>
-                </StackItem>
-                {/* As wide as the button, so the name stands in the middle. */}
-                <div style={{width: 44, flexShrink: 0}} />
+                <Button label="Inbox" variant="secondary" size="lg" icon={<Icon icon={ChevronLeft} />} onClick={toList} />
               </HStack>
             </LayoutHeader>
           }
@@ -264,7 +257,21 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
             <LayoutContent padding={4}>
               <VStack gap={4}>
                 {banner}
-                <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
+                <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
+                  <Heading level={2} accessibilityLevel={1}><PlainWords text={heading} /></Heading>
+                  <Blocks item={item} />
+                </HStack>
+                <HStack gap={1.5} vAlign="center" wrap="wrap">
+                  <AskerMark item={item} board={board} />
+                  <Name>{short(ask.by)}</Name>
+                  <Text type="supporting" color="secondary" hasTabularNumbers>{`asks you, ${spelled(ask.since, Date.now() + skew)} ago`}</Text>
+                  {lead && lead.agent !== ask.by && (
+                    <>
+                      <Text type="supporting" color="secondary">Lead</Text>
+                      <Name>{short(lead.agent)}</Name>
+                    </>
+                  )}
+                </HStack>
                 <OpenPane to={pane} isFinger />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 <Context text={ask.context} question={ask.question} />

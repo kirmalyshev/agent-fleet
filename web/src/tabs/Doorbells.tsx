@@ -86,7 +86,7 @@ export function DoorbellsTab({title, board, filter, onFilter, token}: TabProps) 
             <Sheet rows={lostRows(stats, filter)} columns={LOST} filter={filter} empty={['No doorbell is lost', 'A tell in a digest is delivered with it; one to a closed agent is counted apart.']} />
           </Section>
         )}
-        <Section title="Undelivered" note="Waiting for the recipient to be free.">
+        <Section title="Undelivered" note={`Waiting for the recipient to be free.${stats?.hub?.quiet_to_leads ? ' News for a lead that needs no answer waits up to 15 minutes and rings once, together.' : ''}`}>
           <Sheet rows={undelivered} columns={UNDELIVERED} filter={filter} empty={['Every doorbell is delivered', 'A message waits here only while its recipient is busy or its host is out of reach.']} />
         </Section>
         <Section title="Unread" note="Delivered, not read with agent-fleet read; rung again with backoff.">

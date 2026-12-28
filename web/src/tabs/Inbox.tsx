@@ -1,4 +1,4 @@
-import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode} from 'react';
 import {ChatAnswered} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -22,9 +22,9 @@ import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {PencilLine} from 'lucide-react';
 import {AnswerCard} from '../AnswerCard.tsx';
 import {Composer, SentFiles} from '../Attach.tsx';
-import {isUploading, plain} from '../attach.ts';
+import {composed, isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
-import {age, hasHosts, type Board} from '../board.ts';
+import {hasHosts, type Board} from '../board.ts';
 import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
@@ -48,7 +48,7 @@ import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
 import {Picture, useInboxGoals} from '../Late.tsx';
-import {plural} from '../goalsView.ts';
+import {plural, spelled} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -252,7 +252,9 @@ export function AskerMark({item, board}: {item: Item; board: Board}) {
   return <StateMark state={markOf(state)} label={state} />;
 }
 
-/** Who leads the work, how old the question is, and the work itself. */
+export const Blocks = ({item}: {item: Item}) => item.blocks && !item.answer && <Token size="sm" color="orange" label="Blocks work" />;
+
+/** Who asks, who leads the work, how old the question is, and the work itself. */
 function Who({item, board, heading, pane}: {item: Item; board: Board; heading: string; pane?: string | null}) {
   const {lead} = item;
   // With no lead named, the asker and the asker's task are what is known.
@@ -266,18 +268,18 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
     <VStack gap={0.5}>
       <HStack gap={1.5} vAlign="center" wrap="wrap">
         <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
-          {lead && (
-            <StackItem>
-              <Text type="supporting" color="secondary">Lead</Text>
-            </StackItem>
-          )}
           <AskerMark item={item} board={board} />
-          <Name>{short(lead?.agent ?? item.ask.by)}</Name>
+          <Name>{short(item.ask.by)}</Name>
           <StackItem>
-            <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`· ${age(Date.now() - Date.parse(item.ask.since))} ago`}</Text>
+            <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`asks you, ${spelled(item.ask.since, Date.now())} ago`}</Text>
           </StackItem>
         </HStack>
-        {item.blocks && !item.answer && <Token size="sm" color="red" label="Blocks work" />}
+        {lead && lead.agent !== item.ask.by && (
+          <HStack gap={1.5} vAlign="center">
+            <Text type="supporting" color="secondary">Lead</Text>
+            <Name>{short(lead.agent)}</Name>
+          </HStack>
+        )}
         <OpenPane to={pane ?? null} />
       </HStack>
       {(title || link) && (
@@ -312,7 +314,7 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
   return (
     <VStack gap={2}>
       {options.length > 0 && (
-        <List density="compact" edge="flush" hasDividers>
+        <List density="compact" edge="flush" style={{display: 'flex', flexDirection: 'column', gap: 'var(--spacing-2)'}}>
           {options.map((option, i) => {
             const {label, detail} = optParts(option);
             const isNote = needsNote(option, item.ask);
@@ -329,7 +331,7 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                 align="first-line"
                 isDisabled={isDisabled}
                 onClick={() => onChoose(option)}
-                style={isMobile ? {minHeight: 44, alignItems: detail ? undefined : 'center'} : undefined}
+                style={{border: 'var(--border-width) solid var(--color-border-emphasized)', paddingInline: 'var(--spacing-3)', ...(isMobile && {minHeight: 56, alignItems: detail ? undefined : 'center'})}}
                 startContent={
                   isMobile ? undefined : (
                     <Caps keys={String(i + 1)} />
@@ -337,7 +339,7 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                 }
                 label={
                   <>
-                    <Text display="block" textWrap="wrap" wordBreak="break-word">{shown(label)}</Text>
+                    <Text display="block" weight="semibold" textWrap="wrap" wordBreak="break-word">{shown(label)}</Text>
                     {said.length > 0 && <VisuallyHidden>{`, ${said.join(', ')}`}</VisuallyHidden>}
                   </>
                 }
@@ -396,13 +398,25 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
   );
 }
 
-function Reply({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
-  const hasOptions = (item.ask.options?.length ?? 0) > 0;
-  const label = hasOptions ? 'A note with your pick, or a free answer' : 'Reply';
+/** The words over the options. */
+export const PressOne = ({item}: {item: Item}) => (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">Press one to answer:</Text>;
+
+/** One's own words under the options, and the press that sends them. */
+export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; actions: Actions; text?: ComponentProps<'textarea'>}) {
+  const {isMobile} = useAppShellMobile();
+  const {draft = '', files = []} = kept;
+  const label = (item.ask.options?.length ?? 0) > 0 ? 'Or answer in your own words' : 'Your answer';
   return (
     <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
-      <Composer field={item.id} onSend={() => actions.send(item)} text={{'aria-label': label, placeholder: label, rows: 2, onChange: event => setCard(item.id, {draft: event.target.value})}} />
+      {/* The field has the same words as its name. */}
+      <Text type="supporting" color="secondary" display="block" aria-hidden="true">{label}</Text>
+      <div data-keep-seen="">
+        <Composer field={item.id} hasNoSend onSend={() => actions.send(item)} text={{'aria-label': label, rows: 2, ...text, onChange: event => setCard(item.id, {draft: event.target.value})}} />
+      </div>
       <Tick item={item} kept={kept} />
+      <HStack>
+        <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
+      </HStack>
     </VStack>
   );
 }
@@ -585,11 +599,14 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
       <Card data-card={id} data-open="" tabIndex={-1} padding={5} elevation={isMarked ? 'med' : 'none'} onKeyDown={cardKeys(item, kept, actions, pane)}>
         <VStack gap={4}>
           <VStack gap={2}>
-            <Heading level={2}>
-              <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
-                <PlainWords text={heading} />
-              </Link>
-            </Heading>
+            <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
+              <Heading level={2}>
+                <Link href={`#inbox/${encodeURIComponent(id)}`} type="inherit" weight="semibold" color="primary">
+                  <PlainWords text={heading} />
+                </Link>
+              </Heading>
+              <Blocks item={item} />
+            </HStack>
             <Who item={item} board={board} heading={heading} pane={pane} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
@@ -612,10 +629,11 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           {isPhone ? (
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
-            <>
+            <VStack gap={2}>
+              <PressOne item={item} />
               <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />
-            </>
+            </VStack>
           ) : (
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
@@ -751,6 +769,13 @@ export function InboxTab(props: TabProps) {
   return useAppShellMobile().isMobile ? <PhoneList {...props} /> : <Cards {...props} />;
 }
 
+/** The line under the title: what waits, by kind. */
+function summary(questions: number, goals: number, things: number) {
+  const parts = [(questions || !(goals || things)) && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`].filter(Boolean) as string[];
+  const said = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]!;
+  return `${said} ${questions + goals + things === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
+}
+
 function Cards({board, token, skew, askedAt, address}: TabProps) {
   const all = useMemo(() => board.inbox ?? [], [board]);
   const kept = useKept();
@@ -827,9 +852,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
               <Text color="secondary">
-                {onGoals.waiting
-                  ? `${waiting ? `${plural(waiting, 'question')} and ` : ''}${plural(onGoals.waiting, 'thing')} on goals ${waiting + onGoals.waiting === 1 ? 'waits' : 'wait'} for you.`
-                  : `${waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.`}
+                {summary(waiting, onGoals.proposed, onGoals.waiting)}
               </Text>
             )}
           </VStack>
@@ -858,6 +881,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         <VStack gap={4}>
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(take(now))}
+          {onGoals.cards}
           {section('Not urgent', take(later))}
           {onGoals.sections}
           {answered(take(sent))}

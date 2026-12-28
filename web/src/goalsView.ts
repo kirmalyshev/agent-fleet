@@ -22,6 +22,8 @@ export function brief(at: string, now: number): string {
   return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
 }
 export const ago = (at: string, now: number) => `${brief(at, now)} ago`;
+/** `brief` in words, for a sentence: "12 min", "3 h", "2 d". */
+export const spelled = (at: string, now: number) => brief(at, now).replace(/(?=[mhd]$)/, ' ').replace(/m$/, 'min');
 export const day = (at: string) => new Date(at).toLocaleString('en-GB', {day: 'numeric', month: 'short'});
 export const dayTime = (at: string) => new Date(at).toLocaleString('en-GB', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
 
