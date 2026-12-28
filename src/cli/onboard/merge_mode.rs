@@ -16,6 +16,7 @@ use crate::fleet_config::MergeMode;
 use crate::forge::{self, Forge};
 use crate::kill::Table;
 use crate::merge::rules::mode_of;
+use crate::mux::{T3Ledger, taken};
 use crate::state::State;
 use crate::writers::WRITERS_ON;
 use crate::{doctor, setup};
@@ -96,7 +97,10 @@ fn given_with(word: Option<&str>, on: bool) -> Result<Option<&'static str>> {
 /// Refuses an agent of a fleet that is there, its coordinator too. The program cannot prove who
 /// typed the flag; an agent of the fleet it knows.
 pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
-    let agent = remote_board::fleet_agent_here(ctx).await? || is_coordinator(ctx).await?;
+    // This machine's own files first: they answer without a hub.
+    let agent = no_persons_place(&ctx.paths.dir)
+        || remote_board::fleet_agent_here(ctx).await?
+        || is_coordinator(ctx).await?;
     match agent {
         true => Err(Halt::told(
             "an agent asked for another merge mode",
@@ -106,15 +110,17 @@ pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
     }
 }
 
+/// Whether this process sits in a chat of the fleet, or under the coordinator `setup` started.
+/// What cannot be read proves no person.
+fn no_persons_place(data: &Path) -> bool {
+    // `main` took the thread id out of the environment: only `seat::var` still knows it.
+    in_a_chat(data, crate::seat::var)
+        || crate::kill::table()
+            .and_then(|procs| under_coordinator(data, &procs, std::process::id()))
+            .unwrap_or(true)
+}
+
 async fn is_coordinator(ctx: &Ctx) -> Result<bool> {
-    let var = |key: &str| std::env::var(key).ok();
-    // Processes that cannot be read prove no person.
-    let Ok(procs) = crate::kill::table() else {
-        return Ok(true);
-    };
-    if coordinators_own(&ctx.paths.dir, var, &procs, std::process::id())? {
-        return Ok(true);
-    }
     if ctx.cli.me.is_none() && std::env::var_os("HERDR_ENV").is_none() {
         return Ok(false);
     }
@@ -122,17 +128,22 @@ async fn is_coordinator(ctx: &Ctx) -> Result<bool> {
     Ok(ctx.state().await?.coordinator() == Some(me.as_str()))
 }
 
-/// Whether `pid` belongs to a coordinator that no name in its environment tells of: the chat in
-/// T3 Code it sits in, or the program `setup` started for it in a pane, tmux's too.
-fn coordinators_own(
-    data: &Path,
-    var: impl Fn(&str) -> Option<String>,
-    procs: &Table,
-    pid: u32,
-) -> Result<bool> {
-    if crate::seat::coordinator_chat(data, var).is_some() {
-        return Ok(true);
-    }
+/// Whether `var` is the environment of a T3 Code chat that a file of the fleet names, whoever's
+/// it is: the seat, the taken chats or the ledger. A person's own chat is in none of them.
+fn in_a_chat(data: &Path, var: impl Fn(&str) -> Option<String>) -> bool {
+    let Some(thread) = var("T3CODE_THREAD_ID").filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    !matches!(taken::chat_here(data, var), taken::Shell::Neither)
+        || matches!(crate::seat::read(data), crate::seat::Read::Unreadable(_))
+        || matches!(taken::read(data), taken::Read::Unreadable(_))
+        || T3Ledger::load(&data.join("t3code-ledger.json"))
+            .map_or(true, |ledger| ledger.agent_in(&thread).is_some())
+}
+
+/// Whether `pid` runs under the program `setup` started for the coordinator in a pane, tmux's
+/// too: no name in its environment tells of it.
+fn under_coordinator(data: &Path, procs: &Table, pid: u32) -> Result<bool> {
     let made = Made::load(data)?;
     let program = made.pane(Role::Coordinator).and_then(|p| p.program);
     let Some(program) = program.filter(|p| p.alive()) else {
@@ -364,13 +375,14 @@ fn hosts(state: &State, here: &str, mine: &str, now: chrono::DateTime<chrono::Ut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Cli;
+    use crate::client::Paths;
 
-    /// Neither has a name in its environment that says who it is.
+    /// It has no name in its environment that says who it is.
     #[test]
-    fn a_coordinator_in_a_chat_or_in_a_pane_of_setups_is_known() {
+    fn a_coordinator_in_a_pane_of_setups_is_known() {
         use super::super::made::{MadePane, Proven};
         let dir = tempfile::tempdir().unwrap();
-        let nothing = |_: &str| None;
         let me = std::process::id();
         let proc = |ppid| crate::kill::Proc {
             ppid,
@@ -380,19 +392,8 @@ mod tests {
         };
         // 7 runs under this process, 9 beside it.
         let procs = Table::from([(7, proc(8)), (8, proc(me)), (me, proc(1)), (9, proc(1))]);
-        let is = |var: &dyn Fn(&str) -> Option<String>, pid| {
-            coordinators_own(dir.path(), var, &procs, pid).unwrap()
-        };
-        assert!(!is(&nothing, 7), "no record of a coordinator");
-
-        let seat = serde_json::json!({"version": 1, "attempt": "a", "state": "seated",
-            "session": "s", "program": "claude", "url": "http://127.0.0.1:1",
-            "token_file": "/none", "thread": "mcp:chat"});
-        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
-        let chat =
-            |of: &'static str| move |key: &str| (key == "T3CODE_THREAD_ID").then(|| of.to_string());
-        assert!(is(&chat("mcp:chat"), 9));
-        assert!(!is(&chat("mcp:of-a-person"), 9));
+        let is = |pid| under_coordinator(dir.path(), &procs, pid).unwrap();
+        assert!(!is(7), "no record of a coordinator");
 
         let mut made = Made::default();
         made.put(MadePane {
@@ -404,14 +405,98 @@ mod tests {
             typed: true,
         });
         made.save(dir.path()).unwrap();
-        assert!(is(&nothing, 7) && is(&nothing, me));
-        assert!(!is(&nothing, 9), "a person's own terminal");
+        assert!(is(7) && is(me));
+        assert!(!is(9), "a person's own terminal");
         // The pid was handed out again: that program is not the one setup started.
         let mut other = Proven::of(me).unwrap();
         other.started -= chrono::Duration::hours(1);
         made.panes[0].program = Some(other);
         made.save(dir.path()).unwrap();
-        assert!(!is(&nothing, 7));
+        assert!(!is(7));
+    }
+
+    const CHILD: &str = "AGENT_FLEET_TEST_MERGES_FROM";
+
+    /// The real way of `setup --merges`, after `main` took the thread id out of the environment.
+    /// That is once for a whole process, so each case has a process of its own.
+    #[tokio::test]
+    async fn a_chat_of_the_fleet_is_refused_and_a_persons_own_is_not() {
+        if let Some(data) = std::env::var_os(CHILD) {
+            // SAFETY: this process runs one test, and its other thread only waits for it.
+            unsafe { crate::seat::take_thread() };
+            assert!(std::env::var_os("T3CODE_THREAD_ID").is_none());
+            let cli = <Cli as clap::Parser>::try_parse_from(["agent-fleet", "setup"]).unwrap();
+            let paths = Paths { dir: data.into() };
+            match persons_alone(&Ctx { cli, paths }, "leads").await {
+                Ok(()) => println!("ANSWER let through"),
+                Err(e) if e.downcast_ref::<Halt>().is_some() => println!("ANSWER refused"),
+                Err(e) => println!("ANSWER error {e:#}"),
+            }
+            return;
+        }
+        let seat = serde_json::json!({"version": 1, "attempt": "a", "state": "seated",
+            "session": "s", "program": "claude", "url": "http://127.0.0.1:1",
+            "token_file": "/none", "thread": "chat"})
+        .to_string();
+        let taken = serde_json::json!({"version": 1, "chats": [{"name": "worker",
+            "session": "s", "program": "claude", "url": "http://127.0.0.1:1",
+            "token_file": "/none", "thread": "chat"}]})
+        .to_string();
+        // The root coordinator's entry: the seat does not have it, and no hub can be asked.
+        let ledger = serde_json::json!({"entries": [{"key": "k", "name": "coordinator",
+            "life": {"state": "open", "thread": "chat"}}]})
+        .to_string();
+        let (seat_at, taken_at) = (crate::seat::path(Path::new("")), taken::path(Path::new("")));
+        let ledger_at = Path::new("t3code-ledger.json").to_path_buf();
+        let all = [
+            (&seat_at, &seat),
+            (&taken_at, &taken),
+            (&ledger_at, &ledger),
+        ];
+        let broken = "{".to_string();
+        let mut cases = vec![(vec![], "chat", false, "let through")];
+        // Each file alone names it, or cannot be read.
+        for (at, text) in all {
+            cases.push((vec![(at, text)], "chat", false, "refused"));
+            cases.push((vec![(at, &broken)], "chat", false, "refused"));
+            // A terminal of the person, in no chat.
+            cases.push((vec![(at, &broken)], "", false, "let through"));
+        }
+        // A chat with a pane's mark too.
+        cases.push((vec![all[0]], "chat", true, "refused"));
+        // The person's own chat, beside those of the fleet.
+        cases.push((all.to_vec(), "of-a-person", false, "let through"));
+        for (files, thread, marked, wanted) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            for (at, text) in &files {
+                std::fs::write(dir.path().join(at), text).unwrap();
+            }
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .arg("cli::onboard::merge_mode::tests::a_chat_of_the_fleet_is_refused_and_a_persons_own_is_not")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                // clap builds every command on the stack of the test's thread.
+                .env("RUST_MIN_STACK", "16777216")
+                .env("HOME", dir.path())
+                .env("AGENT_FLEET_HOME", dir.path())
+                .env("AGENT_FLEET_CONFIG_DIR", dir.path())
+                .env(CHILD, dir.path());
+            if !thread.is_empty() {
+                again.env("T3CODE_THREAD_ID", thread);
+            }
+            if marked {
+                again.env(crate::seat::PANE_MARKS[0], "x");
+            }
+            let out = again.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                said.contains(&format!("ANSWER {wanted}")),
+                "{files:?} {thread:?}: {said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]
