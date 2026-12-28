@@ -5,15 +5,17 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::cli::ctx::Ctx;
-use crate::cli::goals::{connected_repos, projects, too_long, writers_project};
+use crate::cli::goals::{connected_repos, goal_id, projects, too_long, writers_project};
 use crate::cli::{Cmd, ProposalCmd};
 use crate::decide;
 use crate::event::{
     Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
-    ProjectOrdered, ProposalMade, TaskLinked,
+    ProjectOrdered, ProposalAccepted, ProposalDeclined, ProposalEnded, ProposalMade, TaskLinked,
 };
 use crate::presence::Life;
-use crate::state::{GoalPhase, Link, MAX_LINKS, State, is_lead_level, web_address};
+use crate::state::{
+    GoalPhase, Link, MAX_LINKS, ProposalMove, State, WorkProposalState, is_lead_level, web_address,
+};
 use crate::writers;
 
 /// The writer and the state a command is checked against. Not spooled: what cannot be checked
@@ -409,8 +411,127 @@ pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
             send(ctx, Envelope::new(me, &project, body)).await?;
             println!("proposal.made {name} in {project}");
         }
+        ProposalCmd::Accept { name, goal, task } => {
+            let goal = goal.as_deref().map(goal_id);
+            let task = task.as_deref().map(|t| ctx.task_id(t));
+            let (project, body) = accepted(&state, &me, name, goal, task)?;
+            let body = Known::ProposalAccepted(body);
+            send(ctx, Envelope::new(me, project, body)).await?;
+            println!(
+                "proposal.accepted {name}. Nothing starts by this: no goal, task or agent is made"
+            );
+        }
+        ProposalCmd::Decline { name, why } => {
+            let (project, body) = declined(&state, &me, name, why.as_deref())?;
+            let body = Known::ProposalDeclined(body);
+            send(ctx, Envelope::new(me, project, body)).await?;
+            println!("proposal.declined {name}");
+        }
+        ProposalCmd::End { name, outcome } => {
+            let (project, body) = ended(&state, &me, name, outcome)?;
+            let body = Known::ProposalEnded(body);
+            send(ctx, Envelope::new(me, project, body)).await?;
+            println!("proposal.ended {name}");
+        }
     }
     Ok(())
+}
+
+/// Whether `me` may take `step` on the proposal `name`: the person, the coordinator or any
+/// lead says what becomes of one, and the table of `WorkProposalState` which steps there are.
+fn may_decide(state: &State, me: &Actor, name: &str, step: ProposalMove<'_>) -> Result<String> {
+    let lead = (state.roles.get(&me.id)).is_some_and(|r| is_lead_level(r.level));
+    if !(root(state, me) || me.kind == ActorKind::Agent && lead) {
+        bail!("a lead or the coordinator decides a proposal");
+    }
+    let Some(p) = state.proposals.get(name) else {
+        bail!("no proposal {name}");
+    };
+    if p.state.next(&step).is_none() {
+        let now = match p.state {
+            WorkProposalState::Made => "not accepted yet: only an accepted one ends",
+            WorkProposalState::Accepted { .. } => {
+                "accepted already: what is left is `proposal end`"
+            }
+            WorkProposalState::Declined { .. } => "declined: what is proposed again is new",
+            WorkProposalState::Ended { .. } => "ended",
+        };
+        bail!("proposal {name} is {now}");
+    }
+    Ok(p.project.clone())
+}
+
+/// What `proposal accept` writes. What it names as becoming of it has to be there.
+fn accepted(
+    state: &State,
+    me: &Actor,
+    name: &str,
+    goal: Option<String>,
+    task: Option<String>,
+) -> Result<(String, ProposalAccepted)> {
+    let step = ProposalMove::Accept {
+        goal: goal.as_deref(),
+        task: task.as_deref(),
+        by: &me.id,
+        at: Utc::now(),
+    };
+    let project = may_decide(state, me, name, step)?;
+    if let Some(goal) = &goal
+        && !state.goals.contains_key(goal)
+    {
+        bail!("no {goal}");
+    }
+    let task = match task {
+        Some(t) => {
+            let id = state.renamed_to(&t).cloned().unwrap_or(t);
+            if !state.tasks.contains_key(&id) {
+                bail!("no {id}");
+            }
+            Some(id)
+        }
+        None => None,
+    };
+    let body = ProposalAccepted {
+        proposal: name.into(),
+        goal,
+        task,
+    };
+    Ok((project, body))
+}
+
+fn declined(
+    state: &State,
+    me: &Actor,
+    name: &str,
+    why: Option<&str>,
+) -> Result<(String, ProposalDeclined)> {
+    let step = ProposalMove::Decline {
+        why,
+        by: &me.id,
+        at: Utc::now(),
+    };
+    let project = may_decide(state, me, name, step)?;
+    let body = ProposalDeclined {
+        proposal: name.into(),
+        why: why.map(Into::into),
+    };
+    Ok((project, body))
+}
+
+fn ended(state: &State, me: &Actor, name: &str, outcome: &str) -> Result<(String, ProposalEnded)> {
+    let step = ProposalMove::End {
+        outcome,
+        at: Utc::now(),
+    };
+    let project = may_decide(state, me, name, step)?;
+    if outcome.trim().is_empty() {
+        bail!("say what came of it");
+    }
+    let body = ProposalEnded {
+        proposal: name.into(),
+        outcome: outcome.into(),
+    };
+    Ok((project, body))
 }
 
 #[cfg(test)]
@@ -681,5 +802,40 @@ mod tests {
         let again = why(proposed(&s, &agent(LEAD), work("faster", "other")));
         assert_eq!(again, "there is a proposal faster already");
         assert!(why(proposed(&s, &agent(LEAD), work("x", " "))).contains("name and words"));
+    }
+
+    #[test]
+    fn a_lead_or_the_coordinator_decides_a_proposal_along_its_table() {
+        let mut s = fleet();
+        for name in ["a", "b"] {
+            let body = proposed(&s, &agent(WORKER), work(name, "t")).unwrap();
+            says(&mut s, WORKER, Known::ProposalMade(body));
+        }
+        let worker = why(accepted(&s, &agent(WORKER), "a", None, None));
+        assert_eq!(worker, "a lead or the coordinator decides a proposal");
+        let early = why(ended(&s, &agent(LEAD), "a", "done"));
+        assert!(early.contains("not accepted yet"), "{early}");
+        let lost = why(accepted(&s, &agent(LEAD), "a", Some("goal:x".into()), None));
+        assert_eq!(lost, "no goal:x");
+
+        let goal = Some("goal:a".into());
+        let (_, body) = accepted(&s, &agent(LEAD), "a", goal, None).unwrap();
+        says(&mut s, LEAD, Known::ProposalAccepted(body));
+        let late = why(declined(&s, &agent(LEAD), "a", None));
+        assert!(late.contains("accepted already"), "{late}");
+        let (_, body) = ended(&s, &agent(ROOT), "a", "shipped").unwrap();
+        says(&mut s, ROOT, Known::ProposalEnded(body));
+        assert!(matches!(
+            s.proposals["a"].state,
+            WorkProposalState::Ended { .. }
+        ));
+
+        // Neither goal nor task: the fold takes it.
+        let (_, body) = accepted(&s, &agent(LEAD), "b", None, None).unwrap();
+        says(&mut s, LEAD, Known::ProposalAccepted(body));
+        assert!(matches!(
+            s.proposals["b"].state,
+            WorkProposalState::Accepted { .. }
+        ));
     }
 }

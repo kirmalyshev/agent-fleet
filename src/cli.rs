@@ -1600,6 +1600,28 @@ pub(crate) enum ProposalCmd {
         #[arg(long)]
         new_project: bool,
     },
+    /// Take a proposal: the coordinator or a lead. It starts nothing.
+    Accept {
+        name: String,
+        /// The goal it became.
+        #[arg(long)]
+        goal: Option<String>,
+        /// The task it became.
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Turn a proposal down: the coordinator or a lead.
+    Decline {
+        name: String,
+        /// At most 500 characters.
+        why: Option<String>,
+    },
+    /// Say what came of an accepted proposal: the coordinator or a lead.
+    End {
+        name: String,
+        /// At most 500 characters.
+        outcome: String,
+    },
 }
 
 #[derive(Subcommand)]
