@@ -3,6 +3,39 @@
 You use one AI coding program, or several. Here that program sets up agent-fleet for you. Does a
 fleet already run? Read [Use a fleet that already runs](USE.md).
 
+What you get, in two pictures:
+
+```text
+Who is who, and whom do I talk to?
+
++-------------+     +-------------+     +-------------+     +-------------+
+| You         |     | Coordinator |     | Leads       |     | Agents      |
+| say what    |     | shares the  |     | each leads  |     | do the      |
+| you want    | <-> | work out;   | <-> | one piece   | <-> | work, each  |
+|             |     | you talk to |     | of work     |     | in its own  |
+|             |     | it          |     |             |     | copy        |
++-------------+     +-------------+     +-------------+     +-------------+
+
+A question that only you can answer comes to your Inbox.
+In a small fleet there may be no leads: then the coordinator does the leads'
+part.
+```
+
+```text
+Where does it run, and who pays?
+
+  Your computer            More computers, if you   Outside
+                           like
+  ----------------------   ----------------------   ----------------------
+  - the hub keeps the      - each has a host and    - your own subscription
+    records                  agents of its own        to Claude, Codex or
+  - the host starts the                               another AI program
+    agents                                            pays for the agents'
+  - the board shows it                                work
+    all, in your browser                            - GitHub keeps your
+                                                      project
+```
+
 ## 1. Copy this
 
 Put your repository in place of `OWNER/NAME` and paste the text into your program: Claude Code,

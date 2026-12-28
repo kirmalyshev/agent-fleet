@@ -25,6 +25,22 @@ This page is for somebody who already works with Claude Code. You do not need to
 
 A goal is what should be true in the end, in your words.
 
+```text
+Who is who, and whom do I talk to?
+
++-------------+     +-------------+     +-------------+     +-------------+
+| You         |     | Coordinator |     | Leads       |     | Agents      |
+| say what    |     | shares the  |     | each leads  |     | do the      |
+| you want    | <-> | work out;   | <-> | one piece   | <-> | work, each  |
+|             |     | you talk to |     | of work     |     | in its own  |
+|             |     | it          |     |             |     | copy        |
++-------------+     +-------------+     +-------------+     +-------------+
+
+A question that only you can answer comes to your Inbox.
+In a small fleet there may be no leads: then the coordinator does the leads'
+part.
+```
+
 ## The way of a change
 
 1. An agent makes the change on a branch of its own: a copy of the work that leaves the main one
