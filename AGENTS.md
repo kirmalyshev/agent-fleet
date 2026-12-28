@@ -52,6 +52,10 @@
   own `target/` (`.agent-fleet/ready.sh`, #590: a shared target dir ran one tree's test binary in
   another and reported it green); retire removes it with the tree. Never set `CARGO_TARGET_DIR`
   (it overrides the tree's config) and never make another build dir.
+- What a change owes (onboarding, diagrams, statistics, analyses, docs, roll back and more) comes
+  from its files: `scripts/merge-gate.sh --owes` (`--owes <path>...` for a plan). A big change's
+  plan begins with the list, and the operator sees the finished answers once; a reviewer asks
+  whether each reason is true, not only there.
 - Before a commit: `cargo fmt` and the tests of what you changed, by name. The whole `cargo test`
   and clippy run on GitHub at every push; a change is ready when they are green there.
   `scripts/clippy-mac.sh` and what GitHub cannot show are run by hand.
