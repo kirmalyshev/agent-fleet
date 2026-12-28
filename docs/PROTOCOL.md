@@ -2372,7 +2372,7 @@ spawn, or a spawn nobody answered or that never booted for an hour. A lead with 
 requested or booting, or one the log knows nothing of, is still addressed. An agent that reported
 `MERGED` after it last worked (or every task it owns ended) has a task that ended: unless
 `auto_retire = false` the host asks the ordinary `retire.requested` itself (`rule: idle.task_ended`,
-#903), once per idle stretch, only while nothing keeps it (below; a queued or unread message to
+#903), once per idle stretch (`idle` and `done` are one rest, #2838), only while nothing keeps it (below; a queued or unread message to
 it keeps it) and only after its pane sat quiet for 5 min (#1390): the host reads the screen each
 pass, the input box must be readable (claude, codex, devin, agy) and empty, and any change on the
 screen through the box's lower rule starts the 5 min over, as does a restart of the host. So a

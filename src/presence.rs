@@ -10,6 +10,17 @@ use serde::{Deserialize, Serialize};
 use crate::event::AgentState;
 use crate::state::{Agent, State, Usage};
 
+/// Since when `old` rests or does what it does, once it is seen in `state` at `at`: `idle` and
+/// `done` are one rest (#2838), so a change between them keeps its start.
+fn since_after(old: &Agent, state: AgentState, at: DateTime<Utc>) -> DateTime<Utc> {
+    let rest = |s| matches!(s, AgentState::Idle | AgentState::Done);
+    if old.state == state || rest(old.state) && rest(state) {
+        old.since
+    } else {
+        at
+    }
+}
+
 /// How long an agent is down before it counts as gone: until then it may be back (a herdr
 /// restart, a pane at its shell).
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
@@ -202,10 +213,7 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                     .or_else(|| old.and_then(|a| a.kind.clone())),
                 pane: pane.map(str::to_string),
                 state: *state,
-                since: match old {
-                    Some(a) if a.state == *state => a.since,
-                    _ => *at,
-                },
+                since: old.map_or(*at, |a| since_after(a, *state, *at)),
                 worked: working
                     .then_some(*at)
                     .or_else(|| old.and_then(|a| a.worked)),
@@ -239,10 +247,8 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                 AgentState::Done => a.finished = Some(*at),
                 _ => {}
             }
-            if a.state != *state {
-                a.state = *state;
-                a.since = *at;
-            }
+            a.since = since_after(&a, *state, *at);
+            a.state = *state;
             Some(Up(a))
         }
         (Some(Up(a)), Move::Usage { session, usage }) if same(a, *session) => Some(Up(Agent {
@@ -1061,5 +1067,40 @@ mod tests {
             (a.since, a.worked, a.session.as_str()),
             (t(1), Some(t(9)), "B")
         );
+    }
+
+    /// #2838: `idle` and `done` are one rest, over a change and over a re-up; work ends it.
+    #[test]
+    fn idle_and_done_are_one_rest() {
+        let up = |state, at| Move::Up {
+            host: "h",
+            kind: None,
+            pane: None,
+            state,
+            session: "B",
+            at: t(at),
+        };
+        let run = |state, at| Move::Run {
+            session: None,
+            state,
+            bg_job: false,
+            at: t(at),
+        };
+        let since = |moves: Vec<Move>| {
+            let mut now = after(None, up(AgentState::Idle, 0));
+            for m in moves {
+                now = after(now.as_ref(), m);
+            }
+            let Some(Presence::Up(a)) = now else {
+                panic!("up");
+            };
+            a.since
+        };
+        use AgentState::{Blocked, Done, Idle, Unknown, Working};
+        assert_eq!(since(vec![run(Done, 1), run(Idle, 2)]), t(0));
+        assert_eq!(since(vec![run(Done, 1), up(Idle, 2)]), t(0), "a re-up");
+        for other in [Working, Blocked, Unknown] {
+            assert_eq!(since(vec![run(other, 1), run(Done, 2)]), t(2), "{other:?}");
+        }
     }
 }

@@ -142,6 +142,9 @@ fn exempt(c: &Config, id: &str, tree: Option<&str>) -> bool {
         .any(|e| e == short(id) || Some(e.as_str()) == base)
 }
 
+/// What `cleanup_missing` says of an agent whose rest is too short.
+pub(crate) const NOT_RESTED: &str = "it has not rested for 5 minutes";
+
 /// The proofs of the `task.ended` cleanup that the fleet state shows and `id` lacks (#2674);
 /// none: a lead's `retire` of it needs no card. The host proves the rest before the pane
 /// closes: its settings, the screen, the tree and the open PRs.
@@ -152,7 +155,7 @@ pub(crate) fn cleanup_missing(s: &State, id: &str, now: DateTime<Utc>) -> Vec<St
     let mut out = Vec::new();
     match a.state {
         AgentState::Idle | AgentState::Done if now - a.since < QUIET_BEFORE_RETIRE => {
-            out.push("it has not rested for 5 minutes".into());
+            out.push(NOT_RESTED.into());
         }
         // `ended_keeps` says that it works.
         AgentState::Idle | AgentState::Done | AgentState::Working => {}
