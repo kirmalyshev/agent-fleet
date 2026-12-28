@@ -794,11 +794,23 @@ pub async fn hand_off(
     extra: &str,
     cause: crate::handoff::Why,
 ) -> Result<()> {
-    hand_off_noting(host, state, old_spawn, sp, to, extra, cause, |_| Ok(())).await
+    hand_off_noting(
+        host,
+        state,
+        old_spawn,
+        sp,
+        to,
+        extra,
+        cause,
+        |_| Ok(()),
+        |_| {},
+    )
+    .await
 }
 
 /// [`hand_off`] with `note` told the request's id before the request is written, so that what
-/// it records is there when the request is carried out. Its error writes nothing.
+/// it records is there when the request is carried out. Its error writes nothing. `refused` is
+/// told the id of a request the hub refused, which is then not written.
 #[allow(clippy::too_many_arguments)]
 pub async fn hand_off_noting(
     host: &Host,
@@ -809,6 +821,7 @@ pub async fn hand_off_noting(
     extra: &str,
     cause: crate::handoff::Why,
     note: impl FnOnce(&str) -> Result<()>,
+    refused: impl FnOnce(&str),
 ) -> Result<()> {
     // `state` is the pass's snapshot; an earlier initiator of the same pass may have written
     // since. The replica has that write.
@@ -835,10 +848,16 @@ pub async fn hand_off_noting(
         Known::SpawnRequested(Box::new(req)),
     );
     note(&envelope.id)?;
+    let id = envelope.id.clone();
     match host.publish_outcome(envelope).await {
         crate::host::PublishOutcome::Written { .. } => Ok(()),
         // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
-        crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
+        crate::host::PublishOutcome::Refused(why) => {
+            refused(&id);
+            bail!("the handoff spawn.requested was not written: {why}")
+        }
+        // The answer may be what was lost: the request may be in the log.
+        crate::host::PublishOutcome::Unwritten(why) => {
             bail!("the handoff spawn.requested was not written: {why}")
         }
     }

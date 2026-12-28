@@ -55,6 +55,13 @@ fn mark(data: &Path, request: &str) -> std::io::Result<()> {
     std::fs::write(mark_of(data, request), "")
 }
 
+fn unmark(data: &Path, request: &str) {
+    let _ = std::fs::remove_file(mark_of(data, request));
+}
+
+/// A mark whose request the log still lacks after this long was never written.
+const UNWRITTEN: Duration = Duration::hours(1);
+
 /// Whether `request` is forced. A mark that cannot be read counts as there.
 fn marked(data: &Path, request: &str) -> bool {
     !matches!(std::fs::metadata(mark_of(data, request)),
@@ -131,14 +138,24 @@ impl Host {
         }
     }
 
-    /// Drops the mark of each request that was answered failed.
-    fn drop_failed_marks(&self, state: &State) {
+    /// Drops the mark of each request that was answered failed, and of each that was never
+    /// written.
+    fn drop_dead_marks(&self, state: &State, now: DateTime<Utc>) {
         if !any_marked(&self.cfg.data_dir) {
             return;
         }
-        for (id, sp) in &state.spawns {
-            if sp.result().is_some_and(|r| !r.ok) {
-                let _ = std::fs::remove_file(mark_of(&self.cfg.data_dir, id));
+        let Ok(marks) = std::fs::read_dir(self.cfg.data_dir.join("forced")) else {
+            return;
+        };
+        for entry in marks.flatten() {
+            let written = entry.metadata().and_then(|m| m.modified()).ok();
+            let id = entry.file_name();
+            let dead = match id.to_str().and_then(|id| state.spawns.get(id)) {
+                Some(sp) => sp.result().is_some_and(|r| !r.ok),
+                None => written.is_some_and(|at| now - DateTime::<Utc>::from(at) >= UNWRITTEN),
+            };
+            if dead {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -174,7 +191,7 @@ impl Host {
     /// One pass: at most one lead of this host is handed over.
     pub(super) async fn force_handovers(&self) {
         if let Ok(view) = self.view() {
-            self.drop_failed_marks(&view.state);
+            self.drop_dead_marks(&view.state, Utc::now());
         }
         let on = self.cfg.config_dir.as_deref().is_some_and(|d| {
             crate::fleet_config::coordinator_config(d).is_ok_and(|c| c.force_lead_handover)
@@ -219,6 +236,7 @@ impl Host {
                 note,
                 crate::handoff::Why::Worn,
                 |request| Ok(mark(data, request)?),
+                |request| unmark(data, request),
             )
             .await
             {
@@ -532,6 +550,25 @@ mod tests {
                 "{name}: {said:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_mark_goes_with_a_request_that_was_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = lead(
+            dir.path(),
+            &Case {
+                off: true,
+                ..Case::default()
+            },
+        )
+        .await;
+        let state = host.view().unwrap().state.clone();
+        mark(dir.path(), "01NEVERWRITTEN").unwrap();
+        host.drop_dead_marks(&state, Utc::now());
+        assert!(marked(dir.path(), "01NEVERWRITTEN"), "it may still arrive");
+        host.drop_dead_marks(&state, Utc::now() + Duration::hours(2));
+        assert!(!marked(dir.path(), "01NEVERWRITTEN"));
     }
 
     /// A person types after the request: no replacement is started. Then one types while the
