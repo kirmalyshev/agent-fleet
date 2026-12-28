@@ -40,6 +40,13 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Whether nothing the walk reads differs: what is there, and its newest write.
+    fn same_as(&self, other: &Found) -> bool {
+        (self.newest, self.entries, self.foreign) == (other.newest, other.entries, other.foreign)
+            && self.clones == other.clones
+            && self.trees == other.trees
+    }
+
     pub(super) fn new(uid: u32) -> Self {
         Found {
             uid,
@@ -316,6 +323,16 @@ pub async fn sweep_scratchpads(
                 continue;
             }
         };
+        // Those proofs take up to a minute: a last look right before the first delete (#2567).
+        let mut last = Found::default();
+        let as_proved = matches!(owned(configs, std::slice::from_ref(&id)).await, Ok(l) if l.is_empty())
+            && !kept_by_name(&pad)
+            && walk(&pad, &mut last).is_ok()
+            && last.same_as(&again);
+        if !as_proved {
+            keep(rep, &pad, Keep::plain("changed since the proof"));
+            continue;
+        }
         // Worktrees first, through git, so no repository elsewhere keeps a dead registration.
         if let Err((at, why)) = remove_trees(&again.trees, pr_head, rep).await {
             keep(rep, &at, why);
@@ -441,6 +458,44 @@ pub(super) mod tests {
         let repos = [r.root.parent().unwrap().join("connected")];
         sweep_scratchpads(&r.root, configs, &repos, probe, no_pr, &mut rep).await;
         rep
+    }
+
+    /// #2567: what is written, or kept by name, while the second proof runs keeps the
+    /// scratchpad. The PR lookup is the second proof's own on its second call.
+    #[tokio::test]
+    async fn a_write_during_the_second_proof_keeps_the_scratchpad() {
+        type Answer<'a> = std::pin::Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        fn writes<'a>(clone: &'a Path, _: &'a str) -> Answer<'a> {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            if CALLS.fetch_add(1, SeqCst) == 1 {
+                std::fs::write(clone.parent().unwrap().join("late.txt"), "x").unwrap();
+            }
+            Box::pin(async { Ok(true) })
+        }
+        fn keeps<'a>(clone: &'a Path, _: &'a str) -> Answer<'a> {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+            if CALLS.fetch_add(1, SeqCst) == 1 {
+                std::fs::write(clone.parent().unwrap().join(KEEP), "").unwrap();
+            }
+            Box::pin(async { Ok(true) })
+        }
+        for hook in [
+            writes as crate::sweep::PrHead,
+            keeps as crate::sweep::PrHead,
+        ] {
+            let r = rig();
+            let pad = r.pad.clone();
+            let clone = pad.join("c");
+            clone_at(&clone);
+            sh(&clone, &["commit", "-q", "--allow-empty", "-m", "local"]);
+            age(&pad);
+            let mut rep = Report::default();
+            let configs = std::slice::from_ref(&r.config);
+            sweep_scratchpads(&r.root, configs, &[], idle(), hook, &mut rep).await;
+            assert!(clone.exists(), "{rep:?}");
+            assert_eq!(rep.kept[0].2, "changed since the proof", "{rep:?}");
+        }
     }
 
     /// A connected checkout of two pushed commits, and then one that is not. The second commit

@@ -111,20 +111,50 @@ fn pointed_at(repo: &Path) -> Option<PathBuf> {
     Some(repo.join(text.trim().strip_prefix("gitdir:")?.trim()))
 }
 
+/// What [`common`] found. `Gone` alone says there is no repository any more (#2567).
+#[derive(Debug, PartialEq)]
+pub enum Common {
+    There(PathBuf),
+    Gone,
+    /// Out of reach or not understood: it may hold work.
+    Unread,
+}
+
 /// The git dir that holds the config and objects of the repository at `repo`: `.git`, or for a
-/// linked worktree the one it belongs to. `None`: it cannot be read.
-pub fn common_dir(repo: &Path) -> Option<PathBuf> {
+/// linked worktree the one it belongs to.
+pub fn common(repo: &Path) -> Common {
+    let failed = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => Common::Gone,
+        _ => Common::Unread,
+    };
     let dot = repo.join(".git");
-    if std::fs::metadata(&dot).ok()?.is_dir() {
-        return Some(dot);
+    match std::fs::metadata(&dot) {
+        Ok(m) if m.is_dir() => return Common::There(dot),
+        Ok(_) => {}
+        Err(e) => return failed(e),
     }
-    let gitdir = pointed_at(repo)?;
+    let text = match std::fs::read_to_string(&dot) {
+        Ok(text) => text,
+        Err(e) => return failed(e),
+    };
+    let Some(gitdir) = text.trim().strip_prefix("gitdir:") else {
+        return Common::Unread;
+    };
+    let gitdir = repo.join(gitdir.trim());
     let common = match std::fs::read_to_string(gitdir.join("commondir")) {
         Ok(c) => gitdir.join(c.trim()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir,
-        Err(_) => return None,
+        Err(_) => return Common::Unread,
     };
-    std::fs::canonicalize(common).ok()
+    std::fs::canonicalize(common).map_or_else(failed, Common::There)
+}
+
+/// The git dir [`common`] finds, when it can be read.
+pub fn common_dir(repo: &Path) -> Option<PathBuf> {
+    match common(repo) {
+        Common::There(dir) => Some(dir),
+        Common::Gone | Common::Unread => None,
+    }
 }
 
 /// The URL of every remote the config of `common` names.
@@ -177,8 +207,12 @@ const CHAIN: usize = 5;
 /// read could be. No remote, or only temp ones, is what tests leave. A repository begun by hand
 /// with no remote counts as that too.
 pub fn could_be_work(repo: &Path, temp: &[PathBuf]) -> bool {
-    // A worktree whose repository is gone: git can say nothing about its files.
-    common_dir(repo).is_some_and(|common| a_remote_of_work(&common, temp, CHAIN))
+    match common(repo) {
+        Common::There(dir) => a_remote_of_work(&dir, temp, CHAIN),
+        // A worktree whose repository is gone: git can say nothing about its files.
+        Common::Gone => false,
+        Common::Unread => true,
+    }
 }
 
 fn a_remote_of_work(common: &Path, temp: &[PathBuf], follow: usize) -> bool {
@@ -447,6 +481,23 @@ mod tests {
             let (_t, dir, clone) = with_clone(under);
             assert_eq!(find(&dir).found, [clone], "{under}");
         }
+    }
+
+    /// #2567: a worktree whose repository cannot be read could be work; one whose repository
+    /// is gone is not.
+    #[test]
+    fn a_worktree_of_an_unreadable_repository_could_be_work() {
+        let t = tempfile::tempdir().unwrap();
+        let tree = t.path().join("tree");
+        let gitdir = t.path().join("repo/.git/worktrees/tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(gitdir.join("commondir")).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        assert_eq!(common(&tree), Common::Unread);
+        assert!(could_be_work(&tree, &[]));
+        std::fs::remove_dir_all(t.path().join("repo")).unwrap();
+        assert_eq!(common(&tree), Common::Gone);
+        assert!(!could_be_work(&tree, &[]));
     }
 
     #[test]

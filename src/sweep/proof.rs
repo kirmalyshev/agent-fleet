@@ -249,11 +249,14 @@ impl Prover {
     /// A linked worktree is no copy: its commits live in its repository. What would go with its
     /// folder is what is not committed, and what git ignores.
     async fn judge_worktree(&mut self, dir: &Path) -> Verdict {
-        let common = repos::common_dir(dir);
+        // Two that cannot be read are not one repository.
+        let Some(common) = repos::common_dir(dir) else {
+            return Verdict::failing("its repository cannot be read");
+        };
         let checkout = self
             .checkouts
             .iter()
-            .find(|c| repos::common_dir(c).map(|d| real(&d)) == common);
+            .find(|c| repos::common_dir(c).is_some_and(|d| real(&d) == common));
         let Some(checkout) = checkout.cloned() else {
             return Verdict::failing("a worktree of no connected checkout");
         };
@@ -1578,7 +1581,7 @@ mod tests {
     async fn a_test_folders_repository_with_a_made_up_remote_goes_unless_a_checkout_has_it() {
         let f = Fixture::new();
         for (at, url) in [
-            (".tmpAbc/co", "https://github.com/o/r"),
+            (".tmpAbc123/co", "https://github.com/o/r"),
             ("forge/co", "http://127.0.0.1:1/team/app"),
         ] {
             put(
@@ -1592,7 +1595,7 @@ mod tests {
         let held = held_dirs(&f.base, "h")[0].0.clone();
         let got = f.settle(&held, no_pr).await;
         assert_eq!((got.kept.len(), got.rubbish), (1, 2), "{got:?}");
-        assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc").exists());
+        assert!(held.join(".tmpReal/.git").is_dir() && !held.join(".tmpAbc123").exists());
     }
 
     #[tokio::test]
