@@ -112,6 +112,9 @@ pub struct Version {
     /// The person said yes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
+    /// When the person said yes to it by `goal.accepted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
     /// The project lead's `goal.checked` of this version (#2823). A new version has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
@@ -544,6 +547,7 @@ impl Goal {
             at: words.at,
             why: words.why.clone(),
             accepted: false,
+            accepted_at: None,
             checked: None,
         });
         self.words = GoalWords {
@@ -905,6 +909,7 @@ impl State {
                     at: e.ts,
                     why: None,
                     accepted: false,
+                    accepted_at: None,
                     checked: None,
                 }],
                 start: e.re.clone(),
@@ -983,6 +988,7 @@ impl State {
                     g.words.persons = true;
                     if let Some(v) = g.versions.last_mut() {
                         v.accepted = true;
+                        v.accepted_at.get_or_insert(e.ts);
                     }
                 }
             }
