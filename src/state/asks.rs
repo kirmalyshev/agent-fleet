@@ -772,7 +772,7 @@ impl State {
             lines.into_iter().any(|l| parse_command_line(l).is_some())
         };
         let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
-        let allowed = |rule: &str| CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule));
+        let allowed = crate::decide::chat_may_close;
         // A question passed on needs no rule; one it does name is read as the card's is.
         let bad_rule = |ask: &Ask| {
             let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
@@ -806,7 +806,7 @@ impl State {
     /// Whether the ask `id` waits for a press on the board (#2173): `writer` may not close it
     /// with a chat answer. Its own ask and a question that waits on an agent never do. Else it
     /// does when the card (for a question passed on, the card that carries it) has a command to
-    /// run, comes from a host, or names no rule of `CHAT_RULES`.
+    /// run, comes from a host, or names no rule a chat may close (`decide::chat_may_close`).
     pub fn needs_press(&self, writer: &str, id: &str) -> bool {
         let open = |id: &str| match self.asks.get(id)? {
             AskState::Open(a)
@@ -829,9 +829,7 @@ impl State {
             .flat_map(|c| c.lines())
             .any(|l| parse_command_line(l).is_some());
         let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
-        command
-            || card.by.starts_with("host:")
-            || !CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule))
+        command || card.by.starts_with("host:") || !crate::decide::chat_may_close(rule)
     }
 
     /// Whether `writer` leads the work of the PR that `ask` calls too wide to converge. A host
@@ -1443,11 +1441,6 @@ impl State {
         }
     }
 }
-
-/// The rules under which a chat answer somebody else writes down may close a card (#2173): an
-/// allow list, so a rule of merge approval, deploy, money, deleting, sending outside or access,
-/// personal data, fleet settings, an unknown one and none all wait for a press. The names are `ask`'s (`cli/tasks.rs`).
-const CHAT_RULES: [&str; 2] = ["my lead cannot decide this", "product choice"];
 
 /// A command the operator is to run travels as a line of the ask's `context` (#1641), so it
 /// needs no event field: `$ <machine>: <command>`, or `$ <command>` written by hand. The board

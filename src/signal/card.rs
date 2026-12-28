@@ -23,6 +23,13 @@ use steps::steps;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
+fn reason() -> String {
+    format!(
+        "{REASON} A step that is not the operator's gets no card. {}",
+        crate::decide::whose_it_is()
+    )
+}
+
 const REASON: &str = "agent-fleet: your last message leaves the operator a step (a question, a `! <command>`, a request to act, an item of what waits for them) that has no card. Each step is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then say it in chat and name the card id beside that step. If its card is already open, name the id there (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
 
 /// The hook's stdout for a `Stop` that must not end the turn, else `None`.
@@ -46,7 +53,8 @@ pub async fn hook(
     let transcript = v["transcript_path"].as_str()?;
     tokio::time::timeout(BUDGET, async {
         let (agent, program) = super::who_with(host, var, Some(&paths.dir)).await?;
-        if program != "claude" {
+        // Where its `Stop` cannot be refused, the host tells it the same (`idle::tell_whose`).
+        if !crate::program::Program::of(&program).is_some_and(|p| p.stop_check) {
             return None;
         }
         let token = super::cli_token(paths, token_file)?;
@@ -55,7 +63,7 @@ pub async fn hook(
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
         uncarded(&state, &agent, message, &steps, &turn)
-            .then(|| json!({ "decision": "block", "reason": REASON }).to_string())
+            .then(|| json!({ "decision": "block", "reason": reason() }).to_string())
     })
     .await
     .ok()?
