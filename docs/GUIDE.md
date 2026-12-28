@@ -1113,6 +1113,19 @@ setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_t
 `[coordinator] force_lead_handover` the older host does not even start, and its hub runs on
 defaults, without phones.
 
+Once the older version is installed, and before you start its coordinator: the newer program
+renewed `coordinator.md` in the settings folder, if you never edited it. The new text has the
+coordinator start agents with `--estimate`, which 0.1.10 does not know, so it refuses those
+starts. If the file contains `--estimate`, move it aside and let the older version write its own:
+
+```sh
+mv coordinator.md coordinator.md.newer   # in the settings folder
+agent-fleet init                         # writes only the files that are missing
+```
+
+If you edited the file and put that passage in yourself, take only the passage out. `brief.md` can
+stay.
+
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
 new hub even for a task it already owns. The hub refolds the log on startup and keeps pre-attempt
