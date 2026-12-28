@@ -188,13 +188,16 @@ fn decisions_of(who: Who) -> String {
 pub fn whose_it_is(root: bool) -> String {
     let unsure = match root {
         // The root is the coordinator: it asks who runs the work.
-        true => "ask the lead of the work (`agent-fleet tell <lead> ASK <ref> \"<question>\"`)",
+        true => {
+            "ask the lead of the work (`agent-fleet tell <lead> ASK <ref> \"<question>\"`); where there is none, decide it and say what you decided;"
+        }
         false => "ask the coordinator (`agent-fleet tell coordinator ASK <ref> \"<question>\"`)",
     };
     format!(
-        "The operator decides only: {}; and a merge, a deploy or a rollout, unless the repository's rules say who does it. All else ({}) is a lead's: decide it, do it and say what you decided. Not sure: {unsure}, never the operator.",
+        "The operator decides only: {}; and a merge, a deploy or a rollout, unless the repository's rules say who does it. All else ({}) is a lead's: decide it, do it and say what you decided. Not sure: {unsure}{} never the operator.",
         decisions_of(Who::Person),
         decisions_of(Who::GoalLead),
+        if root { "" } else { "," },
     )
 }
 

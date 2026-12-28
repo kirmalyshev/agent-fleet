@@ -641,20 +641,18 @@ impl State {
         else {
             return Some(ANSWER_KEPT);
         };
-        let of = |key: &str| {
-            key.rsplit_once('#').is_some_and(|(repo, n)| {
-                n.parse()
-                    .is_ok_and(|n| self.refers_to_pr(reference, repo, n))
-            })
+        let Some((repo, pr)) = self.referred_pr(reference) else {
+            return Some(ANSWER_KEPT);
         };
-        if let Some((_, lifecycle)) = self.prs.iter().find(|(key, _)| of(key)) {
+        let key = Self::verdict_key(repo, pr);
+        if let Some(lifecycle) = self.prs.get(&key) {
             return match lifecycle {
                 crate::pr_lifecycle::PrLifecycle::Open(_) => None,
                 crate::pr_lifecycle::PrLifecycle::Ended(_) => Some(ANSWER_KEPT),
             };
         }
-        match self.pr_states.iter().find(|(key, _)| of(key)) {
-            Some((_, seen)) => match seen.state.state {
+        match self.pr_states.get(&key) {
+            Some(seen) => match seen.state.state {
                 PrPhase::Merged | PrPhase::Closed => Some(ANSWER_KEPT),
                 PrPhase::Open | PrPhase::Draft => None,
             },
@@ -1877,6 +1875,13 @@ mod tests {
                 assert!(!s.asks.contains_key(&card), "{rule} {reference} {end}");
             }
         }
+        // Where an issue and a pull request are numbered apart, `#7` names the issue: as any
+        // other card.
+        let (mut s, card) = answered("merge approval", "o/r#7", "answered");
+        ready(&mut s, 3);
+        s.numbers_apart.insert("o/r".into());
+        pr(&mut s, crate::event::PrPhase::Open, later);
+        assert!(!s.asks.contains_key(&card));
         // A pull request the state does not know: 30 days.
         let (mut s, card) = answered("merge approval", "o/r#8", "answered");
         pr(&mut s, crate::event::PrPhase::Open, later);

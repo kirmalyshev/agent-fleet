@@ -3439,7 +3439,9 @@ impl State {
                     AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
                     _ => return false,
                 };
-                (self.answer_kept_for(ask)).is_some_and(|kept| e.ts - since > kept)
+                // The age first: this runs on every event.
+                let age = e.ts - since;
+                age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
             })
             .map(|(id, _)| id.clone())
             .collect();
