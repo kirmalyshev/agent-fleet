@@ -772,6 +772,14 @@ impl Here<'_> {
         let mut req =
             handoff_request(state, &cfg, &cfg_dir, sp, to, extra, title, self.config_dir)?;
         canonicalize_worktree_at_writer(&mut req, self.host);
+        if let Some(level) = req.level {
+            req.brief = crate::roles::with_role(
+                req.brief,
+                level,
+                self.config_dir,
+                Some(checkout.as_path()),
+            )?;
+        }
         // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
         // through instead of a plain `handoff` that would fail (#779).
         handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;

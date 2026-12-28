@@ -4700,6 +4700,19 @@ The person-typed read runs only in a herdr pane, so under tmux or another multip
 ever handed over by force. A scratch host runs this pass. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
 the machine knows it (an older one refuses the whole file), and take it out before a rollback.
 
+### The text a role starts with
+
+An agent's brief is followed by three layers, put together at each start (`spawn`, a handover, a
+standing lead the host starts): the program's text for its role (`agents/implementer.md`,
+`goal-lead.md` for an implementation-lead, `project-lead.md` for a domain-lead), the operator's
+`rules.md` in the settings folder, and `.agent-fleet/rules.md` of the repository, read from its
+default branch alone (`origin/HEAD`, else the local `main` or `master`; never a working tree). A
+`rules.md` with only headings and comments says nothing. The coordinator's prompt is
+`coordinator.md` followed by the operator's `rules.md`. The layers are words to an agent; no guard
+moves. A host renews at start a `brief.md` or `coordinator.md` that is byte for byte a text once
+shipped; an edited copy stays in full force. `agent-fleet rules` says which copies were edited,
+and `rules --show <role>` prints a role's finished text.
+
 ### fleet.toml per key
 
 Each key is taken from the first that has it: the machine's section for the repository

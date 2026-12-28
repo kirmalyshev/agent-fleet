@@ -60,7 +60,7 @@ fn hash(text: &[u8]) -> String {
 
 /// The paragraphs, headings and list items of `text`, each as one line, so that rewrapping
 /// changes none.
-fn blocks(text: &str) -> Vec<String> {
+pub(crate) fn blocks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut block = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -178,6 +178,50 @@ pub fn leave_out(dir: &Path, name: &str, why: &str, by: &str, at: &str) -> Resul
             .with_context(|| format!("write {}", left_out_path(dir).display()))?;
     }
     Ok(new)
+}
+
+/// Writes the present text over each copy in `dir` that is byte for byte a text once shipped,
+/// so that nothing of the person's is in it (#2823), and returns one line for each.
+pub fn renew(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for copy in stale(dir).into_iter().filter(|s| s.behind == Behind::Old) {
+        let Some(text) = TEXTS.iter().find(|t| t.name == copy.name) else {
+            continue;
+        };
+        let tmp = copy.path.with_extension("renewing");
+        let written =
+            std::fs::write(&tmp, text.now).and_then(|()| std::fs::rename(&tmp, &copy.path));
+        out.push(match written {
+            Ok(()) => format!(
+                "{} was never edited: renewed to this program's text; {}",
+                copy.path.display(),
+                copy.after
+            ),
+            Err(e) => format!("{} was not renewed: {e}", copy.path.display()),
+        });
+    }
+    out
+}
+
+/// What `agent-fleet rules` says of the copy of each text in `dir`: its name, whether it was
+/// edited, and how many passages of the program's text an edited one lacks.
+pub fn copies(dir: &Path) -> Vec<(&'static str, bool, usize)> {
+    let stale = stale(dir);
+    TEXTS
+        .iter()
+        .map(|text| {
+            let found = stale.iter().find(|s| s.name == text.name);
+            let copy = std::fs::read_to_string(dir.join(text.name)).ok();
+            let edited = copy.is_some_and(|c| {
+                c != text.now && !text.history.lines().any(|l| l == hash(c.as_bytes()))
+            });
+            let lacks = match found.map(|s| &s.behind) {
+                Some(Behind::Lacks(n)) => *n,
+                _ => 0,
+            };
+            (text.name, edited, lacks)
+        })
+        .collect()
 }
 
 /// The copies in the config dir that are behind or do not read. A missing one is not: the
@@ -397,5 +441,19 @@ mod tests {
         assert!(untold(dir.path()).is_empty());
         let said = stale(dir.path());
         assert!(said[0].detail("default").starts_with("cannot be read"));
+    }
+
+    #[test]
+    fn only_a_copy_nobody_edited_is_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first text ever shipped is not at hand as bytes; a present one stays as it is.
+        std::fs::write(dir.path().join("brief.md"), crate::setup::BRIEF).unwrap();
+        std::fs::write(dir.path().join("coordinator.md"), "mine").unwrap();
+        assert!(renew(dir.path()).is_empty());
+        let kept = std::fs::read_to_string(dir.path().join("coordinator.md")).unwrap();
+        assert_eq!(kept, "mine");
+        let lines = copies(dir.path());
+        assert_eq!((lines[0].0, lines[0].1), ("brief.md", false));
+        assert!(lines[1].1 && lines[1].2 > 0, "{lines:?}");
     }
 }
