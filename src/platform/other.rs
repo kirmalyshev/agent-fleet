@@ -226,6 +226,11 @@ pub(crate) mod groups {
     }
 }
 
+/// Not asked here: the device alone tells a mount.
+pub fn mount_id(_: BorrowedFd<'_>) -> Option<u64> {
+    None
+}
+
 pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::PermissionDenied.into())
 }
