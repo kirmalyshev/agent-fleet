@@ -75,6 +75,8 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
             found
                 .iter()
                 .filter(|d| d.held.is_some() || d.note.is_some())
+                // Nothing is decided by `[decide]` yet, so nothing of it is held to settle.
+                .filter(|d| !d.key.starts_with("decide."))
                 .map(|d| {
                     // What settles it: a value in the machine's section is read before the
                     // repository's, so writing into the repository's changes nothing there.
@@ -112,7 +114,7 @@ fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec
         src.parse::<toml::Table>()
             .is_ok_and(|t| t.contains_key("decide"))
     };
-    let said = "[decide] is read and has no effect in this release";
+    let said = "[decide] has no effect in this release: who decides what stays as it is today";
     let wide = std::fs::read_to_string(machine.join("fleet.toml")).is_ok_and(sets);
     let mut out: Vec<Finding> = (wide.then(|| finding("fleet-rules", "decide", said.into())))
         .into_iter()
@@ -180,6 +182,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_held_decide_key_is_said_once_as_without_effect() {
+        let (machine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(
+            machine.path().join("fleet.toml"),
+            "[decide]\ndeploy = \"you\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(repo.path().join(".agent-fleet")).unwrap();
+        let theirs =
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[decide]\ndeploy = \"lead\"\n";
+        std::fs::write(repo.path().join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let checkouts = BTreeMap::from([("o/r".to_string(), repo.path().to_path_buf())]);
+        let found = held_rule_findings(&checkouts, machine.path());
+        assert!(
+            found.iter().all(|f| !f.detail.contains("settle")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f.detail.contains("no effect")),
+            "{found:?}"
+        );
+    }
 
     #[test]
     fn the_report_names_what_a_repositorys_file_gains_and_what_it_is_kept_from() {
