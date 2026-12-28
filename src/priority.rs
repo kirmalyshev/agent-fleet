@@ -1,6 +1,6 @@
 //! One order for what waits (#2823 part 9): the heavy queue, the spawn queue, merges and offers.
 //! First a merge gate, then what has waited `CEILING_S`, then reviewers, then the place of the
-//! work in the order of goals and tasks (#2576); ties by age. It only picks who goes next:
+//! work in the order of projects, goals and tasks (#2576); ties by age. It only picks who goes next:
 //! nothing that runs is stopped.
 //!
 //! The rank is pure (`key`, `places`, `ranks`). The heavy queue is local and asks no hub, so a
@@ -68,14 +68,48 @@ pub fn key(rank: Rank, since: i64, now: i64) -> Key {
     (!gate, !long, class, place, since)
 }
 
+/// Room for one project's tasks in a place, so that a project's place goes before a goal's.
+const PER_PROJECT: usize = 1_000_000;
+
+/// Where `project` stands among the placed ones (`project.ordered`); the others stand after
+/// them, together, and so go by their goals and by age.
+fn project_at(s: &State, project: &str) -> usize {
+    let at = s.project_order.iter().position(|p| p.id == project);
+    at.unwrap_or(s.project_order.len())
+}
+
 /// Each open task of a goal: its place over the whole hub, and its goal's number there.
+/// Projects first, then the order of goals and of their tasks.
 pub fn places(s: &State) -> BTreeMap<&str, (usize, usize)> {
-    let goals = s.in_order().into_iter().enumerate();
+    let mut goals = s.in_order();
+    // Stable: inside a project the goals keep their order.
+    let of = |goal: &str| s.goals.get(goal).map_or("", |g| g.project.as_str());
+    goals.sort_by_key(|(goal, _)| project_at(s, of(goal)));
     goals
-        .flat_map(|(n, (_, tasks))| tasks.into_iter().map(move |t| (n + 1, t)))
+        .into_iter()
         .enumerate()
-        .map(|(at, (n, t))| (t, (at, n)))
+        .flat_map(|(n, (goal, tasks))| {
+            let project = project_at(s, of(goal));
+            tasks.into_iter().map(move |t| (project, n + 1, t))
+        })
+        .enumerate()
+        .map(|(at, (project, n, t))| (t, (project * PER_PROJECT + at, n)))
         .collect()
+}
+
+/// The place of `task` of `project`: a goal's by `places`; one on no goal stands last in its
+/// project when that one is placed, else it has none.
+pub fn place_of(
+    s: &State,
+    places: &BTreeMap<&str, (usize, usize)>,
+    task: &str,
+    project: &str,
+) -> Option<usize> {
+    let on_goal = places.get(task).map(|p| p.0);
+    on_goal.or_else(|| {
+        let at = project_at(s, project);
+        (at < s.project_order.len()).then(|| at * PER_PROJECT + PER_PROJECT - 1)
+    })
 }
 
 /// The ranks of the agents of `host` and of the open pull requests.
@@ -85,9 +119,9 @@ pub fn ranks(s: &State, host: &str) -> Ranks {
     // The best place among the tasks an agent holds.
     let mut held: BTreeMap<&str, usize> = BTreeMap::new();
     for (id, t) in &s.tasks {
-        if let (Some(owner), Some((at, _))) = (t.owner(), places.get(id.as_str())) {
-            let best = held.entry(owner).or_insert(*at);
-            *best = (*best).min(*at);
+        if let (Some(owner), Some(at)) = (t.owner(), place_of(s, &places, id, &t.project)) {
+            let best = held.entry(owner).or_insert(at);
+            *best = (*best).min(at);
         }
     }
     for (id, a) in &s.agents {
@@ -231,6 +265,21 @@ mod tests {
             ("b".into(), rank(Class::Review, None)),
         ]);
         assert_eq!(load(dir.path()), want);
+    }
+
+    #[test]
+    fn a_placed_project_goes_first_also_with_work_on_no_goal() {
+        let mut s = State::default();
+        assert_eq!(place_of(&s, &places(&s), "task:b/1", "b"), None);
+        s.project_order = ["b", "a"]
+            .map(|id| crate::state::Place {
+                id: id.into(),
+                person: true,
+            })
+            .into();
+        let at = |p: &str| place_of(&s, &BTreeMap::new(), "task:x/1", p);
+        assert!(at("b") < at("a"));
+        assert_eq!(at("c"), None);
     }
 
     #[test]

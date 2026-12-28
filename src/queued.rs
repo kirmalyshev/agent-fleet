@@ -234,8 +234,9 @@ pub(crate) fn ordered<'a>(
 ) -> Vec<(&'a String, &'a Queued)> {
     let places = priority::places(s);
     let key = |q: &Queued| {
-        let task = (q.request.target.rsplit_once('#'))
-            .and_then(|(repo, n)| Some(crate::state::task_id(repo, n.parse().ok()?)));
+        let target = q.request.target.as_str();
+        let (repo, issue) = target.rsplit_once('#').unwrap_or((target, ""));
+        let task = (issue.parse().ok()).map(|n| crate::state::task_id(repo, n));
         let args = &q.request.args;
         let reviewer = args.iter().any(|a| a == "--profile=reviewer")
             || args.windows(2).any(|w| w == ["--profile", "reviewer"]);
@@ -244,7 +245,12 @@ pub(crate) fn ordered<'a>(
                 true => Class::Review,
                 false => Class::Work,
             },
-            place: task.and_then(|t| places.get(t.as_str()).map(|p| p.0)),
+            place: priority::place_of(
+                s,
+                &places,
+                task.as_deref().unwrap_or_default(),
+                crate::state::task_project(repo),
+            ),
         };
         priority::key(rank, q.since.timestamp(), now.timestamp())
     };

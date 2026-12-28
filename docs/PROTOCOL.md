@@ -1803,7 +1803,9 @@ It picks who goes next and stops nothing that runs.
   `reviewer` profile.
 - `merge --batch` keeps `Fixes-main` first and `--only`'s own order; after them the order
   stands before the age of the `READY`.
-- Projects have no order yet: they go by age.
+- Projects come before goals: those placed by `project.ordered` in their order, the others
+  after them. Work on no goal stands last in its project when the project is placed, and has no
+  place otherwise.
 - `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
   changes nothing: `goal order` and `task order` do.
 
