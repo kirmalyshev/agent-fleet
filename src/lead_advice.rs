@@ -162,7 +162,7 @@ fn open_task_of(s: &State, lead: &str, team: &[&str]) -> bool {
 fn idle_since(s: &State, lead: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let team = reports(s, lead);
     // A named project lead is needed while it has nobody under it (#2823).
-    let project = s.project_leads.values().any(|l| l == lead);
+    let project = (s.project_leads.keys()).any(|p| s.project_lead(p).as_deref() == Some(lead));
     if s.is_root(lead) || project || !team.is_empty() || open_task_of(s, lead, &team) {
         return None;
     }

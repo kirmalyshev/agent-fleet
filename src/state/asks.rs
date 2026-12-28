@@ -40,7 +40,7 @@ pub struct Ask {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
     /// How far the reminders of the one it waits on are (#1750, #2823).
-    #[serde(flatten, with = "reminder_wire")]
+    #[serde(flatten, default, with = "reminder_wire")]
     #[schemars(with = "reminder_wire::Wire")]
     pub reminder: Reminder,
     pub since: DateTime<Utc>,

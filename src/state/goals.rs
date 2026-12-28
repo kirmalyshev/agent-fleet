@@ -926,14 +926,15 @@ impl State {
 
     /// Who checks the proposed goal before the person's yes (#2823): the named lead of its
     /// project. `None` where nobody is named, or the goal's own lead is that one.
-    pub fn goal_checker(&self, goal: &Goal) -> Option<&str> {
-        let lead = self.project_leads.get(&goal.project)?;
-        (goal.answers.lead() != Some(lead.as_str())).then_some(lead)
+    pub fn goal_checker(&self, goal: &Goal) -> Option<String> {
+        let lead = self.project_lead(&goal.project)?;
+        let own = goal.answers.lead().map(|l| self.running_now(l));
+        (own.as_ref() != Some(&lead)).then_some(lead)
     }
 
     /// Only the goal's checker checks it, the version that stands, once.
     fn goal_checked(&mut self, e: &Event, d: &crate::event::GoalChecked) {
-        let lead = |g: &Goal| self.goal_checker(g) == Some(e.actor.id.as_str());
+        let lead = |g: &Goal| self.goal_checker(g).as_deref() == Some(e.actor.id.as_str());
         if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(lead) {
             return;
         }
