@@ -199,6 +199,8 @@ pub(crate) struct Candidate {
     alone: bool,
     /// Its place in `--only`; 0 without one.
     at: usize,
+    /// The place of its work in the order of goals and tasks (`priority`); `usize::MAX` without.
+    place: usize,
     /// The files it changes.
     files: Vec<String>,
     reducer: Reducer,
@@ -273,11 +275,14 @@ pub(crate) async fn gather(
         }
     }))
     .await;
+    let ranks = crate::priority::ranks(state, "");
     let mut ready = Vec::new();
     for (place, (n, answer)) in asked.iter().zip(answers).enumerate() {
         match answer {
             Ok(mut c) => {
                 c.at = if only.is_empty() { 0 } else { place };
+                let key = State::verdict_key(s.repo, *n);
+                c.place = ranks.get(&key).and_then(|r| r.place).unwrap_or(usize::MAX);
                 ready.push(c);
             }
             Err(e) => say(format!("#{n} left out: {e:#}")),
@@ -401,7 +406,7 @@ fn one_page(
     stale: &BTreeSet<u64>,
     say: &(dyn Fn(String) + Sync),
 ) -> (Vec<Candidate>, Vec<Candidate>) {
-    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
+    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.place, c.ready, c.pr));
     let flight = ready
         .iter()
         .find(|c| {
@@ -514,8 +519,8 @@ async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
     }
 }
 
-/// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
-/// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a
+/// The order and the cut: `Fixes-main` first, then as `--only` named them, then the order of
+/// goals and tasks (`priority`), then the oldest READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a
 /// batch of its own when it is first, else waits. At most one changes a built file: two built
 /// files that merge without a conflict may match no source. Any number change the reducer: the
 /// gate replays once over the stack, and a difference no body names halves the stack until its
@@ -531,7 +536,7 @@ fn order(
         next: Vec::new(),
         after: None,
     };
-    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
+    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.place, c.ready, c.pr));
     // While main is red: one fix of it, and what no red of it concerns.
     let mut fix = None;
     let before = ready.len();
@@ -700,6 +705,7 @@ async fn candidate(
     let updated = super::verdict(s.repo, n, Some(state))
         .is_ok_and(|(read, _)| !read.eq_ignore_ascii_case(&sha));
     Ok(Candidate {
+        place: usize::MAX,
         pr: n,
         sha,
         base: view.base,
@@ -1629,6 +1635,7 @@ esac
     #[test]
     fn an_updated_pr_whose_checks_run_holds_the_others_with_built_files() {
         let c = |pr: u64, file: &str, updated, waits: bool| Candidate {
+            place: usize::MAX,
             pr,
             sha: String::new(),
             base: "main".into(),
@@ -1939,6 +1946,7 @@ esac
     #[test]
     fn the_order_is_the_fix_then_the_oldest_and_some_prs_go_alone() {
         let c = |pr, ago: i64, fixes_main, alone| Candidate {
+            place: usize::MAX,
             pr,
             sha: String::new(),
             base: "main".into(),
@@ -1964,6 +1972,10 @@ esac
         };
         assert_eq!(prs(order(all(), 4, &[], &quiet)), [2, 1]);
         assert_eq!(prs(order(all(), 1, &[], &quiet)), [2]);
+        // The place in the order of goals goes before the older READY.
+        let mut placed = all();
+        placed[0].place = 0;
+        assert_eq!(prs(order(placed, 1, &[], &quiet)), [1]);
         let mut first_alone = all();
         first_alone[2].ready = Utc::now() - chrono::Duration::hours(1);
         assert_eq!(prs(order(first_alone, 4, &[], &quiet)), [3]);
@@ -1980,6 +1992,7 @@ esac
     #[test]
     fn only_names_the_order_and_one_pr_changes_a_built_file_and_the_reducers_are_said() {
         let c = |pr, at, file: &str| Candidate {
+            place: usize::MAX,
             pr,
             sha: String::new(),
             base: "main".into(),

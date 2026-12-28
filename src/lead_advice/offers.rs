@@ -10,6 +10,7 @@ use super::{Lead, Status, for_work, leads, load, name};
 use crate::event::{Level, TaskState};
 use crate::fleet_config::LeadLimits;
 use crate::presence::Life;
+use crate::priority;
 use crate::state::{ANSWERS_KEPT, GoalPhase, State, Task};
 
 /// How long a lead is free before work is offered to it.
@@ -147,19 +148,6 @@ fn takes(s: &State, l: &Lead, now: DateTime<Utc>) -> bool {
         })
 }
 
-/// Where a task of a goal stands in the one order: its place over the whole hub, and its goal's
-/// number there.
-type Places<'a> = BTreeMap<&'a str, (usize, usize)>;
-
-fn places(s: &State) -> Places<'_> {
-    let goals = s.in_order().into_iter().enumerate();
-    goals
-        .flat_map(|(n, (_, tasks))| tasks.into_iter().map(move |t| (n + 1, t)))
-        .enumerate()
-        .map(|(at, (n, t))| (t, (at, n)))
-        .collect()
-}
-
 /// The work of `l`'s repositories among `tasks`, the one to give first: on an open goal, its own
 /// goals before others', each in the order of goals and tasks (#2576); then work on no goal, what
 /// matches the lead's domain or areas first, then the newest.
@@ -167,7 +155,7 @@ fn best(
     s: &State,
     l: &Lead,
     tasks: &[(&str, &Task)],
-    places: &Places<'_>,
+    places: &BTreeMap<&str, (usize, usize)>,
 ) -> Option<(String, String, String, Option<usize>)> {
     let in_repos = |id: &str, t: &Task| {
         let linked = t.url.as_deref().unwrap_or_default().to_lowercase();
@@ -234,7 +222,7 @@ pub fn offers(
         .filter(|l| !told.contains(&l.id) && takes(s, l, now))
         .collect();
     free.sort_by_key(|l| free_since(s, &l.id, now));
-    let places = places(s);
+    let places = priority::places(s);
     let mut offers = Vec::new();
     for l in free {
         let Some((task, title, why, goal_no)) = best(s, &l, &tasks, &places) else {

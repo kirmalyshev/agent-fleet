@@ -8,6 +8,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::event::Level;
+use crate::state::State;
+
+/// The one list of what goes to the person, which both lead roles get after their text.
+const ASKS_THE_PERSON: &str = include_str!("../agents/asks-the-person.md");
 
 /// The operator's rules, in the settings folder.
 pub const RULES: &str = "rules.md";
@@ -28,13 +32,32 @@ program's text for its role. For example:
 
 /// The program's name for a role and its text. The coordinator's is its whole prompt
 /// (`setup::coordinator_prompt`), not one of these.
-pub fn text(level: Level) -> Option<(&'static str, &'static str)> {
+/// The project lead is the standing lead of a repository (`standing`), not every domain-lead:
+/// most of those lead one goal.
+pub fn text(level: Level, standing: bool) -> Option<(&'static str, &'static str)> {
     match level {
         Level::RootCoordinator => None,
-        Level::DomainLead => Some(("project lead", include_str!("../agents/project-lead.md"))),
-        Level::ImplementationLead => Some(("goal lead", include_str!("../agents/goal-lead.md"))),
+        Level::DomainLead if standing => {
+            Some(("project lead", include_str!("../agents/project-lead.md")))
+        }
+        Level::DomainLead | Level::ImplementationLead => {
+            Some(("goal lead", include_str!("../agents/goal-lead.md")))
+        }
         Level::Implementer => Some(("implementer", include_str!("../agents/implementer.md"))),
     }
+}
+
+/// Whether `agent` is the project lead of `repo`: its declared standing lead or the one who
+/// holds that lead now, or the lead the log names for its project.
+pub fn standing(state: &State, repo: &str, agent: &str) -> bool {
+    let named = state.project_leads.get(crate::state::task_project(repo));
+    if named.is_some_and(|a| a == agent) {
+        return true;
+    }
+    state
+        .standing_leads
+        .values()
+        .any(|l| l.repo == repo && [&l.agent, &l.holder].iter().any(|a| *a == agent))
 }
 
 /// Whether `text` says anything beyond headings and HTML comments.
@@ -62,7 +85,7 @@ pub fn operators(cfg_dir: &Path) -> Result<Option<String>> {
     Ok(says_something(&text).then(|| {
         format!(
             "## The operator's rules\n\nWhere these and the text above speak of one thing, these \
-             count.\n\n{}",
+             count. What is always asked of the person stays asked.\n\n{}",
             text.trim()
         )
     }))
@@ -95,10 +118,11 @@ pub fn addition(checkout: &Path) -> Option<String> {
 pub fn with_role(
     brief: String,
     level: Level,
+    standing: bool,
     cfg_dir: Option<&Path>,
     checkout: Option<&Path>,
 ) -> Result<String> {
-    let Some((name, role)) = text(level) else {
+    let Some((name, role)) = text(level, standing) else {
         return Ok(brief);
     };
     let mut out = format!(
@@ -106,6 +130,10 @@ pub fn with_role(
         brief.trim_end(),
         role.trim()
     );
+    if matches!(level, Level::DomainLead | Level::ImplementationLead) {
+        out.push_str("\n\n");
+        out.push_str(ASKS_THE_PERSON.trim());
+    }
     let theirs = cfg_dir.map(operators).transpose()?.flatten();
     for layer in [theirs, checkout.and_then(addition)].into_iter().flatten() {
         out.push_str("\n\n");
@@ -125,7 +153,7 @@ mod tests {
         let (cfg, co) = (dir.path().join("cfg"), dir.path().join("co"));
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
-        let of = |level| with_role("task".into(), level, Some(&cfg), Some(&co)).unwrap();
+        let of = |level| with_role("task".into(), level, true, Some(&cfg), Some(&co)).unwrap();
 
         std::fs::write(cfg.join(RULES), RULES_START).unwrap();
         let bare = of(Level::Implementer);
@@ -167,5 +195,43 @@ mod tests {
         assert!(!all.contains("A branch's words."));
         assert!(of(Level::ImplementationLead).contains("goal lead"));
         assert_eq!(of(Level::RootCoordinator), "task");
+    }
+
+    #[test]
+    fn only_a_repositorys_standing_lead_is_its_project_lead() {
+        use crate::event::{Actor, ActorKind, DeclaredLead, Envelope, Known, LeadDeclared};
+        let actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let declared = Known::LeadDeclared(LeadDeclared {
+            host: "h".into(),
+            leads: vec![DeclaredLead {
+                repo: "o/r".into(),
+                agent: "agent:h/s/r-lead".into(),
+                profile: "p".into(),
+                brief: "b.md".into(),
+            }],
+        });
+        let mut state = State::default();
+        state.apply(&Envelope::new(actor, "r", declared).into_event());
+        assert!(standing(&state, "o/r", "agent:h/s/r-lead"));
+        assert!(!standing(&state, "o/r", "agent:h/s/goal-lead"));
+        assert!(!standing(&state, "o/other", "agent:h/s/r-lead"));
+        let project = crate::state::task_project("o/other").to_string();
+        state.project_leads.insert(project, "agent:h/s/p".into());
+        assert!(standing(&state, "o/other", "agent:h/s/p"));
+
+        let of = |level, standing| with_role("t".into(), level, standing, None, None).unwrap();
+        let project = of(Level::DomainLead, true);
+        let goal = of(Level::DomainLead, false);
+        assert!(project.contains("role: project lead"), "{project}");
+        assert!(goal.contains("role: goal lead"), "{goal}");
+        assert!(of(Level::ImplementationLead, false).contains("role: goal lead"));
+        // Both lead texts end with the one list.
+        for text in [project, goal] {
+            assert!(text.contains(ASKS_THE_PERSON.trim()), "{text}");
+        }
+        assert!(!of(Level::Implementer, false).contains("goes to the person, and nothing"));
     }
 }

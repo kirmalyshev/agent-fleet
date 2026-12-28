@@ -451,7 +451,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .state()
                 .await
                 .ok()
-                .and_then(|s| queued::place(&s, &id))
+                .and_then(|s| queued::place(&s, &id, chrono::Utc::now()))
                 .map_or_else(String::new, |p| format!(", place {p}"));
             println!(
                 "queued {target_ref} ({id}{place}): {reason}; {} retries it for up to 2 h (`agent-fleet unqueue {id}` drops it)",
@@ -551,7 +551,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     };
     // The role's text, the operator's rules and the repository's addition (#2823).
     let checkout = crate::fleet_config::registered(&machine)?.remove(&repo);
-    let brief = crate::roles::with_role(brief, d.level, Some(&machine), checkout.as_deref())?;
+    let brief = crate::roles::with_role(
+        brief,
+        d.level,
+        crate::roles::standing(&state, &repo, &agent),
+        Some(&machine),
+        checkout.as_deref(),
+    )?;
     // Said after a brief of the spawner's own too: it may not know.
     let brief = match crate::forge::to_ask(&repo) {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {

@@ -563,7 +563,7 @@ HOSTS
             "QUEUED", "TARGET", "HOST", "FOR", "BY"
         );
         for (id, q) in s.queued.iter().filter(|(_, q)| q.phase.open()) {
-            let place = crate::queued::place(s, id).unwrap_or(0);
+            let place = crate::queued::place(s, id, now).unwrap_or(0);
             let _ = writeln!(
                 out,
                 "{id:<28} {:<16} {:<10} {:>7}  {:<12} {}",
