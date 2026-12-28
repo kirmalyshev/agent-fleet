@@ -64,14 +64,17 @@ function Group({title, count, mark, children}: {title: string; count?: number; m
   );
 }
 
-function Row({to, mark, state, label, description, since}: {to: string; mark: Mark; state: string; label: string; description: ReactNode; since?: string}) {
+const ARROW = <Icon icon={ChevronRight} color="secondary" />;
+
+/** `opens`: a line of "Needs you", drawn with an arrow. */
+function Row({to, mark, state, label, description, since, opens}: {to: string; mark: Mark; state: string; label: string; description: ReactNode; since?: string; opens?: boolean}) {
   return (
     <ListItem
       href={to}
       startContent={<StateMark state={mark} label={state} />}
       label={<Text display="block" weight="medium" textWrap="wrap" wordBreak="break-word"><PlainWords text={label} /></Text>}
       description={<Text type="supporting" color="secondary" display="block" wordBreak="break-word">{description}</Text>}
-      endContent={since ? <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{since}</Text> : undefined}
+      endContent={since ? <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{since}</Text> : opens ? ARROW : undefined}
     />
   );
 }
@@ -126,6 +129,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
     items.map(item => (
       <Row
         key={item.id}
+        opens
         to={href(item.id)}
         // A gone asker's question that blocks work still needs you.
         mark={item.gone && !item.blocks ? 'down' : 'asking'}
@@ -141,7 +145,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
     ));
   const goals = board.goals?.proposed ?? [];
   const goalRows = goals.map(goal => (
-    <Row key={goal.id} to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`${goal.checked ? `Checked by ${short(goal.checked.by)}` : `Written by ${short(goal.by)}`} · ${spelled(goal.at, Date.now() + skew)}`} />
+    <Row key={goal.id} opens to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`${goal.checked ? `Checked by ${short(goal.checked.by)}` : `Written by ${short(goal.by)}`} · ${spelled(goal.at, Date.now() + skew)}`} />
   ));
   const stuckAsks = board.goals?.unanswered ?? [];
   const [shown, setShown] = useState<string>();
@@ -152,6 +156,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
       <ListItem
         key={ask.id}
         onClick={() => setShown(ask.id)}
+        endContent={ARROW}
         startContent={<StateMark state="asking" label="needs you" />}
         label={<Text display="block" weight="medium" textWrap="wrap">The coordinator does not answer</Text>}
         description={<Text type="supporting" color="secondary" display="block" wordBreak="break-word">{`A question of ${short(ask.by)} waits · ${spelled(ask.since, Date.now() + skew)}`}</Text>}

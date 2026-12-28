@@ -10,7 +10,7 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {GOAL_PATHS, type Rules} from '../goals.ts';
-import {isSettled, useAsked} from '../useAsked.ts';
+import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Crumb} from './goalParts.tsx';
 
 const CHOICES = [
@@ -52,7 +52,7 @@ function Asked({rules}: {rules: Rules}) {
       <VStack gap={2}>
         <Text display="block">
           <Text weight="semibold">{`The repository asks for “${wanted}”.`}</Text>
-          {' That is softer than your setting, so it is off until you say yes.'}
+          {` That is softer than your setting, so ${rules.writes ? 'it is off until you say yes' : 'yours holds'}.`}
         </Text>
         {/* TODO(second PR): the writer. */}
         {rules.writes && (
@@ -100,6 +100,7 @@ function Who({rules}: {rules: Rules}) {
           <Table idKey="id" data={lines} columns={columns} verticalAlign="top" />
         </Card>
       )}
+      <Text type="supporting" color="secondary" display="block">Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.</Text>
     </VStack>
   );
 }
@@ -125,7 +126,7 @@ export function RepoRules({project, token}: {project: string; token: string}) {
         </VStack>
       </VStack>
       {!rules ? (
-        isSettled(path, token) ? <EmptyState headingLevel={2} title="No rules to show" description="The hub did not give them. Asking again." /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
+        isSettled(path, token) ? <EmptyState headingLevel={2} title="No rules to show" description={`${askError(path, token) ?? 'The hub did not give them'}. Asking again.`} /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
       ) : (
         <>
           <Asked rules={rules} />

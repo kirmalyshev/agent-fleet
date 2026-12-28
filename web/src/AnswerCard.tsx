@@ -14,7 +14,7 @@ export function AnswerCard({item, kept, actions}: {item: Item; kept: Kept; actio
       <NoteBox item={item} kept={kept} actions={actions} />
     ) : (
       <VStack gap={2}>
-        <PressOne item={item} />
+        <PressOne item={item} kept={kept} />
         <Options item={item} current={item.answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
         {/* It grows, and a phone's keyboard leaves little room. */}
         <Reply item={item} kept={kept} actions={actions} text={{rows: kept.draft ? 3 : 1, style: {...FIELD, maxHeight: '5lh'}}} />

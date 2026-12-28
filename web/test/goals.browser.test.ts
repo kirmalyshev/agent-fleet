@@ -146,7 +146,7 @@ test('a question between the leads says where it stands', () => {
 });
 
 test('the rules of a repository offer no press while the switch is off, and each of them with it on', () => {
-  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}, {decision: 'What a user sees', who: 'You', source: 'Repository'}];
+  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}, {decision: 'What a user sees', who: 'You', source: 'Default'}];
   rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, asked: 'leads', rows, writes: false};
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
@@ -155,6 +155,9 @@ test('the rules of a repository offer no press while the switch is off, and each
     assert.equal(await tab.getByRole('radio', {checked: true}).count(), 1);
     assert.equal(await tab.getByRole('radio').first().isDisabled(), true);
     assert.equal(await tab.getByRole('button', {name: /^(Change|Save|Allow it|Keep mine)$/}).count(), 0);
+    await tab.getByText('That is softer than your setting, so yours holds.').waitFor();
+    await tab.getByText('Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.').waitFor();
+    await tab.getByRole('cell', {name: 'Default', exact: true}).waitFor();
     await fits(tab);
     rules = {project: 'storefront', rows, writes: false};
     await tab.clock.runFor(11_000);
@@ -164,6 +167,15 @@ test('the rules of a repository offer no press while the switch is off, and each
     for (const name of ['Change', 'Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
     assert.equal(await tab.getByRole('radio', {checked: true}).count(), 0);
     assert.equal(await tab.getByRole('radio').count(), 4);
+  });
+});
+
+test('rules the hub cannot read say the hub’s reason', () => {
+  rules = undefined;
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.route('**/board/goals/rules?*', route => route.fulfill({status: 409, json: {error: 'fleet.toml: expected a table'}}));
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByText('fleet.toml: expected a table. Asking again.', {exact: true}).waitFor();
   });
 });
 

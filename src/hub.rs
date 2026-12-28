@@ -1687,14 +1687,21 @@ impl Hub {
             )
         });
         // A question that waits on an agent is closed for it too: without this it would not
-        // hear (#2823). Once: not where one of the tells above already goes to it.
-        let waits_on = self
-            .state
-            .answerer(open)
-            .filter(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
-        let waits_msg = waits_on.map(|agent| {
+        // hear (#2823). So are those its reminders reached above it. Once each: not where one of
+        // the tells above already goes there.
+        let above = match open.reminder {
+            crate::state::Reminder::Raised { .. } => self.state.project_lead(&open.project),
+            crate::state::Reminder::Escalated { .. } => {
+                self.state.coordinator().map(str::to_string)
+            }
+            _ => None,
+        };
+        let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
+        waiting.dedup();
+        waiting.retain(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
+        let waits_msgs = waiting.iter().map(|agent| {
             tell(
-                &agent,
+                agent,
                 "FYI",
                 format!(
                     "the operator answered {}'s ask \"{}\": {answer}. It is closed for you",
@@ -1717,9 +1724,11 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, waits_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg]
             .into_iter()
             .flatten()
+            .chain(waits_msgs)
+            .chain([answered])
             .collect();
         // The questions this card passes on get the same answer, in the same transaction
         // (#1750); a changed answer replaces the one they had from this card.
@@ -9543,37 +9552,68 @@ console.log("ok");
         assert_eq!(texts, ["mine", "mine", "mine"]);
     }
 
-    /// #2192: the chat that handed a task in closes a question of it with the person's words; the
-    /// list of what it may close, one field at a time.
-    /// #2823: the person's answer to one lead's question to another reaches both.
+    /// #2823: the person's answer to one lead's question to another reaches both, and whom its
+    /// reminders had reached above the other.
     #[test]
     fn an_answer_between_the_leads_tells_the_one_it_waited_on() {
-        let mut h = hub();
+        use crate::state::Reminder;
         let (root, asker, other) = ("agent:h/s/root", "agent:h/s/a", "agent:h/s/b");
-        for (who, level) in [
-            (root, Level::RootCoordinator),
-            (asker, Level::DomainLead),
-            (other, Level::DomainLead),
-        ] {
-            let role = declares(who, level, None);
-            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
-            presence(&mut h, who, Some(AgentState::Idle));
-        }
-        let q = serde_json::json!({ "question": "keep it?", "addressee": other });
-        let body = Known::AskRaised(serde_json::from_value(q).unwrap());
-        let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
-        let ask = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
-        h.answer(&ask, "keep it", false, None).unwrap();
-        let told = |to: &str| {
+        let project = "agent:h/s/pl";
+        let rung = chrono::Utc::now();
+        let cases = [
+            (Reminder::default(), vec![other]),
+            (
+                Reminder::Raised {
+                    tell: "t".into(),
+                    at: rung,
+                },
+                vec![other, project],
+            ),
+            (
+                Reminder::Escalated {
+                    tell: None,
+                    at: None,
+                },
+                vec![other, root],
+            ),
+        ];
+        for (reminder, hear) in cases {
+            let mut h = hub();
+            for (who, level) in [
+                (root, Level::RootCoordinator),
+                (asker, Level::DomainLead),
+                (other, Level::DomainLead),
+                (project, Level::DomainLead),
+            ] {
+                let role = declares(who, level, None);
+                h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+                presence(&mut h, who, Some(AgentState::Idle));
+            }
+            h.state.project_leads.insert("p".into(), project.into());
+            let q = serde_json::json!({ "question": "keep it?", "addressee": other });
+            let body = Known::AskRaised(serde_json::from_value(q).unwrap());
+            let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
+            let ask = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+            let Some(AskState::Open(open)) = h.state.asks.get_mut(&ask) else {
+                panic!("open");
+            };
+            open.reminder = reminder.clone();
+            h.answer(&ask, "keep it", false, None).unwrap();
             let mail = h.state.mail.values();
-            mail.filter(|m| m.msg.to == to && m.msg.reference == ask)
-                .map(|m| (m.msg.kind.clone(), m.msg.from.clone()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(told(asker), [("ANSWER".into(), event::BOARD_ACTOR.into())]);
-        assert_eq!(told(other), [("FYI".into(), event::BOARD_ACTOR.into())]);
+            let mut told: Vec<_> = mail
+                .filter(|m| m.msg.reference == ask && m.msg.from == event::BOARD_ACTOR)
+                .map(|m| (m.msg.to.as_str(), m.msg.kind.as_str()))
+                .collect();
+            told.sort();
+            let mut expected: Vec<_> = hear.iter().map(|who| (*who, "FYI")).collect();
+            expected.push((asker, "ANSWER"));
+            expected.sort();
+            assert_eq!(told, expected, "{reminder:?}");
+        }
     }
 
+    /// #2192: the chat that handed a task in closes a question of it with the person's words; the
+    /// list of what it may close, one field at a time.
     #[test]
     fn a_chat_closes_only_an_allowed_question_of_its_own_task() {
         let mut h = hub();

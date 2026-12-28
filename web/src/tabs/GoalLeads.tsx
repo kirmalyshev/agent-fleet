@@ -91,7 +91,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
     return <Answered item={item} mine={mine} heading={ask.question} onChange={() => (setCard(ask.id, {isChanging: true}), setOpen(true))} />;
   }
   const send = () => {
-    if (draft && !isUploading(files)) actions.send(item);
+    if (composed(draft, files) && !isUploading(files)) actions.send(item);
   };
   return (
     <Card padding={4}>
@@ -110,7 +110,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
           </VStack>
         ) : (
           <HStack gap={2} wrap="wrap">
-            <Button size={size} variant="secondary" label="Answer it yourself" onClick={() => setOpen(true)} />
+            <Button size={size} variant="secondary" label="Answer it yourself" onClick={() => (setCard(ask.id, {beside: true}), setOpen(true))} />
             {beside}
           </HStack>
         )}

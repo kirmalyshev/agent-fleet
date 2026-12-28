@@ -317,6 +317,6 @@ export type Rules = {
   mode?: {word: 'ask' | 'visible' | 'leads' | 'never'; from: 'repository' | 'yours'};
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
-  rows: {decision: string; who: string; source: 'Built in' | 'Repository'}[];
+  rows: {decision: string; who: string; source: 'Built in' | 'Default'}[];
   writes: boolean;
 };

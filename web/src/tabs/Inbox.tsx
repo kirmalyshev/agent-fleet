@@ -399,7 +399,8 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 }
 
 /** The words over the options. */
-export const PressOne = ({item}: {item: Item}) => (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">Press one to answer:</Text>;
+export const PressOne = ({item, kept}: {item: Item; kept: Kept}) =>
+  (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">{kept.draft ? 'Press one to answer. Your words below go with it:' : 'Press one to answer:'}</Text>;
 
 /** One's own words under the options, and the press that sends them. */
 export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; actions: Actions; text?: ComponentProps<'textarea'>}) {
@@ -631,7 +632,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
             <AnswerCard item={item} kept={kept} actions={actions} />
           ) : kept.note === undefined ? (
             <VStack gap={2}>
-              <PressOne item={item} />
+              <PressOne item={item} kept={kept} />
               <Options item={item} current={answer?.answer} isDisabled={isUploading(kept.files)} onChoose={option => actions.choose(item, option)} />
               <Reply item={item} kept={kept} actions={actions} />
             </VStack>
@@ -772,7 +773,8 @@ export function InboxTab(props: TabProps) {
 
 /** The line under the title: what waits, by kind. */
 function summary(questions: number, goals: number, things: number, notices: number) {
-  const parts = [(questions || !(goals || things || notices)) && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`, notices && plural(notices, 'notice')].filter(Boolean) as string[];
+  if (!(questions || goals || things || notices)) return '0 questions wait for you.';
+  const parts = [questions && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`, notices && plural(notices, 'notice')].filter(Boolean) as string[];
   const said = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]!;
   return `${said} ${questions + goals + things + notices === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
 }

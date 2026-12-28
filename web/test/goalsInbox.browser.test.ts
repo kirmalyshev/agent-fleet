@@ -87,6 +87,27 @@ test('the coordinator that does not answer is a card with a way to answer and to
     await fits(tab);
   }));
 
+test('a file alone answers in a lead’s place', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents?', since: new Date().toISOString()}];
+    const posted: {answer: string}[] = [];
+    await tab.route(/\/files\?name=/, route => route.fulfill({json: {file: 'a.txt', name: 'notes.txt', marker: '[file "notes.txt" af:a.txt]'}}));
+    await tab.route('**/board/answer', route => (posted.push(route.request().postDataJSON()), route.fulfill({json: {}})));
+    await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+    const chooser = tab.waitForEvent('filechooser');
+    await tab.getByRole('button', {name: 'Add files'}).click();
+    await tab.getByRole('menuitem', {name: 'Add photos & files'}).click();
+    await (await chooser).setFiles({name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await tab.locator('[data-attached="done"]').waitFor();
+    // A new board keeps what is in the field.
+    await tab.clock.runFor(11_000);
+    await tab.locator('[data-attached="done"]').waitFor();
+    await tab.getByRole('button', {name: 'Send', exact: true}).click();
+    await until(tab, () => posted.length === 1);
+    assert.match(posted[0].answer, /notes\.txt/);
+  }));
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
