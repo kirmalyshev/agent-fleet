@@ -428,22 +428,34 @@ pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
     Some(block.join("\n").trim_end().to_string())
 }
 
-/// The `[classes]` of a new `fleet.toml` (#2823): only of profiles of programs found here, and
-/// none without Claude Code's, whose three are the ones the roles are told by. Nothing until
-/// `on`: an older binary refuses the table (`writers::WRITERS_ON`).
-fn classes_toml(found: &[&str], on: bool) -> String {
-    if !on || !(found.is_empty() || found.contains(&"claude")) {
+/// The `[classes]` of a new `fleet.toml`, `text` (#2823): Claude Code's three models, and beside
+/// the medium one whatever else the default rule gives implementer work to. None where the file
+/// lacks one of the three. Nothing until `on`: an older binary refuses the table
+/// (`writers::WRITERS_ON`).
+fn classes_toml(text: &str, on: bool) -> String {
+    let Ok(cfg) = toml::from_str::<toml::Table>(text) else {
+        return String::new();
+    };
+    let has = |p: &str| cfg.get("profiles").and_then(|t| t.get(p)).is_some();
+    let (strong, medium, cheap) = ("opus", "sonnet", "haiku");
+    if !on || ![strong, medium, cheap].iter().all(|p| has(p)) {
         return String::new();
     }
-    // Devin takes the default rule's turns beside sonnet, so it is of its class.
-    let devin = found.is_empty() || found.contains(&"devin");
-    let medium = if devin {
-        "\"sonnet\", \"devin\""
-    } else {
-        "\"sonnet\""
-    };
+    let rules = cfg.get("rules").and_then(|r| r.as_array());
+    let plain = (rules.into_iter().flatten())
+        .find(|r| r.get("match").is_none() && r.get("repos").is_none());
+    let beside = (plain.and_then(|r| r.get("profile")?.as_array()))
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .filter(|p| ![strong, medium, cheap].contains(p));
+    let medium: Vec<String> = std::iter::once(medium)
+        .chain(beside)
+        .map(|p| format!("\"{p}\""))
+        .collect();
     format!(
-        "\n# A model by role: see above.\n[classes]\nstrong = [\"opus\"]\nmedium = [{medium}]\ncheap = [\"haiku\"]\n"
+        "\n# A model by role: see above.\n[classes]\nstrong = [\"{strong}\"]\nmedium = [{}]\ncheap = [\"{cheap}\"]\n",
+        medium.join(", ")
     )
 }
 
@@ -454,10 +466,11 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut out = Vec::new();
     for (name, body) in [
-        (
-            "fleet.toml",
-            fleet_toml(found) + &classes_toml(found, crate::writers::WRITERS_ON),
-        ),
+        ("fleet.toml", {
+            let text = fleet_toml(found);
+            let classes = classes_toml(&text, crate::writers::WRITERS_ON);
+            text + &classes
+        }),
         ("brief.md", BRIEF.to_string()),
         ("coordinator.md", COORDINATOR.to_string()),
         (crate::roles::RULES, crate::roles::RULES_START.to_string()),
@@ -1712,9 +1725,9 @@ digest_sec = 0
     #[test]
     fn the_classes_of_a_new_fleet_toml_load_with_it() {
         for found in [&[][..], &["claude"], &["claude", "devin", "codex"]] {
-            assert_eq!(classes_toml(found, false), "");
-            let text = fleet_toml(found) + &classes_toml(found, true);
-            let cfg = parsed(&text);
+            let text = fleet_toml(found);
+            assert_eq!(classes_toml(&text, false), "");
+            let cfg = parsed(&(text.clone() + &classes_toml(&text, true)));
             assert_eq!(cfg.classes.len(), 3, "{found:?}");
             for names in cfg.classes.values() {
                 for n in names {
@@ -1722,7 +1735,7 @@ digest_sec = 0
                 }
             }
         }
-        assert_eq!(classes_toml(&["codex"], true), "");
+        assert_eq!(classes_toml(&fleet_toml(&["codex"]), true), "");
     }
 
     #[test]

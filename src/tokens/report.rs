@@ -102,7 +102,7 @@ pub struct LeadRow {
     pub sum: Sum,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RoleRow {
     /// The role its spawn named, else the one its level says.
     pub role: String,
@@ -684,6 +684,7 @@ mod tests {
 
     fn entry(agent: &str, task: Option<&str>, output: u64) -> TokenEntry {
         TokenEntry {
+            role: None,
             agent: agent.into(),
             task: task.map(Into::into),
             host: "h".into(),
@@ -698,6 +699,34 @@ mod tests {
             }],
             gaps: Default::default(),
         }
+    }
+
+    /// #2823: a role of its own is a row of its own; with none named there are no rows.
+    #[test]
+    fn a_named_role_is_a_row_of_its_own() {
+        let mut s = State::default();
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let entry = |agent: &str, role: Option<&str>, output| TokenEntry {
+            agent: agent.into(),
+            host: "h".into(),
+            role: role.map(Into::into),
+            models: vec![TokenCount {
+                model: "m".into(),
+                output: Some(output),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.tokens.days.insert(day, vec![entry("a", None, 1)]);
+        assert!(report(&s, day, 1, None).roles.is_empty());
+        let both = vec![entry("a", None, 1), entry("b", Some("reader"), 5)];
+        s.tokens.days.insert(day, both);
+        let got = report(&s, day, 1, None);
+        let rows: Vec<(&str, u64)> = (got.roles.iter())
+            .map(|r| (r.role.as_str(), r.sum.output))
+            .collect();
+        assert_eq!(rows, [("reader", 5), ("no role", 1)]);
+        assert!(render(&got, false).contains("per role"));
     }
 
     #[test]
