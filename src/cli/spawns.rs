@@ -451,7 +451,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .state()
                 .await
                 .ok()
-                .and_then(|s| queued::place(&s, &id))
+                .and_then(|s| queued::place(&s, &id, chrono::Utc::now()))
                 .map_or_else(String::new, |p| format!(", place {p}"));
             println!(
                 "queued {target_ref} ({id}{place}): {reason}; {} retries it for up to 2 h (`agent-fleet unqueue {id}` drops it)",

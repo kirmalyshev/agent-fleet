@@ -6,7 +6,9 @@
 //! job — so a host watching `--lock heavy=<dir>` reports the queue with no wire change.
 //!
 //! Admission is local, never through the hub: each waiter re-runs the same rule under a flock
-//! on `heavy.flock`. The oldest live waiter goes first, but for the merge gate (`next`). No job is admitted while the machine is
+//! on `heavy.flock`. The waiter whose turn it is goes by the one order (`priority`, `next`): a
+//! merge gate, then what waited long, reviewers and the order of goals, and with no ranks on disk
+//! the oldest first, but for the merge gate. No job is admitted while the machine is
 //! under the memory floor (little memory available, or swap nearly full), except one: a waiter
 //! of 15 minutes goes while no heavy job runs. A job beyond the first also needs the 1-minute
 //! load per core under `[heavy] max_load_per_core` (the merge gate: `GATE_OVER_LOAD` more) and the last admission 3 s old. A job
@@ -19,6 +21,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
 use crate::event::{HeavyJob, HeavyQueue};
+use crate::priority::{self, Class, Rank, Ranks};
 use crate::short_cmd::ShortCmd;
 
 /// The resource name the queue reports as, on disk and on the wire.
@@ -761,13 +764,16 @@ fn next<'a>(
     let yields =
         held || build_runs || (rule.builds_last() && waiting.iter().any(|t| !t.is_build()));
     let turn = |t: &&Ticket| !(yields && t.is_build());
+    // In the one order; with no ranks on disk it is the age the slice already has.
     let gate_runs = running(root)
         .iter()
         .any(|r| r.scope.as_deref().is_some_and(is_gate));
-    let gate = waiting.iter().find(|t| t.gate);
+    let waiting = ordered(waiting, &priority::load(root), now, gate_runs);
+    let gate = waiting.iter().copied().find(|t| t.gate);
     let first = if after_gate_path(root).exists() {
         waiting
             .iter()
+            .copied()
             .filter(turn)
             .find(|t| !t.gate)
             .filter(|t| load < usual || now - t.at >= RELEASE_AFTER_S)
@@ -777,7 +783,7 @@ fn next<'a>(
     } else {
         gate
     };
-    let first = first.or_else(|| waiting.iter().find(turn));
+    let first = first.or_else(|| waiting.iter().copied().find(turn));
     // No ceiling (0) is one job at a time, for the gate too.
     let raised = usual > 0.0 && !gate_runs && first.is_some_and(|t| t.gate);
     let ceiling = if raised {
@@ -786,6 +792,21 @@ fn next<'a>(
         usual
     };
     (first, ceiling)
+}
+
+/// `waiting` in the one order (`priority::key`). While a gate runs (`gate_runs`) a waiting one
+/// is not ahead for being a gate: gates run one at a time.
+fn ordered<'a>(waiting: &'a [Ticket], ranks: &Ranks, now: i64, gate_runs: bool) -> Vec<&'a Ticket> {
+    let rank = |t: &Ticket| {
+        let mut rank = t.rank(ranks);
+        if gate_runs && rank.class == Class::Gate {
+            rank.class = Class::Work;
+        }
+        rank
+    };
+    let mut out: Vec<&Ticket> = waiting.iter().collect();
+    out.sort_by_key(|t| (priority::key(rank(t), t.at, now), t.pid));
+    out
 }
 
 /// Stop a job whose seat could not be written. The detached child is its own session's
@@ -812,6 +833,7 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
     let mut run = running(root);
     run.sort_by_key(|r| (r.admitted, r.pid));
     let waiting = tickets(root);
+    let ranks = priority::load(root);
     let mut out: Vec<String> = run
         .iter()
         .map(|r| {
@@ -819,7 +841,8 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
             format!("running {} pid {}: {scope}", age(r.admitted), r.pid)
         })
         .collect();
-    for t in &waiting {
+    let gate_runs = run.iter().any(|r| r.scope.as_deref().is_some_and(is_gate));
+    for t in ordered(&waiting, &ranks, now, gate_runs) {
         let scope = t.scope.as_deref().unwrap_or("?");
         out.push(format!("waiting {} pid {}: {scope}", age(t.at), t.pid));
     }
@@ -1082,6 +1105,8 @@ struct Ticket {
     at: i64,
     gate: bool,
     scope: Option<String>,
+    /// The agent that waits, where the ticket names one.
+    who: Option<String>,
 }
 
 /// How many wait for the machine.
@@ -1092,6 +1117,22 @@ pub(crate) fn waiting(root: &Path) -> usize {
 impl Ticket {
     fn is_build(&self) -> bool {
         self.scope.as_deref() == Some(BUILD_SCOPE)
+    }
+
+    /// A gate by its command, ranked as the pull request it merges; else as its agent.
+    fn rank(&self, ranks: &Ranks) -> Rank {
+        let of = |key: &str| ranks.get(key).copied().unwrap_or_default();
+        if !self.gate {
+            return self.who.as_deref().map(of).unwrap_or_default();
+        }
+        let target = self.scope.as_deref().and_then(|s| {
+            let pr = s.split_whitespace().find(|w| w.contains('#'))?;
+            Some(of(&pr.to_ascii_lowercase()))
+        });
+        Rank {
+            class: Class::Gate,
+            ..target.unwrap_or_default()
+        }
     }
 }
 
@@ -1114,6 +1155,7 @@ fn tickets(root: &Path) -> Vec<Ticket> {
                 at,
                 gate,
                 scope,
+                who: line(&p, 7).filter(|w| !w.is_empty()),
             })
         })
         .collect();
@@ -1190,11 +1232,12 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
     write(
         &t,
         &format!(
-            "{pid}\n{}\n{}\n{}\n\n\n{}\n",
+            "{pid}\n{}\n{}\n{}\n\n\n{}\n{}\n",
             one_line(scope),
             one_line(cwd),
             started(pid),
-            crate::scan::boot_identity(pid).unwrap_or_default()
+            crate::scan::boot_identity(pid).unwrap_or_default(),
+            one_line(&std::env::var("AGENT_FLEET_AGENT").unwrap_or_default())
         ),
     )?;
     stamp(&t, at.timestamp());
@@ -2363,6 +2406,38 @@ mod tests {
             ..calm()
         };
         assert!(!m.under_floor(&rule()));
+    }
+
+    /// A gate goes by the pull request it merges, another waiter by its agent.
+    #[test]
+    fn waiters_go_in_the_one_order_and_by_age_without_ranks() {
+        let ticket = |pid, at, scope: &str, who: &str| Ticket {
+            pid,
+            at,
+            gate: is_gate(scope),
+            scope: Some(scope.to_string()),
+            who: Some(who.to_string()),
+        };
+        let waiting = [
+            ticket(1, 100, "cargo test", "agent:h/s/a"),
+            ticket(2, 110, "cargo test", "agent:h/s/b"),
+            ticket(3, 120, "agent-fleet merge o/r#1", "agent:h/s/m"),
+            ticket(4, 130, "agent-fleet merge O/R#2", "agent:h/s/m"),
+        ];
+        let order = |ranks: &Ranks| {
+            let out = ordered(&waiting, ranks, 140, false);
+            out.iter().map(|t| t.pid).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&Ranks::new()), [3, 4, 1, 2]);
+        let at = |place| Rank {
+            class: Class::Work,
+            place: Some(place),
+        };
+        let ranks = Ranks::from([
+            ("agent:h/s/b".to_string(), at(0)),
+            ("o/r#2".to_string(), at(5)),
+        ]);
+        assert_eq!(order(&ranks), [4, 3, 2, 1]);
     }
 
     #[test]

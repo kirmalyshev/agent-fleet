@@ -78,6 +78,7 @@ mod platform;
 mod pr_lifecycle;
 mod presence;
 mod prices;
+mod priority;
 mod program;
 mod proof;
 mod provider;
