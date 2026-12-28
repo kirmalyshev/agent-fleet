@@ -326,14 +326,15 @@ export type Rules = {
 };
 
 /** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */
-export async function postRule(token: string, project: string, mode: string): Promise<string | null> {
+export async function postRule(token: string, project: string, mode: string, save?: true): Promise<string | null> {
   let reply: Response;
   try {
-    reply = await fetch('/board/goals/rules', {
+    reply = await fetch(save ? '/board/goals/rules/save' : '/board/goals/rules', {
       method: 'POST',
       headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
       body: JSON.stringify({project, mode}),
-      signal: AbortSignal.timeout(30_000),
+      // Save pushes a branch and opens a pull request: the hub gives that five minutes.
+      signal: AbortSignal.timeout(save ? 310_000 : 30_000),
     });
   } catch {
     return 'The hub did not answer.';

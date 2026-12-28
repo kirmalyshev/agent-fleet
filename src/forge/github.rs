@@ -45,6 +45,79 @@ pub(super) fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
     })
 }
 
+/// `gh pr list` of every pull request whose source is `branch`, closed and merged too.
+pub(super) fn pulls_of_branch(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    limit: Duration,
+) -> Result<Vec<super::BranchPull>> {
+    let fields = "number,url,headRefOid,state";
+    let args = [
+        "pr", "list", "-R", repo, "--head", branch, "--state", "all", "--json", fields,
+    ];
+    let said = ran(command(bin, &args)?, limit)?;
+    let found: Vec<Value> = serde_json::from_str(&said).context("gh pr list: bad JSON")?;
+    found
+        .iter()
+        .map(|p| {
+            Ok(super::BranchPull {
+                number: p["number"].as_u64().context("gh listed no number")?,
+                url: p["url"].as_str().context("gh listed no url")?.to_string(),
+                head: p["headRefOid"].as_str().map(String::from),
+                open: p["state"] == "OPEN",
+            })
+        })
+        .collect()
+}
+
+/// `gh pr create`, the body from a file.
+pub(super) fn create_pull(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+    limit: Duration,
+) -> Result<super::BranchPull> {
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), body)?;
+    let path = file.path().to_str().context("a temporary path")?;
+    let args = [
+        "pr",
+        "create",
+        "-R",
+        repo,
+        "--head",
+        branch,
+        "--base",
+        base,
+        "--title",
+        title,
+        "--body-file",
+        path,
+    ];
+    let said = ran(command(bin, &args)?, limit)?;
+    let url = said.split_whitespace().last().unwrap_or_default();
+    let number = url.rsplit('/').next().and_then(|n| n.parse().ok());
+    Ok(super::BranchPull {
+        number: number.with_context(|| format!("gh pr create named no pull request: {said}"))?,
+        url: url.to_string(),
+        head: None,
+        open: true,
+    })
+}
+
+/// `cmd`'s stdout within `limit`; Err carries what it said.
+fn ran(cmd: std::process::Command, limit: Duration) -> Result<String> {
+    let out = crate::kill::limited_sync(cmd, limit).context("run gh")?;
+    if !out.status.success() {
+        bail!("gh: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// `gh api repos/<repo>/commits/<sha>/pulls`, counting the closed PRs headed at `sha`.
 pub(super) async fn closed_prs_headed(
     gh: &str,

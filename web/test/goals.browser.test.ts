@@ -222,6 +222,29 @@ for (const [label, mode] of [['Allow it', 'leads'], ['Keep mine', 'visible']] as
   });
 }
 
+test('“Save” sends the chosen mode and says a refusal as other presses do', () => {
+  const rows = [{decision: 'What a user sees', who: 'You', source: 'Default'}];
+  rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows, writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: unknown[] = [];
+    await tab.route('**/board/goals/rules/save', route => {
+      posted.push(route.request().postDataJSON());
+      if (posted.length === 1) return route.fulfill({status: 409, json: {error: 'update agent-fleet on box first'}});
+      return route.fulfill({json: {}});
+    });
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByRole('radio', {name: /^The fleet does not merge/}).click();
+    const save = tab.getByRole('button', {name: 'Save', exact: true});
+    await save.click();
+    await tab.getByText('Not saved: update agent-fleet on box first').waitFor();
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await tab.getByText(/^Not saved:/).waitFor({state: 'detached'});
+    assert.equal(await save.isDisabled(), true);
+    const sent = {project: 'storefront', mode: 'never'};
+    assert.deepEqual(posted, [sent, sent]);
+  }, /409/);
+});
+
 test('“This was mine to decide” is offered where the hub says it takes, and goes once taken', () => {
   const d = {words: 'In three pull requests', by: agent('shop-lead'), at: new Date().toISOString()};
   const before = {...goalPage(), writes: true};

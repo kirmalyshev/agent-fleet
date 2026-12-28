@@ -15,6 +15,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod save;
+
 use super::super::{Scope, Shared, error, operator_only, reject};
 use crate::fleet_config::{MergeMode, Role};
 
@@ -113,6 +115,15 @@ pub(crate) struct Readings {
     by_project: std::collections::HashMap<String, (Instant, Rules)>,
     /// Writes so far: a reading begun before one is not kept.
     written: u64,
+    unopened: save::Unopened,
+}
+
+impl Readings {
+    /// A write: `project` is read again.
+    fn forget(&mut self, project: &str) {
+        self.by_project.remove(project);
+        self.written += 1;
+    }
 }
 
 fn word(m: MergeMode) -> &'static str {
@@ -327,8 +338,7 @@ pub(crate) async fn post_rules(
     match done {
         Ok(Ok(project)) => {
             let mut hub = hub.lock().unwrap();
-            hub.rules_read.by_project.remove(&project);
-            hub.rules_read.written += 1;
+            hub.rules_read.forget(&project);
             Json(serde_json::json!({})).into_response()
         }
         Ok(Err(e)) => error(StatusCode::CONFLICT, &format!("{e:#}")),

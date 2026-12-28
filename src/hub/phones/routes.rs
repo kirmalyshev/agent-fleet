@@ -43,6 +43,10 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
             "/board/goals/rules",
             get(goals::rules::get_rules).post(goals::rules::post_rules),
         )
+        .route(
+            "/board/goals/rules/save",
+            post(goals::rules::save::post_save),
+        )
         .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",

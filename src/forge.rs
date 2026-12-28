@@ -92,6 +92,39 @@ pub fn writes_to(repo: &str, gh: &str) -> Result<Remote> {
     }
 }
 
+/// A pull request whose source is one branch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchPull {
+    pub number: u64,
+    pub url: String,
+    /// `None` where the forge does not say: the branch's commit on the server.
+    pub head: Option<String>,
+    pub open: bool,
+}
+
+/// GitHub's pull requests of `branch`, closed and merged too.
+pub fn pulls_of_branch(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<BranchPull>> {
+    github::pulls_of_branch(gh, repo, branch, limit)
+}
+
+/// A new pull request on GitHub of the pushed `branch` into `base`.
+pub fn create_pull(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+    limit: std::time::Duration,
+) -> Result<BranchPull> {
+    github::create_pull(gh, repo, branch, base, title, body, limit)
+}
+
 /// The open PR `n` of `repo`.
 pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
     github::open_pr(gh, repo, n).await

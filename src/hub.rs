@@ -121,6 +121,8 @@ pub struct Hub {
     /// The machine's settings folder, and what was last read there for the Rules screens.
     machine_dir: Option<PathBuf>,
     rules_read: goals::rules::Readings,
+    /// One "Save" of Rules at a time.
+    saving: Arc<tokio::sync::Mutex<()>>,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -416,6 +418,7 @@ impl Hub {
             quiet_tells: false,
             machine_dir: None,
             rules_read: Default::default(),
+            saving: Default::default(),
             pane_message_field: false,
         })
     }
@@ -2942,6 +2945,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route(
             "/board/goals/rules",
             get(goals::rules::get_rules).post(goals::rules::post_rules),
+        )
+        .route(
+            "/board/goals/rules/save",
+            post(goals::rules::save::post_save),
         )
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
