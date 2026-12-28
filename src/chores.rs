@@ -1870,6 +1870,7 @@ mod tests {
         let req = |agent: &str, host: &str| crate::event::SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: agent.into(),
             agent: format!("agent:h/s/{agent}"),
@@ -1947,6 +1948,7 @@ mod tests {
             let req = crate::event::SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: agent.into(),
                 agent: format!("agent:h/s/{agent}"),

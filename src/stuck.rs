@@ -2753,6 +2753,7 @@ profile = "work"
                 crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     name: "w-7".into(),
                     agent: "agent:h/s/w-7".into(),
                     host: "h".into(),
@@ -2852,6 +2853,7 @@ profile = "work"
                 Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     expect: None,
                     name: name.into(),
                     agent: id.into(),

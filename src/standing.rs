@@ -365,6 +365,7 @@ fn request(
     crate::event::SpawnRequested {
         class: None,
         estimate: None,
+        role: None,
         name: name.clone(),
         agent: agent.to_string(),
         host: me.host.to_string(),

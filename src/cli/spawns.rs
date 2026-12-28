@@ -715,6 +715,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let req = SpawnRequested {
         class: None,
         estimate: None,
+        role: None,
         name,
         agent,
         host: d.host.clone(),
