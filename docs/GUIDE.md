@@ -1108,9 +1108,11 @@ older:
   quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
   0.1.10 refuses a file that has any of them.
 
-If one stays in the machine's file: with `[tells] quiet_to_leads` or `[coordinator]
-force_lead_handover`, the older host does not start, and its hub runs on defaults, without phones.
-With one of the others both start, but the host's reviews and chores fail.
+If one stays in the machine's file, no agent starts: `agent-fleet spawn` refuses, and its error
+names the setting. With `[merge] mode`, `[tells] quiet_to_leads` or `[coordinator]
+force_lead_handover` no merge goes through either. With `[tells] quiet_to_leads` or `[coordinator]
+force_lead_handover` the older host does not even start, and its hub runs on defaults, without
+phones.
 
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
