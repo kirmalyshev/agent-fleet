@@ -13806,10 +13806,24 @@
               "type": "object"
             },
             {
+              "description": "The root coordinator was rung. `None` both: read from the flags of an older binary.",
               "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "at_step": {
                   "const": "escalated",
                   "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

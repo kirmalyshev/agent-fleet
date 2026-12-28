@@ -7,3 +7,6 @@ requests are yours to keep.
 - An analysis changes nothing in what it reads. It ends in a report with the evidence and the
   proposals, each with its gain and its cost.
 - Hand work to implementers, or to a goal lead for a larger goal, rather than holding it yourself.
+- For big work, or work on data or protection, a plan is written before any code, an agent that
+  did not write it reads it, and you accept it.
+- After three rounds of reading on one change, you decide and write down why.
