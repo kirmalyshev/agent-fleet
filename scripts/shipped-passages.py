@@ -27,7 +27,20 @@ def fnv1a(data):
 def blocks(text):
     """As `shipped::parts` cuts it."""
     out, words = [], []
-    for line in (line.strip() for line in text.split("\n")):
+    lines = [line.strip() for line in text.split("\n")]
+    end = -1
+    for i, line in enumerate(lines):
+        if i <= end:
+            continue
+        fence = re.match(r"(`{3,})[^`]*$|(~{3,})", line)
+        if fence:
+            mark = fence[1] or fence[2]
+            closes = (j for j in range(i + 1, len(lines)) if re.fullmatch(f"{mark[0]}{{{len(mark)},}}", lines[j]))
+            end = next(closes, -1)
+            if end > i:  # a fenced block is one passage
+                out += [words, " ".join(lines[i : end + 1]).split()]
+                words = []
+                continue
         heading = line.startswith("#")
         if not line or heading or re.match(r"(- |\* |[0-9]+\. )", line):
             out.append(words)

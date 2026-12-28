@@ -104,7 +104,9 @@ fn a_take_moves_the_persons_parts_and_an_undo_brings_the_old_files_back() {
     assert_eq!(now["coordinator.md.before-1"], EDITED);
     assert_eq!(
         now[RULES],
-        "# Ours\n\nBe kind.\n\n# From your coordinator.md: for the coordinator alone\n\n\
+        "# Ours\n\nBe kind.\n\n".to_string()
+            + BELOW
+            + "\n\n# From your coordinator.md: for the coordinator alone\n\n\
          ## Merging\n\n- One, on a Monday.\n\n- Never on a Friday.\n\n\
          ```\n- a list\n\nin a fence\n```\n"
     );
@@ -145,20 +147,27 @@ fn a_write_that_fails_half_way_leaves_the_old_files_in_use() {
     }
 }
 
-/// The program itself died: what it wrote stands, and the next run takes it back first.
+/// The program itself died, and the person edited the copy since: no other take begins, and
+/// the undo names where the new words are.
 #[test]
-fn a_take_that_died_is_taken_back_by_the_next_one() {
+fn a_take_that_died_stops_the_next_one_until_it_is_undone() {
     let dir = dir_with(EDITED);
     let dir = dir.path();
     go(dir, false).unwrap();
-    let whole = files(dir);
     let mut half = takes(dir).unwrap();
     half[0].phase = Phase::Taking;
     write_takes(dir, &half).unwrap();
-    std::fs::write(dir.join("coordinator.md"), EDITED).unwrap();
+    let newer = format!("{EDITED}\nA new rule.\n");
+    std::fs::write(dir.join("coordinator.md"), &newer).unwrap();
     assert!(unfinished(dir));
+    let before = files(dir);
+    let e = take_of(&texts(), dir, "1", None, &mut |_| Ok(())).unwrap_err();
+    assert!(e.to_string().contains("agent-fleet rules --undo"), "{e:#}");
+    assert_eq!(files(dir), before);
+    let undone = undo_one(dir);
+    assert_eq!(files(dir)[&undone.edited[0].1], newer);
+    assert_eq!(files(dir)["coordinator.md"], EDITED);
     assert_eq!(go(dir, false).unwrap().parts, 3);
-    assert_eq!(files(dir), whole, "the parts are in rules.md once");
 }
 
 #[test]
@@ -286,7 +295,12 @@ fn what_was_left_out_is_named_and_is_in_force_again_in_an_edited_copy() {
     std::fs::write(dir.join("coordinator.md"), format!("{NOW}\nMine.\n")).unwrap();
     assert!(said().out.is_empty());
     assert_eq!(of(&said().again), ["- One.", "Look at the disk."]);
-    go(dir, false).unwrap();
+    let took = go(dir, false).unwrap();
+    assert_eq!(
+        (took.left_out, took.before),
+        (2, 2),
+        "an earlier word still counts"
+    );
     assert_eq!(said().out.len(), 2, "after a take they stay out again");
 }
 
@@ -333,7 +347,7 @@ fn what_was_left_out_stays_out_of_an_older_text_too() {
     let passage = "Look at the disk.";
     let mark = |text: &str| {
         let mark = serde_json::json!({"coordinator.md": [{"passage": hash(text.as_bytes()),
-            "why": "w", "by": "b", "at": "now"}]});
+            "why": "w", "by": "b", "at": "now", "cut": true}]});
         std::fs::write(left_out_path(dir.path()), mark.to_string()).unwrap();
     };
     mark(passage);
@@ -342,4 +356,130 @@ fn what_was_left_out_stays_out_of_an_older_text_too() {
     let [text] = texts();
     let edited = format!("{NOW}\nMine.\n");
     assert_eq!(in_force_of(&[text], &path, edited.clone()), edited);
+}
+
+/// #2581: what `doctor --left-out` marked ends a reminder; an upgrade must not cut by it.
+#[test]
+fn a_mark_of_doctors_cuts_nothing() {
+    let dir = dir_with(NOW);
+    let dir = dir.path();
+    let mark = serde_json::json!({"coordinator.md": [{"passage": hash(b"Look at the disk."),
+        "why": "w", "by": "b", "at": "2026-01-01"}]});
+    std::fs::write(left_out_path(dir), mark.to_string()).unwrap();
+    let path = dir.join("coordinator.md");
+    assert_eq!(in_force_of(&texts(), &path, NOW.into()), NOW);
+    let said = left_out_parts_of(&texts(), dir, "coordinator.md").unwrap();
+    assert!(said.out.is_empty() && said.on.is_empty());
+    // In an edited copy such a part is like any other it lacks, and may be left out in truth.
+    let edited = NOW.replace("Look at the disk.\n\n", "") + "\nMine.\n";
+    std::fs::write(&path, edited).unwrap();
+    let split = splits_of(&texts(), dir).unwrap().remove(0);
+    assert_eq!(of(&split.gone), ["Look at the disk."]);
+    assert_eq!(go(dir, true).unwrap().left_out, 1);
+    assert!(!in_force_of(&texts(), &path, NOW.into()).contains("Look at the disk."));
+    undo_one(dir);
+    let left: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(left_out_path(dir)).unwrap()).unwrap();
+    assert_eq!(left, mark, "doctor's own mark stays");
+}
+
+/// What is left out goes whole: no text that is shipped is left with half a fenced block, or
+/// without a part that was not named.
+#[test]
+fn each_part_of_a_shipped_text_can_be_left_out_by_itself() {
+    let fences = |text: &str| {
+        let marks = text.lines().map(str::trim);
+        marks
+            .filter(|l| l.starts_with("```") || l.starts_with("~~~"))
+            .count()
+    };
+    let words = |text: &str| -> Vec<String> {
+        let parts = parts(text).into_iter().filter(|p| p.heading.is_none());
+        parts.map(|p| p.words).collect()
+    };
+    let mut fenced = 0;
+    for text in &TEXTS {
+        let all = words(text.now);
+        for (i, (part, under)) in under_headings(text.now)
+            .into_iter()
+            .filter(|(p, _)| p.heading.is_none())
+            .enumerate()
+        {
+            fenced += usize::from(part.words.starts_with("```"));
+            let left = BTreeSet::from([hash(part.words.as_bytes())]);
+            let rest = without(text.now, &left);
+            assert_eq!(fences(&rest) % 2, 0, "{}: {}", text.name, part.words);
+            let mut wanted = all.clone();
+            if !protects(under.as_deref()) {
+                wanted.remove(i);
+            }
+            assert_eq!(words(&rest), wanted, "{}: {}", text.name, part.words);
+        }
+    }
+    assert!(fenced > 0, "a text with a fenced block is among them");
+}
+
+/// A word changed inside a fenced block: the block is one part, and the text after it another.
+#[test]
+fn a_changed_fenced_block_is_one_part_whole() {
+    const TEXT: &str = "Rules:\n- Write it so:\n\n  ```\n  - one\n\n  All green.\n  ```\n  A command goes elsewhere.\n- Last.\n";
+    let [text] = texts_of(&[TEXT], TEXT);
+    let split = split(
+        &text,
+        &TEXT.replace("All green", "All red"),
+        &BTreeSet::new(),
+    );
+    assert_eq!(of(&split.gone), ["  ```\n  - one\n\n  All green.\n  ```"]);
+    assert_eq!(split.theirs.len(), 1);
+    let force = without(TEXT, &split.missing.into_iter().collect());
+    assert_eq!(
+        force,
+        "Rules:\n- Write it so:\n\n  A command goes elsewhere.\n- Last.\n"
+    );
+}
+
+/// A section that was left out whole gets a part in a later version.
+#[test]
+fn a_heading_stays_as_long_as_a_part_under_it_does() {
+    let left = BTreeSet::from([hash(b"Look at the disk.")]);
+    assert!(!without(NOW, &left).contains("## Disk"));
+    let later = NOW.replace(
+        "Look at the disk.",
+        "Look at the disk.\n\nAnd at the memory.",
+    );
+    let force = without(&later, &left);
+    assert!(force.contains("## Disk\n\n\nAnd at the memory.") && !force.contains("Look at"));
+    // One of a deeper level counts for the one above it.
+    let deep = NOW.replace(
+        "Look at the disk.",
+        "Look at the disk.\n\n### Sizes\n\nIn GB.",
+    );
+    assert!(without(&deep, &left).contains("## Disk"));
+}
+
+/// Notes above the line where a brief begins reach no agent, and do not begin to.
+#[test]
+fn the_notes_above_a_brief_stay_in_the_old_file() {
+    let [mut text] = texts();
+    text.name = "brief.md";
+    let texts = [text];
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let copy = format!("My notes.\n--- brief ---\n\n{EDITED}");
+    std::fs::write(dir.join("brief.md"), &copy).unwrap();
+    let took = take_of(&texts, dir, "1", None, &mut |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (took.parts, &took.notes[..]),
+        (3, &["brief.md.before-1".to_string()][..])
+    );
+    let now = files(dir);
+    assert!(!now[RULES].contains("notes") && !now[RULES].contains("--- brief ---"));
+    assert_eq!(
+        (&now["brief.md"], &now["brief.md.before-1"]),
+        (&NOW.into(), &copy)
+    );
+    undo_of(&texts, dir, true).unwrap();
+    assert_eq!(files(dir)["brief.md"], copy);
 }

@@ -46,6 +46,13 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
         if *undo {
             undone(&shipped::undo(&dir, *all)?, instance)
         } else {
+            if shipped::unfinished(&dir) {
+                bail!(
+                    "an earlier --take ended half way. Nothing was changed. First have your old \
+                     files back: {}",
+                    in_fleet("agent-fleet rules --undo", instance)
+                );
+            }
             let who = match ctx.me().await {
                 Ok(me) => me.id,
                 Err(_) => "a person".to_string(),
@@ -230,7 +237,9 @@ fn edited_copy(split: &Split) -> String {
         )
     );
     if split.theirs.is_empty() {
-        out.push_str(&format!("{GAP}No part of it is yours alone.\n"));
+        out.push_str(&format!(
+            "{GAP}No part that agents are given is yours alone.\n"
+        ));
     } else {
         let said = count(
             split.theirs.len(),
@@ -239,6 +248,12 @@ fn edited_copy(split: &Split) -> String {
         );
         out.push_str(&format!("{GAP}{said}\n"));
         out.push_str(&list(&split.theirs));
+    }
+    if split.notes {
+        out.push_str(&format!(
+            "{GAP}Your notes above the line `--- brief ---` stay in the old\n{GAP}file: no \
+             agent was ever given them.\n"
+        ));
     }
     if !split.gone.is_empty() {
         let said = count(
@@ -294,7 +309,17 @@ fn took(took: Option<Took>, dir: &Path, instance: &str) -> String {
             "1 part of the program's text stays out",
             "{} parts of the program's text stay out",
         );
-        out.push_str(&format!("  ✓ {said}\n"));
+        let before = match took.before {
+            0 => String::new(),
+            n => format!(", {n} of them since an earlier --leave-out"),
+        };
+        out.push_str(&format!("  ✓ {said}{before}\n"));
+    }
+    for kept in &took.notes {
+        out.push_str(&format!(
+            "  · your notes above the line `--- brief ---` stay in {kept}: no agent was\n    \
+             ever given them\n"
+        ));
     }
     out.push_str(&from_when("the new rules", instance));
     out.push_str(&format!(

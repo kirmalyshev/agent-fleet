@@ -85,7 +85,7 @@ impl Text {
     }
 }
 
-/// One paragraph, heading or list item of a text.
+/// One paragraph, heading, list item or whole fenced block of a text.
 #[derive(Debug, Clone)]
 struct Part {
     /// Its words, each one space apart, so that rewrapping changes none.
@@ -93,9 +93,8 @@ struct Part {
     /// Its lines in the text, `to` not one of them.
     from: usize,
     to: usize,
-    heading: bool,
-    /// Which fenced block it belongs to, if to one.
-    fence: Option<usize>,
+    /// How many `#` it has, for a heading.
+    heading: Option<usize>,
 }
 
 impl Part {
@@ -110,43 +109,58 @@ impl Part {
     }
 }
 
+/// The line that closes the fenced block `lines[at]` opens; `None` where it opens none, or one
+/// that is never closed and so holds nothing together.
+fn fence_end(lines: &[&str], at: usize) -> Option<usize> {
+    let line = lines[at];
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let long = line.chars().take_while(|c| *c == mark).count();
+    if long < 3 || (mark == '`' && line[long..].contains(mark)) {
+        return None;
+    }
+    let closes = |l: &&str| l.len() >= long && l.chars().all(|c| c == mark);
+    let after = lines[at + 1..].iter().position(closes)?;
+    Some(at + 1 + after)
+}
+
 fn parts(text: &str) -> Vec<Part> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let words = |of: &[&str]| {
+        let words = of.iter().flat_map(|l| l.split_whitespace());
+        words.collect::<Vec<_>>().join(" ")
+    };
     let mut out: Vec<Part> = Vec::new();
-    let (mut open, mut fences, mut fenced) = (false, 0, false);
-    for (i, line) in text.lines().map(str::trim).enumerate() {
+    // Whether the next line may go on with the last part.
+    let mut open = false;
+    let mut i = 0;
+    while let Some(line) = lines.get(i) {
+        let end = fence_end(&lines, i);
+        let heading = Some(line.chars().take_while(|c| *c == '#').count()).filter(|n| *n > 0);
         let item = line.starts_with("- ")
             || line.starts_with("* ")
             || line
                 .split_once(". ")
                 .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        let mark = line.starts_with("```") || line.starts_with("~~~");
-        if mark && !fenced {
-            fences += 1;
-        }
-        let fence = (fenced || mark).then_some(fences);
-        let heading = line.starts_with('#');
-        if line.is_empty() || item || heading {
+        let to = end.unwrap_or(i) + 1;
+        if line.is_empty() || item || heading.is_some() || end.is_some() {
             open = false;
         }
         if !line.is_empty() {
-            let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
             match out.last_mut().filter(|_| open) {
                 Some(part) => {
-                    part.words = format!("{} {words}", part.words);
-                    part.to = i + 1;
-                    part.fence = part.fence.or(fence);
+                    part.words = format!("{} {}", part.words, words(&lines[i..to]));
+                    part.to = to;
                 }
                 None => out.push(Part {
-                    words,
+                    words: words(&lines[i..to]),
                     from: i,
-                    to: i + 1,
-                    heading: heading && fence.is_none(),
-                    fence,
+                    to,
+                    heading,
                 }),
             }
-            open = !heading;
+            open = heading.is_none() && end.is_none();
         }
-        fenced ^= mark;
+        i = to;
     }
     out
 }
@@ -198,6 +212,10 @@ struct LeftOut {
     why: String,
     by: String,
     at: String,
+    /// Agents are not given it: only `rules --take --leave-out` says so. Without it the mark
+    /// ends the reminder and nothing else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cut: bool,
 }
 
 /// The passages left out, by file name.
@@ -250,6 +268,7 @@ pub fn leave_out(dir: &Path, name: &str, why: &str, by: &str, at: &str) -> Resul
         why: why.to_string(),
         by: by.to_string(),
         at: at.to_string(),
+        cut: false,
     }));
     if !new.is_empty() {
         std::fs::write(left_out_path(dir), serde_json::to_vec_pretty(&all)?)

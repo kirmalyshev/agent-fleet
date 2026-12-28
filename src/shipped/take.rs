@@ -36,8 +36,10 @@ pub struct Split {
     pub gone: Vec<Passage>,
     /// Those that came later: the copy never had them.
     pub newer: Vec<Passage>,
-    /// The hashes of `gone`, headings too: what `--leave-out` marks.
+    /// The hashes of those of `gone` that may be left out: what `--leave-out` marks.
     missing: Vec<String>,
+    /// The person's notes above the line where a brief begins: no agent is given them.
+    pub notes: bool,
 }
 
 /// The sections of a text that protect the person: no part of them can be left out.
@@ -66,7 +68,7 @@ fn under_headings(text: &str) -> Vec<(Part, Option<String>)> {
     parts(text)
         .into_iter()
         .map(|part| {
-            if part.heading {
+            if part.heading.is_some() {
                 at = Some(part.raw(text));
             }
             (part, at.clone())
@@ -74,49 +76,34 @@ fn under_headings(text: &str) -> Vec<(Part, Option<String>)> {
         .collect()
 }
 
-/// The parts `which` picks, none of them a heading that has a picked part under it. What belongs
-/// to one fenced block is one part, with the lines between.
+/// The parts `which` picks, none of them a heading that has a picked part under it.
 fn passages(text: &str, which: impl Fn(&Part, Option<&str>) -> bool) -> Vec<Passage> {
     let all = under_headings(text);
-    let mut picked: Vec<bool> = all.iter().map(|(p, h)| which(p, h.as_deref())).collect();
-    // A fence cut in two would be none any more: one picked part of it takes the rest along.
-    let fences: BTreeSet<usize> = all
-        .iter()
-        .zip(&picked)
-        .filter_map(|((p, _), yes)| p.fence.filter(|_| *yes))
-        .collect();
-    for ((part, _), yes) in all.iter().zip(&mut picked) {
-        *yes |= part.fence.is_some_and(|f| fences.contains(&f));
-    }
+    let picked: Vec<bool> = all.iter().map(|(p, h)| which(p, h.as_deref())).collect();
     let mut out: Vec<Passage> = Vec::new();
-    let mut last: Option<Part> = None;
+    let mut end = None;
     for (i, (part, under)) in all.iter().enumerate().filter(|(i, _)| picked[*i]) {
+        let heading = part.heading.is_some();
         let next = all.get(i + 1).zip(picked.get(i + 1));
-        if part.heading && next.is_some_and(|((p, _), yes)| *yes && !p.heading) {
+        if heading && next.is_some_and(|((p, _), yes)| *yes && p.heading.is_none()) {
             continue;
         }
-        let joins = last
-            .as_ref()
-            .filter(|l| l.fence.is_some() && l.fence == part.fence);
-        let whole = Part {
-            from: joins.map_or(part.from, |l| l.from),
-            ..part.clone()
-        };
-        if joins.is_some() {
-            out.pop();
-        }
-        let text_ = whole.raw(text);
         out.push(Passage {
-            under: under.clone().filter(|_| !part.heading),
-            text: text_,
-            close: last.as_ref().is_some_and(|l| l.to == whole.from),
+            under: under.clone().filter(|_| !heading),
+            text: part.raw(text),
+            close: end == Some(part.from),
         });
-        last = Some(whole);
+        end = Some(part.to);
     }
     out
 }
 
-fn split(text: &Text, copy: &str, left: &BTreeSet<String>) -> Split {
+fn split(text: &Text, whole: &str, left: &BTreeSet<String>) -> Split {
+    // As a brief is read: what stands above that line reaches no agent, and must not begin to.
+    let copy = match text.name {
+        "brief.md" => crate::brief::brief_body(whole),
+        _ => whole,
+    };
     let first = text.first_versions();
     let version = |p: &Part| first.get(&hash(p.words.as_bytes())).copied();
     let known = |p: &Part| version(p).is_some();
@@ -124,7 +111,7 @@ fn split(text: &Text, copy: &str, left: &BTreeSet<String>) -> Split {
     let theirs = passages(copy, |p, _| !known(p));
     let programs = parts(copy)
         .iter()
-        .filter(|p| !p.heading && known(p))
+        .filter(|p| p.heading.is_none() && known(p))
         .count();
     let missing: BTreeSet<String> = lacking_parts(text.now, copy)
         .iter()
@@ -146,9 +133,11 @@ fn split(text: &Text, copy: &str, left: &BTreeSet<String>) -> Split {
         newer: no_bare_headings(passages(text.now, |p, under| lacks(p, under) && !had(p))),
         missing: under_headings(text.now)
             .iter()
-            .filter(|(p, h)| gone(p, h.as_deref()) && !protects(h.as_deref()))
+            .filter(|(p, h)| p.heading.is_none() && gone(p, h.as_deref()))
+            .filter(|(_, h)| !protects(h.as_deref()))
             .map(|(p, _)| hash(p.words.as_bytes()))
             .collect(),
+        notes: copy.len() < whole.trim_start_matches('\n').len(),
     }
 }
 
@@ -199,7 +188,7 @@ fn left_out_parts_of(texts: &[Text], dir: &Path, name: &str) -> Result<LeftOutPa
         .remove(name)
         .into_iter()
         .flatten()
-        .filter(|m| now.contains(&m.passage))
+        .filter(|m| m.cut && now.contains(&m.passage))
         .map(|m| m.at.split(' ').next().unwrap_or_default().to_string())
         .collect();
     Ok(LeftOutParts {
@@ -213,9 +202,10 @@ fn is_programs(text: &Text, copy: &str) -> bool {
     copy == text.now || text.history.lines().any(|l| l == hash(copy.as_bytes()))
 }
 
+/// The passages of `name` no agent is given. A mark of `doctor --left-out` is none of them.
 fn marked(dir: &Path, name: &str) -> Result<BTreeSet<String>> {
     let all = left_outs(dir)?;
-    let of = all.get(name).into_iter().flatten();
+    let of = all.get(name).into_iter().flatten().filter(|m| m.cut);
     Ok(of.map(|m| m.passage.clone()).collect())
 }
 
@@ -258,14 +248,36 @@ fn in_force_of(texts: &[Text], path: &Path, text: String) -> String {
     }
 }
 
+/// `text` without the parts in `left`. A heading goes with the last part under it, and stays as
+/// long as one does: a part that a later version brings has its heading.
 fn without(text: &str, left: &BTreeSet<String>) -> String {
-    if left.is_empty() {
+    let all = under_headings(text);
+    let mut cut: Vec<bool> = all
+        .iter()
+        .map(|(p, h)| {
+            p.heading.is_none()
+                && left.contains(&hash(p.words.as_bytes()))
+                && !protects(h.as_deref())
+        })
+        .collect();
+    if !cut.contains(&true) {
         return text.to_string();
     }
-    let gone: BTreeSet<usize> = under_headings(text)
+    for i in 0..all.len() {
+        let Some(level) = all[i].0.heading else {
+            continue;
+        };
+        let mut under = (i + 1..all.len())
+            .take_while(|j| all[*j].0.heading.is_none_or(|l| l > level))
+            .filter(|j| all[*j].0.heading.is_none())
+            .peekable();
+        cut[i] = under.peek().is_some() && under.all(|j| cut[j]);
+    }
+    let gone: BTreeSet<usize> = all
         .iter()
-        .filter(|(p, h)| left.contains(&hash(p.words.as_bytes())) && !protects(h.as_deref()))
-        .flat_map(|(p, _)| p.from..p.to)
+        .zip(&cut)
+        .filter(|(_, cut)| **cut)
+        .flat_map(|((p, _), _)| p.from..p.to)
         .collect();
     let kept = text.lines().enumerate().filter(|(i, _)| !gone.contains(i));
     kept.map(|(_, line)| format!("{line}\n")).collect()
@@ -313,7 +325,7 @@ fn takes(dir: &Path) -> Result<Vec<Record>> {
     Ok(all.takes)
 }
 
-/// Whether a `--take` ended half way: the next `--take` or `--undo` takes it back first.
+/// Whether a `--take` ended half way: `--undo` takes it back, and no other begins before.
 pub fn unfinished(dir: &Path) -> bool {
     takes(dir).is_ok_and(|all| all.last().is_some_and(|r| r.phase == Phase::Taking))
 }
@@ -355,6 +367,11 @@ fn keep(dir: &Path, name: &str, why: &str, text: &str) -> Result<String> {
     bail!("no free name for {name}")
 }
 
+/// Above the first part a `--take` put into `rules.md`; a comment, so no agent is given it.
+const BELOW: &str = "\
+<!-- What stands below was moved here by `agent-fleet rules --take`. Write your own rules above
+this line: below it, a line belongs to the title it stands under. -->";
+
 /// What goes into `rules.md` for one copy. Every agent reads that file, so it says whose the
 /// parts are.
 fn section(split: &Split) -> String {
@@ -386,8 +403,12 @@ pub struct Took {
     pub parts: usize,
     /// The names the old files are kept under.
     pub kept: Vec<String>,
-    /// How many passages were left out for good.
+    /// How many parts of the program's text stay out of what agents are given.
     pub left_out: usize,
+    /// How many of those an earlier `--take --leave-out` left out.
+    pub before: usize,
+    /// The old files whose notes above the brief stay there alone.
+    pub notes: Vec<String>,
 }
 
 /// Who asks and when, for the list of what was left out.
@@ -412,8 +433,9 @@ fn take_of(
 ) -> Result<Option<Took>> {
     let _held = crate::lock::lock_blocking(&dir.join("rules-taken.lock"))?;
     let mut all = takes(dir)?;
+    // Not taken back here: the copy may have been edited since, and that must be said.
     if all.last().is_some_and(|r| r.phase == Phase::Taking) {
-        restore(texts, dir, &mut all)?;
+        bail!("an earlier --take ended half way: run `agent-fleet rules --undo` first");
     }
     let splits = splits_of(texts, dir)?;
     if splits.is_empty() {
@@ -421,7 +443,10 @@ fn take_of(
     }
     let rules = read(&dir.join(RULES))?.filter(|r| !r.trim().is_empty());
     let theirs = splits.iter().filter(|s| !s.theirs.is_empty());
-    let added: Vec<String> = theirs.map(section).collect();
+    let mut added: Vec<String> = theirs.map(section).collect();
+    if !added.is_empty() && !rules.as_deref().unwrap_or_default().contains(BELOW) {
+        added.insert(0, format!("{BELOW}\n"));
+    }
     let mut plan = Record {
         phase: Phase::Taking,
         copies: BTreeMap::new(),
@@ -458,6 +483,7 @@ fn take_of(
                     why: "agent-fleet rules --take --leave-out".into(),
                     by: by.who.into(),
                     at: by.at.into(),
+                    cut: true,
                 }));
             }
             write(&left_out_path(dir), &serde_json::to_string_pretty(&all)?)?;
@@ -480,13 +506,24 @@ fn take_of(
             )),
         });
     }
+    let mut left_out = 0;
+    for split in &splits {
+        left_out += left_out_parts_of(texts, dir, split.name)?.out.len();
+    }
+    let new: usize = match leave_out {
+        Some(_) => splits.iter().map(Split::leavable).sum(),
+        None => 0,
+    };
     Ok(Some(Took {
         parts: splits.iter().map(|s| s.theirs.len()).sum(),
         kept: plan.copies.values().cloned().collect(),
-        left_out: match leave_out {
-            Some(_) => splits.iter().map(Split::leavable).sum(),
-            None => 0,
-        },
+        left_out,
+        before: left_out.saturating_sub(new),
+        notes: splits
+            .iter()
+            .filter(|s| s.notes)
+            .filter_map(|s| plan.copies.get(s.name).cloned())
+            .collect(),
     }))
 }
 
@@ -584,7 +621,7 @@ fn restore(texts: &[Text], dir: &Path, takes: &mut Vec<Record>) -> Result<Undone
     if let Some(all) = &mut left {
         for (name, gone) in &record.left {
             if let Some(of) = all.get_mut(name) {
-                of.retain(|m| !gone.contains(&m.passage));
+                of.retain(|m| !(m.cut && gone.contains(&m.passage)));
             }
         }
         write(&left_out_path(dir), &serde_json::to_string_pretty(all)?)?;

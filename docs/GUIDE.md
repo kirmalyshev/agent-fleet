@@ -156,14 +156,19 @@ moves word for word, with the heading it stood under. Of a part you changed insi
 your words in `rules.md`, and the program's, which come back. Where both speak of one thing,
 yours counts: read them against `agent-fleet rules --show coordinator --new`. Every agent reads
 `rules.md`, so the parts of your `coordinator.md` stand there under a title that says they are for
-the coordinator alone.
+the coordinator alone. Write your own rules above those "From your ..." titles: a line at the end
+of the file belongs to the last of them.
 
-Nothing is deleted: the old file is kept as `coordinator.md.before-<version>`. What stands under
-"Guards" and "Asking the human" cannot be left out, and neither can a part that is newer than your
-copy: you never took it out. `agent-fleet rules` lists what stays out, and since when. Edit such a
-copy again and it is in force as it stands, with those parts, until the next `--take`. Agents started from then on have the new
-rules, a lead after its next handover, the coordinator after `agent-fleet coordinator rotate`.
-Only a person or the coordinator runs `--take` and `--undo`.
+Nothing is deleted: the old file is kept as `coordinator.md.before-<version>`. Notes you keep in
+`brief.md` above a line `--- brief ---` stay there alone, as no agent was ever given them. Agents
+started from then on have the new rules, a lead after its next handover, the coordinator after
+`agent-fleet coordinator rotate`. Only a person or the coordinator runs `--take` and `--undo`.
+
+A part that is newer than your copy cannot be left out: you never took it out. Neither can what
+stands under "Guards" and "Asking the human" in `coordinator.md`. `brief.md` has no such protected
+section: any part of it that you took out can be left out. `agent-fleet rules` lists what stays
+out, and since when. Edit such a copy again and it is in force as it stands, with those parts,
+until the next `--take`.
 
 **Before you go back to an older version**, run `agent-fleet rules --undo --all` if you ever ran
 `--take`: an older program does not read `rules.md`, and your own rules would not count.
@@ -172,6 +177,8 @@ To keep an edited copy and hear no more of a passage it lacks on purpose:
 `agent-fleet doctor --left-out coordinator.md --why "…"` (or `brief.md`) lists each passage your
 copy lacks now and records it in `shipped-left-out.json` beside the copy, with who, when and why.
 A passage the program adds or words anew is named again. Deleting the file undoes it.
+`doctor --left-out` only stops the reminder; `rules --take --leave-out` takes the part out of what
+agents are given.
 
 Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's `brief`) are
 no copies: `rules` does not touch them.
