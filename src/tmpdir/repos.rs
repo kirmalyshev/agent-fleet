@@ -9,51 +9,87 @@ use std::path::{Path, PathBuf};
 /// The folder under the scratch base that holds the dirs moved aside. No session is named so.
 pub const HELD: &str = ".held";
 
-/// The directory names a repository is not looked for in: build output and packages.
-const REGENERABLE: [&str; 3] = ["target", "node_modules", ".venv"];
-
 /// What `find` saw.
 #[derive(Debug, Default)]
 pub struct Repos {
     /// Each directory holding a `.git`, directory or file, the root and the ones inside
     /// another included. A submodule checked out in its repository is that repository's.
     pub found: Vec<PathBuf>,
-    /// The directories that could not be listed.
+    /// The directories that could not be listed or looked into, one without the rights too.
     pub unread: Vec<PathBuf>,
 }
 
-/// The repositories in `dir`, links not followed.
+/// The repositories in `dir`, links not followed. Every folder is looked into, build output and
+/// packages too (#2567): a clone can lie in any. No rights are changed.
 pub fn find(dir: &Path) -> Repos {
+    find_with(dir, None)
+}
+
+/// [`find`]; with `owner`, a folder of that user's that lacks its owner's rights gets them back
+/// before it is looked into (a tool's sandbox leaves such, #2288), and keeps them.
+fn find_with(dir: &Path, owner: Option<u32>) -> Repos {
+    // What is gone since it was listed hides nothing: a test run removes its own as we look.
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let mut out = Repos::default();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(at) = todo.pop() {
-        if std::fs::symlink_metadata(at.join(".git")).is_ok() && !a_submodule(&at, &out.found) {
-            out.found.push(at.clone());
+        if let Some(owner) = owner {
+            open_own(&at, owner);
         }
-        let list = match std::fs::read_dir(&at) {
-            Ok(list) => list,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                // Not one of ours that a sandbox locked: that one is removed as before (#2288).
-                if e.kind() != std::io::ErrorKind::PermissionDenied {
-                    out.unread.push(at);
+        let mut unread = false;
+        match std::fs::symlink_metadata(at.join(".git")) {
+            Ok(_) if !a_submodule(&at, &out.found) => out.found.push(at.clone()),
+            Err(e) if !gone(&e) => unread = true,
+            _ => {}
+        }
+        match std::fs::read_dir(&at) {
+            Ok(list) => {
+                for entry in list {
+                    match entry.and_then(|e| Ok((e.file_type()?, e))) {
+                        Ok((kind, entry)) if kind.is_dir() && entry.file_name() != ".git" => {
+                            todo.push(entry.path());
+                        }
+                        Err(e) if !gone(&e) => unread = true,
+                        _ => {}
+                    }
                 }
-                continue;
             }
-        };
-        for entry in list.flatten() {
-            let name = entry.file_name();
-            if entry.file_type().is_ok_and(|t| t.is_dir())
-                && !name
-                    .to_str()
-                    .is_some_and(|n| n == ".git" || REGENERABLE.contains(&n))
-            {
-                todo.push(entry.path());
-            }
+            Err(e) if !gone(&e) => unread = true,
+            Err(_) => {}
+        }
+        if unread {
+            out.unread.push(at);
         }
     }
     out.found.sort();
     out
+}
+
+/// Gives `owner` the rights on its folder `at` back where one is missing, through no link. What
+/// cannot be given shows when the folder is looked into.
+fn open_own(at: &Path, owner: u32) {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(m) = std::fs::symlink_metadata(at) else {
+        return;
+    };
+    if !m.is_dir() || m.uid() != owner || m.mode() & 0o700 == 0o700 {
+        return;
+    }
+    let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+        return;
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let Ok(parent) = rustix::fs::open(parent, flags, Mode::empty()) else {
+        return;
+    };
+    if let Ok(name) = std::ffi::CString::new(name.as_bytes()) {
+        use std::os::fd::AsFd as _;
+        if let Err(e) = crate::platform::open_to_owner(parent.as_fd(), &name, owner) {
+            eprintln!("agent-fleet: {}: {e}", at.display());
+        }
+    }
 }
 
 /// Whether the checkout at `at` is a submodule of one of `outer`: its git dir lies in that
@@ -292,7 +328,8 @@ fn finish_move_then(held: &Path, rewritten: impl FnOnce()) -> std::io::Result<()
 /// repository in it could be somebody's work, or not all of it could be listed. `Ok(None)`:
 /// nothing in it asks for that.
 pub fn set_aside(dir: &Path, temp: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
-    let repos = find(dir);
+    // SAFETY: no arguments, never fails.
+    let repos = find_with(dir, Some(unsafe { libc::geteuid() }));
     if repos.unread.is_empty() && !repos.found.iter().any(|r| could_be_work(r, temp)) {
         return Ok(None);
     }
@@ -348,6 +385,68 @@ mod tests {
         std::fs::write(&config, "url = /old/s/a/up\n").unwrap();
         std::fs::write(moved_from(&held), "/old/s/a\n").unwrap();
         (dir, held, config)
+    }
+
+    /// A scratch dir `<base>/s/a` with a clone of an address at `at`.
+    fn with_clone(at: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("s/a");
+        let git = dir.join(at).join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let url = "[remote \"origin\"]\n\turl = https://example.com/o/r.git\n";
+        std::fs::write(git.join("config"), url).unwrap();
+        let at = dir.join(at);
+        (t, dir, at)
+    }
+
+    fn set_mode(at: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_clone_in_a_locked_folder_sets_the_scratch_aside() {
+        for mode in [0o000, 0o600] {
+            let (t, dir, clone) = with_clone("box/r");
+            set_mode(&dir.join("box"), mode);
+            let held = set_aside(&dir, &[]).unwrap().expect("held");
+            assert!(held.join("box/r/.git").is_dir(), "{mode:o} {clone:?}");
+            drop(t);
+        }
+    }
+
+    /// A plain look changes no rights and says what it could not look into; so does one by
+    /// somebody whose folder it is not.
+    #[test]
+    fn a_folder_that_stays_shut_counts_as_unread() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (t, dir, _) = with_clone("box/r");
+        let other = std::fs::metadata(t.path()).unwrap().uid() + 1;
+        for owner in [None, Some(other)] {
+            set_mode(&dir.join("box"), 0);
+            let seen = find_with(&dir, owner);
+            let mode = std::fs::metadata(dir.join("box")).unwrap().mode() & 0o777;
+            set_mode(&dir.join("box"), 0o700);
+            assert_eq!(seen.unread, [dir.join("box")], "{owner:?}");
+            assert_eq!(mode, 0, "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_locked_folder_asks_for_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("s/a");
+        std::fs::create_dir_all(dir.join("box")).unwrap();
+        set_mode(&dir.join("box"), 0);
+        assert_eq!(set_aside(&dir, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_clone_under_build_output_or_packages_is_found() {
+        for under in ["target/r", "node_modules/r", ".venv/r"] {
+            let (_t, dir, clone) = with_clone(under);
+            assert_eq!(find(&dir).found, [clone], "{under}");
+        }
     }
 
     #[test]
