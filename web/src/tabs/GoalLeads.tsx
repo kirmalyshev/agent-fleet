@@ -134,9 +134,18 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
           <Words><Text weight="semibold">{ask.question}</Text></Words>
           <HStack gap={1} vAlign="center" wrap="wrap">
             <Name>{short(ask.by)}</Name>
-            <Text type="supporting" color="secondary">asks</Text>
-            {!ask.escalated && <Name>{short(ask.to)}</Name>}
-            <Text type="supporting" color="secondary">{`, ${spelled(ask.since, now)}`}</Text>
+            {ask.escalated ? (
+              <Text type="supporting" color="secondary">{`asks, ${spelled(ask.since, now)}`}</Text>
+            ) : (
+              <>
+                <Text type="supporting" color="secondary">asks</Text>
+                {/* No space before the comma. */}
+                <HStack vAlign="center">
+                  <Name>{short(ask.to)}</Name>
+                  <Text type="supporting" color="secondary">{`, ${spelled(ask.since, now)}`}</Text>
+                </HStack>
+              </>
+            )}
           </HStack>
           {ask.escalated && <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>}
           {ask.silent && <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>}
