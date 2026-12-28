@@ -5267,24 +5267,26 @@ prefix = \"s-\"
         assert_eq!(both.review.readers, Some(2));
     }
 
-    /// #2823: a no on a merge card is not forgotten while the PR is open.
+    /// #2823: an answer on a merge card is not forgotten while the PR is open: 25 hours later a
+    /// no still holds the merge and a yes at the head still passes it.
     #[tokio::test]
-    async fn a_refused_merge_card_still_holds_25_hours_later() {
-        let f = Fake::new();
-        let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
-        f.put(
-            "fleet.toml",
-            &format!("{kept}[merge]\nmode = \"visible\"\n"),
-        );
-        let mut state = with_card(verdict_state(H), H, false, "merge approval");
-        let later = serde_json::json!({"id": "a3", "v": 1, "ts": "2026-12-02T01:00:00Z",
-            "project": "p", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
-            "type": "ask.raised", "data": {"question": "Another?"}});
-        state.apply(&serde_json::from_value(later).unwrap());
-        assert!(state.asks.contains_key("a1"), "the refused card is kept");
-        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
-        let e = format!("{:#}", r.unwrap_err());
-        assert!(e.contains("was not an approval"), "{e}");
+    async fn a_merge_cards_answer_still_counts_25_hours_later() {
+        for approve in [false, true] {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let mut state = with_card(verdict_state(H), H, approve, "merge approval");
+            let later = serde_json::json!({"id": "a3", "v": 1, "ts": "2026-12-02T01:00:00Z",
+                "project": "p", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                "type": "ask.raised", "data": {"question": "Another?"}});
+            state.apply(&serde_json::from_value(later).unwrap());
+            assert!(state.asks.contains_key("a1"), "the card is kept");
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.is_ok(), approve, "{:?} {said:?}", r.err());
+        }
     }
 
     /// #2823: a card withdrawn with the operator's words marks a visible change; one the lead
