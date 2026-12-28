@@ -170,6 +170,23 @@ test('the rules of a repository offer no press while the switch is off, and each
   });
 });
 
+test('the rules of a repository list the models by role, last on a phone', async () => {
+  const models = [{role: 'Project lead', model: 'Opus'}, {role: 'Implementer', model: 'The lead picks by the task'}];
+  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}];
+  for (const [options, writes] of [[COMPUTER, false], [PHONE, true]] as const) {
+    rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, rows, models, writes};
+    await open('#tab=goals&token=good', options, async tab => {
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      for (const words of ['Models', 'Project lead', 'Opus', 'The lead picks by the task']) await tab.getByText(words, {exact: true}).waitFor();
+      assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), writes ? 1 : 0);
+      const top = async (name: string) => (await tab.getByRole('heading', {name}).boundingBox())!.y;
+      if (options === PHONE) assert.ok((await top('Models')) > (await top('Who decides what')));
+      else assert.equal(await top('Models'), await top('When a pull request is ready'));
+      await fits(tab);
+    });
+  }
+});
+
 test('rules the hub cannot read say the hub’s reason', () => {
   rules = undefined;
   return open('#tab=goals&token=good', COMPUTER, async tab => {
