@@ -434,8 +434,8 @@ profile = ["devin", "sonnet", "haiku"]
 # [decide]                       # who decides what (#2823): "you" or "lead". Read, and without
 #                                # effect in this release. An older binary refuses the whole file
 # user_sees = "you"              # what a user sees: screens, texts
-# deploy = "lead"
-# test_server = "lead"           # a shared test server, a rollout
+# deploy = "you"                 # deploy, rollout
+# test_server = "lead"           # a shared test server
 # code = "lead"                  # code design, size of a pull request, cleanup, starting agents
 
 # Repositories connected on this machine: "owner/repo" = "<checkout>". Edit with
