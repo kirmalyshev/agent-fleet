@@ -433,6 +433,9 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
   `cargo test` on GitHub at the head, any manual run).
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
+- **What the change owes** (#2836): one line `<name>: <answer>` for each that
+  `scripts/merge-gate.sh --owes` prints; `none` needs a reason. The merge gate refuses a body
+  without them. The table is `owes_table` in that script.
 
 ## Releases
 

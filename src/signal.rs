@@ -149,7 +149,6 @@ async fn emit(
     input: &Value,
     spooled: &AtomicBool,
 ) {
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let env = |k: &str| std::env::var(k).ok();
     let Some((agent, program)) = who_with(host, env, Some(&paths.dir)).await else {
         return;
@@ -157,16 +156,7 @@ async fn emit(
     let Some(token) = cli_token(paths, token_file) else {
         return;
     };
-    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
-    // Only queued here; the signal's own flush sends them.
-    queue_shown(paths, project, &agent);
-    note_still(&paths.dir, &agent, signal, input);
-    if signal == "turn_end" {
-        queue_turn_read(paths, project, &agent, &program, transcript);
-        queue_said(paths, project, &agent, &program, input, |k| {
-            std::env::var(k).ok()
-        });
-    }
+    before_send(paths, project, &agent, &program, signal, input, env);
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
@@ -239,6 +229,29 @@ fn queue_shown(paths: &Paths, project: &str, agent: &str) {
     let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
     for id in crate::shown::take(&handed_file(paths, agent)) {
         let _ = client.queue(&crate::read_ack(&me, project, &id));
+    }
+}
+
+/// What a hook spools and writes before its signal is sent. The order is read by the forced
+/// handover (`host::force`): the `.still` mark is written before the turn's reads are queued,
+/// the read cursor after them.
+pub(crate) fn before_send(
+    paths: &Paths,
+    project: &str,
+    agent: &str,
+    program: &str,
+    signal: &str,
+    input: &Value,
+    var: impl Fn(&str) -> Option<String>,
+) {
+    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
+    // Only queued here; the signal's own flush sends them.
+    queue_shown(paths, project, agent);
+    note_still(&paths.dir, agent, signal, input);
+    if signal == "turn_end" {
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        queue_turn_read(paths, project, agent, program, transcript);
+        queue_said(paths, project, agent, program, input, var);
     }
 }
 
