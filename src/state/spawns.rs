@@ -1126,6 +1126,8 @@ impl State {
             self.given.insert((host.clone(), w.clone()));
         }
         let request = SpawnRequested {
+            class: None,
+            estimate: None,
             name: short(&d.agent).into(),
             agent: d.agent.clone(),
             host,

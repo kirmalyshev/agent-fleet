@@ -363,6 +363,8 @@ fn request(
     let agent = slot.next_agent();
     let name = crate::agent_id::short(agent).to_string();
     crate::event::SpawnRequested {
+        class: None,
+        estimate: None,
         name: name.clone(),
         agent: agent.to_string(),
         host: me.host.to_string(),

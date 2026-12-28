@@ -436,6 +436,8 @@ pub fn handoff_request(
     };
     let agent = id_of(&name);
     Ok(SpawnRequested {
+        class: None,
+        estimate: None,
         expect: old.expect,
         name: name.clone(),
         agent,

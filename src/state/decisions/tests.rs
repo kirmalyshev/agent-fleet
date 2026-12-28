@@ -135,6 +135,8 @@ fn raised() -> Known {
 
 fn answer_of(answer: &str) -> Known {
     Known::AskAnswered(AskAnswered {
+        rule: None,
+        why: None,
         answer: answer.into(),
         approve: false,
         approves: None,

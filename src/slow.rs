@@ -1437,6 +1437,8 @@ mod tests {
             0,
             "r",
             Known::SpawnRequested(Box::new(SpawnRequested {
+                class: None,
+                estimate: None,
                 name: "worker".into(),
                 agent: WORKER.into(),
                 host: "h".into(),
@@ -3700,6 +3702,8 @@ mod tests {
             20,
             "s",
             Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "on it".into(),
                 approve: false,
