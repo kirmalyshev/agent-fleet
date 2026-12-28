@@ -580,7 +580,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
-of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
+failed, only a PR proves a branch finished: what was last heard of `origin` is no proof that the work
+is there still. A branch with an open
 PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
 (`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
 and one line says so; the next `clean` that gets the list takes them. The same holds for a

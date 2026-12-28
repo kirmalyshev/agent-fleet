@@ -189,7 +189,8 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     )
     .unwrap();
     // Merged PRs count only of a repository whose origin is on GitHub (#2141). Every push is
-    // done; ssh is `false` below, so the fetch `dev` runs stays off the network.
+    // done; the ssh below answers a fetch from the bare origin here, off the network. A fetch
+    // that fails proves no branch pushed or in main.
     for (dir, name) in [(&a, "a"), (&b, "b")] {
         let url = format!("git@github.com:owner/{name}.git");
         git(dir, &["remote", "set-url", "origin", &url]);
@@ -199,6 +200,15 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("token"), "t").unwrap();
     std::fs::write(home.join("replica.db"), "").unwrap();
+    // `ssh git@github.com "git-upload-pack 'owner/a.git'"`, served by the origin in `t`.
+    let ssh = t.join("ssh");
+    write_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\nfor last; do :; done\nname=${{last#*owner/}}\nexec git-upload-pack \"{}/${{name%\\'}}\"\n",
+            t.display()
+        ),
+    );
     let run_in = |dir: &Path, args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
             .args(["--hub", "http://127.0.0.1:1", "--host-name", "h"])
@@ -209,7 +219,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
             .env("AGENT_FLEET_DEV_SHARED", t.join("claims"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)
             .env("AGENT_FLEET_GH", &gh_path)
-            .env("GIT_SSH_COMMAND", "false")
+            .env("GIT_SSH_COMMAND", &ssh)
             .env_remove("AGENT_FLEET_INSTANCE")
             .output()
             .unwrap();
