@@ -1185,6 +1185,22 @@ mod tests {
         Box::pin(async { Ok(false) })
     }
 
+    /// #2567: a worktree and a checkout that both cannot be read are not one repository.
+    #[tokio::test]
+    async fn two_unreadable_repositories_do_not_match() {
+        let t = tempfile::tempdir().unwrap();
+        let (tree, checkout) = (t.path().join("tree"), t.path().join("checkout"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(tree.join(".git"), "not a pointer").unwrap();
+        let mut prover = Prover::new(&[checkout], no_pr);
+        let verdict = prover.judge(&tree, &BTreeSet::new()).await;
+        assert_eq!(
+            verdict.fails.as_deref(),
+            Some("its repository cannot be read")
+        );
+    }
+
     /// Says the commit is a PR's, and changes the clone's `.env` while it is being asked.
     fn a_pr_while_env_changes<'a>(dir: &'a Path, _: &'a str) -> Answer<'a> {
         Box::pin(async move {
