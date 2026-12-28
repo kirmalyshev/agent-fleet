@@ -118,12 +118,13 @@ test('links: one row for each role, only web addresses, and "Add a link" only wh
   });
 });
 
-test('links: "Add a link" shows where the hub says that it writes them', () => {
+test('links: "Add a link" is not offered while it has no window', () => {
   page = {...goalPage(), writes: true};
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
-    await tab.getByRole('button', {name: 'Add a link'}).waitFor();
-    await tab.getByRole('heading', {name: 'Links 0'}).waitFor();
+    await tab.getByRole('heading', {name: 'Who answers'}).waitFor();
+    assert.equal(await tab.getByRole('button', {name: 'Add a link'}).count(), 0);
+    assert.equal(await tab.getByRole('heading', {name: /^Links/}).count(), 0);
   });
 });
 
@@ -164,7 +165,7 @@ test('the rules of a repository offer no press while the switch is off, and each
     await tab.getByRole('heading', {name: 'When a pull request is ready'}).waitFor({state: 'detached'});
     rules = {project: 'storefront', asked: 'leads', rows, writes: true};
     await tab.clock.runFor(11_000);
-    for (const name of ['Change', 'Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
+    for (const name of ['Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
     assert.equal(await tab.getByRole('radio', {checked: true}).count(), 0);
     assert.equal(await tab.getByRole('radio').count(), 4);
   });
@@ -178,7 +179,8 @@ test('the rules of a repository list the models by role, last on a phone', async
     await open('#tab=goals&token=good', options, async tab => {
       await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
       for (const words of ['Models', 'Project lead', 'Opus', 'The lead picks by the task']) await tab.getByText(words, {exact: true}).waitFor();
-      assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), writes ? 1 : 0);
+      // "Change" is drawn, its window is not.
+      assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
       const top = async (name: string) => (await tab.getByRole('heading', {name}).boundingBox())!.y;
       if (options === PHONE) assert.ok((await top('Models')) > (await top('Who decides what')));
       else assert.equal(await top('Models'), await top('When a pull request is ready'));
@@ -194,6 +196,74 @@ test('with no merge choice to stand beside, the models take the whole width', ()
     const value = (await tab.getByText('Opus', {exact: true}).boundingBox())!;
     assert.ok(value.x + value.width > COMPUTER.viewport!.width * 0.75, `${value.x}`);
     await fits(tab);
+  });
+});
+
+for (const [label, mode] of [['Allow it', 'leads'], ['Keep mine', 'visible']] as const) {
+  test(`“${label}” writes ${mode}, says a refusal as other presses do, and the box goes`, () => {
+    const rows = [{decision: 'What a user sees', who: 'You', source: 'Default'}];
+    rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, asked: 'leads', rows, writes: true};
+    return open('#tab=goals&token=good', COMPUTER, async tab => {
+      const posted: unknown[] = [];
+      await tab.route('**/board/goals/rules', route => {
+        posted.push(route.request().postDataJSON());
+        if (posted.length === 1) return route.fulfill({status: 409, json: {error: 'merges of o/shop run on box'}});
+        rules = {project: 'storefront', mode: {word: mode, from: 'yours'}, rows, writes: true};
+        return route.fulfill({json: {}});
+      });
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByRole('button', {name: label, exact: true}).click();
+      await tab.getByText('Not saved: merges of o/shop run on box').waitFor();
+      await tab.getByRole('button', {name: 'Try again'}).click();
+      await tab.clock.runFor(4000);
+      await tab.getByRole('button', {name: label, exact: true}).waitFor({state: 'detached'});
+      assert.deepEqual(posted, [{project: 'storefront', mode}, {project: 'storefront', mode}]);
+    }, /409/);
+  });
+}
+
+test('“Save” sends the chosen mode and says a refusal as other presses do', () => {
+  const rows = [{decision: 'What a user sees', who: 'You', source: 'Default'}];
+  rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows, writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: unknown[] = [];
+    await tab.route('**/board/goals/rules/save', route => {
+      posted.push(route.request().postDataJSON());
+      if (posted.length === 1) return route.fulfill({status: 409, json: {error: 'update agent-fleet on box first'}});
+      return route.fulfill({json: {}});
+    });
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByRole('radio', {name: /^The fleet does not merge/}).click();
+    const save = tab.getByRole('button', {name: 'Save', exact: true});
+    await save.click();
+    await tab.getByText('Not saved: update agent-fleet on box first').waitFor();
+    await tab.getByRole('button', {name: 'Try again'}).click();
+    await tab.getByText(/^Not saved:/).waitFor({state: 'detached'});
+    assert.equal(await save.isDisabled(), true);
+    const sent = {project: 'storefront', mode: 'never'};
+    assert.deepEqual(posted, [sent, sent]);
+  }, /409/);
+});
+
+test('“This was mine to decide” is offered where the hub says it takes, and goes once taken', () => {
+  const d = {words: 'In three pull requests', by: agent('shop-lead'), at: new Date().toISOString()};
+  const before = {...goalPage(), writes: true};
+  page = {...before, decided: [{...d, id: 'd1', claimable: true}, {...d, id: 'd2'}]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    const posted: {do?: string; ask?: string}[] = [];
+    await tab.route('**/board/goals', route => {
+      posted.push(route.request().postDataJSON());
+      page = {...before, decided: [{...d, id: 'd1'}, {...d, id: 'd2'}]};
+      return route.fulfill({json: {}});
+    });
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    const press = tab.getByRole('button', {name: 'This was mine to decide'});
+    await press.waitFor();
+    assert.equal(await press.count(), 1);
+    await press.click();
+    await tab.clock.runFor(4000);
+    await press.waitFor({state: 'detached'});
+    assert.deepEqual(posted.map(p => [p.do, p.ask]), [['claim', 'd1']]);
   });
 });
 

@@ -115,6 +115,8 @@ pub(crate) struct Modes {
     pub theirs: Option<String>,
     /// The machine's own section for this repository has a `mode`: the person has said which.
     pub own: bool,
+    /// `[merge] host` as it counts for this repository: the computer its merges run on.
+    pub host: Option<String>,
     /// Why the repository's file is not read; `held` is then `yours`.
     pub unread: Option<anyhow::Error>,
 }
@@ -124,13 +126,18 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
     let yours = under.mode.clone();
     let section = under.under.section.as_ref();
     let own = section.is_some_and(|s| s.contains_key("mode"));
+    let mut host = under.host.clone();
     let read = on_base(checkout).map(|src| {
         let table = super::merge_table(&src)?;
         let theirs = table.get("mode").and_then(toml::Value::as_str);
-        anyhow::Ok((super::of_base(&src, &under)?.mode, theirs.map(String::from)))
+        let base = super::of_base(&src, &under)?;
+        anyhow::Ok((base.mode, base.host, theirs.map(String::from)))
     });
     let (held, theirs, unread) = match read {
-        Some(Ok((held, theirs))) => (held, theirs, None),
+        Some(Ok((held, there, theirs))) => {
+            host = there;
+            (held, theirs, None)
+        }
         Some(Err(e)) => (yours.clone(), None, Some(e)),
         None => (yours.clone(), None, None),
     };
@@ -139,6 +146,7 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
         yours,
         theirs,
         own,
+        host,
         unread,
     })
 }
@@ -217,6 +225,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_merge_host_the_screen_reads_is_the_one_a_merge_runs_on() {
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            assert!(git.args(args).output().unwrap().status.success());
+        };
+        let theirs = "[merge]\nhost = \"theirs\"\n";
+        for (yours, host) in [
+            ("[merge]\nhost = \"wide\"\n", "theirs"),
+            ("[merge.repos.\"o/r\"]\nhost = \"section\"\n", "section"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, co) = (dir.path().join("origin"), dir.path().join("co"));
+            std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+            git(&origin, &["init", "-q", "-b", "main"]);
+            std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+            git(&origin, &["add", "-A"]);
+            git(&origin, &["commit", "-q", "-m", "rules"]);
+            git(dir.path(), &["clone", "-q", "origin", "co"]);
+            std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
+            let read = modes("o/r", &co, dir.path()).unwrap();
+            let under = super::super::machine_config(Some(dir.path()), "o/r").unwrap();
+            let merged = super::super::of_base(theirs, &under).unwrap();
+            assert_eq!(read.host.as_deref(), Some(host));
+            assert_eq!(read.host, merged.host);
+        }
+    }
 
     #[test]
     fn a_held_decide_key_is_said_once_as_without_effect() {

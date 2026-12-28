@@ -175,7 +175,7 @@ export type GoalPage = {
   /** Open questions of the goal's tasks that an agent answers. */
   between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
-  decided?: {id: string; words: string; by: string; at: string; why?: string}[];
+  decided?: {id: string; words: string; by: string; at: string; why?: string; /** "This was mine to decide" would take. */ claimable?: boolean}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
   writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
@@ -301,6 +301,8 @@ export type GoalPress = {press: string} & (
   /** What is right in place of a struck note. */
   | {do: 'tell'; note: string; words: string}
   | {do: 'is-decision'; answer: string}
+  /** "This was mine to decide", on a question a lead answered. */
+  | {do: 'claim'; ask: string}
   /** "Put under a goal"; no `goal`: take it off. */
   | {do: 'task'; task: string; goal?: string}
   /** "Move" under a sent text. */
@@ -322,3 +324,22 @@ export type Rules = {
   models?: {role: string; model: string}[];
   writes: boolean;
 };
+
+/** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */
+export async function postRule(token: string, project: string, mode: string, save?: true): Promise<string | null> {
+  let reply: Response;
+  try {
+    reply = await fetch(save ? '/board/goals/rules/save' : '/board/goals/rules', {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      body: JSON.stringify({project, mode}),
+      // Save pushes a branch and opens a pull request: the hub gives that five minutes.
+      signal: AbortSignal.timeout(save ? 310_000 : 30_000),
+    });
+  } catch {
+    return 'The hub did not answer.';
+  }
+  if (reply.ok) return null;
+  const said = (await reply.json().catch(() => null)) as {error?: string} | null;
+  return said?.error ?? `The hub did not save it (${reply.status}).`;
+}
