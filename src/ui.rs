@@ -1610,6 +1610,8 @@ mod tests {
         assert!(!text.chars().any(raw) && !json.to_string().chars().any(raw));
 
         let answer = Known::AskAnswered(AskAnswered {
+            rule: None,
+            why: None,
             avoidable: None,
             answer: "keep\u{7}".into(),
             approve: false,

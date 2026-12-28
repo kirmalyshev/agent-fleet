@@ -1102,6 +1102,8 @@ mod tests {
             "sp".into(),
             crate::state::Spawn::requested(
                 crate::event::SpawnRequested {
+                    class: None,
+                    estimate: None,
                     expect: None,
                     name: "a".into(),
                     agent: "agent:kir/s/a".into(),

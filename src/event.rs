@@ -472,6 +472,24 @@ pub enum Known {
     DecisionRestored(DecisionRestored),
     #[serde(rename = "said.kept")]
     SaidKept(SaidKept),
+    #[serde(rename = "lead.project")]
+    ProjectLead(ProjectLead),
+    #[serde(rename = "goal.checked")]
+    GoalChecked(GoalChecked),
+    #[serde(rename = "project.ordered")]
+    ProjectOrdered(ProjectOrdered),
+    #[serde(rename = "goal.linked")]
+    GoalLinked(GoalLinked),
+    #[serde(rename = "task.linked")]
+    TaskLinked(TaskLinked),
+    #[serde(rename = "proposal.made")]
+    ProposalMade(ProposalMade),
+    #[serde(rename = "proposal.accepted")]
+    ProposalAccepted(ProposalAccepted),
+    #[serde(rename = "proposal.declined")]
+    ProposalDeclined(ProposalDeclined),
+    #[serde(rename = "proposal.ended")]
+    ProposalEnded(ProposalEnded),
 }
 
 // The limits of the texts of goal events, in characters. What they say stays in the state: a lead
@@ -518,11 +536,155 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
             .or_else(|| words("left", &d.left)),
         Known::GoalReturned(d) => words("words", &d.words),
         Known::GoalClosed(d) => words("why", &d.why),
+        Known::ProjectLead(d) => long("project", &d.project, MAX_GOAL_NAME)
+            .or_else(|| long("lead", d.lead.as_deref()?, MAX_NAMED_ID)),
+        Known::ProjectOrdered(d) => long("project", &d.project, MAX_GOAL_NAME)
+            .or_else(|| long("before", d.before.as_deref()?, MAX_GOAL_NAME)),
+        Known::GoalChecked(d) => words("words", &d.words),
+        Known::GoalLinked(d) => long("url", &d.url, MAX_LINK)
+            .or_else(|| long("title", d.title.as_deref()?, MAX_GOAL_NAME)),
+        Known::TaskLinked(d) => long("url", &d.url, MAX_LINK)
+            .or_else(|| long("title", d.title.as_deref()?, MAX_GOAL_NAME)),
+        Known::ProposalMade(d) => long("proposal", &d.proposal, MAX_GOAL_NAME)
+            .or_else(|| long("project", &d.project, MAX_GOAL_NAME))
+            .or_else(|| long("text", &d.text, MAX_GOAL_WORDS))
+            .or_else(|| words("gain", &d.gain))
+            .or_else(|| words("cost", &d.cost)),
+        Known::ProposalAccepted(d) => long("proposal", &d.proposal, MAX_GOAL_NAME)
+            .or_else(|| long("goal", d.goal.as_deref()?, MAX_NAMED_ID))
+            .or_else(|| long("task", d.task.as_deref()?, MAX_NAMED_ID)),
+        Known::ProposalDeclined(d) => {
+            long("proposal", &d.proposal, MAX_GOAL_NAME).or_else(|| words("why", &d.why))
+        }
+        Known::ProposalEnded(d) => long("proposal", &d.proposal, MAX_GOAL_NAME)
+            .or_else(|| long("outcome", &d.outcome, MAX_GOAL_WORDS)),
         Known::DecisionNoted(d) => long("words", &d.words, MAX_GOAL_WORDS)
             .or_else(|| words("question", &d.question))
             .or_else(|| long("said", &d.said, MAX_GOAL_NAME)),
         _ => None,
     }
+}
+
+/// A link's address, in characters.
+pub const MAX_LINK: usize = 500;
+/// An agent's, a goal's or a task's id where a proposal or a project names one.
+pub const MAX_NAMED_ID: usize = 200;
+
+/// Who leads a project above the leads of its goals (#2823). No `lead`: nobody is named. Read
+/// now, written once every host reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLead {
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+}
+
+/// The project lead read the proposed goal and finds it fit for the person's yes (#2823):
+/// `version` of its words, and in `words` what was seen. It opens nothing. Read now, written once
+/// every host reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalChecked {
+    pub goal: String,
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// Put `project` before `before`, or last of the placed projects (#2823). Read now, written once
+/// every host reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOrdered {
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+}
+
+/// What a link is to its goal or task: where it came from, or anything else that belongs to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkRole {
+    Source,
+    #[default]
+    Related,
+}
+
+impl LinkRole {
+    /// Not written, so that a link without a role reads as before.
+    pub fn is_related(&self) -> bool {
+        *self == Self::Related
+    }
+}
+
+/// One more link on a goal, or with `removed` one less (#2823). Read now, written once every
+/// host reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoalLinked {
+    pub goal: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+/// `goal.linked` for the envelope's task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLinked {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+/// An agent proposes work (#2823); `proposal` names it from here on. Read now, written once every
+/// host reads it, as are the three events that follow it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalMade {
+    pub proposal: String,
+    pub project: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<String>,
+}
+
+/// A proposal is taken: the goal or the task it became, if one is named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalAccepted {
+    pub proposal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalDeclined {
+    pub proposal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// What came of an accepted proposal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalEnded {
+    pub proposal: String,
+    pub outcome: String,
 }
 
 /// `goal:<slug>`, the slug of `a-z`, `0-9` and `-`. One name in the whole fleet.
@@ -2203,6 +2365,13 @@ pub struct AskAnswered {
     /// asked, which is neither yes nor no. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avoidable: Option<bool>,
+    /// The row of the table of who decides what by which the answerer decided (#2823). Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// One sentence: why that rule (#2823). Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
@@ -2701,6 +2870,14 @@ pub struct SpawnRequested {
     pub mcp: Vec<String>,
     /// Every step of the routing decision, for the views.
     pub why: String,
+    /// The kind of work the requester named; the profile is chosen by it (#2823). Read now,
+    /// written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// How hard the requester judged the work to be (#2823); how long it may stay open is
+    /// `expect`. Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<String>,
 }
 
 /// Where an expected task duration came from.
@@ -3519,6 +3696,15 @@ impl Known {
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::GoalCreated(_) => "goal.created",
+            Self::ProjectLead(_) => "lead.project",
+            Self::GoalChecked(_) => "goal.checked",
+            Self::ProjectOrdered(_) => "project.ordered",
+            Self::GoalLinked(_) => "goal.linked",
+            Self::TaskLinked(_) => "task.linked",
+            Self::ProposalMade(_) => "proposal.made",
+            Self::ProposalAccepted(_) => "proposal.accepted",
+            Self::ProposalDeclined(_) => "proposal.declined",
+            Self::ProposalEnded(_) => "proposal.ended",
             Self::GoalChanged(_) => "goal.changed",
             Self::GoalChangeProposed(_) => "goal.change_proposed",
             Self::GoalChangeAccepted(_) => "goal.change_accepted",
@@ -3735,12 +3921,21 @@ impl Known {
             | Self::GoalClosed(_)
             | Self::TaskGoalSet(_)
             | Self::GoalOrdered(_)
-            | Self::TaskOrdered(_) => &[Agent, Human],
+            | Self::TaskOrdered(_)
+            | Self::ProjectLead(_)
+            | Self::ProjectOrdered(_)
+            | Self::GoalLinked(_)
+            | Self::TaskLinked(_)
+            | Self::ProposalAccepted(_)
+            | Self::ProposalDeclined(_) => &[Agent, Human],
             Self::GoalChangeProposed(_)
             | Self::GoalConfirmed(_)
             | Self::GoalSaid(_)
             | Self::GoalCloseProposed(_)
-            | Self::TaskLooked(_) => &[Agent],
+            | Self::TaskLooked(_)
+            | Self::GoalChecked(_)
+            | Self::ProposalMade(_)
+            | Self::ProposalEnded(_) => &[Agent],
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
             Self::TaskDue(_) | Self::JournalNoted(_) => &[Agent, Human],
@@ -3773,6 +3968,8 @@ impl Known {
             Self::GoalReturned(d) => &d.goal,
             Self::GoalClosed(d) => &d.goal,
             Self::GoalReopened(d) => &d.goal,
+            Self::GoalChecked(d) => &d.goal,
+            Self::GoalLinked(d) => &d.goal,
             Self::TaskGoalSet(d) => return d.goal.as_deref(),
             Self::TaskLooked(d) => &d.goal,
             Self::GoalOrdered(d) => &d.goal,
@@ -3801,6 +3998,7 @@ impl Known {
                 | Self::TaskLooked(_)
                 | Self::TaskRecord(_)
                 | Self::TaskDue(_)
+                | Self::TaskLinked(_)
         )
     }
 
@@ -4144,6 +4342,23 @@ pub fn api_schema() -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// #2823: an answer and a spawn written before the new fields read as before, and are written
+    /// as before.
+    #[test]
+    fn an_answer_and_a_spawn_of_the_old_shape_are_read() {
+        let old = serde_json::json!({"answer": "yes", "msg": "m"});
+        let a: AskAnswered = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((&a.rule, &a.why), (&None, &None));
+        assert_eq!(serde_json::to_value(&a).unwrap(), old);
+        let old = serde_json::json!({
+            "name": "n", "agent": "agent:h/s/n", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "w"
+        });
+        let s: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((&s.class, &s.estimate), (&None, &None));
+        assert_eq!(serde_json::to_value(&s).unwrap(), old);
+    }
+
     /// #2823: every kind is placed, and only these four wait.
     #[test]
     fn every_tell_kind_rings_or_waits() {
@@ -4549,6 +4764,8 @@ mod tests {
             human.clone(),
             "p",
             Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "a".into(),
                 approve: false,
