@@ -120,3 +120,16 @@ pub fn loopback(url: &Url) -> bool {
             .parse()
             .is_ok_and(|a: std::net::IpAddr| a.is_loopback())
 }
+
+/// The server does not take the token: told apart from every other failure, as a person then
+/// makes a new one.
+#[derive(Debug)]
+pub struct TokenRefused(pub String);
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TokenRefused {}

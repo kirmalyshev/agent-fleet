@@ -115,11 +115,11 @@ impl Server {
     }
 
     fn token_refused(&self) -> anyhow::Error {
-        anyhow::anyhow!(
+        anyhow::Error::new(server::TokenRefused(format!(
             "{} refuses the token in {}: make a new access token there and put it in the file",
             self.base,
             self.token_file.display()
-        )
+        )))
     }
 
     /// The body of a `GET` of `~api/<path>`; empty for an answer with none.
