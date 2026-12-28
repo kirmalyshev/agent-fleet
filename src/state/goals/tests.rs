@@ -309,6 +309,7 @@ fn actors() -> [(&'static str, By); 6] {
 
 fn closing() -> Closing {
     Closing {
+        checked: None,
         id: "c2".into(),
         version: 1,
         by: LEAD.into(),

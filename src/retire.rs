@@ -11046,6 +11046,8 @@ profile = "p"
             "e1".into(),
             crate::state::Spawn::requested(
                 crate::event::SpawnRequested {
+                    class: None,
+                    estimate: None,
                     expect: None,
                     name: "t-1".into(),
                     agent: agent.clone(),
@@ -11117,6 +11119,8 @@ profile = "p"
                 "e1".into(),
                 crate::state::Spawn::requested(
                     crate::event::SpawnRequested {
+                        class: None,
+                        estimate: None,
                         expect: None,
                         name: "t-rv7-01234567".into(),
                         agent: agent.clone(),
@@ -11181,6 +11185,8 @@ profile = "p"
             let agent = format!("agent:h/s/{name}");
             crate::state::Spawn::requested(
                 crate::event::SpawnRequested {
+                    class: None,
+                    estimate: None,
                     expect: None,
                     name: name.into(),
                     agent: agent.clone(),
@@ -11329,6 +11335,8 @@ profile = "p"
         let f = fx();
         let mut s = crate::state::State::default();
         let req = |wt: Option<String>| crate::event::SpawnRequested {
+            class: None,
+            estimate: None,
             expect: None,
             name: "dv-9".into(),
             agent: "agent:h/s/dv-9".into(),
@@ -11449,6 +11457,8 @@ profile = "p"
                 "e1".into(),
                 crate::state::Spawn::requested(
                     crate::event::SpawnRequested {
+                        class: None,
+                        estimate: None,
                         expect: None,
                         name: "dv-9".into(),
                         agent: "agent:h/s/dv-9".into(),
@@ -11501,6 +11511,8 @@ profile = "p"
             "e1".into(),
             crate::state::Spawn::requested(
                 crate::event::SpawnRequested {
+                    class: None,
+                    estimate: None,
                     expect: None,
                     name: "dv-9".into(),
                     agent: "agent:h/s/dv-9".into(),

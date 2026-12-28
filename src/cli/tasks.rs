@@ -1020,6 +1020,8 @@ where
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: text.trim().into(),
                 approve: false,

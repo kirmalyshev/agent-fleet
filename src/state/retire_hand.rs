@@ -260,6 +260,8 @@ mod tests {
 
     fn answer(id: &str, card: &str, words: &str, agent: bool) -> Event {
         let body = Known::AskAnswered(AskAnswered {
+            rule: None,
+            why: None,
             answer: words.into(),
             approve: false,
             approves: None,

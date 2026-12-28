@@ -1681,6 +1681,8 @@ impl Hub {
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                rule: None,
+                why: None,
                 avoidable,
                 answer: answer.into(),
                 approve,
@@ -1721,6 +1723,8 @@ impl Hub {
                 question,
                 now,
                 Known::AskAnswered(event::AskAnswered {
+                    rule: None,
+                    why: None,
                     avoidable: None,
                     answer: answer.into(),
                     approve: false,
@@ -7011,6 +7015,8 @@ mod tests {
 
     fn spawn_request() -> SpawnRequested {
         SpawnRequested {
+            class: None,
+            estimate: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
             host: "h".into(),
@@ -8226,6 +8232,8 @@ console.log("ok");
         };
         let answer = || {
             Known::AskAnswered(event::AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "a".into(),
                 approve: false,
@@ -8343,6 +8351,8 @@ console.log("ok");
         // The lead's own answer reaches the asker as the lead's.
         let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
         let answer = Known::AskAnswered(event::AskAnswered {
+            rule: None,
+            why: None,
             avoidable: None,
             answer: "yes".into(),
             approve: false,

@@ -1268,6 +1268,8 @@ host = ["rule-a", "rule-b"]
         );
         assert_eq!(quota_gate(&c, &s, "h", "codex", now), None, "the probe");
         let req = SpawnRequested {
+            class: None,
+            estimate: None,
             expect: None,
             name: "p".into(),
             agent: "agent:h/s/p".into(),
@@ -1362,6 +1364,8 @@ profile = "work"
                 },
             );
             let req = SpawnRequested {
+                class: None,
+                estimate: None,
                 expect: None,
                 name: id.into(),
                 agent: id.into(),
@@ -1559,6 +1563,8 @@ profile = ["devin", "codex", "agy"]
                 },
             );
             let req = SpawnRequested {
+                class: None,
+                estimate: None,
                 expect: None,
                 name: name.into(),
                 agent: id,

@@ -107,6 +107,8 @@ fn card(f: &mut Fx, question: &str, context: &str, answer: &str, by: ActorKind) 
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let id = say(&mut f.s, (ActorKind::Agent, BOSS), None, ask);
     let answered = Known::AskAnswered(AskAnswered {
+        rule: None,
+        why: None,
         answer: answer.into(),
         approve: false,
         approves: None,
