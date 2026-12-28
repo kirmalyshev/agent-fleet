@@ -281,6 +281,16 @@ pub(crate) enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
+    /// The rules of this fleet's agents: which copies in the settings folder were edited.
+    /// `--show` prints the finished text a role starts with. It changes nothing.
+    Rules {
+        /// The role whose text to print.
+        #[arg(long, value_enum)]
+        show: Option<RoleName>,
+        /// With the addition of this repository (`owner/repo`), from its default branch.
+        #[arg(long, requires = "show")]
+        repo: Option<String>,
+    },
     /// What the next release would be: the newest commit of `origin/main` whose checks all
     /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
     /// changes nothing.
@@ -1141,6 +1151,10 @@ pub(crate) enum Cmd {
         /// With `--tokens`: input as new input, cache write and cache read.
         #[arg(long, requires = "tokens")]
         parts: bool,
+        /// Tells and tokens per merged pull request, day by day over the whole UTC days before
+        /// today: the last `--since` days, `7d` by default. Tokens are kept 90 days.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "tokens", "wakes"])]
+        per_pr: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -1319,6 +1333,15 @@ pub(crate) enum ApiCmd {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
+}
+
+/// The roles `rules --show` prints.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum RoleName {
+    Implementer,
+    GoalLead,
+    ProjectLead,
+    Coordinator,
 }
 
 #[derive(Subcommand)]

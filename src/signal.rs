@@ -160,6 +160,7 @@ async fn emit(
     // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
     // Only queued here; the signal's own flush sends them.
     queue_shown(paths, project, &agent);
+    note_still(&paths.dir, &agent, signal, input);
     if signal == "turn_end" {
         queue_turn_read(paths, project, &agent, &program, transcript);
         queue_said(paths, project, &agent, &program, input, |k| {
@@ -644,6 +645,33 @@ fn with_context(out: Option<String>, text: &str) -> String {
     json!({ "hookSpecificOutput": {
         "hookEventName": "PostToolUse", "additionalContext": format!("{had}{text}") } })
     .to_string()
+}
+
+/// Beside the read cursor `said/<agent>`: there while the agent's last turn ended with nothing
+/// running in the background.
+pub(crate) fn still_file(data: &Path, agent: &str) -> std::path::PathBuf {
+    data.join("said")
+        .join(format!("{}.still", file_part(agent)))
+}
+
+/// Keeps [`still_file`] for a forced handover (#2506). `background_tasks` of a `Stop` lists
+/// what is in flight, subagents and shells: empty writes the file, anything else, or a program
+/// that does not say, takes it away. A new turn takes it away too: an interrupted one ends
+/// with no `Stop`.
+fn note_still(data: &Path, agent: &str, signal: &str, input: &Value) {
+    if input.get("agent_id").is_some() || !matches!(signal, "turn_end" | "prompt") {
+        return;
+    }
+    let file = still_file(data, agent);
+    let none = input["background_tasks"]
+        .as_array()
+        .is_some_and(Vec::is_empty);
+    if signal == "turn_end" && none {
+        let _ = std::fs::create_dir_all(data.join("said"));
+        let _ = std::fs::write(file, "");
+    } else {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// Beside the read cursor `said/<agent>`: written when a person typed in the pane.
@@ -1964,5 +1992,30 @@ mod tests {
         );
         let out = unread(&c, &b, dir.path()).await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
+    }
+
+    #[test]
+    fn only_a_turn_that_ends_with_nothing_in_flight_is_still() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, id) = (dir.path(), "agent:h/s/a");
+        let note = |signal: &str, input: Value| note_still(data, id, signal, &input);
+        let still = || still_file(data, id).exists();
+        note("turn_end", json!({ "background_tasks": [] }));
+        assert!(still());
+        note(
+            "turn_end",
+            json!({ "background_tasks": [{ "type": "subagent" }] }),
+        );
+        assert!(!still(), "a subagent runs");
+        note("turn_end", json!({ "background_tasks": [] }));
+        note(
+            "turn_end",
+            json!({ "background_tasks": [], "agent_id": "x" }),
+        );
+        assert!(still(), "a subagent's own stop says nothing");
+        note("prompt", json!({}));
+        assert!(!still(), "a turn began");
+        note("turn_end", json!({}));
+        assert!(!still(), "a program that does not say");
     }
 }

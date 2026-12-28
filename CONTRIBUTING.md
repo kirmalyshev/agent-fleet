@@ -324,6 +324,7 @@ installers goes there.
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/context_snapshot.rs` | The context size of a claude session as its status line last said it: one file per agent, for the host and the hooks. |
+| `src/roles.rs` | The text a role starts with (#2823): `agents/<role>.md`, the machine's `rules.md`, the repository's `.agent-fleet/rules.md` of its default branch. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge (and the lock that says so), and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
@@ -354,7 +355,7 @@ installers goes there.
 | `src/tui.rs` | The operator's screen. |
 | `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
-| `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
+| `src/stats.rs`, `src/bench.rs` | Metrics read off the log (`stats --log`, and `stats --per-pr`: tells and tokens per merged PR), and the hub load test. |
 | `src/board-csp.txt` | The board page's content security policy, one line with no newline: the hub sends it, the web tests' fake hubs read it |
 | `src/cleanup_watch.rs` | The daily look at a repository's own cleanup (#1891): the verdicts, the offer's state table and the card; pure. The host runs the scripts (`src/host/disk.rs`). |
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |

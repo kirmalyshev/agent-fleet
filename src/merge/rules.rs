@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::doctor::{Finding, finding};
-use crate::fleet_config::layers::{self, Difference};
+use crate::fleet_config::layers::{self, Difference, Source};
 
 /// What `repo`, checked out at `checkout`, reads differently per key than it did whole, with the
 /// machine's file in `machine`; and why the two files are not read together, if they are not.
@@ -81,9 +81,17 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
                 .iter()
                 .filter(|d| d.held.is_some() || d.note.is_some())
                 .map(|d| {
-                    let settle = match d.held {
-                        Some(_) => "; write the key into the repository's fleet.toml to settle it",
-                        None => "",
+                    // What settles it: a value in the machine's section is read before the
+                    // repository's, so writing into the repository's changes nothing there.
+                    let settle = match (d.held, d.from) {
+                        (None, _) => "",
+                        (Some(_), Source::MachineRepo) => {
+                            "; take the key out of the machine's section for the repository, or \
+                             make the two the same"
+                        }
+                        (Some(_), _) => {
+                            "; write the key into the repository's fleet.toml to settle it"
+                        }
                     };
                     finding("fleet-rules", repo, format!("{d}{settle}"))
                 }),
@@ -141,5 +149,27 @@ mod tests {
         assert!(format!("{named:?}").contains("no such script"), "{named:?}");
         std::fs::write(co.join("wide.sh"), "").unwrap();
         assert!(held_rule_findings(&repos, &machine).is_empty());
+    }
+
+    #[test]
+    fn a_value_held_from_the_machines_section_is_settled_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (machine, co) = (dir.path().join("m"), dir.path().join("co"));
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "[merge.repos.\"o/r\"]\nup_to_date = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n[merge]\nup_to_date = true\n",
+        )
+        .unwrap();
+        let repos = BTreeMap::from([("o/r".to_string(), co)]);
+        let named = format!("{:?}", held_rule_findings(&repos, &machine));
+        assert!(named.contains("out of the machine's section"), "{named}");
+        assert!(!named.contains("into the repository's"), "{named}");
     }
 }

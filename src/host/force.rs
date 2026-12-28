@@ -36,9 +36,12 @@ fn typed_refusal(
     if written(&cursor).is_none_or(|at| at < asked) {
         return Some("no turn of it since it read the ask was read for a person's words");
     }
-    written(&crate::signal::heard_file(&cursor))
-        .is_some_and(|at| now - at < PERSON)
-        .then_some("a person spoke to it within the hour")
+    if written(&crate::signal::heard_file(&cursor)).is_some_and(|at| now - at < PERSON) {
+        return Some("a person spoke to it within the hour");
+    }
+    written(&crate::signal::still_file(data, id))
+        .is_none_or(|at| at < asked)
+        .then_some("its last turn did not end with nothing running in the background")
 }
 
 /// The mark that a handoff request is a forced one, by the request's id. A file, so that a
@@ -51,6 +54,13 @@ fn mark(data: &Path, request: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(data.join("forced"))?;
     std::fs::write(mark_of(data, request), "")
 }
+
+fn unmark(data: &Path, request: &str) {
+    let _ = std::fs::remove_file(mark_of(data, request));
+}
+
+/// A mark whose request the log still lacks after this long was never written.
+const UNWRITTEN: Duration = Duration::hours(1);
 
 /// Whether `request` is forced. A mark that cannot be read counts as there.
 fn marked(data: &Path, request: &str) -> bool {
@@ -128,14 +138,24 @@ impl Host {
         }
     }
 
-    /// Drops the mark of each request that was answered failed.
-    fn drop_failed_marks(&self, state: &State) {
+    /// Drops the mark of each request that was answered failed, and of each that was never
+    /// written.
+    fn drop_dead_marks(&self, state: &State, now: DateTime<Utc>) {
         if !any_marked(&self.cfg.data_dir) {
             return;
         }
-        for (id, sp) in &state.spawns {
-            if sp.result().is_some_and(|r| !r.ok) {
-                let _ = std::fs::remove_file(mark_of(&self.cfg.data_dir, id));
+        let Ok(marks) = std::fs::read_dir(self.cfg.data_dir.join("forced")) else {
+            return;
+        };
+        for entry in marks.flatten() {
+            let written = entry.metadata().and_then(|m| m.modified()).ok();
+            let id = entry.file_name();
+            let dead = match id.to_str().and_then(|id| state.spawns.get(id)) {
+                Some(sp) => sp.result().is_some_and(|r| !r.ok),
+                None => written.is_some_and(|at| now - DateTime::<Utc>::from(at) >= UNWRITTEN),
+            };
+            if dead {
+                let _ = std::fs::remove_file(entry.path());
             }
         }
     }
@@ -171,7 +191,7 @@ impl Host {
     /// One pass: at most one lead of this host is handed over.
     pub(super) async fn force_handovers(&self) {
         if let Ok(view) = self.view() {
-            self.drop_failed_marks(&view.state);
+            self.drop_dead_marks(&view.state, Utc::now());
         }
         let on = self.cfg.config_dir.as_deref().is_some_and(|d| {
             crate::fleet_config::coordinator_config(d).is_ok_and(|c| c.force_lead_handover)
@@ -216,6 +236,7 @@ impl Host {
                 note,
                 crate::handoff::Why::Worn,
                 |request| Ok(mark(data, request)?),
+                |request| unmark(data, request),
             )
             .await
             {
@@ -244,6 +265,8 @@ mod tests {
         std::fs::create_dir_all(data.join("said")).unwrap();
         let cursor = data.join("said").join(crate::signal::file_part(id));
         std::fs::write(&cursor, "").unwrap();
+        assert!(refusal("claude").is_some_and(|w| w.contains("in the background")));
+        std::fs::write(crate::signal::still_file(data, id), "").unwrap();
         assert_eq!(refusal("claude"), None);
         std::fs::write(crate::signal::heard_file(&cursor), "").unwrap();
         assert!(refusal("claude").is_some_and(|w| w.contains("a person spoke")));
@@ -273,6 +296,8 @@ mod tests {
         screen: Option<&'static str>,
         unreadable: bool,
         job: bool,
+        /// Its last turn left something running in the background.
+        subagent: bool,
     }
 
     async fn put(host: &Host, mut e: Event, minutes_ago: i64) -> String {
@@ -412,6 +437,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("said")).unwrap();
         let cursor = dir.join("said").join(crate::signal::file_part(LEAD));
         std::fs::write(&cursor, "").unwrap();
+        if !case.subagent {
+            std::fs::write(crate::signal::still_file(dir, LEAD), "").unwrap();
+        }
         if case.typed {
             std::fs::write(crate::signal::heard_file(&cursor), "").unwrap();
         }
@@ -494,6 +522,14 @@ mod tests {
             ),
             ("job", Case { job: true, ..c() }, "background job"),
             (
+                "subagent",
+                Case {
+                    subagent: true,
+                    ..c()
+                },
+                "in the background",
+            ),
+            (
                 "no screen",
                 Case {
                     unreadable: true,
@@ -514,6 +550,25 @@ mod tests {
                 "{name}: {said:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_mark_goes_with_a_request_that_was_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = lead(
+            dir.path(),
+            &Case {
+                off: true,
+                ..Case::default()
+            },
+        )
+        .await;
+        let state = host.view().unwrap().state.clone();
+        mark(dir.path(), "01NEVERWRITTEN").unwrap();
+        host.drop_dead_marks(&state, Utc::now());
+        assert!(marked(dir.path(), "01NEVERWRITTEN"), "it may still arrive");
+        host.drop_dead_marks(&state, Utc::now() + Duration::hours(2));
+        assert!(!marked(dir.path(), "01NEVERWRITTEN"));
     }
 
     /// A person types after the request: no replacement is started. Then one types while the

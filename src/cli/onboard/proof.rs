@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use super::run::{self, Agreed, Journal, Step};
 use super::steps::{run_own_within, say, state, until};
 use super::stop::Halt;
-use super::{good, note as noted};
+use super::{fyi, good, note as noted, pending};
 use crate::cli::chat::{chat_actor, give};
 use crate::cli::ctx::Ctx;
 use crate::state::{
@@ -69,15 +69,9 @@ pub(super) struct Wanted {
     pub again: bool,
 }
 
-/// Runs the test, or says why not. An error is a test that did not pass.
-pub(super) async fn run(
-    ctx: &Ctx,
-    journal: &mut Journal,
-    slug: &str,
-    checkout: &Path,
-    wanted: Wanted,
-) -> Result<()> {
-    let data = &ctx.paths.dir;
+/// Says where no test is to be run here, and why: `true` then. Said with the other marked lines,
+/// above what `setup` says in sentences.
+pub(super) fn settled(data: &Path, journal: &mut Journal, wanted: &Wanted) -> Result<bool> {
     if !wanted.again
         && let Some(proof) = run::proof(data)?
     {
@@ -87,15 +81,28 @@ pub(super) async fn run(
             "the fleet passed its test on {} (`agent-fleet setup --test --again` tests again)",
             proof.at.format("%Y-%m-%d")
         )));
-        return Ok(());
+        return Ok(true);
     }
     if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
-        say(noted(
+        say(fyi(
             "not tested: the test is one small task on your agent program's plan; \
              `agent-fleet setup --agreed test-task` runs it",
         ));
-        return Ok(());
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Runs the test of a fleet that [`settled`] left to be tested. An error is a test that did not
+/// pass.
+pub(super) async fn run(
+    ctx: &Ctx,
+    journal: &mut Journal,
+    slug: &str,
+    checkout: &Path,
+    wanted: Wanted,
+) -> Result<()> {
+    let data = &ctx.paths.dir;
     journal.doing = Step::Testing;
     let limit = wait();
     let now = state(ctx).await.context("the hub does not answer")?;
@@ -125,7 +132,7 @@ pub(super) async fn run(
     };
     journal.reached(Step::Testing)?;
     println!("Now the test. The coordinator has one small task: \"{TASK}\"");
-    say(noted(format!(
+    say(pending(format!(
         "waiting up to {} minutes for it",
         limit.as_secs().div_ceil(60)
     )));
@@ -224,7 +231,7 @@ async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
         } else if its_own {
             retire(ctx, slug, checkout, task, agent).await;
         } else if now.agents.contains_key(agent) {
-            say(noted(format!(
+            say(fyi(format!(
                 "{agent} stays: it was not started for this test"
             )));
         }

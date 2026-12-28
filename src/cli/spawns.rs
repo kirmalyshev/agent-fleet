@@ -549,6 +549,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         }
         None => setup::brief_for(d.level, brief, &machine)?,
     };
+    // The role's text, the operator's rules and the repository's addition (#2823).
+    let checkout = crate::fleet_config::registered(&machine)?.remove(&repo);
+    let brief = crate::roles::with_role(brief, d.level, Some(&machine), checkout.as_deref())?;
     // Said after a brief of the spawner's own too: it may not know.
     let brief = match crate::forge::to_ask(&repo) {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {

@@ -428,7 +428,8 @@ pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
     Some(block.join("\n").trim_end().to_string())
 }
 
-/// Writes `fleet.toml`, `brief.md` and `coordinator.md` into `dir`, each only if it does not exist yet.
+/// Writes `fleet.toml`, `brief.md`, `coordinator.md` and `rules.md` into `dir`, each only if it
+/// does not exist yet.
 /// Returns each file and whether it was written.
 pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -437,6 +438,7 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
         ("fleet.toml", fleet_toml(found)),
         ("brief.md", BRIEF.to_string()),
         ("coordinator.md", COORDINATOR.to_string()),
+        (crate::roles::RULES, crate::roles::RULES_START.to_string()),
     ] {
         let p = dir.join(name);
         let wrote = match std::fs::OpenOptions::new()
@@ -893,6 +895,9 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
         Err(e) => return Err(e).context("read coordinator.md"),
     };
     out = with_card_rule(out);
+    if let Some(theirs) = crate::roles::operators(cfg_dir)? {
+        out = format!("{}\n\n{theirs}", out.trim_end());
+    }
     out.push_str("\n\n## Connected repositories\n\n");
     let repos = registered(cfg_dir)?;
     if repos.is_empty() {
@@ -1772,7 +1777,7 @@ digest_sec = 0
         let again = init(&dir, &["claude"]).unwrap();
         assert_eq!(
             again.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
-            [false, true, false]
+            [false, true, false, false]
         );
         assert_eq!(
             std::fs::read_to_string(dir.join("fleet.toml")).unwrap(),

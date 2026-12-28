@@ -98,6 +98,7 @@ mod retire_state;
 mod returns;
 mod review;
 mod right;
+mod roles;
 mod room;
 mod rotate;
 mod run_mode;
@@ -521,7 +522,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
+    if let Cmd::Init | Cmd::Rules { .. } | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
@@ -638,6 +639,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
@@ -837,6 +839,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
+            }
+            // A copy of a shipped text that nobody edited follows the program (#2823).
+            if let Some(dir) = config_dir.as_deref() {
+                for line in shipped::renew(dir) {
+                    eprintln!("agent-fleet host: {line}");
+                }
             }
             let mut port = mux::for_host(
                 kind,
@@ -1189,11 +1197,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             did,
             tokens,
             parts,
+            per_pr,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *tokens {
+            if *per_pr {
+                let state = client.state().await?;
+                let events = client.all_events().await?;
+                let days = since.map_or(7, |s| s.unsigned_abs().div_ceil(86_400));
+                let today = chrono::Utc::now().date_naive();
+                let v = stats::per_pr(&events, &state, today, days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", stats::render_per_pr(&v));
+                }
+            } else if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
                 let own = match fleet_config::machine_dir(&ctx.cli.instance) {

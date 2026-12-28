@@ -466,7 +466,18 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     );
                 }
             }
-            Act::Start(req) => {
+            Act::Start(mut req) => {
+                let checkout = host.cfg.checkouts_now().ok();
+                let checkout = checkout.as_ref().and_then(|c| c.get(&req.repo));
+                match crate::roles::with_role(
+                    req.brief.clone(),
+                    crate::event::Level::DomainLead,
+                    Some(dir),
+                    checkout.map(std::path::PathBuf::as_path),
+                ) {
+                    Ok(brief) => req.brief = brief,
+                    Err(e) => eprintln!("agent-fleet host: leads: the role's text: {e:#}"),
+                }
                 let (repo, why) = (req.repo.clone(), req.why.clone());
                 let project = crate::state::task_project(&repo).to_string();
                 let e = Envelope::new(host.actor(), project, Known::SpawnRequested(req));

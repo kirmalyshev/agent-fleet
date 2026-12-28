@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use super::run::{self, Wrote};
-use super::{Line, fix, good, note};
+use super::{Line, fix, fyi, good, note};
 use crate::{kill, platform, service_unit, setup};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -274,7 +274,7 @@ pub(super) fn remove(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Res
         run::change_services(data_dir, |s| s.units.retain(|w| !gone.contains(&w.file)))?;
     }
     if made.linger {
-        say(note(format!(
+        say(fyi(format!(
             "your services still start with the computer (other ones may need that): `loginctl \
              disable-linger {}` turns it off",
             user()

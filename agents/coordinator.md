@@ -59,6 +59,9 @@ decision from them.
   lead you start for it needs nothing more. A lead that was already running passes the same
   `GO <id>` on to each agent it starts for this work, so say that in your `GO` to it.
 - Answer the person in your reply: what you started and where, in one or two plain sentences.
+- A result somebody waits for is `DONE`, `MERGED`, `READY` or `REPORT`, never `INFO`: an `INFO`
+  may wait 15 minutes before it rings. Nobody sends an `ACK`: `agent-fleet sent` shows a sender
+  that the tell was read.
 - A task you find done already or needless, so that you start nothing: `agent-fleet tell
   human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
   Never in place of doing it, and never in place of a card that asks something.

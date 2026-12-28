@@ -1804,6 +1804,13 @@ digest is read; the latencies time the digest's ring only. A tell still undelive
 the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is
 no doorbell.
 
+`agent-fleet stats --per-pr` is tells and tokens per merged PR, per day and in all, over the whole
+UTC days before today (`--since`, default `7d`; at most the 90 days tokens are kept). The command
+computes it from the log and the state, so it asks nothing new of the hub. Merged PRs are those of
+`stats --did`; tells are every `msg.sent`; `quiet` is the share that is `INFO`, `FYI`, `NOTE` or
+`ACK`; `to leads` the share sent to `coordinator` or to an agent declared a lead by then; tokens are
+cache read and output of `tokens.used`. It changes no number of the other views.
+
 `agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
@@ -4686,8 +4693,10 @@ compactions and all of this holds:
 2. it has been idle or done since, for 15 minutes or more;
 3. no person's words reached it within the hour, by a tell or typed in its pane;
 4. it has no answer, and no person's tell, that it has not read;
-5. its prompt line holds no unsent draft, its screen shows no background shell, and no job it
-   detached runs.
+5. its prompt line holds no unsent draft, its screen shows no background shell, no job it
+   detached runs, and its last turn ended with nothing in flight (`background_tasks` of the
+   program's `Stop` hook input, empty: it lists subagents and shells; a program that does not
+   say is never handed over).
 
 What cannot be read refuses: a program that cannot tell a person's words from others (only one
 with that read is ever handed over), a pane whose screen cannot be read, no turn of the lead read
@@ -4704,6 +4713,19 @@ is checked none of these times.
 The person-typed read runs only in a herdr pane, so under tmux or another multiplexer nothing is
 ever handed over by force. A scratch host runs this pass. `force_lead_handover` is a new key of `[coordinator]`: set it only once every agent-fleet on
 the machine knows it (an older one refuses the whole file), and take it out before a rollback.
+
+### The text a role starts with
+
+An agent's brief is followed by three layers, put together at each start (`spawn`, a handover, a
+standing lead the host starts): the program's text for its role (`agents/implementer.md`,
+`goal-lead.md` for an implementation-lead, `project-lead.md` for a domain-lead), the operator's
+`rules.md` in the settings folder, and `.agent-fleet/rules.md` of the repository, read from its
+default branch alone (`origin/HEAD`, else the local `main` or `master`; never a working tree). A
+`rules.md` with only headings and comments says nothing. The coordinator's prompt is
+`coordinator.md` followed by the operator's `rules.md`. The layers are words to an agent; no guard
+moves. A host renews at start a `brief.md` or `coordinator.md` that is byte for byte a text once
+shipped; an edited copy stays in full force. `agent-fleet rules` says which copies were edited,
+and `rules --show <role>` prints a role's finished text.
 
 ### fleet.toml per key
 
