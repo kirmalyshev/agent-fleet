@@ -2320,15 +2320,25 @@ pub(crate) async fn run_detaching(
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
     }
-    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
-    // stops the merge.
-    last_state(a)
-        .await
-        .and_then(|state| brake(a, state.as_ref()))
-        .map_err(|e| with_retry(e, a, pushed, &head))?;
-    // The mode as the base branch has it now (#2823), and the yes as the hub has it now.
+    // The mode as the base branch has it now (#2823).
     let latest = mode::again(a, &pr.base, &cfg.merge).await?;
-    let latest_state = last_state(a).await?;
+    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
+    // stops the merge, and so does a verdict or a READY that folded since they were judged
+    // above (#2852), as the road of an own server does. What was said of them is not repeated.
+    let latest_state = last_state(a)
+        .await
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
+    brake(a, latest_state.as_ref()).map_err(|e| with_retry(e, a, pushed, &head))?;
+    let approved_sha = approved(
+        a,
+        latest_state.as_ref(),
+        &pr.base,
+        &head,
+        &mut proven,
+        &|_| {},
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
     mode::hold(
         a,
         &latest,
@@ -2337,6 +2347,15 @@ pub(crate) async fn run_detaching(
         &head,
         &mut proven,
         say,
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
+    review_gate(
+        a,
+        &approved_sha,
+        latest_state.as_ref(),
+        &cfg.review,
+        &|_| {},
     )
     .await
     .map_err(|e| with_retry(e, a, pushed, &head))?;
@@ -3246,6 +3265,38 @@ esac
             };
             let (r, _) = f
                 .run_inner(&H[..9], None, None, Some(&clean), Some(&hub_now))
+                .await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{e}");
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
+    }
+
+    /// #2852: the labels, the base's CI and a batch are asked after the verdict and the review
+    /// were judged, and take up to minutes. What folds meanwhile stops the merge.
+    #[tokio::test]
+    async fn a_verdict_or_review_that_changes_after_it_was_judged_merges_nothing() {
+        type Read = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+        >;
+        for (clean, later, says) in [
+            (
+                verdict_state(H),
+                verdict_state_at(crate::event::Verdict::Changes, H),
+                "CHANGES",
+            ),
+            (verdict_state(H), worker_ready(H), "review at"),
+        ] {
+            let f = Fake::new();
+            // The read after the gate still answers clean; the last one does not.
+            let (first, asked) = (clean.clone(), std::sync::atomic::AtomicUsize::new(0));
+            let hub_now = move || {
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let s = if before { first.clone() } else { later.clone() };
+                Box::pin(async move { Some(s) }) as Read
+            };
+            let (r, _) = f
+                .run_inner(H, None, None, Some(&clean), Some(&hub_now))
                 .await;
             let e = format!("{:#}", r.unwrap_err());
             assert!(e.contains(says), "{e}");
