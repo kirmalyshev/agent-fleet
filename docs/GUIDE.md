@@ -1105,8 +1105,12 @@ older:
   with.
 - Take these out of the machine's `fleet.toml` and every repository's, if you wrote them: `[merge]
   mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
-  quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`. 0.1.10
-  refuses a file that has any of them.
+  quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
+  0.1.10 refuses a file that has any of them.
+
+If one stays in the machine's file: with `[tells] quiet_to_leads` or `[coordinator]
+force_lead_handover`, the older host does not start, and its hub runs on defaults, without phones.
+With one of the others both start, but the host's reviews and chores fail.
 
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
@@ -2548,7 +2552,8 @@ coordinator, the lead of a repository, a reader of a plan or a pull request and 
 `--estimate` needs `--reason "<why>"`, and `spawn --role` names a role where the level does not
 say it. `[roles]`, also in a repository's file, gives a role another class; a repository's file
 never lowers a reader's. A fallback, and a handoff on an empty quota, stay in the class. A reader
-is taken from the reader's class, another program than the author's first. `--profile` still names
+is taken from the reader's class, another profile than the author's first, and the author's own
+only where it alone is left. `--profile` still names
 any profile, and then needs `--reason` too.
 
 ## The life of a task
