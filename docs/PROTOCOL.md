@@ -1784,6 +1784,31 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   (the TUI does not), and then takes the replica, so that what it sends is spooled and what it
   checks is checked.
 
+## The one order
+
+One order drives the heavy queue, the spawn queue, the members of a batch merge and the offers
+of work (`src/priority.rs`): a merge gate first; then what has waited 30 minutes, oldest first;
+then reviewers; then the place of the work in [the order of goals and tasks](#goals); then age.
+It picks who goes next and stops nothing that runs.
+
+- A heavy ticket names its agent (`AGENT_FLEET_AGENT`) on its 8th line. A gate is ranked as the
+  pull request its command names, by the tasks of that PR's implementer; another ticket by the
+  tasks its agent holds; a reviewer as `review`. While a gate runs, a waiting one ranks as other
+  work, so gates stay one at a time.
+- The queue asks no hub: each host writes the ranks of its agents and the open PRs to
+  `<data root>/heavy.ranks/<instance>.json` at each pass over its spawn queue, and every waiter
+  reads them. A hub that is down leaves the last known ranks; with none the order is by age. A
+  binary from before reads no ranks and goes by age.
+- A queued spawn is ranked by the task of its issue, and as `review` when it was asked with the
+  `reviewer` profile.
+- `merge --batch` keeps `Fixes-main` first and `--only`'s own order; after them the order
+  stands before the age of the `READY`.
+- Projects come before goals: those placed by `project.ordered` in their order, the others
+  after them. Work on no goal stands last in its project when the project is placed, and has no
+  place otherwise.
+- `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
+  changes nothing: `goal order` and `task order` do.
+
 ## Metrics
 
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival
@@ -1912,7 +1937,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
-  `heavy.flock`, every 5 s. The oldest live ticket goes first, but for the merge gate (a ticket whose
+  `heavy.flock`, every 5 s. Tickets go in [the one order](#the-one-order); with no ranks and no
+  goal order, the oldest live ticket goes first, but for the merge gate (a ticket whose
   command is `agent-fleet merge …`, #2224): with memory free it goes ahead of the others, one at
   a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The gate
   whose turn it is starts under a load ceiling 1.0 a core higher than the machine's, while no gate runs and
