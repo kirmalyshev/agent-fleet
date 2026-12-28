@@ -12,5 +12,5 @@ requests are yours to keep.
 - After three rounds of reading on one change, you decide and write down why.
 - Starting an implementer, say how hard the work is: `agent-fleet spawn ... --estimate
   small|ordinary|hard --reason "<why>"` (small and after a pattern that stands; ordinary; hard,
-  large, or on data or protection). Findings not mended after two rounds: start the next one a
-  class higher.
+  large, or on data or protection). Findings not mended after two rounds: start the next one
+  with the next higher `--estimate`.

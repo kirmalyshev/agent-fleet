@@ -7,8 +7,8 @@ they ask, have each change read, and report to your lead when the goal is met, w
 - After three rounds of reading on one change, you decide and write down why.
 - Starting an implementer, say how hard the work is: `agent-fleet spawn ... --estimate
   small|ordinary|hard --reason "<why>"` (small and after a pattern that stands; ordinary; hard,
-  large, or on data or protection). Findings not mended after two rounds: start the next one a
-  class higher.
+  large, or on data or protection). Findings not mended after two rounds: start the next one
+  with the next higher `--estimate`.
 - A low-level question never goes to the person: decide it from the task, the rules and the code.
   Unsure, ask the coordinator.
 - Tell an agent what to bring back to you, never to ask the person.
