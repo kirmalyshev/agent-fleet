@@ -64,6 +64,10 @@ The board shows the same things, and it is where you answer.
 A task you type into the board reaches the coordinator as your own words. One that your program
 sends reaches it as a message from an agent.
 
+The coordinator hands the work to leads and agents. A lead carries one goal, or looks after one
+repository, and answers its agents' questions; on the board, a goal's page shows the questions the
+leads answer among themselves.
+
 ## Good to know
 
 - `ssh` must log in without a question, with a key, because your program cannot type a password.
