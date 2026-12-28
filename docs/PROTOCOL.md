@@ -1817,6 +1817,43 @@ It picks who goes next and stops nothing that runs.
 - `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
   changes nothing: `goal order` and `task order` do.
 
+## A second reading
+
+A standing reviewer handed a new sha reads only the delta (`review.handoff`). A reviewer started
+cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
+`git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
+
+## Who says yes to a merge
+
+`[merge] mode` in `fleet.toml`, per key like the rest of `[merge]`, read from the PR's base
+branch. It adds to the proofs a merge needs (checks, the gate, `READY`, no `HOLD`) and takes
+none away. Read now, written by nothing yet: an older binary refuses a `[merge]` with it.
+
+| `mode` | What `agent-fleet merge` asks on top of the proofs |
+|---|---|
+| `ask` | the operator's yes for this PR at this head |
+| `visible` | nothing while the PR has no merge card. A merge card about it, whatever its head and answer, marks the change as one a user sees: from then on the yes at this head, as under `ask`. Whether a change is such a one is the lead's to judge; no program can |
+| `leads` | nothing |
+| `never` | it refuses: a person merges |
+| absent | nothing, as before the key |
+
+- A word not listed is read as `ask`, and `doctor` names it (`merge-mode`), as it names the
+  repositories with no mode (silent until the program can write the key, `writers::WRITERS_ON`).
+- The machine's `[merge.repos."owner/repo"]` counts first. A repository's own file may make the
+  machine-wide `mode` stricter (`never`, `ask`, `visible`, `leads`, the strictest first), never
+  looser.
+- A PR whose head would loosen the mode of its base, or drop it, needs the operator's yes.
+- A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
+  `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
+  agent's, whose question names the full 40-hex head. It holds over clean merges of
+  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The
+  hub keeps an answer a day after the asker read it: later the merge asks again.
+- `ask` raises no merge card where the merge could not happen: the base requires no status
+  check and the repository has no `[merge]` gate of its own. What cannot be read counts as
+  possible.
+- The mode is looked at before the gate and again right before the merge. A batch holds each PR
+  the same way.
+
 ## Metrics
 
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival

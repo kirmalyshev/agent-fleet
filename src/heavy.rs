@@ -373,6 +373,14 @@ impl Said {
     }
 }
 
+/// What a job says of itself to `admit`: `Waiter` holds the rest.
+pub struct Asking<'a> {
+    pub scope: &'a str,
+    pub cwd: &'a str,
+    pub who: &'a str,
+    pub token: &'a str,
+}
+
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
 /// job and name its pid — inside the same locked pass, so the grant and the seat cannot come
 /// apart. Returns the running pid `register` gave; `heavy/running/` and the `heavy` resource
@@ -380,19 +388,17 @@ impl Said {
 pub fn admit(
     root: &Path,
     rule: &Rule,
-    scope: &str,
-    cwd: &str,
-    who: &str,
-    token: &str,
+    asking: &Asking,
     measure: &dyn Fn() -> Measure,
     register: &mut dyn FnMut() -> Result<u32>,
 ) -> Result<u32> {
+    let scope = asking.scope;
     let me = Waiter {
         pid: std::process::id(),
         scope,
-        cwd,
-        who,
-        token,
+        cwd: asking.cwd,
+        who: asking.who,
+        token: asking.token,
         passed: Default::default(),
         overdue: false,
     };
