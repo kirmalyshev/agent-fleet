@@ -3484,8 +3484,9 @@ signals stay; a retire ends the retiring agent's own keeps, as for its other pro
 
 A multiplexer (`tmux`, `screen`, `zellij`, `abduco`, `dtach`) is otherwise spared by its name,
 everywhere. One exception, in a later pass of the host and never inside a retire: a `tmux` server
-reparented and standing in the scratch of an agent the hub's state says a retire removed, with
-none of its name up, goes with what runs under it when all of this holds. The kernel says the
+reparented and standing in the scratch of an agent the hub's state says a retire removed, one
+asked after the server started (the record of an earlier life of the name says nothing of this
+server, #2851), with none of its name up and none due back, goes with what runs under it when all of this holds. The kernel says the
 socket it listens on lies in that scratch and nothing is connected to it, and no other `tmux`
 process is on it by its arguments and environment (those only say no). Each process under it is a
 waiting shell, a program whose file lies in that scratch, or a program the kernel says is a

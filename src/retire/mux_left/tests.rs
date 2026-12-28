@@ -36,7 +36,7 @@ impl Fx {
         let mut state = State::default();
         let ended = serde_json::json!({
             "request": { "agent": AGENT, "host": "h" }, "by": "human:p", "project": "p",
-            "since": Utc::now(),
+            "since": hours(1),
             "result": { "agent": AGENT, "ok": true, "outcome": "retired", "text": "t" } });
         state
             .retires
@@ -351,6 +351,34 @@ fn only_a_retired_agents_reparented_server_is_looked_at() {
         change(&mut fx);
         assert!(fx.judged().is_empty(), "{name}");
     }
+}
+
+/// #2851: the record of an earlier life of the name, and an agent that is due back.
+#[test]
+fn a_server_younger_than_the_retire_or_of_an_agent_due_back_stays() {
+    let kept = |fx: &Fx| match fx.judged().as_slice() {
+        [(10, _, Verdict::Kept(said))] => assert!(said.contains("no retire"), "{said}"),
+        other => panic!("{other:?}"),
+    };
+    let mut younger = Fx::new();
+    younger.procs.0.get_mut(&10).unwrap().started = Some(hours(2));
+    kept(&younger);
+    let mut due = Fx::new();
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Host,
+        id: "host:h".into(),
+    };
+    let up = crate::spawn::tests::live_agent();
+    due.state.agents.insert(AGENT.into(), up);
+    let down = crate::event::Known::AgentDown(crate::event::AgentDown {
+        agent: AGENT.into(),
+        reason: Some("agent left the pane".into()),
+        session: None,
+    });
+    due.state
+        .apply(&crate::event::Envelope::new(actor, "p", down).into_event());
+    assert!(due.state.agents.returning(AGENT));
+    kept(&due);
 }
 
 /// A removal of `agent`, asked at `gone` of the life that began at `up`.
