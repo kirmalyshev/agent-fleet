@@ -68,7 +68,8 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             println!(
                 "\nNext: agent-fleet setup, in your repository's checkout. It starts the hub, \
                  the host and the coordinator, and opens the board.\n\
-                 To change what the agents are told, read fleet.toml and brief.md."
+                 To tell the agents your own rules, write them into rules.md; brief.md and \
+                 coordinator.md are the program's and are renewed with it."
             );
             print!("{}", for_the_person(instance));
             let found = setup::terminal_skills(&setup::user_skill_dirs());
@@ -2433,25 +2434,35 @@ fn rules_text(
     use crate::event::Level;
     let Some(role) = show else {
         let mut out = format!("The rules of this fleet's agents, in {}\n\n", dir.display());
+        let rules = crate::roles::RULES;
+        let lines = crate::roles::operators_lines(dir)?;
+        let yours = match lines {
+            0 => "yours: nothing written yet. Write your own rules here".to_string(),
+            1 => "yours: 1 line, given to every agent started from now on".to_string(),
+            n => format!("yours: {n} lines, given to every agent started from now on"),
+        };
+        out.push_str(&format!("  {rules:<16} {yours}\n"));
         let mut own = false;
         for (name, edited, lacks) in crate::shipped::copies(dir) {
             let said = match edited {
-                true => "edited.",
-                false => "never edited: the program renews it by itself",
+                Some(true) => "edited.",
+                Some(false) => "never edited: the program renews it by itself",
+                None => "no copy here: the program's text is used",
             };
             out.push_str(&format!("  {name:<16} {said}\n"));
             if lacks > 0 {
-                out.push_str(&format!(
-                    "  {:<16} {lacks} parts of the program's text are not in your copy.\n",
-                    ""
-                ));
+                let parts = match lacks {
+                    1 => "1 part of the program's text is".to_string(),
+                    n => format!("{n} parts of the program's text are"),
+                };
+                out.push_str(&format!("  {:<16} {parts} not in your copy.\n", ""));
             }
-            own |= edited;
+            own |= edited == Some(true);
         }
-        if own || crate::roles::operators(dir)?.is_some() {
+        if own || lines > 0 {
             out.push_str(
                 "\nWhere both speak of one thing, yours counts. Only money, access, customer data \
-                 and\nthe like are always asked of you, whatever your parts say.\n",
+                 and\nthe like are always asked of you, whatever your own rules say.\n",
             );
         }
         return Ok(out);
@@ -2472,7 +2483,9 @@ fn rules_text(
         Some(r) => Some(
             crate::fleet_config::registered(dir)?
                 .remove(r)
-                .with_context(|| format!("{r} is not connected: agent-fleet repo ls"))?,
+                .with_context(|| {
+                    format!("{r} is not connected: agent-fleet repo ls lists those that are")
+                })?,
         ),
         None => None,
     };

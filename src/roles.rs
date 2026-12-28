@@ -23,11 +23,8 @@ pub const ADDITION: &str = ".agent-fleet/rules.md";
 pub const RULES_START: &str = "\
 # Our rules for the agents
 
-<!-- Write your own rules below, in plain words. Every agent of this machine gets them after the
-program's text for its role. For example:
-
-- Never merge on a Friday.
--->
+<!-- Write your rules under this line, in plain words. For example: Never merge on a
+Friday. Agents started from then on get them, after the program's text for their role. -->
 ";
 
 /// The program's name for a role and its text. The coordinator's is its whole prompt
@@ -50,8 +47,9 @@ pub fn text(level: Level, standing: bool) -> Option<(&'static str, &'static str)
 /// Whether `agent` is the project lead of `repo`: its declared standing lead or the one who
 /// holds that lead now, or the lead the log names for its project.
 pub fn standing(state: &State, repo: &str, agent: &str) -> bool {
-    let named = state.project_leads.get(crate::state::task_project(repo));
-    if named.is_some_and(|a| a == agent) {
+    // By the id each runs as now: a lead handed over without the name keeps its text.
+    let named = state.project_lead(crate::state::task_project(repo));
+    if named.is_some_and(|a| a == state.running_now(agent)) {
         return true;
     }
     state
@@ -60,33 +58,56 @@ pub fn standing(state: &State, repo: &str, agent: &str) -> bool {
         .any(|l| l.repo == repo && [&l.agent, &l.holder].iter().any(|a| *a == agent))
 }
 
-/// Whether `text` says anything beyond headings and HTML comments.
-fn says_something(text: &str) -> bool {
+/// What a rules file says: its text without HTML comments and without the file's own first
+/// heading. A comment that is never closed hides nothing, so that no rule is lost without a word.
+pub fn said(text: &str) -> String {
     let mut rest = text;
     let mut bare = String::new();
     while let Some((before, after)) = rest.split_once("<!--") {
+        let Some((_, tail)) = after.split_once("-->") else {
+            break;
+        };
         bare.push_str(before);
-        rest = after.split_once("-->").map_or("", |(_, tail)| tail);
+        rest = tail;
     }
     bare.push_str(rest);
-    bare.lines()
+    let bare = bare.trim();
+    let body = match bare.starts_with('#') {
+        true => bare.split_once('\n').map_or("", |(_, body)| body),
+        false => bare,
+    };
+    body.trim().to_string()
+}
+
+/// Whether what [`said`] gives holds more than headings.
+fn says_something(said: &str) -> bool {
+    said.lines()
         .map(str::trim)
         .any(|l| !l.is_empty() && !l.starts_with('#'))
 }
 
-/// The operator's rules, as a section of a prompt; `None` while there is nothing in them.
-pub fn operators(cfg_dir: &Path) -> Result<Option<String>> {
+/// The lines of the operator's `rules.md` that the agents get.
+pub fn operators_lines(cfg_dir: &Path) -> Result<usize> {
+    Ok(operators_said(cfg_dir)?.map_or(0, |t| t.lines().filter(|l| !l.trim().is_empty()).count()))
+}
+
+fn operators_said(cfg_dir: &Path) -> Result<Option<String>> {
     let file = cfg_dir.join(RULES);
     let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
+        Ok(text) => said(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
-    Ok(says_something(&text).then(|| {
+    Ok(says_something(&text).then_some(text))
+}
+
+/// The operator's rules, as a section of a prompt; `None` while there is nothing in them.
+pub fn operators(cfg_dir: &Path) -> Result<Option<String>> {
+    Ok(operators_said(cfg_dir)?.map(|text| {
         format!(
-            "## The operator's rules\n\nWhere these and the text above speak of one thing, these \
-             count. What is always asked of the person stays asked.\n\n{}",
-            text.trim()
+            "## The operator's rules\n\nThe operator is the person. Where these and the text above \
+             speak of one thing, these count. What is always asked of the person stays \
+             asked.\n\n{text}"
         )
     }))
 }
@@ -104,12 +125,13 @@ pub fn addition(checkout: &Path) -> Option<String> {
     let text = bases
         .iter()
         .find_map(|base| git(&["show", &format!("{base}:{ADDITION}")]))?;
+    let text = said(&text);
     says_something(&text).then(|| {
         format!(
             "## This repository's addition\n\nFrom `{ADDITION}` of its default branch. It adds \
              to the text above. It lifts nothing of the operator's, and nothing of what is \
-             always asked of the person.\n\n{}",
-            text.trim()
+             always asked of the person: it may have the person asked more often, never \
+             less.\n\n{text}",
         )
     })
 }
@@ -233,5 +255,46 @@ mod tests {
             assert!(text.contains(ASKS_THE_PERSON.trim()), "{text}");
         }
         assert!(!of(Level::Implementer, false).contains("goes to the person, and nothing"));
+    }
+
+    #[test]
+    fn what_is_written_under_the_start_text_reaches_the_agents_and_the_example_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |text: &str| {
+            std::fs::write(dir.path().join(RULES), text).unwrap();
+            operators(dir.path()).unwrap()
+        };
+        assert_eq!(of(RULES_START), None);
+        let added = of(&format!("{RULES_START}Never deploy at night.\n")).unwrap();
+        assert!(
+            added.ends_with("asked.\n\nNever deploy at night."),
+            "{added}"
+        );
+        assert!(
+            !added.contains("Friday") && !added.contains("Our rules"),
+            "{added}"
+        );
+        // The start text this command wrote before, untouched: nothing is written there.
+        let old = "# Our rules for the agents\n\n<!-- For example:\n\n- Never merge on a \
+                   Friday.\n-->\n";
+        assert_eq!(of(old), None);
+        let open = of("# Ours\n\n<!-- a note\n- Never on Friday.\n").unwrap();
+        assert!(open.contains("- Never on Friday."), "{open}");
+    }
+
+    #[test]
+    fn a_lead_handed_over_without_the_name_stays_its_projects_lead() {
+        let mut state = State::default();
+        let project = crate::state::task_project("o/r").to_string();
+        state.project_leads.insert(project, "agent:h/s/lead".into());
+        state
+            .successors
+            .insert("agent:h/s/lead".into(), "agent:h/s/lead-next".into());
+        assert!(standing(&state, "o/r", "agent:h/s/lead-next"));
+        assert!(
+            standing(&state, "o/r", "agent:h/s/lead"),
+            "the predecessor is asked too"
+        );
+        assert!(!standing(&state, "o/r", "agent:h/s/other"));
     }
 }
