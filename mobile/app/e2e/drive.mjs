@@ -44,9 +44,10 @@ const picture = async name => {
   }
 };
 // The strip above the board, which is the app's own view: the hub's name, and the way to the list.
-// On iOS the text inside the button carries the name too, so the button is asked for.
+// On iOS the text inside the button carries the name too, so the button is asked for, and by the
+// end of its label: the list's buttons begin with a hub's name as well.
 const button = label => `-ios predicate string:type == "XCUIElementTypeButton" AND label ${label}`;
-const STRIP = isIos ? button('BEGINSWITH "demo-"') : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
+const STRIP = isIos ? button('ENDSWITH ", switch hub"') : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
 const toHubs = async () => {
   await driver.switchContext('NATIVE_APP');
   try {
@@ -247,17 +248,27 @@ await step('05-both-are-there-after-a-restart', async () => {
 });
 // From the press to the board drawn with its rows: an upper bound, by the time one look takes.
 // And its parts: the press to the navigation's start, and from there to the board drawn.
-const drawn = async press => {
+// The iOS driver can lose the page when a navigation moves it to another process (the app's log had
+// the board up and asking while the driver saw none). A board not seen is pictured, the web view
+// attached anew and looked at once more: `again`, and such a time is no measurement.
+const drawn = async (press, name) => {
   const from = await page(`const at = Date.now(); ${press}; return at`);
   const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
-  const [at, began] = await driver.waitUntil(() => page(`return ${seen} ? [Date.now(), performance.timeOrigin] : null`).catch(() => null), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'});
-  return {all: at - from, asked: Math.round(began - from), loaded: Math.round(at - began)};
+  const look = () => driver.waitUntil(() => page(`return ${seen} ? [Date.now(), performance.timeOrigin] : null`).catch(() => null), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'});
+  let again = false;
+  const [at, began] = await look().catch(async () => {
+    again = true;
+    // The picture leaves the web view's context and enters it anew.
+    await picture(`not-seen-${name}`);
+    return look();
+  });
+  return {again, all: at - from, asked: Math.round(began - from), loaded: Math.round(at - began)};
 };
 // The element of the page that scrolls; how far it can differs from screen to screen.
 const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   try {
-    const {all: first} = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
+    const {all: first} = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`, 'first');
     console.log(`first load ${first} ms`);
     const words = 'A made-up task';
     await (await driver.$('textarea')).setValue(words);
@@ -271,18 +282,25 @@ await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
     const took = [];
     const lost = [];
     const parts = [];
+    const unseen = [];
     for (let go = 0; go < 10; go++) {
       await toHubs();
-      const {all, asked, loaded} = await drawn(`document.getElementById('back').click()`);
-      took.push(all);
-      parts.push(`${asked}+${loaded}`);
-      console.log(`back ${go + 1}: ${all} ms: ${asked} to the navigation, ${loaded} to drawn`);
+      const {again, all, asked, loaded} = await drawn(`document.getElementById('back').click()`, go + 1);
+      if (again) {
+        unseen.push(go + 1);
+        console.log(`back ${go + 1}: seen only after the web view was attached anew`);
+      } else {
+        took.push(all);
+        parts.push(`${asked}+${loaded}`);
+        console.log(`back ${go + 1}: ${all} ms: ${asked} to the navigation, ${loaded} to drawn`);
+      }
       await sleep(1000);
       const kept = await page(`return {words: document.querySelector('textarea').value, file: document.body.innerText.includes('made-up.txt'), place: (${SCROLLER})?.scrollTop ?? 0}`);
       if (kept.words !== words || !kept.file || kept.place !== place) lost.push(`go ${go + 1}: ${JSON.stringify(kept)}`);
     }
     const sorted = [...took].sort((a, b) => a - b);
-    const times = `back: middle ${Math.round((sorted[4] + sorted[5]) / 2)} ms, worst ${sorted[9]} ms of ${took.join(' ')}; to the navigation + to drawn: ${parts.join(' ')}; first load ${first} ms; place ${place}`;
+    const middle = Math.round((sorted[(sorted.length - 1) >> 1] + sorted[sorted.length >> 1]) / 2);
+    const times = `back: middle ${middle} ms, worst ${sorted.at(-1)} ms of ${took.join(' ')}; to the navigation + to drawn: ${parts.join(' ')}; seen only after attaching anew: ${unseen.join(' ') || 'none'}; first load ${first} ms; place ${place}`;
     console.log(times);
     assert.ok(place > 0, `nothing to scroll, so the place was not tried; ${times}`);
     assert.deepEqual(lost, [], times);
@@ -467,7 +485,7 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     assert.ok(await page(`return document.body.innerText.includes('Inbox')`), 'the board of hub b is gone');
     await driver.switchContext('NATIVE_APP');
     try {
-      assert.ok(await (await driver.$(isIos ? button('BEGINSWITH "demo-b"') : 'android=new UiSelector().textStartsWith("demo-b")')).isDisplayed(), 'the strip does not name hub b');
+      assert.ok(await (await driver.$(isIos ? button('== "demo-b, switch hub"') : 'android=new UiSelector().textStartsWith("demo-b")')).isDisplayed(), 'the strip does not name hub b');
     } finally {
       await inWeb();
     }
