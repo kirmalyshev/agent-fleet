@@ -497,11 +497,15 @@ pub fn per_pr(events: &[Event], state: &State, today: NaiveDate, days: u64) -> P
     for e in events {
         tally.add(e);
         match &e.body {
-            Body::Known(Known::AgentRole(r)) => {
-                if r.level.is_some_and(|l| l != Level::Implementer) {
+            Body::Known(Known::AgentRole(r)) => match r.level {
+                Some(Level::Implementer) => {
+                    leads.remove(&r.agent);
+                }
+                Some(_) => {
                     leads.insert(r.agent.clone());
                 }
-            }
+                None => {}
+            },
             Body::Known(Known::MsgSent(m)) => {
                 if let Some(day) = by_day.get_mut(&e.ts.date_naive()) {
                     day.tells += 1;
@@ -788,12 +792,12 @@ mod tests {
                 .unwrap(),
             ))
         };
-        let role = Known::AgentRole(
-            serde_json::from_value(serde_json::json!({
-                "agent": "agent:h/s/lead", "level": "domain-lead",
-            }))
-            .unwrap(),
-        );
+        let role = |agent: &str, level: &str| {
+            Known::AgentRole(
+                serde_json::from_value(serde_json::json!({ "agent": agent, "level": level }))
+                    .unwrap(),
+            )
+        };
         let merged = |pr: u64| {
             agent(Known::MergeDone(
                 serde_json::from_value(serde_json::json!({
@@ -803,7 +807,10 @@ mod tests {
             ))
         };
         let events = [
-            at(agent(role), t(20)),
+            at(agent(role("agent:h/s/lead", "domain-lead")), t(20)),
+            // A name used again by an implementer is no lead any more.
+            at(agent(role("agent:h/s/b", "domain-lead")), t(20)),
+            at(agent(role("agent:h/s/b", "implementer")), t(21)),
             at(tell("agent:h/s/lead", "INFO"), t(27)),
             at(tell("coordinator", "READY"), t(27)),
             at(tell("agent:h/s/b", "REPORT"), t(27)),
