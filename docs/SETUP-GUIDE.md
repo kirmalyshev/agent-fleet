@@ -120,9 +120,10 @@ spends on their plan again. The same when a test that stands still is named by s
 If the project is not on GitHub, ask where it is kept: a GitLab or OneDev server, or only a git
 repository. For a server add `--forge gitlab --url <the project's address>` (or `--forge onedev`).
 Only git has no pull requests and no checks: the agents push branches, and the work is merged with
-git; add `--forge none`. `OWNER/NAME` is then a two-part name for the project, and `gh` is not
-needed. setup ends by saying what the server still lacks, such as a token: show the person those
-lines. The token goes into their own terminal; never ask for it in the chat.
+git; add `--forge none` (`--no-forge` means the same). `OWNER/NAME` is then a two-part name for
+the project, and `gh` is not needed. setup ends by saying what the server still lacks, such as a
+token: show the person those lines. The token goes into their own terminal; never ask for it in
+the chat. Do not ask them which checks a merge wants; if they name one, add `--required-job <name>`.
 
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.

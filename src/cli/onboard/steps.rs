@@ -2483,8 +2483,8 @@ async fn steps(
             return Err(Halt::before_anything(
                 "setup has changed nothing",
                 format!(
-                    "Show this to the person and ask. Do not answer for them.\n{}\nThen run \
-                     the command below with their answer added.",
+                    "Show this to the person and ask. Do not answer for them.\n{}\nAdd what \
+                     they answer to the command below.",
                     open.said()
                 ),
                 same_command(&ctx.cli.instance, &ctx.paths.dir, answers.merges.as_deref()),
