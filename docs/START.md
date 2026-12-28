@@ -20,7 +20,7 @@ and to set the fleet up. If Claude Code has not been told to trust your project'
 stops before it starts anything and says what you type. With Claude as the coordinator and the T3
 Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal.
 After a yes for T3 Code, approve there what the new chat asks, right after the start. At the end,
-with your yes, it tests the fleet with one small task on your agent program's plan: an agent reads
+with your yes, it tests the fleet with one small task on your own subscription to the AI program: an agent reads
 your project and says in one sentence what it is. When it is done, tell the coordinator what you
 want: on the board, or in its chat if you chose T3 Code. [Your first day](FIRST-DAY.md) shows what
 to say.

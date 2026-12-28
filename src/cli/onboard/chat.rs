@@ -116,13 +116,13 @@ fn services(names: &str) -> String {
 fn test_task(chat: bool) -> &'static str {
     match chat {
         true => {
-            "  If you want it: at the end one small task on your plan of the AI program,
-    to see that the fleet works. With the coordinator in a chat, it waits for
-    your yes there at the steps that act.     yes: --agreed test-task"
+            "  If you want it: at the end one small task on your own subscription to the AI
+    program, to see that the fleet works. With the coordinator in a chat, it
+    waits for your yes there at the steps that act.     yes: --agreed test-task"
         }
         false => {
-            "  If you want it: at the end one small task on your plan of the AI program,
-    to see that the fleet works.              yes: --agreed test-task"
+            "  If you want it: at the end one small task on your own subscription to the AI
+    program, to see that the fleet works.     yes: --agreed test-task"
         }
     }
 }
@@ -343,8 +343,8 @@ mod tests {
              setup has started nothing yet.\n\nWhat needs you:\n\
              \x20 Your yes: agents that the fleet starts with Claude Code run commands\n\
              \x20   and change files without asking first.\n\n\
-             \x20 If you want it: at the end one small task on your plan of the AI program,\n\
-             \x20   to see that the fleet works.              yes: --agreed test-task\n\n\
+             \x20 If you want it: at the end one small task on your own subscription to the AI\n\
+             \x20   program, to see that the fleet works.     yes: --agreed test-task\n\n\
              What to do next, after their yes, with the words of each yes added:\n\
              \x20   agent-fleet setup --program claude --agreed work-without-asking\n"
         );

@@ -81,7 +81,7 @@ Then ask the person for a yes. Tell them, in your own plain words:
   money or use up its limit;
 - agents that the coordinator starts may run commands without asking first;
 - the AI program may ask whether to trust the folder, and only they can answer;
-- at the end there is a test on their plan of the AI program, one small task: an agent reads their
+- at the end there is a test on their own subscription to the AI program, one small task: an agent reads their
   project and says in one sentence what it is. It changes nothing.
 
 After the yes:
