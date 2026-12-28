@@ -11,10 +11,13 @@ use crate::state::State;
 
 /// How many readers this PR needs: the key's number, and one more where it touches a path of
 /// `one_more_for`. `None`: none are asked for.
-async fn needed(a: &Ask<'_>, cfg: &Config) -> Result<Option<usize>> {
+async fn needed(a: &Ask<'_>, cfg: &Config, head: &str) -> Result<Option<usize>> {
     let asks = &cfg.review;
     let more = !asks.one_more_for.is_empty() && {
-        let paths = crate::forge::changed_paths(a.via(), a.repo, a.pr).await?;
+        let paths = match &cfg.on_server {
+            Some((co, tip)) => super::server::head_paths(co, tip, head).await?,
+            None => crate::forge::changed_paths(a.via(), a.repo, a.pr).await?,
+        };
         asks.one_more_for
             .iter()
             .any(|g| paths.iter().any(|p| crate::sweep::glob_match(g, p)))
@@ -38,7 +41,7 @@ pub(super) async fn hold(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
     let (repo, n) = (a.repo, a.pr);
-    let Some(need) = needed(a, cfg).await? else {
+    let Some(need) = needed(a, cfg, head).await? else {
         return Ok(());
     };
     if a.skip_review.is_some() {

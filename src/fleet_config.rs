@@ -318,6 +318,11 @@ pub struct MergeConfig {
     #[serde(skip)]
     // lint-allow(wire): never read from a file and never written.
     pub gate_inherited: bool,
+    /// The checkout and the base's tip, set by a merge on a server of its own: what a merge
+    /// reads of the head comes from there and `gh` is not asked.
+    #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
+    pub on_server: Option<(std::path::PathBuf, String)>,
     /// Who says yes to a merge (#2823): `ask`, `visible`, `leads` or `never`, read by
     /// `mode()`. Absent: no program holds anyone to it. Read now, written by nothing yet: an
     /// older binary refuses the whole `[merge]` with it.
