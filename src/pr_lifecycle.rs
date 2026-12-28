@@ -854,8 +854,13 @@ struct Judged<'a> {
 
 /// The one transition table of the kept verdict: whether `new` replaces `kept`. `ready` is the
 /// newest READY, the head's stand-in only where the hub could not observe the live one. A
-/// kept CHANGES and a verdict at its sha are `same_sha_changes`' instead.
-fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool {
+/// kept CHANGES and a verdict at its sha are `same_sha_changes`' instead. `changes`: `new` is a
+/// CHANGES, which at the kept sha is never dropped for its time (#2852): its writer's clock may
+/// be behind, so the order of the log counts.
+fn verdict_replaces(kept: &Judged, new: &Judged, changes: bool, ready: Option<&Ready>) -> bool {
+    if changes && same_sha(kept.sha, new.sha) {
+        return true;
+    }
     if new.at < kept.at {
         return false;
     }
@@ -1357,9 +1362,29 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                 same_sha_changes(&mut open, *verdict, by, *at, *at_head, *lifts_veto, held);
             } else {
                 let at_head = *at_head;
+                let changes = matches!(verdict, crate::event::Verdict::Changes);
+                // A CHANGES at the kept commit stands as of the later of the two times, so no
+                // READY written before the one it overrode lifts it by folding late.
+                let stands = match &open.verdict {
+                    VerdictState::Ready {
+                        sha: kept,
+                        at: since,
+                        ..
+                    }
+                    | VerdictState::Refused {
+                        sha: kept,
+                        at: since,
+                        ..
+                    } if changes && same_sha(&sha, kept) => (*since).max(*at),
+                    _ => *at,
+                };
                 let replace = match &open.verdict {
                     VerdictState::None => true,
-                    VerdictState::Refused { at: since, .. } => since <= at,
+                    VerdictState::Refused {
+                        sha: kept,
+                        at: since,
+                        ..
+                    } => since <= at || (changes && same_sha(&sha, kept)),
                     VerdictState::Ready {
                         sha: kept_sha,
                         at: kept_at,
@@ -1382,7 +1407,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                             at: *at,
                             at_head,
                         };
-                        verdict_replaces(&kept, &new, open.ready.as_ref())
+                        verdict_replaces(&kept, &new, changes, open.ready.as_ref())
                     }
                 };
                 // An unobserved second verdict at the same sha keeps what was seen of the
@@ -1412,7 +1437,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         crate::event::Verdict::Changes => VerdictState::Changes {
                             sha,
                             by: by.clone(),
-                            at: *at,
+                            at: stands,
                             at_head,
                         },
                     };
@@ -1793,6 +1818,76 @@ mod tests {
             assert_eq!(independent_reviewer(&open, a, b), independent, "{what}");
             assert_eq!(naming_refused(&open, a, b).is_none(), nameable, "{what}");
         }
+    }
+
+    fn said(
+        verdict: crate::event::Verdict,
+        sha: &str,
+        by: &str,
+        seconds: i64,
+        refused: Option<&str>,
+    ) -> PrEvent {
+        PrEvent::Verdict {
+            sha: sha.into(),
+            verdict,
+            by: by.into(),
+            refused: refused.map(Into::into),
+            lifts_veto: true,
+            held: Vec::new(),
+            at: at(seconds),
+            at_head: None,
+        }
+    }
+
+    fn folded(events: &[PrEvent]) -> VerdictState {
+        let state = events
+            .iter()
+            .fold(PrLifecycle::default(), |s, e| next("o/r#7", &s, e));
+        let PrLifecycle::Open(open) = state else {
+            panic!("ended");
+        };
+        open.verdict
+    }
+
+    /// #2852: the writer of a CHANGES has a clock behind that of the READY's writer.
+    #[test]
+    fn a_changes_at_the_same_commit_is_not_dropped_for_its_time() {
+        use crate::event::Verdict::{Changes, Ready};
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        for (kept, what) in [
+            (said(Ready, SHA, a, 90, None), "a ready"),
+            (said(Ready, SHA, a, 90, Some("its own")), "a refused ready"),
+        ] {
+            let got = folded(&[kept.clone(), said(Changes, SHA, b, 0, None)]);
+            assert!(
+                matches!(&got, VerdictState::Changes { by, .. } if by == b),
+                "after {what}: {got:?}"
+            );
+            // A READY that folds late, written before the one the CHANGES overrode, lifts
+            // nothing, though its time is past the CHANGES writer's clock.
+            let got = folded(&[
+                kept,
+                said(Changes, SHA, b, 0, None),
+                said(Ready, SHA, a, 30, None),
+            ]);
+            assert!(
+                matches!(&got, VerdictState::Changes { .. }),
+                "after {what}, a late ready: {got:?}"
+            );
+        }
+        // One written after the overridden READY lifts it.
+        let got = folded(&[
+            said(Ready, SHA, a, 90, None),
+            said(Changes, SHA, b, 0, None),
+            said(Ready, SHA, a, 91, None),
+        ]);
+        assert!(matches!(&got, VerdictState::Ready { .. }), "{got:?}");
+        // A late old CHANGES of another commit is dropped as before.
+        let got = folded(&[
+            said(Ready, SHA, a, 90, None),
+            said(Changes, OTHER, b, 0, None),
+        ]);
+        assert!(matches!(&got, VerdictState::Ready { .. }), "{got:?}");
     }
 
     #[test]

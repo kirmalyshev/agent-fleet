@@ -97,6 +97,18 @@ pub(crate) struct Covered {
 }
 
 impl Covered {
+    /// What a gate of one PR ran (#2852): `head` merged into the base commit it ran against.
+    pub(super) async fn of_gate(co: &Path, ran_on: &str, head: &str) -> Result<Self> {
+        let (after, _) = rebuild::git_merge_tree(co, head, ran_on)
+            .await
+            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
+        Ok(Self {
+            before: tree_of(co, ran_on).await?,
+            after,
+            ci: Arc::default(),
+        })
+    }
+
     /// The base still has the tree the check built on, and merging `head` into it gives the tree
     /// the check ran.
     pub(super) async fn holds(&self, a: &Ask<'_>, base: &str, head: &str) -> Result<()> {
@@ -990,7 +1002,7 @@ impl<H: Hub> Runner<'_, H> {
             }
         };
         match out {
-            Ok(out) => {
+            Ok((out, _)) => {
                 // A gate that does not know stacks may have checked something else.
                 if !out
                     .lines()
