@@ -610,6 +610,24 @@ kind = "claude"
         );
     }
 
+    /// 0.1.10 takes nothing from the machine's file for a repository that has its own.
+    #[test]
+    fn a_repositorys_file_without_its_own_profiles_or_rules_is_named() {
+        let lacks = |text: &str| match theirs(text) {
+            Some(Theirs::Refused {
+                no_brief, lacks, ..
+            }) => (no_brief, lacks),
+            other => panic!("{text}: {other:?}"),
+        };
+        let both = Some("profiles and rules");
+        assert_eq!(lacks("brief = \"b\""), (false, both), "brief alone");
+        assert_eq!(
+            lacks("brief = \"b\"\n[profiles.p]\nkind = \"claude\""),
+            (false, Some("rules"))
+        );
+        assert_eq!(lacks(""), (true, both));
+    }
+
     #[test]
     fn the_old_file_is_kept_beside_and_a_link_is_written_through() {
         let dir = tempfile::tempdir().unwrap();
