@@ -81,8 +81,8 @@ Then ask the person for a yes. Tell them, in your own plain words:
   money or use up its limit;
 - agents that the coordinator starts may run commands without asking first;
 - the AI program may ask whether to trust the folder, and only they can answer;
-- at the end there is a test on their own subscription to the AI program, one small task: an agent reads their
-  project and says in one sentence what it is. It changes nothing.
+- at the end there is a test on their own subscription to the AI program, one small task: an agent
+  reads their project and says in one sentence what it is. It changes nothing.
 
 After the yes:
 
@@ -115,7 +115,8 @@ The test ends with a card in the board's **Inbox**: "Your fleet
 works. Did it get your project right?" Ask the person to press a button there; you never do. A test
 that did not pass says why, and the fleet keeps running. After what it names is done, run
 `agent-fleet setup --test`. A fleet that passed is not tested again, unless they ask: `--test --again`
-spends on their plan again. The same when a test that stands still is named by setup: ask first.
+spends on their own subscription to the AI program again. The same when a test that stands still is
+named by setup: ask first.
 
 If the project is not on GitHub, ask where it is kept: a GitLab or OneDev server, or only a git
 repository. For a server add `--forge gitlab --url <the project's address>` (or `--forge onedev`).

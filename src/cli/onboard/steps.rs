@@ -166,6 +166,21 @@ pub(super) async fn state(ctx: &Ctx) -> Option<State> {
     }
 }
 
+/// How long `--remove` gives the host to say the coordinator it closed down.
+const SAID_DOWN: Duration = Duration::from_secs(5);
+
+/// Waits until the hub no longer has the coordinator in `pane`: the multiplexer tells the host of
+/// a closed pane only a moment later, and a host ended before that never says it (#1901). No wait
+/// where no hub answers, and none past [`SAID_DOWN`], however slow the hub is.
+async fn until_said_down(ctx: &Ctx, pane: &str) {
+    let gone = async {
+        while state(ctx).await.is_some_and(|s| s.coordinator_in(pane)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let _ = tokio::time::timeout(SAID_DOWN, gone).await;
+}
+
 /// The panes `setup` works in, and its record of them.
 struct Panes {
     mux: Mux,
@@ -3051,7 +3066,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         }
     }
     let _moving = removing(&ctx.paths.dir)?;
-    // The coordinator first and the hub last: each can still report its end.
+    // The coordinator first and the hub last: each can still report its end. The coordinator's is
+    // said by the host, which hears of the close a moment later, so it is waited for (#1901).
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
         Role::Coordinator => 0,
@@ -3087,6 +3103,12 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                     }
                     closed = true;
                     say(good(format!("closed the {name}'s pane")));
+                    if pane.role == Role::Coordinator
+                        && (host.is_some_and(Proven::alive)
+                            || host_runs(&ctx.paths.dir).unwrap_or(false))
+                    {
+                        until_said_down(&ctx, &pane.pane).await;
+                    }
                 }
             }
             Stands::Gone => say(good(format!("the {name}'s pane is gone already"))),

@@ -117,8 +117,9 @@ fn test_task(chat: bool) -> &'static str {
     match chat {
         true => {
             "  If you want it: at the end one small task on your own subscription to the AI
-    program, to see that the fleet works. With the coordinator in a chat, it
-    waits for your yes there at the steps that act.     yes: --agreed test-task"
+    program, to see that the fleet works. With the coordinator in a chat,
+    it waits for your yes there at the steps
+    that act.                                 yes: --agreed test-task"
         }
         false => {
             "  If you want it: at the end one small task on your own subscription to the AI
@@ -368,7 +369,7 @@ mod tests {
             "yes: --agreed coordinator-in-t3code",
             "yes: --agreed coordinator-in-herdr",
             "yes: --agreed services",
-            "there at the steps that act.     yes: --agreed test-task",
+            "that act.                                 yes: --agreed test-task",
             "gh auth login",
             "Trust your folder:  cd ~/proj && claude",
             "after the terminal step",
