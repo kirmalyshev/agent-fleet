@@ -22,6 +22,7 @@ mod board;
 mod chat;
 mod closing;
 mod made;
+mod merge_mode;
 mod proof;
 mod run;
 mod session;
@@ -34,6 +35,7 @@ mod last_words;
 mod stop;
 mod units;
 
+pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 
 /// Whether the person told `setup` yes to the coordinator's chat, and no no (#2227).
@@ -580,6 +582,7 @@ pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
 /// `agent-fleet setup`, and with `--remove`.
 pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Result<()> {
     FLEET.get_or_init(|| ctx.cli.instance.clone());
+    merge_mode::given(answers.merges.as_deref())?;
     if remove {
         let dir = fleet_config::machine_dir(&ctx.cli.instance);
         let dir = dir.ok_or_else(|| anyhow::anyhow!("no user config dir"))?;
@@ -608,12 +611,17 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     if crate::forge::no_connected_repo_on_github() {
         needed.retain(|program| *program != "gh");
     }
+    let mut settled = settings(&dir);
+    settled.extend(merge_mode::not_set(
+        &dir,
+        looked.repos.iter().map(|(repo, checkout)| (repo, checkout)),
+    ));
     let mut report = Report(vec![
         (
             "Programs",
             programs(&needed, &setup::missing(&path, Some(mux)), &agents),
         ),
-        ("Settings", settings(&dir)),
+        ("Settings", settled),
         ("Fleet", fleet(&looked)),
     ]);
     let mut stopped = units::failed(&ctx.cli.instance);

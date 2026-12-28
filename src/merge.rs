@@ -30,7 +30,6 @@ mod gate_trees;
 mod labels;
 mod mode;
 pub(crate) use mode::no_card_here;
-#[allow(unused_imports)] // `onboard` asks it (#2823).
 pub(crate) use mode::nothing_could_prove;
 mod old_runs;
 mod rebuild;

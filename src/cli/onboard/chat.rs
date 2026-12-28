@@ -135,6 +135,8 @@ pub(super) struct Stop {
     /// The command that opens herdr, when where the coordinator sits is still to be chosen.
     pub choice: Option<String>,
     pub closed: bool,
+    /// Who says yes to a merge is not chosen. It alone stops nothing.
+    pub merges: bool,
     /// What would become services, when that may be said yes to.
     pub services: Option<&'static str>,
     pub test: bool,
@@ -160,6 +162,9 @@ impl Stop {
         parts.extend(self.choice.as_deref().map(choice));
         if self.closed {
             parts.push(OPEN_T3.into());
+        }
+        if self.merges {
+            parts.push(super::merge_mode::CHOICE.into());
         }
         parts.extend(self.services.map(services));
         if self.test {
@@ -187,12 +192,18 @@ impl Stop {
             }
             parts.push(once);
         }
+        let words = match self.merges {
+            true => "yes and choice",
+            false => "yes",
+        };
         let next = match terminal {
-            true => {
+            true => format!(
                 "What to do next:\n  after the terminal step, run this, with the words of each \
-                 yes added to it:"
+                 {words} added to it:"
+            ),
+            false => {
+                format!("What to do next, after their yes, with the words of each {words} added:")
             }
-            false => "What to do next, after their yes, with the words of each yes added:",
         };
         format!(
             "\nShow this to the person and ask. Do not answer for them.\nsetup has started \
@@ -367,6 +378,28 @@ mod tests {
             })
             .collect();
         assert!(at.is_sorted(), "{said}");
+    }
+
+    /// #2823: the plan's place for it, after the coordinator's and before the services.
+    #[test]
+    fn the_stop_asks_who_says_yes_to_a_merge_and_speaks_of_a_choice() {
+        let stop = Stop {
+            choice: Some("herdr".into()),
+            merges: true,
+            services: Some("the hub and the host"),
+            command: command(),
+            ..Stop::default()
+        };
+        let said = stop.said();
+        let at = |part: &str| said.find(part).unwrap_or_else(|| panic!("{part}: {said}"));
+        assert!(at("--agreed coordinator-in-herdr") < at("yes: --merges ask"));
+        assert!(at("yes: --merges never") < at("yes: --agreed services"));
+        at("What to do next, after their yes, with the words of each yes and choice added:");
+        let off = Stop {
+            merges: false,
+            ..stop
+        };
+        assert!(!off.said().contains("merg"), "{}", off.said());
     }
 
     #[test]

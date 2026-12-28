@@ -368,6 +368,11 @@ pub(crate) enum Cmd {
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
         agreed: Vec<onboard::Agreed>,
+        /// Who says yes to merging a change that is ready: `ask` the person every time, `visible`
+        /// asks about what a user sees, `leads` decide, or `never`: people merge. It counts for
+        /// every repository of the fleet.
+        #[arg(long, hide = !crate::writers::WRITERS_ON, conflicts_with_all = ["guide", "check", "remove", "chat_skill"])]
+        merges: Option<String>,
         /// Make the hub, the host and, with tmux, its server services that start with the
         /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
         /// that `setup` started in panes is moved, its agents at work.

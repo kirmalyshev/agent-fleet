@@ -5,11 +5,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
-
 use super::{Line, fyi, note};
 use crate::forge::Forge;
-use crate::{forge, merge, red_main};
+use crate::{forge, merge};
 
 /// For all that GitHub is asked here: the run does not wait longer to say a hint.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -32,19 +30,22 @@ pub(super) async fn unproven(dir: &Path, repo: &str) -> Option<Line> {
     }
     let gh = forge::program();
     let looked = tokio::time::timeout(LIMIT, proves_nothing(&gh, dir, repo));
-    matches!(looked.await, Ok(Ok(true))).then(|| nothing_merges(repo))
+    looked
+        .await
+        .is_ok_and(|nothing| nothing)
+        .then(|| nothing_merges(repo))
 }
 
-/// Whether `repo`'s default branch requires no check and no gate of its own stands for one, as
-/// `agent-fleet merge` judges it on this machine.
-async fn proves_nothing(gh: &str, dir: &Path, repo: &str) -> Result<bool> {
-    let branch = forge::default_branch(gh, repo).await?;
-    if red_main::requires_checks(gh, repo, &branch).await? {
-        return Ok(false);
+/// Whether nothing could prove a merge into `repo`'s default branch, by what the merge itself
+/// asks on this machine.
+async fn proves_nothing(gh: &str, dir: &Path, repo: &str) -> bool {
+    let Ok(machine) = merge::machine_config(Some(dir), repo) else {
+        return false;
+    };
+    match forge::default_branch(gh, repo).await {
+        Ok(branch) => merge::nothing_could_prove(gh, repo, &branch, &machine).await,
+        Err(_) => false,
     }
-    let machine = merge::machine_config(Some(dir), repo)?;
-    let config = merge::config(gh, repo, &branch, &machine).await?;
-    Ok(!config.gate_proves())
 }
 
 fn nothing_merges(repo: &str) -> Line {
@@ -100,7 +101,7 @@ mod tests {
             Gh(dir)
         }
 
-        async fn proves_nothing(&self, machine: &str) -> Result<bool> {
+        async fn proves_nothing(&self, machine: &str) -> bool {
             let cfg = tempfile::tempdir().unwrap();
             std::fs::write(cfg.path().join("fleet.toml"), machine).unwrap();
             let gh = self.0.path().join("gh");
@@ -111,35 +112,40 @@ mod tests {
     #[tokio::test]
     async fn a_repository_with_no_check_and_no_gate_of_its_own_proves_nothing() {
         let bare = Gh::new(Some(NONE), "[]", None);
-        assert!(bare.proves_nothing("").await.unwrap());
+        assert!(bare.proves_nothing("").await);
         // The machine-wide gate does not stand for the checks of a repository's own file.
         let own = Gh::new(Some(NONE), "[]", Some("brief = \"b.md\"\n[merge]\n"));
-        assert!(own.proves_nothing("[merge]\ngate = \"g\"\n").await.unwrap());
+        assert!(own.proves_nothing("[merge]\ngate = \"g\"\n").await);
     }
 
     #[tokio::test]
     async fn a_required_check_or_a_gate_of_its_own_says_nothing() {
         let protected = Gh::new(Some(BUILD), "[]", None);
-        assert!(!protected.proves_nothing("").await.unwrap());
+        assert!(!protected.proves_nothing("").await);
         let ruled = r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"build"}]}}]"#;
         let ruled = Gh::new(Some(NONE), ruled, None);
-        assert!(!ruled.proves_nothing("").await.unwrap());
+        assert!(!ruled.proves_nothing("").await);
         let bare = Gh::new(Some(NONE), "[]", None);
         let machine = "[merge.repos.\"o/r\"]\ngate = \"g\"\n";
-        assert!(!bare.proves_nothing(machine).await.unwrap());
+        assert!(!bare.proves_nothing(machine).await);
         let own = "brief = \"b.md\"\n[merge]\ngate = \"g\"\n";
         let own = Gh::new(Some(NONE), "[]", Some(own));
-        assert!(!own.proves_nothing("").await.unwrap());
+        assert!(!own.proves_nothing("").await);
     }
 
-    /// An error is not a "no": `unproven` says nothing for one.
+    /// What was not read claims nothing.
     #[tokio::test]
     async fn an_answer_that_did_not_come_is_no_finding() {
-        assert!(Gh::new(None, "[]", None).proves_nothing("").await.is_err());
-        let odd = Gh::new(Some("not json"), "[]", None);
-        assert!(odd.proves_nothing("").await.is_err());
-        let broken = Gh::new(Some(NONE), "[]", Some("[merge"));
-        assert!(broken.proves_nothing("").await.is_err());
+        for (branch, file) in [
+            (None, None),
+            (Some("not json"), None),
+            (Some(NONE), Some("[merge")),
+        ] {
+            let gh = Gh::new(branch, "[]", file);
+            assert!(!gh.proves_nothing("").await, "{branch:?} {file:?}");
+        }
+        let bare = Gh::new(Some(NONE), "[]", None);
+        assert!(!bare.proves_nothing("[merge").await);
     }
 
     #[test]
