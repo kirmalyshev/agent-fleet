@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod save;
 
 use super::super::{Scope, Shared, error, operator_only, reject};
+use crate::event::Event;
 use crate::fleet_config::{MergeMode, Role};
+use crate::store::Store;
 
 /// How long one reading is served again.
 const KEPT: Duration = Duration::from_secs(60);
@@ -28,8 +30,9 @@ pub(crate) struct Rules {
     project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<Mode>,
-    /// The repository's own `mode`, looser than the person's, so it is not taken. Absent once the
-    /// machine's section for the repository has a mode: the person has answered.
+    /// The repository's own `mode`, looser than the person's, so it is not taken. Where the
+    /// machine's section for the repository has a mode, the person has answered: asked again only
+    /// after Save's yes to this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<&'static str>,
     rows: Vec<Line>,
@@ -145,8 +148,33 @@ pub(super) fn connected(machine: &Path, project: &str) -> Option<(String, PathBu
     named.next().is_none().then_some(one)
 }
 
+/// The log's questions and answers: the state drops an old answer, the log keeps it. Read off
+/// the hub's lock.
+fn asks_in_log(hub: &Shared) -> Result<Vec<Event>> {
+    let db = hub.lock().unwrap().db.clone();
+    let read = |s: &Store| s.of_types(&["ask.raised", "ask.answered"], 0, "", usize::MAX);
+    let events = match db {
+        Some(db) => read(&Store::open_readonly(&db)?)?,
+        None => read(&hub.lock().unwrap().store)?,
+    };
+    Ok(events.into_iter().map(|(_, e)| e).collect())
+}
+
+/// Whether the newest press for `slug` is Save's yes to `mode`. A log that cannot be read
+/// says no: nothing is asked.
+fn saved_yes(hub: &Shared, slug: &str, mode: &str) -> bool {
+    asks_in_log(hub).is_ok_and(|asks| save::last_is_yes(&asks, slug, mode))
+}
+
 /// What `slug`, checked out at `checkout`, merges by, as [`crate::merge::rules::modes`] reads it.
-fn read(machine: &Path, project: &str, slug: &str, checkout: &Path) -> Result<Rules> {
+/// `yes`: [`saved_yes`] of this repository, asked only where the answer matters.
+fn read(
+    machine: &Path,
+    project: &str,
+    slug: &str,
+    checkout: &Path,
+    yes: &dyn Fn(&str) -> bool,
+) -> Result<Rules> {
     let modes = crate::merge::rules::modes(slug, checkout, machine)?;
     if let Some(e) = modes.unread {
         return Err(e.context(format!("{slug}'s .agent-fleet/fleet.toml")));
@@ -161,8 +189,9 @@ fn read(machine: &Path, project: &str, slug: &str, checkout: &Path) -> Result<Ru
         },
     });
     let asked = (modes.theirs.as_deref().map(MergeMode::of))
-        .filter(|a| !modes.own && held.is_some_and(|held| *a < held))
-        .map(word);
+        .filter(|a| held.is_some_and(|held| *a < held))
+        .map(word)
+        .filter(|a| !modes.own || yes(a));
     let rows = (crate::decide::rows().iter())
         .map(|r| Line {
             decision: r.decision,
@@ -274,7 +303,7 @@ fn runs_elsewhere(
 
 /// "Allow it" (`mode` is what the repository asks for) or "Keep mine" (`mode` is what holds).
 /// `on` is [`crate::writers::WRITERS_ON`]. A press for what the screen no longer asks is refused,
-/// and one already written is done.
+/// and one already written is done. `Some(slug)`: "Keep mine" was written now, to be recorded.
 fn allow(
     machine: &Path,
     project: &str,
@@ -282,7 +311,8 @@ fn allow(
     on: bool,
     here: impl Fn(&str) -> bool,
     others: &Others,
-) -> Result<()> {
+    yes: &dyn Fn(&str, &str) -> bool,
+) -> Result<Option<String>> {
     if !on {
         bail!("this release does not write merge rules yet");
     }
@@ -292,17 +322,18 @@ fn allow(
     if let Some(why) = runs_elsewhere(&slug, host.as_deref(), here, others) {
         bail!(why);
     }
-    let now = read(machine, project, &slug, &checkout)?;
+    let now = read(machine, project, &slug, &checkout, &|m| yes(&slug, m))?;
     let offered = [now.asked, now.mode.as_ref().map(|m| m.word)];
     if now.asked.is_none() || !offered.contains(&Some(mode)) {
         let modes = crate::merge::rules::modes(&slug, &checkout, machine)?;
         if modes.own && modes.yours.as_deref() == Some(mode) {
-            return Ok(());
+            return Ok(None);
         }
         bail!("what {slug} asks for is not what this page showed; look again");
     }
     crate::setup::edit_machine(machine, |src| with_mode(src, &slug, mode))
-        .context("the machine's settings were not changed")
+        .context("the machine's settings were not changed")?;
+    Ok((now.asked != Some(mode)).then_some(slug))
 }
 
 #[derive(Deserialize)]
@@ -329,10 +360,17 @@ pub(crate) async fn post_rules(
         (hub.machine_dir.clone(), hub.local.clone(), others)
     };
     let on = crate::writers::WRITERS_ON;
+    let shared = hub.clone();
     let done = tokio::task::spawn_blocking(move || {
         let dir = machine.context("the hub has no settings folder")?;
         let here = |name: &str| crate::hub::panes::is_here(&local, name);
-        allow(&dir, &b.project, &b.mode, on, here, &others).map(|()| b.project)
+        let yes = |slug: &str, mode: &str| saved_yes(&shared, slug, mode);
+        if let Some(slug) = allow(&dir, &b.project, &b.mode, on, here, &others, &yes)? {
+            let mut hub = shared.lock().unwrap();
+            save::keep(&mut hub, &b.project, &slug, &b.mode)
+                .context("yours holds, but Keep mine is not recorded; press it again")?;
+        }
+        anyhow::Ok(b.project)
     })
     .await;
     match done {
@@ -366,10 +404,12 @@ pub(crate) async fn get_rules(
         (hub.machine_dir.clone(), hub.rules_read.written)
     };
     let project = q.project.clone();
+    let shared = hub.clone();
     let read = tokio::task::spawn_blocking(move || {
         let dir = machine?;
         let (slug, checkout) = connected(&dir, &project)?;
-        Some(read(&dir, &project, &slug, &checkout))
+        let yes = |mode: &str| saved_yes(&shared, &slug, mode);
+        Some(read(&dir, &project, &slug, &checkout, &yes))
     })
     .await;
     match read {
@@ -412,6 +452,11 @@ mod tests {
 
     /// [`read_with`]; no `theirs`: the repository has no fleet.toml at all.
     fn read_of(yours: &str, theirs: Option<&str>) -> Rules {
+        read_saved(yours, theirs, &|_| false)
+    }
+
+    /// [`read_of`]; `yes`: the mode whose Save yes is the newest press.
+    fn read_saved(yours: &str, theirs: Option<&str>, yes: &dyn Fn(&str) -> bool) -> Rules {
         let dir = tempfile::tempdir().unwrap();
         let (origin, checkout) = (dir.path().join("origin"), dir.path().join("co"));
         std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
@@ -431,7 +476,7 @@ mod tests {
         let yours = format!("{yours}\n[repos]\n\"o/shop\" = {:?}\n", checkout);
         std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
         let (slug, co) = connected(dir.path(), "shop").unwrap();
-        read(dir.path(), "shop", &slug, &co).unwrap()
+        read(dir.path(), "shop", &slug, &co, yes).unwrap()
     }
 
     #[test]
@@ -535,20 +580,35 @@ mod tests {
             std::fs::write(&file, &mine).unwrap();
             let alone = Others::new();
             let here = |h: &str| h == "me";
-            let press = |on| allow(dir.path(), "shop", mode, on, here, &alone);
+            let press = |on| allow(dir.path(), "shop", mode, on, here, &alone, &|_, _| false);
             assert!(press(false).is_err(), "switch off");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
-            let never = allow(dir.path(), "shop", "never", true, here, &alone);
+            let never = allow(dir.path(), "shop", "never", true, here, &alone, &|_, _| {
+                false
+            });
             assert!(never.is_err(), "not offered");
             let other = vec![("box".to_string(), vec!["O/Shop".to_string()])];
-            let why = allow(dir.path(), "shop", mode, true, here, &other).unwrap_err();
+            let why =
+                allow(dir.path(), "shop", mode, true, here, &other, &|_, _| false).unwrap_err();
             assert!(why.to_string().contains("run on box"), "{why}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
             press(true).unwrap();
             press(true).unwrap();
-            let got = read(dir.path(), "shop", "o/shop", &co).unwrap();
+            let got = read(dir.path(), "shop", "o/shop", &co, &|_| false).unwrap();
             assert_eq!((got.asked, got.mode.unwrap().word), (None, held));
         }
+    }
+
+    #[test]
+    fn a_looser_file_is_asked_over_the_machines_mode_after_saves_yes_alone() {
+        let yours = "[merge.repos.\"o/shop\"]\nmode = \"ask\"";
+        for (yes, asked) in [("leads", Some("leads")), ("visible", None)] {
+            let got = read_saved(yours, Some("[merge]\nmode = \"leads\""), &|m| m == yes);
+            assert_eq!(got.asked, asked, "{yes}");
+            assert_eq!(got.mode.map(|m| (m.word, m.from)), Some(("ask", "yours")));
+        }
+        let got = read_saved(yours, Some("[merge]\nmode = \"never\""), &|_| true);
+        assert_eq!(got.asked, None, "stricter");
     }
 
     #[test]

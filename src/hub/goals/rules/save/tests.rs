@@ -292,3 +292,30 @@ fn a_forks_pull_request_of_the_same_branch_name_is_not_ours() {
     let numbers: Vec<_> = found.iter().map(|p| (p.number, p.open)).collect();
     assert_eq!(numbers, [(7, false)]);
 }
+
+#[test]
+fn the_newest_press_on_the_rules_page_is_what_the_log_says() {
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let head = "a".repeat(40);
+    let pull = Pull {
+        number: 7,
+        url: "https://example.com/o/shop/pull/7".into(),
+        head: Some(head.clone()),
+        open: true,
+    };
+    let yes = |h: &Hub, slug: &str, mode: &str| {
+        let types = ["ask.raised", "ask.answered"];
+        let asks = h.store.of_types(&types, 0, "", usize::MAX).unwrap();
+        let asks: Vec<_> = asks.into_iter().map(|(_, e)| e).collect();
+        last_is_yes(&asks, slug, mode)
+    };
+    assert!(!yes(&h, SLUG, "leads"));
+    assert!(record(&mut h, "shop", SLUG, "leads", &pull, &head, "p1").unwrap());
+    assert!(yes(&h, SLUG, "leads"));
+    assert!(!yes(&h, SLUG, "visible") && !yes(&h, "o/other", "leads"));
+    keep(&mut h, "shop", SLUG, "ask").unwrap();
+    assert!(!yes(&h, SLUG, "leads") && !yes(&h, SLUG, "ask"));
+    let next = "b".repeat(40);
+    assert!(record(&mut h, "shop", SLUG, "visible", &pull, &next, "p2").unwrap());
+    assert!(yes(&h, SLUG, "visible") && !yes(&h, SLUG, "leads"));
+}

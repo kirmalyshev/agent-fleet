@@ -7,6 +7,7 @@
 //! index are not touched, so no `pre-commit` hook runs. The push runs the repository's
 //! `pre-push` hook as any push does.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use super::super::super::{
 };
 use super::{Others, connected, runs_elsewhere, with_mode};
 use crate::event::{
-    Actor, ActorKind, AskAnswered, AskRaised, COORDINATOR, Envelope, Known, MsgSent,
+    Actor, ActorKind, AskAnswered, AskRaised, Body, COORDINATOR, Envelope, Event, Known, MsgSent,
 };
 use crate::fleet_config::{FleetConfig, MergeMode};
 use crate::state::AskState;
@@ -478,6 +479,94 @@ fn record(
     if done {
         return Ok(false);
     }
+    let question = format!(
+        "{} {url} at {head}. Saved on the board's Rules page.",
+        saved_for(slug, mode)
+    );
+    let text = format!(
+        "The person opened {url} with Save on the board's Rules page: {slug} merges by \
+         \"{}\". Their yes to that setting is recorded at {head}. Its checks and a reader \
+         are still owed: carry it to the merge.",
+        label(mode)
+    );
+    let pull = Some((url, number));
+    pressed(hub, project, slug, pull, question, true, press, text)?;
+    Ok(true)
+}
+
+/// How the question of each press begins. [`last_is_yes`] reads the log back by these.
+/// A mode's label is part of it: after a change of those words an older Save's yes counts no
+/// more, and the box just does not ask.
+fn saved_for(slug: &str, mode: &str) -> String {
+    format!("Change how {slug} merges to \"{}\":", label(mode))
+}
+
+fn kept(slug: &str) -> String {
+    format!("Keep how {slug} merges:")
+}
+
+/// "Keep mine", recorded as Save's yes is, with a no.
+pub(super) fn keep(
+    hub: &mut super::super::super::Hub,
+    project: &str,
+    slug: &str,
+    mode: &str,
+) -> Result<()> {
+    let question = format!(
+        "{} \"{}\". Said with Keep mine on the board's Rules page.",
+        kept(slug),
+        label(mode)
+    );
+    let text = format!(
+        "The person pressed Keep mine on the board's Rules page: {slug} still merges by \"{}\".",
+        label(mode)
+    );
+    let press = crate::event::new_id();
+    pressed(hub, project, slug, None, question, false, &press, text)
+}
+
+/// Whether the newest of the person's presses for `slug` in `asks`, the log's questions and
+/// answers in its order, is Save's yes to `mode`.
+pub(super) fn last_is_yes(asks: &[Event], slug: &str, mode: &str) -> bool {
+    let (yes, save) = (
+        saved_for(slug, mode),
+        format!("Change how {slug} merges to "),
+    );
+    let keep = kept(slug);
+    let mut presses = HashMap::new();
+    let mut last = false;
+    for e in asks {
+        let Body::Known(body) = &e.body else { continue };
+        match body {
+            Known::AskRaised(a) if a.rule.as_deref() == Some(RULE) => {
+                if a.question.starts_with(&save) || a.question.starts_with(&keep) {
+                    presses.insert(e.id.as_str(), a.question.starts_with(&yes));
+                }
+            }
+            Known::AskAnswered(a) if e.actor == board_operator() => {
+                if let Some(is_yes) = e.re.as_deref().and_then(|re| presses.get(re)) {
+                    last = *is_yes && a.approve;
+                }
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+/// A press on the Rules page: a question of rule "merge approval" with the person's answer to
+/// it, and one tell to who leads the project.
+#[allow(clippy::too_many_arguments)]
+fn pressed(
+    hub: &mut super::super::super::Hub,
+    project: &str,
+    slug: &str,
+    pull: Option<(&str, u64)>,
+    question: String,
+    approve: bool,
+    press: &str,
+    text: String,
+) -> Result<()> {
     let now = chrono::Utc::now();
     let host = Actor {
         kind: ActorKind::Host,
@@ -488,27 +577,25 @@ fn record(
         e.ts = now;
         e
     };
-    let question = format!(
-        "Change how {slug} merges to \"{}\": {url} at {head}. Saved on the board's Rules page.",
-        label(mode)
-    );
     let raised = AskRaised {
         question: question.clone(),
         options: Vec::new(),
         recommendation: None,
-        context: Some(url.to_string()),
+        context: pull.map(|(url, _)| url.to_string()),
         cause: None,
         note_options: Vec::new(),
         not_urgent: false,
         lead: None,
-        reference: Some(format!("{slug}#pr{number}")),
+        reference: pull.map(|(_, number)| format!("{slug}#pr{number}")),
         rule: Some(RULE.to_string()),
         why: None,
         addressee: None,
         passes: Vec::new(),
     };
     let mut raised = envelope(host, Known::AskRaised(raised));
-    raised.task = Some(crate::state::task_id(slug, number));
+    // Keep mine has no pull request: a task with no issue, which a question must name.
+    let task = || format!("task:{}/merge-mode", crate::state::task_project(slug));
+    raised.task = Some(pull.map_or_else(task, |(_, n)| crate::state::task_id(slug, n)));
     let to = (hub.state.project_lead(project))
         .filter(|a| hub.state.agent_gone(a, now).is_none())
         .unwrap_or_else(|| COORDINATOR.to_string());
@@ -516,20 +603,15 @@ fn record(
         to,
         kind: "FYI".into(),
         reference: format!("{PRESS_REF}{press}"),
-        text: format!(
-            "The person opened {url} with Save on the board's Rules page: {slug} merges by \
-             \"{}\". Their yes to that setting is recorded at {head}. Its checks and a reader \
-             are still owed: carry it to the merge.",
-            label(mode)
-        ),
+        text,
         closes: Vec::new(),
         group: None,
     });
     let tell = envelope(board_operator(), tell);
     let answered = AskAnswered {
-        answer: "yes".into(),
-        approve: true,
-        approves: Some(question),
+        answer: if approve { "yes" } else { "no" }.into(),
+        approve,
+        approves: approve.then_some(question),
         msg: tell.id.clone(),
         avoidable: None,
         rule: None,
@@ -543,7 +625,7 @@ fn record(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("{e:?}"))?;
     hub.append_all(events).map_err(|e| anyhow!("{e:?}"))?;
-    Ok(true)
+    Ok(())
 }
 
 /// The computers that work on `slug` and run another build than the hub, or name none.
