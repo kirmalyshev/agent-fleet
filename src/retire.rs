@@ -7440,22 +7440,11 @@ mod tests {
             let found = changes(&f.wt, "main", "feat", false).unwrap();
             save_patch(&f.wt, dir.path(), "feat", &found).unwrap()
         };
-        // Retried across a second's turn, so that both names have one stamp.
-        let stamped = |p: &Path| {
-            p.to_string_lossy()
-                .split("-2.patch")
-                .next()
-                .unwrap()
-                .to_string()
-        };
-        let mut made = (stash(&a, "first\n"), stash(&b, "second\n"));
-        for _ in 0..3 {
-            if stamped(&made.1) == made.0.to_string_lossy().trim_end_matches(".patch") {
-                break;
-            }
-            made = (stash(&a, "first\n"), stash(&b, "second\n"));
-        }
-        let (one, two) = made;
+        // Again where a second turned between the two.
+        let (one, two) = std::iter::repeat_with(|| (stash(&a, "first\n"), stash(&b, "second\n")))
+            .take(5)
+            .find(|(_, two)| two.to_string_lossy().ends_with("-2.patch"))
+            .expect("both in one second");
         assert_ne!(one, two);
         assert!(std::fs::read_to_string(&one).unwrap().contains("+first"));
         assert!(std::fs::read_to_string(&two).unwrap().contains("+second"));
@@ -7473,14 +7462,9 @@ mod tests {
         assert_eq!(stash_commits(&b.wt, 1, dir.path(), "feat").unwrap(), two);
         let mut unread = None;
         let (_, commits) = patches_of(dir.path(), "/x", None, &["feat"], &mut unread).unwrap();
-        assert_eq!(
-            commits,
-            [two, one]
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-        );
+        let mut both = [one, two];
+        both.sort();
+        assert_eq!(commits, both);
     }
 
     /// #2851: what a process writes after the stash, before it ends, is saved too.
