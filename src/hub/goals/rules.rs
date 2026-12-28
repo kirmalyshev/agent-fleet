@@ -62,7 +62,10 @@ fn models(machine: &Path, checkout: &Path) -> Vec<Start> {
     };
     let all = cfg.models();
     // A model's short word is written as a name; an id stays as it is.
-    let name = |profile: &String| match crate::starts::model_of(&cfg.profiles[profile].args) {
+    // `--model=` with nothing after it names no model.
+    let model =
+        |p: &String| crate::starts::model_of(&cfg.profiles[p].args).filter(|m| !m.is_empty());
+    let name = |profile: &String| match model(profile) {
         Some(m) if m.chars().all(|c| c.is_ascii_lowercase()) => {
             m[..1].to_ascii_uppercase() + &m[1..]
         }
@@ -306,5 +309,13 @@ mod tests {
                 ("Reviewer", "Opus"),
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_model_argument_shows_the_profiles_name() {
+        let toml = "brief = \"b.md\"\n[profiles.blank]\nkind = \"claude\"\nargs = [\"--model=\"]\n\
+                    [[rules]]\nprofile = \"blank\"\n[classes]\nstrong = [\"blank\"]\n";
+        let got = read_with(toml, "");
+        assert_eq!(got.models[0].model, "blank", "{:?}", got.models.len());
     }
 }
