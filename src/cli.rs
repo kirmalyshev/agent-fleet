@@ -768,6 +768,17 @@ pub(crate) enum Cmd {
         /// Skip the rules and use this profile.
         #[arg(long)]
         profile: Option<String>,
+        /// What the agent is started as, for `[roles]` [default: by its level; with `--reviews`
+        /// reader].
+        #[arg(long, value_enum)]
+        role: Option<crate::fleet_config::Role>,
+        /// How hard an implementer's work is: with `[classes]`, the class of its model
+        /// [default: ordinary].
+        #[arg(long, value_enum)]
+        estimate: Option<crate::fleet_config::Estimate>,
+        /// Why this estimate, or why `--profile`: kept with the routing decision.
+        #[arg(long)]
+        reason: Option<String>,
         /// Spawn on this host [default: the rule's, else this machine].
         #[arg(long)]
         host: Option<String>,

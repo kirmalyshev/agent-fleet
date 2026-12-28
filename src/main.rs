@@ -1669,6 +1669,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     &c,
                     Some(&d),
                 ));
+                f.extend(doctor::class_findings(&c, Some(&d)));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
                 f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")

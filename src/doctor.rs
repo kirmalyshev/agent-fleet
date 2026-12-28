@@ -422,6 +422,62 @@ pub fn unknown_kind_findings(
     out
 }
 
+/// What `[classes]` of each connected repository's configuration does not say well: a profile
+/// there is none of, a class a role needs with none, and a rule with no profile of the class its
+/// agents take (#2823).
+pub fn class_findings(
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    use crate::fleet_config::{Role, word};
+    let mut said = BTreeSet::new();
+    for (repo, checkout) in checkouts {
+        let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
+            continue;
+        };
+        if cfg.classes.is_empty() {
+            continue;
+        }
+        for (class, names) in &cfg.classes {
+            for n in names.iter().filter(|n| !cfg.profiles.contains_key(*n)) {
+                said.insert((
+                    format!("classes {}", word(class)),
+                    format!("{repo}: there is no profile {n:?}"),
+                ));
+            }
+        }
+        for m in cfg.models().iter().filter(|m| m.profiles.is_empty()) {
+            said.insert((
+                format!("classes {}", word(m.class)),
+                format!(
+                    "{repo}: no profile has this class, which the {} takes",
+                    word(m.role)
+                ),
+            ));
+        }
+        for (n, rule) in cfg.rules_for(repo).enumerate() {
+            let level = rule.level.unwrap_or(crate::event::Level::Implementer);
+            let class = Role::of(level, false).class(None, &cfg.roles);
+            let of_class = cfg.of_class(class);
+            // The plain default rule gives the class's list where its own has none.
+            let holds = !rule.is_default() || rule.repos.is_some();
+            if holds && !rule.profile.iter().any(|p| of_class.contains(p)) {
+                said.insert((
+                    format!("rules {}", n + 1),
+                    format!(
+                        "{repo}: [{}] has no profile of class {}, so its list holds for every class",
+                        rule.profile.join(", "),
+                        word(class)
+                    ),
+                ));
+            }
+        }
+    }
+    said.into_iter()
+        .map(|(on, why)| finding("model-class", on, why))
+        .collect()
+}
+
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.
 /// `here` is `setup::grok_here`'s answer.
 pub fn grok_findings(here: Option<(std::path::PathBuf, Option<String>)>) -> Vec<Finding> {

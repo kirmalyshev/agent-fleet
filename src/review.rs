@@ -941,8 +941,25 @@ fn pick(
     let mut last: Option<Skip> = None;
     let mut attempts = 0;
     let mut trusted_out = 0;
-    for rv in rvs {
-        if *rv == w.profile {
+    // #2823: with `[classes]`, a reader never goes down a class. Only the candidates that may
+    // read, another profile than the author's first; the author's own where it alone is left.
+    let classed = !cfg.classes.is_empty();
+    let order: Vec<&String> = if classed {
+        for rv in rvs.iter().filter(|r| !cfg.may_read(r)) {
+            skipped.push(format!("{rv} skipped: not of a reader's class"));
+            keys.push(format!("{rv} other class"));
+        }
+        let (others, own): (Vec<&String>, Vec<&String>) =
+            (rvs.iter().filter(|r| cfg.may_read(r))).partition(|r| **r != w.profile);
+        match others.is_empty() {
+            true => own,
+            false => others,
+        }
+    } else {
+        rvs.iter().collect()
+    };
+    for rv in order {
+        if !classed && *rv == w.profile {
             skipped.push(format!("{rv} skipped: it is the author's profile"));
             continue;
         }
@@ -4805,6 +4822,74 @@ mod tests {
         s.agents.remove("agent:h/s/dv-7");
         s.agents.insert_away("agent:h/s/dv-7".into(), Utc::now());
         (s, r)
+    }
+
+    /// #2823: with `[classes]` the reviewer never goes down a class.
+    #[test]
+    fn the_hosts_reviewer_keeps_a_readers_class() {
+        let toml = |review: &str, classes: &str| {
+            let profiles: String = ["opus", "opus2", "sonnet"]
+                .map(|p| format!("[profiles.{p}]\nkind = \"claude\"\nprefix = \"{p}-\"\n"))
+                .concat();
+            format!(
+                "session = \"s\"\nbrief = \"b.md\"\n{profiles}[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = {review}\n[[rules]]\nprofile = \"devin\"\n{classes}"
+            )
+            .replace("[profiles.opus]\n", &format!("[profiles.opus]\nreview = {review}\n"))
+        };
+        let classes = "[classes]\nstrong = [\"opus\", \"opus2\"]\nmedium = [\"sonnet\"]\n";
+        let pick = |author: &str, review: &str, classes: &str| {
+            let mut s = worker(author);
+            tell(&mut s, "READY", "o/r#12", SHA);
+            s.spawns.clear();
+            due(&s, "h", "s", &repos(&toml(review, classes), None))
+                .remove(0)
+                .map(|w| w.request.profile)
+        };
+        let got = |a: &str, r: &str, c: &str| pick(a, r, c).map_err(|e| e.why).unwrap();
+        // The first candidate is of another class: the one of the reader's is taken.
+        assert_eq!(got("devin", r#"["sonnet", "opus"]"#, classes), "opus");
+        assert_eq!(got("devin", r#"["sonnet", "opus"]"#, ""), "sonnet");
+        // The author's profile alone is left in the class; another of it goes first.
+        assert_eq!(got("opus", r#"["opus", "sonnet"]"#, classes), "opus");
+        assert_eq!(got("opus", r#"["opus", "sonnet"]"#, ""), "sonnet");
+        assert_eq!(got("opus", r#"["opus", "opus2"]"#, classes), "opus2");
+        let e = pick("devin", r#"["sonnet"]"#, classes).unwrap_err();
+        assert!(e.why.contains("reader's class"), "{}", e.why);
+    }
+
+    /// #2823: the fix agent's fallback keeps the class of the implementer's profile.
+    #[test]
+    fn a_fix_agents_fallback_keeps_the_class() {
+        let (mut s, _) = reviewed_and_released(1);
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: Vec::new(),
+                plan: Some("no credit".into()),
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now() - chrono::Duration::minutes(1)),
+            },
+        );
+        let toml = |classes: &str| {
+            let t = RELEASE_TOML.replace(
+                "review = \"sonnet\"\n",
+                "review = \"sonnet\"\nfallback = \"sonnet\"\n",
+            );
+            format!("{t}{classes}")
+        };
+        let to = |classes: &str| {
+            release::fix_due(&s, "h", "s", &repos(&toml(classes), None))
+                .first()
+                .map(|f| f.to.clone())
+        };
+        assert_eq!(to("").as_deref(), Some("sonnet"));
+        assert_eq!(
+            to("[classes]\ncheap = [\"devin\", \"sonnet\"]\n").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(to("[classes]\ncheap = [\"devin\"]\n"), None);
     }
 
     #[test]

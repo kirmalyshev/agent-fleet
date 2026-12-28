@@ -301,6 +301,7 @@ installers goes there.
 | `src/fleet_config/layers.rs` | `fleet.toml` per key (#2823): which place a value comes from, what of the machine's file is not taken as it would loosen a protection, and how one key's two readings differ. |
 | `src/merge/rules.rs` | What one repository reads differently per key: what `repo rules` prints and `doctor` names. |
 | `src/fleet_config/machine.rs` | What only the machine's own `fleet.toml` sets: its sections (`[sweep]`, `[coordinator]`, `[doctor]`, `[repos]`, `mux`, …) and a reader for each. |
+| `src/fleet_config/roles.rs` | `[classes]` and `[roles]` (#2823): a model by role. The roles, their classes, what a repository's file may not say, and whether a fallback keeps the class. |
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
 | `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
