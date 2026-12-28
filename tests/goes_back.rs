@@ -1,5 +1,6 @@
 //! `prepare-downgrade --apply` through the real binary (#2823). Only a person may run it, so this
-//! runs where no agent sits: on GitHub. Elsewhere it says so and passes without running.
+//! runs where no agent sits: on GitHub, where it never skips, so a green run there means it ran.
+//! Elsewhere it passes without running.
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -14,12 +15,17 @@ const MARKS: [&str; 4] = [
 
 #[test]
 fn apply_in_a_runner_takes_the_keys_out_and_keeps_the_old_file() {
-    if std::env::var_os("GITHUB_ACTIONS").is_none()
-        || MARKS.iter().any(|m| std::env::var_os(m).is_some())
-    {
-        eprintln!("SKIPPED: not a runner free of agents; `prepare-downgrade --apply` was not run");
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        eprintln!("SKIPPED: not on GitHub; `prepare-downgrade --apply` was not run");
         return;
     }
+    let marked: Vec<&str> = (MARKS.into_iter())
+        .filter(|m| std::env::var_os(m).is_some())
+        .collect();
+    assert!(
+        marked.is_empty(),
+        "an agent's mark in the runner: {marked:?}"
+    );
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("cfg");
     std::fs::create_dir_all(&cfg).unwrap();
