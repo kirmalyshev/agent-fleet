@@ -345,6 +345,8 @@ pub(crate) struct Waiter<'a> {
     pub pid: u32,
     pub scope: &'a str,
     pub cwd: &'a str,
+    /// The agent that waits, as the CLI knows itself; empty for a person or a host.
+    pub who: &'a str,
     /// The admitted job's `AGENT_FLEET_HEAVY` value, kept on its running mark: a `run --heavy`
     /// started inside the job carries it and runs at once (`inside`).
     pub token: &'a str,
@@ -380,6 +382,7 @@ pub fn admit(
     rule: &Rule,
     scope: &str,
     cwd: &str,
+    who: &str,
     token: &str,
     measure: &dyn Fn() -> Measure,
     register: &mut dyn FnMut() -> Result<u32>,
@@ -388,6 +391,7 @@ pub fn admit(
         pid: std::process::id(),
         scope,
         cwd,
+        who,
         token,
         passed: Default::default(),
         overdue: false,
@@ -453,7 +457,7 @@ pub(crate) fn take(
     let mut waiting = tickets(root);
     if !waiting.iter().any(|t| t.pid == me.pid) {
         let since = kept_place(root, me.scope, me.cwd).unwrap_or(now);
-        enqueue(root, me.pid, me.scope, me.cwd, since)?;
+        enqueue(root, me.pid, me.scope, me.cwd, me.who, since)?;
         waiting = tickets(root);
     }
     let m = measure();
@@ -691,6 +695,7 @@ impl Seat {
             pid: std::process::id(),
             scope: BUILD_SCOPE,
             cwd: &self.cwd,
+            who: "",
             token: &self.token,
             passed: std::cell::Cell::new(self.passed),
             overdue,
@@ -1225,7 +1230,14 @@ pub fn jobs(root: &Path) -> Vec<Job> {
 
 /// `me`'s ticket in the standard waiter format: pid, scope, cwd on the first three lines —
 /// the host's `resource.waiting` read — and the process start on the fourth for the prune.
-fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> Result<PathBuf> {
+fn enqueue(
+    root: &Path,
+    pid: u32,
+    scope: &str,
+    cwd: &str,
+    who: &str,
+    at: DateTime<Utc>,
+) -> Result<PathBuf> {
     let w = waiting_dir(root);
     std::fs::create_dir_all(&w)?;
     let t = w.join(format!("{}.{pid}", at.timestamp()));
@@ -1237,7 +1249,7 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
             one_line(cwd),
             started(pid),
             crate::scan::boot_identity(pid).unwrap_or_default(),
-            one_line(&std::env::var("AGENT_FLEET_AGENT").unwrap_or_default())
+            one_line(who)
         ),
     )?;
     stamp(&t, at.timestamp());
@@ -1401,7 +1413,7 @@ mod tests {
         assert!(bytes < 2000, "{bytes} bytes");
 
         let waiter = Sleeper::new();
-        enqueue(root, waiter.pid(), "cargo test", cwd, at(60)).unwrap();
+        enqueue(root, waiter.pid(), "cargo test", cwd, "", at(60)).unwrap();
         let floor = Rule {
             min_memory_free: 1,
             ..rule()
@@ -1513,6 +1525,7 @@ mod tests {
             pid,
             scope,
             cwd,
+            who: "",
             token: "t",
             passed: Default::default(),
             overdue: false,
@@ -1658,7 +1671,7 @@ mod tests {
         assert!(!looks(root, &other, BUILD_SCOPE, true, calm(), 3700));
         assert!(tickets(root).is_empty(), "no place in front of anybody");
         // A job that comes after the builds goes first, then one build.
-        enqueue(root, next.pid(), "b", "/w", at(3800)).unwrap();
+        enqueue(root, next.pid(), "b", "/w", "", at(3800)).unwrap();
         release(root, job.pid()).unwrap();
         assert!(!looks(root, &build, BUILD_SCOPE, true, calm(), 3900));
         assert!(looks(root, &next, "b", false, calm(), 3900));
@@ -1753,7 +1766,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (build, job) = (Sleeper::new(), Sleeper::new());
-        enqueue(root, build.pid(), BUILD_SCOPE, "/w", at(100)).unwrap();
+        enqueue(root, build.pid(), BUILD_SCOPE, "/w", "", at(100)).unwrap();
         assert!(looks(root, &job, "a", false, calm(), 200));
     }
 
@@ -1802,7 +1815,7 @@ mod tests {
                 Sleeper::new(),
             );
             assert!(looks_overlapping(root, &job, running, false, calm(), 100));
-            enqueue(root, older.pid(), "b", "/w", at(101)).unwrap();
+            enqueue(root, older.pid(), "b", "/w", "", at(101)).unwrap();
             let look = |overdue, m, s| looks_overlapping(root, &build, BUILD_SCOPE, overdue, m, s);
             if running == GATE {
                 assert!(
@@ -1833,7 +1846,7 @@ mod tests {
         let root = tmp.path();
         let (job, gate, build) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
         assert!(looks_overlapping(root, &job, "a", false, calm(), 100));
-        enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(101)).unwrap();
+        enqueue(root, gate.pid(), "agent-fleet merge x", "/w", "", at(101)).unwrap();
         assert!(!looks_overlapping(
             root,
             &build,
@@ -1852,7 +1865,7 @@ mod tests {
         let w: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
         let jobs: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
         for (i, scope) in ["a", "b", GATE, GATE, "c"].into_iter().enumerate() {
-            enqueue(root, w[i].pid(), scope, "/w", at(100 + i as i64)).unwrap();
+            enqueue(root, w[i].pid(), scope, "/w", "", at(100 + i as i64)).unwrap();
         }
         // The gate passes the two older ordinary waiters.
         assert!(!pass(root, &w[0], "a", &jobs[0], calm(), 1000));
@@ -1876,8 +1889,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             let (old, older_binary, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-            enqueue(root, old.pid(), first, "/w", at(100)).unwrap();
-            enqueue(root, older_binary.pid(), second, "/w", at(200)).unwrap();
+            enqueue(root, old.pid(), first, "/w", "", at(100)).unwrap();
+            enqueue(root, older_binary.pid(), second, "/w", "", at(200)).unwrap();
             if after_gate {
                 std::fs::write(after_gate_path(root), "").unwrap();
             }
@@ -1905,8 +1918,8 @@ mod tests {
             Sleeper::new(),
             Sleeper::new(),
         );
-        enqueue(root, old.pid(), "a", "/w", at(100)).unwrap();
-        enqueue(root, gate.pid(), GATE, "/w", at(200)).unwrap();
+        enqueue(root, old.pid(), "a", "/w", "", at(100)).unwrap();
+        enqueue(root, gate.pid(), GATE, "/w", "", at(200)).unwrap();
         // A job runs, so `last` stands.
         std::fs::create_dir_all(dir(root).join("running")).unwrap();
         let text = mark(other.pid(), "s", "/w", at(1), "t");
@@ -1941,9 +1954,9 @@ mod tests {
         std::fs::create_dir_all(dir(root).join("running")).unwrap();
         let text = mark(w[4].pid(), "s", "/w", at(1), "t");
         std::fs::write(dir(root).join("running").join("1"), text).unwrap();
-        enqueue(root, w[0].pid(), "a", "/w", at(1000)).unwrap();
+        enqueue(root, w[0].pid(), "a", "/w", "", at(1000)).unwrap();
         for (i, gate) in (1..).zip(&w[1..4]) {
-            enqueue(root, gate.pid(), GATE, "/w", at(1000 + i)).unwrap();
+            enqueue(root, gate.pid(), GATE, "/w", "", at(1000 + i)).unwrap();
         }
         let ends = |i: usize| {
             std::fs::remove_file(dir(root).join("running").join(jobs[i].pid().to_string())).unwrap()
@@ -1982,8 +1995,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (a, b, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-        enqueue(root, a.pid(), "cargo test", "/w", at(100)).unwrap();
-        enqueue(root, b.pid(), "cargo clippy", "/w", at(160)).unwrap();
+        enqueue(root, a.pid(), "cargo test", "/w", "", at(100)).unwrap();
+        enqueue(root, b.pid(), "cargo clippy", "/w", "", at(160)).unwrap();
         assert!(pass(root, &a, "cargo test", &job, calm(), 200));
         let said = |m: Measure| list(root, &rule(), &m, 230).unwrap();
         let lines = said(calm());
@@ -2017,7 +2030,7 @@ mod tests {
         let root = tmp.path();
         let (build, test) = (Sleeper::new(), Sleeper::new());
         for (scope, pid) in [(BUILD_SCOPE, build.pid()), ("cargo test", test.pid())] {
-            let ticket = enqueue(root, pid, scope, "/w", at(100)).unwrap();
+            let ticket = enqueue(root, pid, scope, "/w", "", at(100)).unwrap();
             set_aside(root, &ticket, 200, 200);
         }
         prune(root, 200 + BUILD_PLACE_KEPT_S - 1);
@@ -2037,8 +2050,8 @@ mod tests {
             let root = tmp.path();
             let (mut cut, younger) = (Sleeper::new(), Sleeper::new());
             let (again, job) = (Sleeper::new(), Sleeper::new());
-            enqueue(root, cut.pid(), "cargo test", "/w", at(100)).unwrap();
-            enqueue(root, younger.pid(), "b", "/w", at(150)).unwrap();
+            enqueue(root, cut.pid(), "cargo test", "/w", "", at(100)).unwrap();
+            enqueue(root, younger.pid(), "b", "/w", "", at(150)).unwrap();
             let low = Measure {
                 pressed: true,
                 on_battery: None,
@@ -2079,7 +2092,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (mut cut, again, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-        enqueue(root, cut.pid(), "cargo test", "/w", at(100)).unwrap();
+        enqueue(root, cut.pid(), "cargo test", "/w", "", at(100)).unwrap();
         cut.stop();
         let low = Measure {
             pressed: true,
@@ -2101,8 +2114,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (old, gate, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-        enqueue(root, old.pid(), "a", "/w", at(100)).unwrap();
-        enqueue(root, gate.pid(), "agent-fleet merge x", "/w", at(200)).unwrap();
+        enqueue(root, old.pid(), "a", "/w", "", at(100)).unwrap();
+        enqueue(root, gate.pid(), "agent-fleet merge x", "/w", "", at(200)).unwrap();
         let low = Measure {
             pressed: true,
             on_battery: None,
@@ -2135,7 +2148,7 @@ mod tests {
         };
         let waiters: Vec<Sleeper> = (0..10).map(|_| Sleeper::new()).collect();
         for (i, w) in waiters.iter().enumerate() {
-            enqueue(root, w.pid(), "a", "/w", at(950 + i as i64)).unwrap();
+            enqueue(root, w.pid(), "a", "/w", "", at(950 + i as i64)).unwrap();
         }
         let look = |w: &Sleeper, s: i64| {
             let pid = w.pid();
@@ -2189,9 +2202,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (w1, w2, w3) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
-        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
-        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
-        enqueue(root, w3.pid(), "c", "/w", at(300)).unwrap();
+        enqueue(root, w1.pid(), "a", "/w", "", at(100)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", "", at(200)).unwrap();
+        enqueue(root, w3.pid(), "c", "/w", "", at(300)).unwrap();
         // A younger waiter is never admitted over an older one.
         assert_eq!(
             take(
@@ -2300,8 +2313,8 @@ mod tests {
             let root = tmp.path();
             let (w1, w2) = (Sleeper::new(), Sleeper::new());
             let (one, two) = (waiter(w1.pid(), "a", "/w"), waiter(w2.pid(), "b", "/w"));
-            enqueue(root, one.pid, "a", "/w", at(100)).unwrap();
-            enqueue(root, two.pid, "b", "/w", at(100)).unwrap();
+            enqueue(root, one.pid, "a", "/w", "", at(100)).unwrap();
+            enqueue(root, two.pid, "b", "/w", "", at(100)).unwrap();
             // Equal ages: the lower pid heads the queue.
             let (one, two) = if one.pid < two.pid {
                 (one, two)
@@ -2379,7 +2392,7 @@ mod tests {
         let (w, job) = (Sleeper::new(), Sleeper::new());
         let me = waiter(w.pid(), "a", "/w");
         let short = || full(24);
-        enqueue(tmp.path(), me.pid, "a", "/w", at(100)).unwrap();
+        enqueue(tmp.path(), me.pid, "a", "/w", "", at(100)).unwrap();
         let none = take(tmp.path(), &floor, &me, &short, &mut not_now(), &|| at(999));
         assert_eq!(none.unwrap(), None);
         let why = full(24).why(&floor);
@@ -2445,8 +2458,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
-        enqueue(root, w1.pid(), "a", "/w", at(300)).unwrap();
-        enqueue(root, w2.pid(), "b", "/w", at(100)).unwrap();
+        enqueue(root, w1.pid(), "a", "/w", "", at(300)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", "", at(100)).unwrap();
         // w1 checks first, but w2's ticket is older.
         assert_eq!(
             take(
@@ -2512,7 +2525,7 @@ mod tests {
         std::fs::create_dir_all(&rdir).unwrap();
         let ghost = rdir.join(reused.pid().to_string());
         std::fs::write(&ghost, format!("{}\nx\n/w\n1\n150\n", reused.pid())).unwrap();
-        enqueue(root, w.pid(), "a", "/w", at(400)).unwrap();
+        enqueue(root, w.pid(), "a", "/w", "", at(400)).unwrap();
         let mut j = Sleeper::new();
         let one_at_a_time = Rule {
             update_last: false,
@@ -2556,8 +2569,8 @@ mod tests {
         };
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
         let j1 = Sleeper::new();
-        enqueue(root, w1.pid(), "a", "/w", at(100)).unwrap();
-        enqueue(root, w2.pid(), "b", "/w", at(200)).unwrap();
+        enqueue(root, w1.pid(), "a", "/w", "", at(100)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", "", at(200)).unwrap();
         let tight = || Measure {
             memory_free: Some(1),
             ..calm()
@@ -2623,7 +2636,7 @@ mod tests {
         )
         .unwrap();
         let w2 = Sleeper::new();
-        enqueue(root, w2.pid(), "ui-shots", "/w/b", at(200)).unwrap();
+        enqueue(root, w2.pid(), "ui-shots", "/w/b", "", at(200)).unwrap();
         let lock = crate::scan::read_lock(&dir(root));
         let holder = lock.holder.as_ref().unwrap();
         assert_eq!(holder.pid(), j.pid());
@@ -2887,8 +2900,8 @@ mod tests {
         let root = tmp.path();
         let (w1, w2) = (Sleeper::new(), Sleeper::new());
         let (j1, j2) = (Sleeper::new(), Sleeper::new());
-        enqueue(root, w1.pid(), "a", "/w", at(400)).unwrap();
-        enqueue(root, w2.pid(), "b", "/w", at(450)).unwrap();
+        enqueue(root, w1.pid(), "a", "/w", "", at(400)).unwrap();
+        enqueue(root, w2.pid(), "b", "/w", "", at(450)).unwrap();
         let w1_ = waiter(w1.pid(), "a", "/w");
         let take1 = take(root, &rule(), &w1_, &calm, &mut || Ok(j1.pid()), &|| {
             at(500)
@@ -2914,6 +2927,7 @@ mod tests {
             pid: w.pid(),
             scope: "gate",
             cwd: "/w",
+            who: "",
             token: "01JOB",
             passed: Default::default(),
             overdue: false,

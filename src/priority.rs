@@ -19,13 +19,25 @@ pub const CEILING_S: i64 = 30 * 60;
 
 /// What kind of work waits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "String")]
 pub enum Class {
     /// A merge gate: every merge behind it waits for it.
     Gate,
     Review,
     #[default]
     Work,
+}
+
+/// A class a newer host writes and this binary does not know is `Work`: the rest of its file
+/// still counts.
+impl From<String> for Class {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "gate" => Self::Gate,
+            "review" => Self::Review,
+            _ => Self::Work,
+        }
+    }
 }
 
 /// What is known of an agent's or a pull request's work.
@@ -206,6 +218,19 @@ mod tests {
         assert!(longer < long);
         assert!(long < key(rank(Class::Review, Some(0)), now, now));
         assert!(key(rank(Class::Gate, None), now, now) < longer);
+    }
+
+    #[test]
+    fn a_class_of_a_newer_host_counts_as_work_and_the_file_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ranks_dir(dir.path())).unwrap();
+        let text = r#"{"a":{"class":"later","place":3},"b":{"class":"review"}}"#;
+        std::fs::write(ranks_dir(dir.path()).join("default.json"), text).unwrap();
+        let want = Ranks::from([
+            ("a".into(), rank(Class::Work, Some(3))),
+            ("b".into(), rank(Class::Review, None)),
+        ]);
+        assert_eq!(load(dir.path()), want);
     }
 
     #[test]

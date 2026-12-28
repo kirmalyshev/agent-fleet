@@ -1951,6 +1951,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let command = || crate::platform::class_command(prog.as_ref(), lower);
             // The admitted job's processes carry the token its running mark records.
             let token = ulid::Ulid::new().to_string();
+            // The name the queue ranks its ticket by (`priority`): no hub is asked.
+            let who = match &heavy_rule {
+                Some(_) => ctx.me().await.map(|a| a.id).unwrap_or_default(),
+                None => String::new(),
+            };
             if !*detach {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
@@ -1965,6 +1970,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &who,
                         &token,
                         &crate::heavy::measure,
                         &mut register,
@@ -2030,6 +2036,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         rule,
                         &scope,
                         cwd.to_string_lossy().as_ref(),
+                        &who,
                         &token,
                         &crate::heavy::measure,
                         &mut spawn_it,
