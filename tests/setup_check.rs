@@ -317,3 +317,39 @@ fn the_setup_test_finds_the_hosts_that_run_its_own_program_only() {
     }
     assert_eq!(found, format!("{}\n", running[0].id()));
 }
+
+/// #2227: of the two words for where the coordinator sits only one can be meant.
+#[test]
+fn both_words_for_the_coordinators_place_stop_setup_before_anything() {
+    let t = tempfile::tempdir().unwrap();
+    let (bin, config, data) = (
+        t.path().join("bin"),
+        t.path().join("config"),
+        t.path().join("data"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["git", "gh", "herdr", "lsof", "claude"] {
+        common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["setup", "--agreed", "coordinator-in-t3code"])
+        .args(["--agreed", "coordinator-in-herdr"])
+        .env_clear()
+        .env("PATH", &bin)
+        .env("HOME", t.path())
+        .env("AGENT_FLEET_CONFIG_DIR", &config)
+        .env("AGENT_FLEET_HOME", &data)
+        .env("AGENT_FLEET_HUB", NO_HUB)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    for line in [
+        "only one can be meant",
+        "nothing was changed",
+        "give one of them",
+    ] {
+        assert!(said.contains(line), "no {line:?} in:\n{said}");
+    }
+    assert!(!config.exists() && !data.exists(), "{said}");
+}

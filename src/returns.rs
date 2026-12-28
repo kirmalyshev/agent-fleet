@@ -30,6 +30,9 @@ pub(crate) enum State {
     Starting,
     /// Not started while this stands; looked at again.
     Held(String),
+    /// Back, and no listing has named it yet (#2787): who is up is on disk from a listing only,
+    /// so a crash before one takes it along as one still on its way.
+    Unlisted,
     Back,
     /// Rightly not brought back.
     Left(String),
@@ -42,6 +45,9 @@ pub(crate) enum State {
 struct Raw {
     name: String,
     why: String,
+    /// With `back`: `Unlisted`. An older build reads `back`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unlisted: bool,
 }
 
 impl From<Raw> for State {
@@ -50,6 +56,7 @@ impl From<Raw> for State {
             "wanted" => State::Wanted,
             "starting" => State::Starting,
             "held" => State::Held(r.why),
+            "back" if r.unlisted => State::Unlisted,
             "back" => State::Back,
             "left" => State::Left(r.why),
             "given_up" => State::GivenUp(r.why),
@@ -61,29 +68,33 @@ impl From<Raw> for State {
 
 impl From<State> for Raw {
     fn from(s: State) -> Raw {
+        let unlisted = s == State::Unlisted;
         let (name, why) = match s {
             State::Wanted => ("wanted", String::new()),
             State::Starting => ("starting", String::new()),
             State::Held(why) => ("held", why),
-            State::Back => ("back", String::new()),
+            State::Unlisted | State::Back => ("back", String::new()),
             State::Left(why) => ("left", why),
             State::GivenUp(why) => ("given_up", why),
         };
         Raw {
             name: name.into(),
             why,
+            unlisted,
         }
     }
 }
 
-/// The one table. `Back` and `Left` are ends: only a new list makes them anew.
+/// The one table. `Back` and `Left` are ends: only a new list makes them anew. `Back` is
+/// reached from `Unlisted` alone.
 fn allowed(from: &State, to: &State) -> bool {
     use State::*;
     match from {
-        Wanted => matches!(to, Starting | Held(_) | Back | Left(_) | GivenUp(_)),
-        Held(_) => matches!(to, Wanted | Held(_) | Back | Left(_) | GivenUp(_)),
-        Starting => matches!(to, Back | Wanted | Held(_) | GivenUp(_) | Left(_)),
-        GivenUp(_) => matches!(to, Back | Left(_)),
+        Wanted => matches!(to, Starting | Held(_) | Unlisted | Left(_) | GivenUp(_)),
+        Held(_) => matches!(to, Wanted | Held(_) | Unlisted | Left(_) | GivenUp(_)),
+        Starting => matches!(to, Unlisted | Wanted | Held(_) | GivenUp(_) | Left(_)),
+        GivenUp(_) => matches!(to, Unlisted | Left(_)),
+        Unlisted => matches!(to, Back | Left(_)),
         Back | Left(_) => false,
     }
 }
@@ -165,8 +176,14 @@ impl Entry {
         if self.state == State::Starting && next != State::Starting && !self.typed {
             self.tries = self.tries.saturating_sub(1);
         }
-        if self.state != next {
+        // Listed, it is back since it came back.
+        let listed = self.state == State::Unlisted && next == State::Back;
+        if self.state != next && !listed {
             self.since = now;
+        }
+        // A mark of the crash before says nothing of this life.
+        if next == State::Unlisted {
+            self.at_shell = false;
         }
         self.state = next;
         Ok(())
@@ -188,7 +205,7 @@ impl Entry {
     /// agent as up or lost.
     pub(crate) fn over(&self, kept: bool, now: DateTime<Utc>) -> bool {
         match self.state {
-            State::Back | State::Left(_) => now - self.since >= DONE_FOR,
+            State::Unlisted | State::Back | State::Left(_) => now - self.since >= DONE_FOR,
             _ => !kept,
         }
     }
@@ -205,7 +222,9 @@ pub(crate) fn anew(
     let mut list = BTreeMap::new();
     for (agent, (pane, holds)) in up {
         let was = old.get(&agent);
-        let ran = was.is_some_and(|e| e.state == State::Back && now - e.since >= RAN_ENOUGH);
+        let ran = was.is_some_and(|e| {
+            matches!(e.state, State::Unlisted | State::Back) && now - e.since >= RAN_ENOUGH
+        });
         let tries = was.filter(|_| !ran).map_or(0, Entry::counted);
         let entry = Entry {
             state: after_crash(was.map(|e| &e.state), tries),
@@ -260,12 +279,13 @@ fn after_crash(was: Option<&State>, tries: u32) -> State {
 mod tests {
     use super::*;
 
-    fn all() -> [State; 6] {
+    fn all() -> [State; 7] {
         let why = || "why".to_string();
         [
             State::Wanted,
             State::Starting,
             State::Held(why()),
+            State::Unlisted,
             State::Back,
             State::Left(why()),
             State::GivenUp(why()),
@@ -284,12 +304,13 @@ mod tests {
     fn the_whole_table() {
         // Rows from, columns to, in `all`'s order.
         let table = [
-            ".YYYYY", // wanted
-            "Y.YYYY", // starting
-            "Y.YYYY", // held
-            "......", // back
-            "......", // left
-            "...YY.", // given up
+            ".YYY.YY", // wanted
+            "Y.YY.YY", // starting
+            "Y.YY.YY", // held
+            "....YY.", // unlisted
+            ".......", // back
+            ".......", // left
+            "...Y.Y.", // given up
         ];
         for (from, row) in all().into_iter().zip(table) {
             for (to, may) in all().into_iter().zip(row.chars()) {
@@ -369,11 +390,39 @@ mod tests {
             let attempt = e.attempt;
             e.to(State::Starting, attempt, now).unwrap();
             e.typed = true;
-            e.to(State::Back, e.attempt, now).unwrap();
+            e.to(State::Unlisted, e.attempt, now).unwrap();
             now += TimeDelta::minutes(5);
             list = anew(list, up(), now);
             assert_eq!(list["a"].tries, starts);
         }
+    }
+
+    /// #2787: an older build reads `back`, and a file of an older build is of a listed one.
+    #[test]
+    fn unlisted_is_back_on_disk_with_a_mark_of_its_own() {
+        let written = serde_json::to_value(State::Unlisted).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({ "name": "back", "why": "", "unlisted": true })
+        );
+        assert_eq!(
+            serde_json::from_value::<State>(written).unwrap(),
+            State::Unlisted
+        );
+        let older = serde_json::json!({ "name": "back", "why": "" });
+        assert_eq!(serde_json::to_value(State::Back).unwrap(), older);
+        assert_eq!(serde_json::from_value::<State>(older).unwrap(), State::Back);
+    }
+
+    #[test]
+    fn being_listed_keeps_when_it_came_back_and_clears_no_count() {
+        let then = Utc::now();
+        let mut e = entry(State::Wanted);
+        (e.tries, e.at_shell) = (2, true);
+        e.to(State::Unlisted, 3, then).unwrap();
+        assert!(!e.at_shell, "the mark was of the crash before");
+        e.to(State::Back, 3, then + TimeDelta::minutes(9)).unwrap();
+        assert_eq!((e.since, e.tries), (then, 2));
     }
 
     #[test]
@@ -386,7 +435,7 @@ mod tests {
             assert_eq!(e.state, State::Wanted);
             e.to(State::Starting, e.attempt, now).unwrap();
             (e.typed, e.gave) = (true, true);
-            e.to(State::Back, e.attempt, now).unwrap();
+            e.to(State::Unlisted, e.attempt, now).unwrap();
             now += TimeDelta::minutes(5);
             list = anew(list, up(), now);
             assert!(!list["a"].typed && !list["a"].gave);
@@ -409,7 +458,7 @@ mod tests {
                 since: now,
                 ..entry(state.clone())
             };
-            let done = matches!(state, State::Back | State::Left(_));
+            let done = matches!(state, State::Unlisted | State::Back | State::Left(_));
             assert_eq!(e.over(false, now), !done, "{state:?}");
             assert_eq!(e.over(true, now + DONE_FOR), done, "{state:?}");
         }
@@ -444,7 +493,8 @@ mod tests {
                 want("a0", State::Wanted),
                 want("a1", State::Wanted),
                 want("a2", State::Wanted),
-                want("a5", State::GivenUp("why".into())),
+                want("a3", State::Wanted),
+                want("a6", State::GivenUp("why".into())),
             ]
         );
 
@@ -457,8 +507,8 @@ mod tests {
         );
         let late = anew(old.clone(), up("a3"), then + RAN_ENOUGH);
         assert_eq!(late["a3"].tries, 0);
-        let given = anew(old, up("a5"), then);
-        assert_eq!(given["a5"].state, State::GivenUp("why".into()));
+        let given = anew(old, up("a6"), then);
+        assert_eq!(given["a6"].state, State::GivenUp("why".into()));
     }
 
     #[test]

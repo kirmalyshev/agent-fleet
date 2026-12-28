@@ -1322,14 +1322,10 @@ async fn swap(
     // below, and then the pane tells no session at all (#2409). The capture after the wait is
     // the one that decides and says why it failed.
     let early = match data {
-        Some(data) => ended::capture(sock, pane)
-            .await
-            .ok()
-            .flatten()
-            .map(|h| (data, h)),
+        Some(_) => ended::capture(sock, pane).await.ok().flatten(),
         None => None,
     };
-    if let Some((data, held)) = &early {
+    if let (Some(data), Some(held)) = (data, &early) {
         ended::unproved::add(data, held).context(
             "note the old session; it was not told to exit and is still the coordinator",
         )?;
@@ -1373,7 +1369,7 @@ async fn swap(
     let listed = session_list(Some(&kind), &shown);
     // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
     if !listed {
-        clear_box(sock, pane, &kind, tells)
+        clear_box(sock, pane, &kind, tells, data)
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
@@ -1393,6 +1389,13 @@ async fn swap(
     if held.is_none() {
         left.push(ended::PANE_ONLY.to_string());
     }
+    // Moved away during the wait, the pane tells none, or another: the early one is then proved
+    // ended beside it.
+    let same =
+        |a: &Held, b: &Held| (a.pid, a.started, &a.session) == (b.pid, b.started, &b.session);
+    let earlier = early
+        .as_ref()
+        .filter(|e| held.as_ref().is_none_or(|h| !same(h, e)));
     // Already in the background, and the pane only views it: `/exit` would end nothing.
     let moved = match held.as_ref() {
         Some(h) => ended::elsewhere(h).context(
@@ -1422,6 +1425,16 @@ async fn swap(
             close_list(sock, pane, w).await?;
         }
         None => {
+            // Looked at again under the lock: a doorbell may have landed meanwhile (#2714).
+            let _typing = typing(data)
+                .await
+                .context("the old session was not told to exit; it is still the coordinator")?;
+            if crate::stuck::in_box(sock, pane, &kind).await?.is_some() {
+                bail!(
+                    "its input box holds unsent text in {pane}; the old session was not told \
+                     to exit and is still the coordinator"
+                );
+            }
             herdr_call(
                 sock,
                 "agent.prompt",
@@ -1461,6 +1474,7 @@ async fn swap(
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
     left.extend(still_ended(held.as_ref(), pane, w).await?);
+    left.extend(still_ended(earlier, pane, w).await?);
     if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
         return Err(AtShell(format!(
             "{e:#}; the old session is already gone from {pane}; inspect the pane and the rotation state before starting its replacement"
@@ -1482,13 +1496,22 @@ async fn swap(
     };
     // Those waits can take minutes, and a session may have begun meanwhile: look once more.
     left.extend(still_ended(held.as_ref(), pane, w).await?);
+    left.extend(still_ended(earlier, pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
-    // The last look before the start: the old one is proved ended. A note of an earlier moment
-    // that is another session stays, for the gates to ask.
-    if let (Some(data), Some(held)) = (data, &held)
-        && let Err(e) = ended::unproved::remove(data, held)
-    {
-        eprintln!("agent-fleet: rotate: {e:#}");
+    // The old one is proved ended, so its notes go. The very last look is the gate every other
+    // start asks: any note left that still runs refuses.
+    if let Some(data) = data {
+        for proved in [held.as_ref(), earlier].into_iter().flatten() {
+            if let Err(e) = ended::unproved::remove(data, proved) {
+                eprintln!("agent-fleet: rotate: {e:#}");
+            }
+        }
+        if let Some(why) = ended::unproved::refusal(data) {
+            return Err(AtShell(format!(
+                "the old session left {pane}; no new session started: {why}"
+            ))
+            .into());
+        }
     }
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
@@ -1845,6 +1868,25 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
     .into())
 }
 
+/// The lock the host types under, taken by this process. `None` with no data folder or a lock
+/// file that cannot be used; an error when the host keeps it past the wait.
+async fn typing(data: Option<&Path>) -> Result<Option<crate::lock::Held>> {
+    let Some(data) = data else { return Ok(None) };
+    let wait = match cfg!(test) {
+        true => Duration::from_millis(300),
+        false => Duration::from_secs(30),
+    };
+    let path = data.join(crate::lock::TYPING);
+    match crate::lock::lock_within(&path, wait, Duration::from_millis(50)).await {
+        Ok(Some(held)) => Ok(Some(held)),
+        Ok(None) => bail!("the fleet's host is typing into a pane"),
+        Err(e) => {
+            eprintln!("agent-fleet: rotate: typing without the lock file: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
 /// Makes sure nothing stands in the input box before `/exit` is typed there: a doorbell of the
 /// fleet whose Enter did not land is sent and its turn waited out, anything else is refused.
 async fn clear_box(
@@ -1852,7 +1894,10 @@ async fn clear_box(
     pane: &str,
     kind: &str,
     tells: Option<&std::collections::BTreeSet<String>>,
+    data: Option<&Path>,
 ) -> Result<()> {
+    // Held over the look and the Enter, never over the turn that follows.
+    let lock = typing(data).await?;
     let text = match crate::stuck::in_box(sock, pane, kind).await? {
         None => return Ok(()),
         Some(InBox::SessionList) => bail!("{pane} shows the program's list of sessions"),
@@ -1862,6 +1907,7 @@ async fn clear_box(
         bail!("its input box holds unsent text in {pane}");
     }
     keys(sock, pane, &["enter"]).await?;
+    drop(lock);
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     herdr_call(
         sock,
@@ -1962,24 +2008,18 @@ pub fn context_sizes(
     sizes
 }
 
-/// #458: a domain-lead idle this long and past `rotate_at_tokens` is handed over by its host.
-pub const LEAD_IDLE: chrono::Duration = chrono::Duration::hours(4);
+/// A lead that has just been handed over is not asked again this soon (#2506).
+pub const LEAD_PAUSE: chrono::Duration = chrono::Duration::hours(3);
 
-/// What the host does about a domain-lead whose context reached `rotate_at_tokens`.
+/// How long an ask holds every other lead back: one that ignores it does not stop the rest.
+pub const LEAD_HOLD: chrono::Duration = chrono::Duration::hours(1);
+
+/// A domain-lead the host asks to write its handover and hand itself to a fresh session.
 #[derive(Debug, PartialEq)]
-pub enum LeadRotation {
-    /// Ask it to write its handover and hand itself to a fresh session.
-    Nudge {
-        agent: String,
-        tokens: u64,
-        session: String,
-    },
-    /// Hand it over without asking: it is idle and at twice the threshold, or idle `LEAD_IDLE`.
-    HandOff {
-        agent: String,
-        tokens: u64,
-        why: String,
-    },
+pub struct LeadAsk {
+    pub agent: String,
+    pub why: String,
+    pub session: String,
 }
 
 /// The `ref` of a lead's `ROTATE` tell: one per program session, so a fresh session that grows
@@ -1988,88 +2028,212 @@ pub fn lead_rotate_ref(session: &str) -> String {
     format!("rotate:{session}")
 }
 
-/// #458, the operator's decision of 12 Dec: a domain-lead on `host` (agent ids under `prefix`)
-/// rotates at `threshold` tokens. Below twice that, and idle less than `LEAD_IDLE`, it is asked
-/// once per program session (`ROTATE`, again after `RENUDGE`); idle at twice the threshold, or
-/// idle `LEAD_IDLE` past it, the host hands it over itself. A lead whose handoff is open,
-/// replaced or failed within `RENUDGE`, or that is held by a rate limit, is left alone. An adopted
-/// lead (#1382) is only asked: a handoff closes its pane, which a person opened.
+/// The threshold of lead `id`: what its repository sets, else `machine`'s.
+pub fn lead_limit(
+    state: &State,
+    id: &str,
+    machine: u64,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+) -> u64 {
+    state
+        .spawn_of(id)
+        .and_then(|sp| checkouts.get(&sp.request.repo))
+        .and_then(|c| crate::fleet_config::repo_rotate_at_tokens(c))
+        .unwrap_or(machine)
+}
+
+/// Why `id` is worn out by compactions: `stuck::COMPACTIONS` of them in this session and its turn
+/// over. A new session starts at none. One rule for the coordinator and the leads.
+fn compacted_out(state: &State, id: &str) -> Option<String> {
+    let a = state.agents.get(id)?;
+    let at_rest = matches!(
+        a.state,
+        crate::event::AgentState::Idle | crate::event::AgentState::Done
+    );
+    state
+        .compactions
+        .get(id)
+        .filter(|c| c.count >= crate::stuck::COMPACTIONS && at_rest)
+        .map(|c| format!("your context was compacted {} times this session", c.count))
+}
+
+/// The latest ask of `id` to hand itself over: when, and its `ref`.
+fn last_ask<'a>(events: &'a [crate::event::Event], id: &str) -> Option<(DateTime<Utc>, &'a str)> {
+    events.iter().rev().find_map(|e| match &e.body {
+        crate::event::Body::Known(crate::event::Known::MsgSent(m))
+            if m.to == id && m.kind == "ROTATE" && m.reference.starts_with("rotate:") =>
+        {
+            Some((e.ts, m.reference.as_str()))
+        }
+        _ => None,
+    })
+}
+
+fn is_lead(state: &State, id: &str) -> bool {
+    state
+        .roles
+        .get(id)
+        .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+}
+
+/// Whether a lead's handover is open anywhere on the hub: its replacement is asked for and has
+/// not come or failed. The coordinator is not asked meanwhile.
+pub fn lead_handover_open(state: &State) -> bool {
+    state.agents.iter().any(|(id, _)| {
+        is_lead(state, id)
+            && state
+                .spawn_of(id)
+                .is_some_and(|sp| matches!(sp.handoff, crate::handoff::Handoff::Requested { .. }))
+    })
+}
+
+/// Whether another lead must wait, over the whole hub: a handover is open, or a lead was asked
+/// within `LEAD_HOLD` and has been neither handed over nor refused since.
+fn lead_asked(state: &State, events: &[crate::event::Event], now: DateTime<Utc>) -> bool {
+    use crate::handoff::Handoff;
+    lead_handover_open(state)
+        || state.agents.iter().any(|(id, _)| {
+            let Some(sp) = state.spawn_of(id).filter(|_| is_lead(state, id)) else {
+                return false;
+            };
+            last_ask(events, id).is_some_and(|(at, _)| {
+                let refused = matches!(sp.handoff, Handoff::Failed { at: f, .. } if f > at);
+                let handed = matches!(sp.handoff, Handoff::Replaced { .. }) || sp.since > at;
+                now - at < LEAD_HOLD && !handed && !refused
+            })
+        })
+}
+
+/// #458, #2506: the domain-leads on `host` (agent ids under `prefix`) that may be asked now, the
+/// first to ask first: the host asks the first whose handover the fleet would take (#2791). A
+/// lead is due at its `limit` in context tokens, or worn out by compactions. It is asked, never
+/// handed over by the host. One lead at a time over the whole hub (`lead_asked`), the one asked
+/// longest ago first; the same session is asked again after `RENUDGE`. A lead whose handoff is
+/// open, replaced or failed within `RENUDGE`, that was handed over within `LEAD_PAUSE`, or that
+/// a rate limit holds is left alone.
 pub fn lead_rotations(
     state: &State,
     events: &[crate::event::Event],
     sizes: &BTreeMap<String, crate::state::ContextSize>,
     host: &str,
     prefix: &str,
-    threshold: u64,
+    limit: &dyn Fn(&str) -> u64,
     now: DateTime<Utc>,
-) -> Vec<LeadRotation> {
+) -> Vec<LeadAsk> {
+    if lead_asked(state, events, now) {
+        return Vec::new();
+    }
+    leads_due(state, events, sizes, host, prefix, limit, now)
+}
+
+/// [`lead_rotations`] without the rule of one ask at a time.
+fn leads_due(
+    state: &State,
+    events: &[crate::event::Event],
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    prefix: &str,
+    limit: &dyn Fn(&str) -> u64,
+    now: DateTime<Utc>,
+) -> Vec<LeadAsk> {
     use crate::handoff::{Handoff, Why};
-    let mut out = Vec::new();
-    for (id, a) in &state.agents {
-        let Some(c) = sizes.get(id) else { continue };
-        let lead = state
-            .roles
-            .get(id)
-            .is_some_and(|r| r.level == crate::event::Level::DomainLead);
-        if !lead
-            || a.host != host
+    let due = |id: &str, a: &crate::state::Agent| {
+        if a.host != host
             || !id.starts_with(prefix)
-            || c.tokens < threshold
-            || state.coordinator() == Some(id.as_str())
+            || !is_lead(state, id)
+            || state.coordinator() == Some(id)
             || crate::stuck::rate_limited(state, id, now)
         {
-            continue;
+            return None;
         }
-        let Some(sp) = state.spawn_of(id) else {
-            continue;
-        };
-        if !crate::handoff::may_request(&sp.handoff, Why::Worn)
-            || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+        // One without a spawn record is due too: no ring can name a command for it, and
+        // `doctor` says so (`Here::own_handover_refusal`).
+        if let Some(sp) = state.spawn_of(id)
+            && (!crate::handoff::may_request(&sp.handoff, Why::Worn)
+                || matches!(sp.handoff, Handoff::Failed { at, .. } if now - at < RENUDGE)
+                || (sp.request.replaces.is_some() && now - sp.since < LEAD_PAUSE))
         {
-            continue;
+            return None;
         }
-        // A handoff closes the pane: a running background job waits it out.
-        let idle = matches!(
-            a.state,
-            crate::event::AgentState::Idle | crate::event::AgentState::Done
-        ) && !crate::idle::job_holds(a, now);
-        let idle_for = now - a.since;
-        if idle && !sp.adopted && (c.tokens >= 2 * threshold || idle_for >= LEAD_IDLE) {
-            let why = if c.tokens >= 2 * threshold {
+        let size = sizes.get(id);
+        let limit = limit(id);
+        let why = size
+            .filter(|c| c.tokens >= limit)
+            .map(|c| {
                 format!(
-                    "its context is at {} tokens, twice rotate_at_tokens {threshold}",
+                    "your context is at {} tokens, past rotate_at_tokens {limit}",
                     c.tokens
                 )
-            } else {
-                format!(
-                    "its context is at {} tokens, past rotate_at_tokens {threshold}, and it has been idle {} h",
-                    c.tokens,
-                    idle_for.num_hours()
-                )
+            })
+            .or_else(|| compacted_out(state, id))?;
+        let session = size
+            .and_then(|c| c.session.clone())
+            .or_else(|| state.session_of(id))
+            .unwrap_or_default();
+        let asked = last_ask(events, id)
+            .is_some_and(|(at, r)| now - at < RENUDGE && r == lead_rotate_ref(&session));
+        if asked {
+            return None;
+        }
+        Some(LeadAsk {
+            agent: id.to_string(),
+            why,
+            session,
+        })
+    };
+    let mut asks: Vec<LeadAsk> = state
+        .agents
+        .iter()
+        .filter_map(|(id, a)| due(id, a))
+        .collect();
+    asks.sort_by_key(|ask| {
+        (
+            last_ask(events, &ask.agent).map(|(at, _)| at),
+            ask.agent.clone(),
+        )
+    });
+    asks
+}
+
+/// #2791: the leads of `host` that are due and are not asked, because the handover would be
+/// refused, each with why. `doctor` says them; the host asks the same builder before it rings.
+pub(crate) fn refused_rotations(
+    state: &State,
+    host: &str,
+    data_dir: &Path,
+    machine_dir: &Path,
+    now: DateTime<Utc>,
+) -> Vec<(String, String)> {
+    let Ok(machine) = crate::fleet_config::lead_rotate_at_tokens(machine_dir) else {
+        return Vec::new();
+    };
+    // As the host has them: `[repos]` under its `--repo` flags.
+    let Ok(checkouts) = crate::fleet_config::served(data_dir, Some(machine_dir)) else {
+        return Vec::new();
+    };
+    let due = leads_due(
+        state,
+        &[],
+        &context_sizes(state, host, data_dir, now),
+        host,
+        &format!("agent:{host}/"),
+        &|id| lead_limit(state, id, machine, &checkouts),
+        now,
+    );
+    due.into_iter()
+        .filter_map(|ask| {
+            let here = crate::handoff::Here {
+                host,
+                session: state
+                    .spawn_of(&ask.agent)
+                    .map_or("", |sp| sp.request.session.as_str()),
+                checkouts: &checkouts,
+                config_dir: Some(machine_dir),
             };
-            out.push(LeadRotation::HandOff {
-                agent: id.clone(),
-                tokens: c.tokens,
-                why,
-            });
-            continue;
-        }
-        let session = c.session.clone().unwrap_or_default();
-        let reference = lead_rotate_ref(&session);
-        let asked = events.iter().rev().any(|e| {
-            now - e.ts < RENUDGE
-                && matches!(&e.body, crate::event::Body::Known(crate::event::Known::MsgSent(m))
-                    if &m.to == id && m.kind == "ROTATE" && m.reference == reference)
-        });
-        if !asked {
-            out.push(LeadRotation::Nudge {
-                agent: id.clone(),
-                tokens: c.tokens,
-                session,
-            });
-        }
-    }
-    out
+            let why = here.own_handover_refusal(state, &ask.agent)?;
+            Some((ask.agent, why))
+        })
+        .collect()
 }
 
 /// A rotation the host should nudge: which coordinator, and why.
@@ -2138,16 +2302,9 @@ pub fn due(
             )
         })
     });
-    let at_rest = matches!(
-        a.state,
-        crate::event::AgentState::Idle | crate::event::AgentState::Done
-    );
-    let by_compactions = compacted
-        .filter(|c| c.count >= crate::stuck::COMPACTIONS && at_rest)
-        .map(|c| format!("your context was compacted {} times this session", c.count));
     Some(Due {
         agent: coord.to_string(),
-        why: by_tokens.or(by_compactions)?,
+        why: by_tokens.or_else(|| compacted_out(state, coord))?,
     })
 }
 
@@ -3131,6 +3288,8 @@ mod tests {
         shell: Option<Shell>,
         /// What was typed into the shell.
         typed: Mutex<Vec<String>>,
+        /// Run once, at the first `agent.wait`: what a person does during the rest.
+        at_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The shell never gets what is typed.
         cd_lost: bool,
     }
@@ -3241,6 +3400,31 @@ mod tests {
             };
             json!({ "read": { "text": text } })
         }
+    }
+
+    /// #2714: nothing is typed while the host types, and the rotation says so.
+    #[tokio::test]
+    async fn exit_is_not_typed_while_the_host_types() {
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        let backup = rotating_path(d.path());
+        let host = crate::lock::try_lock(&d.path().join(crate::lock::TYPING)).unwrap();
+        let watch = FinishWatch {
+            data: Some(d.path()),
+            ..FinishWatch::default()
+        };
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let why = format!("{:#}", done.unwrap_err());
+        assert!(why.contains("the fleet's host is typing"), "{why}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        drop(host);
+        let watch = FinishWatch {
+            data: Some(d.path()),
+            ..FinishWatch::default()
+        };
+        finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap();
+        assert_eq!(*fake.prompts.lock().unwrap(), ["/exit"]);
     }
 
     /// #2566: `/exit` is never typed after a person's text; a doorbell of the fleet left
@@ -3565,7 +3749,12 @@ mod tests {
                 let method = req["method"].as_str().unwrap().to_string();
                 fake.calls.lock().unwrap().push(method.clone());
                 let result = match method.as_str() {
-                    "agent.wait" => json!({ "agent": { "agent_status": "idle" } }),
+                    "agent.wait" => {
+                        if let Some(then) = fake.at_wait.lock().unwrap().take() {
+                            then();
+                        }
+                        json!({ "agent": { "agent_status": "idle" } })
+                    }
                     "agent.prompt" => {
                         let text = req["params"]["text"].as_str().unwrap().to_string();
                         *fake.exited.lock().unwrap() = text == "/exit";
@@ -3979,6 +4168,109 @@ mod tests {
         drop(late);
     }
 
+    #[tokio::test]
+    async fn an_old_session_moved_away_while_the_pane_tells_none_stops_the_start() {
+        moved_during_the_wait(None, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_session_moved_away_while_the_pane_tells_another_stops_the_start() {
+        moved_during_the_wait(Some("other"), true).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_cleared_during_the_wait_is_still_rotated() {
+        moved_during_the_wait(Some("other"), false).await;
+    }
+
+    /// The pane's session `s` is noted, then during the rest the pane tells `then` instead; with
+    /// `moved`, `s` runs on in the background, and shows there only after the pane was left.
+    async fn moved_during_the_wait(then: Option<&str>, moved: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let shell = std::process::Command::new("sh")
+            .args(["-c", "read _"])
+            .env("CLAUDE_CONFIG_DIR", &records)
+            .env("AGENT_FLEET_AGENT", "test-coordinator")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The background copy carries no mark of the pane's: only its lineage tells it.
+        let copy = std::process::Command::new("sh")
+            .args(["-c", "read _"])
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (shell, copy) = (Shell(shell), Shell(copy));
+        let (pid, copy_pid) = (shell.0.id(), copy.0.id());
+        let record = records.join(format!("sessions/{pid}.json"));
+        let now = Utc::now().timestamp_millis();
+        let said = |session: &str| {
+            json!({ "pid": pid, "sessionId": session, "startedAt": now }).to_string()
+        };
+        std::fs::write(&record, said("s")).unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let after = then.map(said);
+        let during = record.clone();
+        let pane = Pane {
+            shell: Some(shell),
+            at_wait: Mutex::new(Some(Box::new(move || match &after {
+                Some(text) => std::fs::write(&during, text).unwrap(),
+                None => std::fs::remove_file(&during).unwrap(),
+            }))),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(pane, 0).await;
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel::<StepWrite>();
+        let roster = records.join("daemon/roster.json");
+        tokio::spawn(async move {
+            while let Some((step, done)) = steps.recv().await {
+                if step == Step::OldGone && moved {
+                    let from = "/h/.claude/projects/-w/s.jsonl";
+                    let worker = json!({ "sessionId": "copy", "replPid": copy_pid,
+                        "startedAt": Utc::now().timestamp_millis(),
+                        "dispatch": { "source": "slash",
+                            "launch": { "sessionId": from, "fork": true } } });
+                    let all = json!({ "proto": 1, "workers": { "copy": worker } });
+                    std::fs::write(&roster, all.to_string()).unwrap();
+                }
+                if let Some(done) = done {
+                    let _ = done.send(Ok(()));
+                }
+            }
+        });
+        let watch = FinishWatch {
+            steps: Some(&tx),
+            data: Some(dir.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+
+        let noted = crate::ended::unproved::path(dir.path()).exists();
+        if moved {
+            let why = format!("{:#}", done.unwrap_err());
+            assert!(
+                why.contains("never two: session copy is in a turn"),
+                "{why}"
+            );
+            assert_eq!(starts(d.path()), 0);
+            assert!(noted, "a later start is to ask");
+        } else {
+            done.unwrap();
+            assert_eq!(starts(d.path()), 1);
+            assert!(!noted, "taken off before the start");
+        }
+        drop(copy);
+    }
+
     #[test]
     fn the_start_command_follows_a_recovery_only_past_old_gone() {
         let said = |at_shell, old_gone| {
@@ -4035,7 +4327,7 @@ mod tests {
         let rest = ["agent.wait", "agent.get"];
         // The box is read right before `/exit`, so it is never typed over a person's text.
         assert_eq!(
-            calls[..8],
+            calls[..9],
             [
                 rest[0],
                 rest[1],
@@ -4044,6 +4336,8 @@ mod tests {
                 "agent.read",
                 "agent.read",
                 "pane.process_info",
+                // Looked at again under the typing lock (#2714).
+                "agent.read",
                 "agent.prompt"
             ],
             "{calls:?}"
@@ -4366,12 +4660,11 @@ mod tests {
         );
     }
 
-    /// #458, the operator's decision of 12 Dec: a domain-lead at `rotate_at_tokens` is asked
-    /// once per program session; idle at twice the threshold, or idle 4 h past it, it is handed
-    /// over without asking; a working lead at twice the threshold is only asked; an open
-    /// handoff, another level, or a size under the threshold changes nothing.
+    /// #458, #2506: a domain-lead at its limit, or worn out by compactions, is asked and never
+    /// handed over; one lead at a time; an open or recent handoff, another level, or a size
+    /// under the limit asks nothing.
     #[test]
-    fn a_lead_past_the_threshold_is_asked_once_and_handed_over_when_idle() {
+    fn a_lead_past_its_limit_is_asked_one_at_a_time_and_never_forced() {
         use crate::event::{Event, Known};
         let lead = "agent:h/s/lead";
         let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
@@ -4439,20 +4732,16 @@ mod tests {
                 &sizes(tokens),
                 "h",
                 "agent:h/s/",
-                150_000,
+                &|_| 250_000,
                 t0 + chrono::Duration::minutes(mins),
             )
+            .into_iter()
+            .next()
         };
         let idle = up(AgentState::Idle, Level::DomainLead);
-        assert!(
-            run(&idle, &[], 149_999, 1).is_empty(),
-            "under the threshold"
-        );
-        let asked = run(&idle, &[], 150_000, 1);
-        assert!(
-            matches!(&asked[..], [LeadRotation::Nudge { session, .. }] if session == "cs1"),
-            "{asked:?}"
-        );
+        assert_eq!(run(&idle, &[], 249_999, 1), None, "under the limit");
+        let asked = run(&idle, &[], 600_000, 5 * 60).unwrap();
+        assert_eq!(asked.session, "cs1", "however long idle, it is only asked");
         let mut tell = Envelope::new(
             Actor {
                 kind: ActorKind::Host,
@@ -4471,63 +4760,76 @@ mod tests {
         .into_event();
         tell.ts = t0 + chrono::Duration::minutes(1);
         let log = vec![tell];
+        assert_eq!(run(&idle, &log, 250_000, 2), None, "asked once");
         assert!(
-            run(&idle, &log, 150_000, 2).is_empty(),
-            "asked once per session"
-        );
-        let busy = up(AgentState::Working, Level::DomainLead);
-        assert!(
-            run(&busy, &log, 150_000, 2).is_empty(),
-            "a working lead is asked once too"
-        );
-        assert!(
-            matches!(
-                &run(&busy, &log, 150_000, 7 * 60 + 2)[..],
-                [LeadRotation::Nudge { .. }]
-            ),
+            run(&idle, &log, 250_000, 7 * 60 + 2).is_some(),
             "asked again after RENUDGE"
         );
-        assert!(
-            matches!(&run(&idle, &log, 150_000, 4 * 60)[..], [LeadRotation::HandOff { why, .. }] if why.contains("idle 4 h")),
-            "idle 4 h past the threshold"
+
+        let mut worn = idle.clone();
+        worn.compactions.insert(
+            lead.into(),
+            crate::state::Compactions { count: 3, last: t0 },
         );
-        assert!(
-            matches!(&run(&idle, &log, 300_000, 2)[..], [LeadRotation::HandOff { why, .. }] if why.contains("twice")),
-            "idle at twice the threshold"
+        let why = run(&worn, &[], 1_000, 1).unwrap().why;
+        assert!(why.contains("compacted 3 times"), "{why}");
+
+        // Another lead's handover under way holds every other one.
+        let other = "agent:h/s/other";
+        let mut two = idle.clone();
+        let a = two.agents[lead].clone();
+        two.agents.insert(other.into(), a);
+        let role = two.roles[lead].clone();
+        two.roles.insert(other.into(), role);
+        let mut sp = two.spawns["sp1"].clone();
+        sp.request.agent = other.into();
+        sp.request.name = "other".into();
+        two.spawns.insert("sp9".into(), sp);
+        assert_eq!(run(&two, &log, 250_000, 2), None, "one was just asked");
+        two.context
+            .insert(other.into(), sizes(250_000)[lead].clone());
+        let both = |mins: i64| {
+            let mut all = sizes(250_000);
+            all.insert(other.into(), sizes(250_000)[lead].clone());
+            lead_rotations(
+                &two,
+                &log,
+                &all,
+                "h",
+                "agent:h/s/",
+                &|_| 250_000,
+                t0 + chrono::Duration::minutes(mins),
+            )
+            .into_iter()
+            .next()
+        };
+        assert_eq!(both(30), None, "held for an hour");
+        assert_eq!(
+            both(62).unwrap().agent,
+            other,
+            "then the next, not the same"
         );
-        let mut job = idle.clone();
-        let mut running = job.agents[lead].clone();
-        running.bg_job = true;
-        job.agents.insert(lead.into(), running);
+        assert!(!lead_handover_open(&two), "an ask opens nothing");
+        two.spawns.get_mut("sp9").unwrap().handoff = crate::handoff::Handoff::Requested {
+            spawn: "sp2".into(),
+            to: "p".into(),
+            why: crate::handoff::Why::Worn,
+            at: t0,
+        };
         assert!(
-            matches!(
-                &run(&job, &[], 300_000, 2)[..],
-                [LeadRotation::Nudge { .. }]
-            ),
-            "a handoff waits for the job"
+            lead_handover_open(&two),
+            "an open handover holds the coordinator"
         );
-        let mut adopted = idle.clone();
-        adopted.spawns.get_mut("sp1").unwrap().adopted = true;
-        for (tokens, mins) in [(300_000, 2), (150_000, 5 * 60)] {
-            assert!(
-                matches!(
-                    &run(&adopted, &[], tokens, mins)[..],
-                    [LeadRotation::Nudge { .. }]
-                ),
-                "an adopted lead is only asked"
-            );
-        }
-        let working = up(AgentState::Working, Level::DomainLead);
-        assert!(
-            matches!(
-                &run(&working, &[], 300_000, 5 * 60)[..],
-                [LeadRotation::Nudge { .. }]
-            ),
-            "a working lead is only asked"
-        );
+
+        let mut fresh = idle.clone();
+        fresh.spawns.get_mut("sp1").unwrap().request.replaces = Some("sp0".into());
+        assert_eq!(run(&fresh, &[], 300_000, 2 * 60), None, "just handed over");
+        assert!(run(&fresh, &[], 300_000, 3 * 60).is_some());
+
         let implementer = up(AgentState::Idle, Level::Implementer);
-        assert!(
-            run(&implementer, &[], 300_000, 2).is_empty(),
+        assert_eq!(
+            run(&implementer, &[], 300_000, 2),
+            None,
             "implementers rotate by compactions"
         );
         let mut open = up(AgentState::Idle, Level::DomainLead);
@@ -4537,10 +4839,7 @@ mod tests {
             why: crate::handoff::Why::Worn,
             at: t0,
         };
-        assert!(
-            run(&open, &[], 300_000, 2).is_empty(),
-            "a handoff already open"
-        );
+        assert_eq!(run(&open, &[], 300_000, 2), None, "a handoff already open");
     }
 
     /// #458: `ps` and `doctor` take a fresh local snapshot of this host's agent when the wire

@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use super::run::{self, Agreed, Journal, Step};
 use super::steps::{run_own_within, say, state, until};
 use super::stop::Halt;
-use super::{good, note as noted};
+use super::{fyi, good, note as noted, pending};
 use crate::cli::chat::{chat_actor, give};
 use crate::cli::ctx::Ctx;
 use crate::state::{
@@ -69,15 +69,9 @@ pub(super) struct Wanted {
     pub again: bool,
 }
 
-/// Runs the test, or says why not. An error is a test that did not pass.
-pub(super) async fn run(
-    ctx: &Ctx,
-    journal: &mut Journal,
-    slug: &str,
-    checkout: &Path,
-    wanted: Wanted,
-) -> Result<()> {
-    let data = &ctx.paths.dir;
+/// Says where no test is to be run here, and why: `true` then. Said with the other marked lines,
+/// above what `setup` says in sentences.
+pub(super) fn settled(data: &Path, journal: &mut Journal, wanted: &Wanted) -> Result<bool> {
     if !wanted.again
         && let Some(proof) = run::proof(data)?
     {
@@ -87,15 +81,28 @@ pub(super) async fn run(
             "the fleet passed its test on {} (`agent-fleet setup --test --again` tests again)",
             proof.at.format("%Y-%m-%d")
         )));
-        return Ok(());
+        return Ok(true);
     }
     if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
-        say(noted(
+        say(fyi(
             "not tested: the test is one small task on your agent program's plan; \
              `agent-fleet setup --agreed test-task` runs it",
         ));
-        return Ok(());
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Runs the test of a fleet that [`settled`] left to be tested. An error is a test that did not
+/// pass.
+pub(super) async fn run(
+    ctx: &Ctx,
+    journal: &mut Journal,
+    slug: &str,
+    checkout: &Path,
+    wanted: Wanted,
+) -> Result<()> {
+    let data = &ctx.paths.dir;
     journal.doing = Step::Testing;
     let limit = wait();
     let now = state(ctx).await.context("the hub does not answer")?;
@@ -125,11 +132,12 @@ pub(super) async fn run(
     };
     journal.reached(Step::Testing)?;
     println!("Now the test. The coordinator has one small task: \"{TASK}\"");
-    say(noted(format!(
+    say(pending(format!(
         "waiting up to {} minutes for it",
         limit.as_secs().div_ceil(60)
     )));
     let (mut said, mut last, mut told) = (0, Seen::NotRead, false);
+    let mut told_chat = false;
     until(limit, async || {
         let now = state(ctx).await?;
         last = seen(&now, &task);
@@ -144,6 +152,12 @@ pub(super) async fn run(
                  the board",
             ));
             told = true;
+        }
+        if last == Seen::ChatWaits && !told_chat {
+            say(noted(
+                "the coordinator waits for your yes in its chat in T3 Code: approve it there",
+            ));
+            told_chat = true;
         }
         matches!(last, Seen::Card { .. } | Seen::Failed(_)).then_some(())
     })
@@ -217,7 +231,7 @@ async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
         } else if its_own {
             retire(ctx, slug, checkout, task, agent).await;
         } else if now.agents.contains_key(agent) {
-            say(noted(format!(
+            say(fyi(format!(
                 "{agent} stays: it was not started for this test"
             )));
         }
@@ -296,6 +310,8 @@ pub(super) enum Seen {
     NoAgent,
     /// No agent yet, as the coordinator asks the person something first.
     CoordinatorAsks,
+    /// No agent yet, as the coordinator's chat in T3 Code waits for the person.
+    ChatWaits,
     /// No agent yet, as its spawn waits: why.
     Queued(String),
     Started(String),
@@ -412,6 +428,15 @@ fn before_an_agent(state: &State, task: &str, work: &GivenWork) -> Seen {
     if asks {
         return Seen::CoordinatorAsks;
     }
+    let in_chat = coordinator
+        .and_then(|c| state.agents.get(c))
+        .is_some_and(|a| {
+            a.state == crate::event::AgentState::Blocked
+                && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+        });
+    if in_chat {
+        return Seen::ChatWaits;
+    }
     let queued = state
         .queued
         .values()
@@ -448,6 +473,11 @@ impl Seen {
             Seen::CoordinatorAsks => {
                 "the coordinator asks you something first; answer it on the board, then run \
                  `agent-fleet setup --test`"
+                    .into()
+            }
+            Seen::ChatWaits => {
+                "the coordinator waits for your yes in its chat in T3 Code; approve it there, \
+                 then run `agent-fleet setup --test`"
                     .into()
             }
             Seen::Queued(why) => format!("the agent waits to be started: {why}"),
@@ -708,6 +738,20 @@ mod tests {
         read(&mut s, &task);
         card(&mut s, ROOT);
         assert_eq!(seen(&s, &task), Seen::CoordinatorAsks);
+    }
+
+    #[test]
+    fn a_coordinator_whose_chat_waits_for_a_yes_is_said() {
+        let (mut s, task) = handed_in();
+        read(&mut s, &task);
+        let root = s.agents.get_mut(ROOT).unwrap();
+        root.state = crate::event::AgentState::Blocked;
+        // In a pane its screen is the person's to see; only a chat is said.
+        assert_eq!(seen(&s, &task), Seen::NoAgent);
+        let root = s.agents.get_mut(ROOT).unwrap();
+        root.pane = Some(crate::mux::SEAT_PANE.into());
+        assert_eq!(seen(&s, &task), Seen::ChatWaits);
+        assert!(seen(&s, &task).why_not().unwrap().contains("in T3 Code"));
     }
 
     #[test]

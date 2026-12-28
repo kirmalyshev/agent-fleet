@@ -606,7 +606,9 @@ impl Host {
                 let Ok(permit) = permits.clone().acquire_owned().await else {
                     return refuse("no turn to start it");
                 };
-                let _typing = self.typing.lock().await;
+                let Some(_typing) = self.typing_lock().await else {
+                    return refuse("another program is typing into a pane; nothing was sent");
+                };
                 // A doorbell may have started a turn meanwhile.
                 if resting(&self.restart_agent(pane).await?) {
                     let Some(busy) = self.busy_guard(format!("restart of {agent}")) else {

@@ -11,9 +11,6 @@ use std::fmt::Write;
 
 /// A host whose last `host.health` is older has no room.
 const STALE: i64 = 10;
-/// An agent started this recently keeps its memory and disk reserved: the health report may not
-/// show it yet.
-const RESERVED: i64 = 5;
 /// The 1-minute load per core from which no heavy job starts.
 const HEAVY_LOAD_PER_CORE: f64 = 1.5;
 /// Cores of one heavy job, until measured.
@@ -71,16 +68,7 @@ fn of_host(
         n => (of.p90, n),
     };
     let tree = tree(s, name, h);
-    let cutoff = now - Duration::minutes(RESERVED);
-    let reserved = s
-        .spawns
-        .values()
-        .filter(|sp| {
-            sp.request.host == name
-                && sp.result().is_none_or(|r| r.ok)
-                && sp.answered().unwrap_or(sp.since) > cutoff
-        })
-        .count() as u64;
+    let reserved = s.unseen_spawns(name, h.ts, now).count() as u64;
     let mut out = Room {
         host: name.into(),
         heavy: 0,
@@ -406,11 +394,30 @@ mod tests {
         let now = Utc::now();
         let spawn = json!({ "name": "n", "agent": "agent:h/s/n", "host": "h", "session": "s",
             "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t" });
-        for (minutes, heavy) in [(1, 2), (6, 3)] {
+        // One still waiting for its answer holds it however old (#2830); a started one until
+        // the report shows it.
+        for (minutes, answered, heavy) in [(1, false, 2), (6, false, 2), (1, true, 2), (6, true, 3)]
+        {
             let mut s = State::default();
             fold(&mut s, now, "host.health", health());
             let at = now - Duration::minutes(minutes);
             fold(&mut s, at, "spawn.requested", spawn.clone());
+            if answered {
+                let re = s.spawns.keys().next().unwrap().clone();
+                let ok = json!({ "agent": "agent:h/s/n", "ok": true });
+                let mut e = Envelope::new(
+                    Actor {
+                        kind: ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    serde_json::from_value::<Known>(json!({ "type": "spawn.result", "data": ok }))
+                        .unwrap(),
+                )
+                .re(&re);
+                e.ts = at;
+                s.apply(&e.into_event());
+            }
             let r = room(&s, &peaks(), now).remove(0);
             assert_eq!(r.heavy, heavy, "{minutes} min ago");
         }

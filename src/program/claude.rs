@@ -17,6 +17,7 @@ mod sessions;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
+    title: "Claude Code",
     process: "claude",
     offered: Offer::Rules,
     queues_input: true,
@@ -26,6 +27,7 @@ pub(super) const CLAUDE: Program = Program {
     cache_dir: Some("claude"),
     ends_turn_with: None,
     turn_prompt: Some(crate::shown::prompted),
+    typed: Some(crate::typed::since),
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),

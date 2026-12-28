@@ -44,6 +44,7 @@ mod fonts;
 mod goals;
 mod link;
 mod panes;
+mod peers;
 mod phones;
 mod said;
 mod wait;
@@ -72,6 +73,8 @@ pub struct Hub {
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
     fetchers: std::collections::HashMap<String, Instant>,
+    /// The links to other hubs (#2570).
+    peers: peers::Peers,
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
@@ -383,6 +386,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            peers: Default::default(),
             book: Default::default(),
             images_version: 0,
             events,
@@ -2255,6 +2259,9 @@ pub struct Tokens {
     /// The file of pane tokens (#2500). Its tokens are no [`Scope`]: they open the two sockets
     /// of a host's panes and nothing else.
     panes: Option<PathBuf>,
+    /// Where the files of the links to other hubs are (#2570). A peer's token is no [`Scope`]:
+    /// it opens `/peer/link` and nothing else.
+    peers_dir: Option<PathBuf>,
 }
 
 impl Tokens {
@@ -2264,6 +2271,7 @@ impl Tokens {
             scoped: Vec::new(),
             own: Arc::default(),
             panes: None,
+            peers_dir: None,
         }
     }
 
@@ -2296,6 +2304,7 @@ impl Tokens {
         }
         t.own = Arc::new(own);
         t.panes = Some(table.with_file_name(crate::remote_pane::TOKENS));
+        t.peers_dir = table.parent().map(Path::to_path_buf);
         Ok(t)
     }
 
@@ -2341,7 +2350,14 @@ impl Tokens {
 /// `agent-fleet mint-token`: a new token for `scope` in `out` (mode 0600, never overwritten),
 /// and its line in the hub's token table. The hub reads the table when it starts.
 pub fn mint(table: &Path, scope: &str, out: &Path) -> Result<()> {
-    // A pane token goes into a file of its own, which no older hub reads.
+    // A pane token and a peer's go into files of their own, which no older hub reads.
+    if let Some(peer) = scope.strip_prefix("peer:") {
+        crate::peers::check_name(peer)?;
+        let dir = table.parent().context("the token table has no directory")?;
+        crate::peers::may_let_in(dir, peer)?;
+        let token = crate::client::write_new_token(out)?;
+        return crate::peers::let_in(dir, peer, &token);
+    }
     let pane = scope.strip_prefix("panes:");
     let pane_table = table.with_file_name(crate::remote_pane::TOKENS);
     let table = match pane {
@@ -2842,6 +2858,9 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         held.remote.start();
     }
     let ping = panes::Ping(hub.lock().unwrap().local.ping);
+    if let Some(dir) = tokens.peers_dir.clone() {
+        peers::start(&hub, dir);
+    }
     let tokens = Arc::new(tokens);
     let links = Arc::new(link::Links::default());
     let api = Router::new()
@@ -2890,6 +2909,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         )
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
+        .route("/peer/tell", post(peers::post_tell))
+        .route("/peers", get(peers::get_links))
         .merge(phones::operator_routes())
         .route("/ui/code", post(link::make).layer(Extension(links.clone())))
         .layer(middleware::from_fn_with_state(
@@ -2912,6 +2933,11 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         // A host's two pane sockets: a pane token and nothing else opens them.
         .route("/host/panes", get(panes::control).layer(Extension(ping)))
         .route("/host/pane", get(panes::host_view))
+        // Another hub dials in (#2570): its token opens this and nothing else.
+        .route(
+            "/peer/link",
+            get(peers::accept).layer(Extension(tokens.clone())),
+        )
         .route("/ui/fleet", get(link::fleet))
         .route(
             "/ui/sign-in",
@@ -3007,7 +3033,7 @@ async fn before_the_files() -> StatusCode {
 /// The board page loads nothing from elsewhere, runs only its own files and the one inline script
 /// named by its hash (the build writes the file), and is never framed by another page. A file of its own, with
 /// no newline at its end (a header value with one is refused): the web tests read it too.
-const BOARD_CSP: &str = include_str!("board-csp.txt");
+const BOARD_CSP: &str = include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-csp.txt"));
 
 /// One state of the board, built for whoever asks for it.
 struct Built {
@@ -3059,7 +3085,8 @@ fn current_board(hub: &Shared, all: bool, every: Option<Duration>) -> Result<Boa
         all,
         &hub.board_start,
         minute,
-        hub.images_version,
+        // Both only rise, so the sum changes with either.
+        hub.images_version + hub.peers.turns,
         &images,
     );
     if let Some(built) = &hub.board_cache[usize::from(all)] {
@@ -3327,6 +3354,7 @@ fn board_json(
     put(&mut body, b"{\"findings\":", &findings)?;
     put(&mut body, b",\"worktree_of\":", &worktree_of)?;
     put(&mut body, b",\"under\":", &s.folded_under())?;
+    put(&mut body, b",\"heavy\":", &crate::broadcast::queues(s))?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
     put(&mut body, b",\"goals\":", &hub.goals_board(now))?;
@@ -3342,6 +3370,10 @@ fn board_json(
             "all": all_tasks,
         }),
     )?;
+    let peers = hub.peer_links();
+    if !peers.is_empty() {
+        put(&mut body, b",\"peers\":", &peers)?;
+    }
     let today = now.date_naive();
     if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
@@ -4189,7 +4221,7 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 }
 
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
-const BOARD: &str = include_str!("board-next.html");
+const BOARD: &str = include_str!(concat!(env!("AGENT_FLEET_PAGE_DIR"), "/board-next.html"));
 
 #[cfg(test)]
 mod tests {

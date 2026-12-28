@@ -358,6 +358,14 @@ impl Host {
                     skip(&mut rings, "a restart holds its pane");
                     continue;
                 }
+                // It stays pending, with no try counted, and rings on a later pass (#2714).
+                if target
+                    .as_ref()
+                    .is_some_and(|(pane, ..)| self.being_briefed(pane))
+                {
+                    skip(&mut rings, "it is being briefed");
+                    continue;
+                }
                 // Its files are here before the text that names them is typed; while they are
                 // on their way, the other tells ring.
                 let text = match &target {
@@ -609,7 +617,7 @@ impl Host {
                 }
                 match self.cfg.mux.question(&pane).await {
                     Question::Clear => {}
-                    Question::Open => {
+                    Question::Open | Question::Queued => {
                         ring.apply(id, Move::Block);
                         ring.skip(id, to, "its chat has an open question");
                         continue;
@@ -709,7 +717,17 @@ impl Host {
                 };
                 // Right before the typing, under its lock: a prompt is appended to what the box
                 // holds and submits both.
-                let typing = self.typing.lock().await;
+                let Some(mut typing) = self.typing_lock().await else {
+                    ring.tried = None;
+                    ring.skip(id, to, "another program is typing into a pane");
+                    continue;
+                };
+                // Asked again, as the mark may be newer than the look above.
+                if self.being_briefed(&pane) {
+                    ring.tried = None;
+                    ring.skip(id, to, "it is being briefed");
+                    continue;
+                }
                 let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
                 let why = match kind {
                     Some(kind) => {
@@ -765,7 +783,11 @@ impl Host {
                 // A restart that sends `/exit` holds the lock over its mark.
                 let answer = match self.restart_holds(&pane) {
                     true => Err(NotTaken("a restart holds the pane".into()).into()),
-                    false => herdr_call(&self.cfg.mux, "agent.prompt", params).await,
+                    false => {
+                        typing
+                            .over(herdr_call(&self.cfg.mux, "agent.prompt", params))
+                            .await
+                    }
                 };
                 drop(typing);
                 let Some(ring) = rings.get_mut(id) else {

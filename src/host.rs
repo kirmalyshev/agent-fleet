@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod handover;
 pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
@@ -44,10 +45,12 @@ mod ran;
 mod restart;
 mod retire;
 mod seat_move;
+mod seat_note;
 mod starts;
 mod succession;
 pub(crate) use succession::FINISH_HOLDS;
 mod tokens;
+mod typing;
 
 pub(crate) use delivery::*;
 use disk::*;
@@ -236,6 +239,8 @@ pub(crate) struct Host {
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
     /// The step of a coordinator's move that runs (#2227).
     moving: seat_move::Moving,
+    /// A look for the note of the coordinator's session is under way.
+    noting: std::sync::atomic::AtomicBool,
     /// Blockers whose job's end is being asked about, so that none is resolved twice.
     asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
@@ -287,6 +292,10 @@ pub(crate) struct Host {
     pub(crate) handoffs_tried: Mutex<HashSet<String>>,
     /// Held to type a doorbell, and by a restart to look at a resting agent and send `/exit`.
     typing: tokio::sync::Mutex<()>,
+    /// The panes whose agent is being briefed (`typing`).
+    briefed: Mutex<std::collections::BTreeSet<String>>,
+    /// The lock file of `typing` failed, and that was said.
+    typing_file_said: std::sync::atomic::AtomicBool,
     /// Fires after an `agent.state` is recorded.
     seen: Notify,
     started: Instant,
@@ -313,6 +322,8 @@ pub(crate) struct Host {
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
     /// The server each pane's agent was last seen running under (`ran.rs`).
     ran: Mutex<ran::Ran>,
+    /// The battery as `battery::watch_loop` last read it (#2472).
+    pub(crate) power: Mutex<Option<crate::platform::Power>>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
     /// Set while one look of the return is at work.
@@ -489,8 +500,18 @@ fn hold_wire(host: &str, resource: &str, h: &scan::Seat) -> ResourceHold {
             .cwd()
             .map(str::to_string)
             .or_else(|| scan::cwd_of(h.pid())),
-        scope: h.scope().map(str::to_string),
+        scope: h.scope().map(|s| said_scope(resource, s)),
         since: h.since(),
+    }
+}
+
+/// A seat's scope as the log gets it (#2663). The heavy queue's is a command line, cut to what may
+/// be shown; another lock's is its runner's own label, which `held`, an eta and the board read.
+fn said_scope(resource: &str, scope: &str) -> String {
+    if resource == crate::heavy::HEAVY {
+        crate::short_cmd::ShortCmd::of(scope).to_string()
+    } else {
+        scope.to_string()
     }
 }
 
@@ -689,11 +710,6 @@ fn locked_trees(
 const CLEANUP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 impl Host {
-    /// The lock every typing into a pane takes (`typing`), for code outside this module.
-    pub(crate) async fn typing_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.typing.lock().await
-    }
-
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
@@ -705,6 +721,7 @@ impl Host {
             view: Mutex::default(),
             retiring_live: Mutex::default(),
             moving: Default::default(),
+            noting: Default::default(),
             asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
@@ -741,10 +758,13 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
+            power: Mutex::default(),
             programs_started: Mutex::default(),
             proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
+            briefed: Default::default(),
+            typing_file_said: Default::default(),
             quiet: Default::default(),
             open_heads: Mutex::new(Arc::new(if cfg!(test) {
                 |_: &str| Ok(Vec::new())
@@ -1039,6 +1059,9 @@ impl Host {
                 crate::mux::Away::Silent => crate::state::AWAY,
                 crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
                 crate::mux::Away::Question => crate::state::AWAY_QUESTION,
+                crate::mux::Away::NewChat => crate::state::AWAY_NEW_CHAT,
+                crate::mux::Away::NewRefused => crate::state::AWAY_NEW_REFUSED,
+                crate::mux::Away::Queued => crate::state::AWAY_QUEUED,
                 crate::mux::Away::NoCommand => crate::state::AWAY_NO_T3,
             };
             recent.push(crate::event::HostError {
@@ -1247,9 +1270,10 @@ impl Host {
     /// spawned it, else the root coordinator): the changes it found and the command that decides
     /// are in `text`, so the lead can act on the message alone.
     async fn tell_lead(&self, agent: &str, repo: &str, issue: Option<u64>, text: &str) {
-        let lead = self.view().ok().and_then(|v| {
-            crate::state::find_spawn(&v.state, agent).map(|sp| crate::state::lead_now(&v.state, sp))
-        });
+        let lead = self
+            .view()
+            .ok()
+            .and_then(|v| crate::state::lead_of_agent(&v.state, agent));
         let reference = match issue {
             Some(n) => format!("{repo}#{n}"),
             None => repo.to_string(),
@@ -1304,6 +1328,18 @@ impl Host {
             .unwrap_or_else(|| self.cfg.data_dir.clone())
     }
 
+    /// This machine's numbers for `host.health`.
+    fn machine(&self) -> crate::event::MachineStats {
+        let power = *self.power.lock().unwrap_or_else(|e| e.into_inner());
+        crate::event::MachineStats {
+            power: power.map(|p| crate::event::PowerStats {
+                on_battery: p.on_battery,
+                percent: p.percent,
+            }),
+            ..crate::stats::machine_usage()
+        }
+    }
+
     /// The first `host.health`, sent as its own task beside the loops (#1245): one `statvfs` and the
     /// load, nothing the health loop samples (no disk breakdown, no checkouts, no stats). Under
     /// load that sampling took over 5 min, the watchdog stopped the host, and every restart
@@ -1324,7 +1360,7 @@ impl Host {
                 disk_free: s.f_bavail * s.f_frsize,
                 disk_total: s.f_blocks * s.f_frsize,
                 agents,
-                machine: Some(crate::stats::machine_usage()),
+                machine: Some(self.machine()),
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
@@ -1377,7 +1413,10 @@ impl Host {
         let mut files_pruned: Option<Instant> = None;
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.moving.report_now.notified() => {}
+            }
             self.files_tick(&mut files_pruned).await;
             *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {
@@ -1480,7 +1519,7 @@ impl Host {
                 disk_free,
                 disk_total,
                 agents,
-                machine: Some(crate::stats::machine_usage()),
+                machine: Some(self.machine()),
                 disk: Some(DiskReport {
                     sampled_at,
                     breakdown_at: report.measured,
@@ -1505,8 +1544,7 @@ impl Host {
                     .heavy_root
                     .as_deref()
                     .and_then(crate::heavy::running_count),
-                // Written once every reader has it (#2598).
-                heavy: None,
+                heavy: heavy_queue(self.cfg.heavy_root.clone()).await,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
                 programs: Some(programs()),
@@ -1540,7 +1578,10 @@ impl Host {
         let mut looked = Default::default();
         loop {
             tokio::select! {
-                _ = vt.tick() => self.watch_trees(&mut vanished).await,
+                _ = vt.tick() => {
+                    self.note_coordinator();
+                    self.watch_trees(&mut vanished).await;
+                }
                 _ = tick.tick() => {
                     self.keep_starts(&mut looked).await;
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
@@ -3549,6 +3590,7 @@ where
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
+        r = tokio::spawn(host.clone().handover_loop()) => bail!("hand-overs stopped: {r:?}"),
         r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
         r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
@@ -3651,6 +3693,19 @@ const START_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long after a written `host.health` the next may take (#1245): a report is due each
 /// minute, and a slow pass under load is tolerated; a hung loop still ends the host.
 const QUIET_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// The machine's heavy queue, for the report (#2598); `None` without `[heavy]`, or when its
+/// files cannot be read.
+async fn heavy_queue(root: Option<PathBuf>) -> Option<crate::event::HeavyQueue> {
+    let root = root?;
+    let read = tokio::task::spawn_blocking(move || {
+        let config = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+        let rule = crate::fleet_config::heavy_config(&config).ok()??;
+        let now = Utc::now().timestamp();
+        crate::heavy::queue(&root, &rule, crate::heavy::measure, now)
+    });
+    read.await.ok()?
+}
 
 /// Pending while the host reports: `first` with no `host.health` since start, or `quiet` since
 /// the last one written (`at`), and it returns what the health loop waits on, so `run` exits
@@ -4218,6 +4273,28 @@ pub(crate) mod tests {
             d.get("started").is_none() && d.get("since").is_none(),
             "a full release names no seat: {v}"
         );
+
+        // #2663: no argument of a heavy job's command line reaches the written event.
+        let secret = scan::Seat::Holding {
+            pid: 7,
+            started: Some(started),
+            cwd: Some("/w".into()),
+            scope: Some("cargo test --token=s3cret /home/u/x".into()),
+            since,
+        };
+        for c in [
+            scan::LockChange::Taken(&secret),
+            scan::LockChange::Waiting(&secret),
+        ] {
+            let said = |lock: &str| serde_json::to_value(lock_change_event("h", lock, &c)).unwrap();
+            assert_eq!(said("heavy")["data"]["scope"], "cargo test");
+            assert!(!said("heavy").to_string().contains("s3cret"));
+            // Another lock's scope is a label, kept whole.
+            assert_eq!(
+                said("sim")["data"]["scope"],
+                "cargo test --token=s3cret /home/u/x"
+            );
+        }
 
         let v = serde_json::to_value(unmanaged_wire(
             "h",
@@ -5971,6 +6048,7 @@ pub(crate) mod tests {
             .unwrap();
         let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
         git(&co, &["update-ref", "refs/remotes/origin/main", &sha]);
+        crate::sweep::made_long_ago(&wt);
         (co, wt)
     }
 

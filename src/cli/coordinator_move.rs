@@ -23,6 +23,15 @@ const CLAIM_WAIT: Duration = Duration::from_secs(90);
 /// The longest `t3` may take to make or end a session.
 const T3_LIMIT: Duration = Duration::from_secs(30);
 
+/// Where the person's yes to the move came from.
+#[derive(Clone, Copy, PartialEq)]
+enum Yes {
+    /// To be typed here, after the words.
+    Ask,
+    /// Said to `setup`, which wrote it down.
+    Recorded,
+}
+
 /// Whether the chat's commands would reach another fleet: from the default instance, a command
 /// goes to the instance named after its session, where this computer has one. The default
 /// instance is in that list itself, and is not another.
@@ -34,9 +43,25 @@ fn another_fleet_takes(instance: &str, session: &str, instances: &[(String, Stri
 
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
+    move_into_chat(ctx, Yes::Ask).await
+}
+
+/// For `setup`, on the person's yes in its own record: it may run for an agent, with no terminal.
+/// Nothing else gets past [`person_at_a_terminal`].
+pub(crate) async fn into_chat_for_setup(ctx: &Ctx) -> Result<()> {
+    if !crate::cli::onboard::chat_agreed(&ctx.paths.dir)? {
+        bail!("setup's record holds no yes to the chat");
+    }
+    move_into_chat(ctx, Yes::Recorded).await
+}
+
+async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
     let data = ctx.paths.dir.clone();
     let config = crate::fleet_config::machine_dir(&ctx.cli.instance).context("no config dir")?;
     let state = ctx.client()?.state().await?;
+    if refused_here(&data, &state, &ctx.host_name()) {
+        return Err(Refused.into());
+    }
     let root = state
         .coordinator()
         .context("no coordinator is up")?
@@ -91,32 +116,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     for line in &builds {
         println!("{line}");
     }
-    let exe = program();
-    println!(
-        "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
-         - The chat asks you before it runs a command or changes a file (T3 Code calls this \
-         Supervised), and waits for your answer, also while you are away. Two ways to be \
-         asked less, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
-         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json, which covers commands written `agent-fleet`, not with a \
-         whole path; the fleet does not write it; it holds for every Claude of yours, and lets each start agents, which ask \
-         nothing), or pick Full \
-         access in the chat, where it runs any command without asking.\n\
-         - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
-         - Right after the start, open the chat `coordinator` and approve the commands of \
-         agent-fleet: it is taking its place. Each stands there with the program's whole path: \
-         `{exe} coordinator claim ...`, then `role me`, `read` and `repo ls`.\n\
-         - The coordinator that runs now is ended first; its pane is closed.\n\
-         - The chat begins anew: it does not know the talk you had with the old coordinator. \
-         Tasks, questions and messages stay.\n\
-         - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
-         - Back again: agent-fleet coordinator move --to herdr"
-    );
-    print!("Type `yes` to move: ");
-    std::io::stdout().flush()?;
-    let mut said = String::new();
-    std::io::stdin().lock().read_line(&mut said)?;
-    if said.trim() != "yes" {
-        bail!("not moved");
+    if yes == Yes::Ask {
+        ask(&model)?;
     }
 
     // The yes may have come an hour later.
@@ -178,10 +179,82 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         }
         // There is no coordinator to follow into a new pane.
         Err(e) if e.is::<NoCoordinator>() => {}
+        // Nothing moved home: the move waits for the person.
+        Err(e) if e.is::<Refused>() => {}
+        // The command that called it back follows it.
+        Err(e) if e.is::<CalledBack>() => {
+            println!("{HOME_DONE}");
+            return Ok(());
+        }
         // It went home by itself: in a new pane.
         Err(_) => follow(ctx, &data, from, kind).await,
     }
     done
+}
+
+const HOME_DONE: &str = "Done: the coordinator is in herdr.";
+
+/// The new chat refused its first request: the move neither goes on nor ends by itself.
+#[derive(Debug)]
+pub(crate) struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::state::AWAY_NEW_REFUSED)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A person called the coordinator back while the move to the chat was still waited for.
+#[derive(Debug)]
+struct CalledBack;
+
+impl std::fmt::Display for CalledBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(seat_move::CALLED_BACK)
+    }
+}
+
+impl std::error::Error for CalledBack {}
+
+/// Whether the move under way on this computer stands at a chat that stopped before it took its
+/// place. The seat first: a report about it may be older than the way back.
+pub(crate) fn refused_here(data: &Path, state: &crate::state::State, host: &str) -> bool {
+    waits_for_claim(&seat::read(data)) && state.new_chat_refused_on(host)
+}
+
+/// Says what the move does, and takes the typed yes.
+fn ask(model: &str) -> Result<()> {
+    let exe = program();
+    println!(
+        "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
+         - The chat asks you before it runs a command or changes a file (T3 Code calls this \
+         Supervised), and waits for your answer, also while you are away. Two ways to be \
+         asked less, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
+         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json, which covers commands written `agent-fleet`, not with a \
+         whole path; the fleet does not write it; it holds for every Claude of yours, and lets each start agents, which ask \
+         nothing), or pick Full \
+         access in the chat, where it runs any command without asking.\n\
+         - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
+         - Right after the start, open the chat `coordinator` and approve the commands of \
+         agent-fleet: it is taking its place. Each stands there with the program's whole path: \
+         `{exe} coordinator claim ...`, then `role me` and `repo ls`. Its commands that only look, \
+         such as `read`, then run unasked.\n\
+         - The coordinator that runs now is ended first; its pane is closed.\n\
+         - The chat begins anew: it does not know the talk you had with the old coordinator. \
+         Tasks, questions and messages stay.\n\
+         - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
+         - Back again: agent-fleet coordinator move --to herdr"
+    );
+    print!("Type `yes` to move: ");
+    std::io::stdout().flush()?;
+    let mut said = String::new();
+    std::io::stdin().lock().read_line(&mut said)?;
+    if said.trim() != "yes" {
+        bail!("not moved");
+    }
+    Ok(())
 }
 
 pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
@@ -199,6 +272,7 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
              coordinator: wait until it rests, or stop it in T3 Code"
         );
     }
+    let mut on_its_way = false;
     {
         let _held = seat::lock(&data)?;
         let seat = match seat::read(&data) {
@@ -233,12 +307,27 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             }
         };
         if let Some(next) = next {
+            let goes = matches!(next, At::Returning { .. });
+            if goes {
+                on_its_way = true;
+                println!("Taking the coordinator back to herdr, about 40 s.");
+                if matches!(seat.at, At::Starting { .. }) {
+                    println!("The chat that never took its place may be archived in T3 Code.");
+                }
+            }
             seat::write(&data, &seat.advance(&seat.attempt, next)?)?;
+            // Once written: the command that waits for the move says Done by this line.
+            if goes {
+                seat_move::log(&data, seat_move::CALLED_BACK);
+            }
         }
     }
     let (from, kind) = (seat_move::noted(&data).and_then(|n| n.pane), kind_of(&data));
     watch(&data, before, To::Home).await?;
     follow(ctx, &data, from, kind).await;
+    if on_its_way {
+        println!("{HOME_DONE}");
+    }
     Ok(())
 }
 
@@ -319,7 +408,10 @@ enum To {
 /// The move ended and no coordinator runs, in herdr or in a chat: whoever called it must not
 /// say that one stayed.
 #[derive(Debug)]
-pub(crate) struct NoCoordinator;
+pub(crate) struct NoCoordinator(
+    /// The host's reason, which names what to do.
+    pub(crate) String,
+);
 
 impl std::fmt::Display for NoCoordinator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -392,10 +484,19 @@ fn waits_for_claim(seat: &Read) -> bool {
     )
 }
 
-/// Whether the move that began at `from` in the host's log left no coordinator.
-fn left_none(said: &str, from: usize) -> bool {
+/// Why the move that began at `from` in the host's log left no coordinator, where it did.
+fn left_none(said: &str, from: usize) -> Option<String> {
     let new = said.get(from..).unwrap_or_default();
-    new.contains(seat_move::NO_COORDINATOR)
+    let (_, after) = new.split_once(seat_move::NO_COORDINATOR)?;
+    let line = after.lines().next().unwrap_or_default();
+    Some(line.trim_start_matches(':').trim().to_string())
+}
+
+/// `text` without the lines that say `line`.
+fn without(text: &str, line: &str) -> String {
+    text.split_inclusive('\n')
+        .filter(|l| !l.contains(line))
+        .collect()
 }
 
 /// Prints what the host says until the move ends.
@@ -406,7 +507,12 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
     loop {
         let said = seat_move::said(data);
         if let Some(new) = said.get(printed..).filter(|s| !s.is_empty()) {
-            print!("{new}");
+            if to == To::Chat && new.contains(crate::state::AWAY_NEW_REFUSED) {
+                // The line is the error's own words: not twice.
+                print!("{}", without(new, crate::state::AWAY_NEW_REFUSED));
+                return Err(Refused.into());
+            }
+            print!("{}", without(new, seat_move::CALLED_BACK));
             printed = said.len();
             if new.contains(seat_move::GAVE_UP) {
                 bail!("the host gave up: see above");
@@ -417,9 +523,16 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
             // The line that says why may have come after the look above.
             let rest = seat_move::said(data);
             let rest = rest.get(printed..).unwrap_or_default();
-            print!("{rest}");
-            if to == To::Chat && left_none(&seat_move::said(data), began_at) {
-                return Err(NoCoordinator.into());
+            print!("{}", without(rest, seat_move::CALLED_BACK));
+            if to == To::Chat
+                && let Some(why) = left_none(&seat_move::said(data), began_at)
+            {
+                return Err(NoCoordinator(why).into());
+            }
+            let since = seat_move::said(data);
+            let since = since.get(began_at..).unwrap_or_default();
+            if to == To::Chat && end.is_err() && since.contains(seat_move::CALLED_BACK) {
+                return Err(CalledBack.into());
             }
             return end;
         }
@@ -590,6 +703,60 @@ fn crash_return_under_way(data: &Path, root: &str) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// Only this computer's own move is stopped by a report: not one that went home since,
+    /// nor another host's.
+    #[test]
+    fn an_old_report_of_a_refusal_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut state = crate::state::State::default();
+        let host = |ts: chrono::DateTime<chrono::Utc>| {
+            serde_json::from_value::<crate::state::Host>(serde_json::json!({
+                "disk_free": 1, "disk_total": 2, "agents": 0, "ts": ts,
+                "away": crate::state::AWAY_NEW_REFUSED }))
+            .unwrap()
+        };
+        state.hosts.insert("here".into(), host(now));
+        assert!(!refused_here(dir.path(), &state, "here"), "it went home");
+        std::fs::write(
+            crate::seat::path(dir.path()),
+            r#"{"version":1,"attempt":"a","state":"starting","session":"s","program":"claude",
+                "url":"http://127.0.0.1:1","token_file":"/none","word":"w"}"#,
+        )
+        .unwrap();
+        assert!(refused_here(dir.path(), &state, "here"));
+        assert!(!refused_here(dir.path(), &state, "elsewhere"), "its report");
+        assert!(state.new_chat_refused(now));
+        let later = now + chrono::Duration::minutes(4);
+        assert!(!state.new_chat_refused(later), "a host not heard of");
+    }
+
+    /// The words a refused first request and a call back end the waiting command with.
+    #[tokio::test]
+    async fn a_refused_request_and_a_call_back_end_the_wait_for_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(
+            crate::seat::path(data),
+            r#"{"version":1,"attempt":"a","state":"starting","session":"s","program":"claude",
+                "url":"http://127.0.0.1:1","token_file":"/none","word":"w"}"#,
+        )
+        .unwrap();
+        crate::seat_move::say(data, crate::state::AWAY_NEW_REFUSED);
+        let end = super::watch(data, 0, super::To::Chat).await.unwrap_err();
+        assert!(end.is::<super::Refused>(), "{end:#}");
+        assert_eq!(end.to_string(), crate::state::AWAY_NEW_REFUSED);
+        // The way back reads past that line: it began after it.
+        let began = crate::seat_move::said(data).len();
+        crate::seat_move::say(data, crate::seat_move::CALLED_BACK);
+        std::fs::remove_file(crate::seat::path(data)).unwrap();
+        let end = super::watch(data, began, super::To::Chat)
+            .await
+            .unwrap_err();
+        assert!(end.is::<super::CalledBack>(), "{end:#}");
+        super::watch(data, began, super::To::Home).await.unwrap();
+    }
+
     /// #2227: the ordinary install, instance and session both `default`, moves.
     #[test]
     fn only_another_fleet_named_as_the_session_stops_a_move() {
@@ -660,9 +827,14 @@ mod tests {
         assert!(over(&Read::Missing, To::Chat).unwrap().is_err());
         // Only this move's lines count.
         let log = format!("earlier: {}\n", seat_move::NO_COORDINATOR);
-        assert!(!left_none(&log, log.len()));
+        assert_eq!(left_none(&log, log.len()), None);
         let now = format!("{log}given up and {}\n", seat_move::NO_COORDINATOR);
-        assert!(left_none(&now, log.len()));
+        assert_eq!(left_none(&now, log.len()).as_deref(), Some(""));
+        let why = format!(
+            "{log}given up and {}: look first\nmore\n",
+            seat_move::NO_COORDINATOR
+        );
+        assert_eq!(left_none(&why, log.len()).as_deref(), Some("look first"));
     }
 
     #[test]

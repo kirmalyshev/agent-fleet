@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
@@ -16,6 +17,8 @@ use crate::event::{Level, MsgSent};
 
 mod filters;
 pub mod gone;
+pub mod lost;
+pub mod mend;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
@@ -40,6 +43,10 @@ pub struct Red {
     pub waiting: Option<Waiting>,
     /// A run by hand that may have mended this, when that could not be told.
     pub unsure: Option<String>,
+    /// The failed jobs are known and all ran on a Mac.
+    pub mac: bool,
+    /// #2775: whether its mend is in.
+    pub state: mend::State,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,12 +72,13 @@ impl Red {
         };
         let unsure = self.unsure.as_ref().map(|u| format!("; {u}"));
         format!(
-            "{} failed at {}, waiting for {waits}, {}, {}{}",
+            "{} failed at {}, waiting for {waits}, {}, {}{}{}",
             self.workflow,
             short(&self.failed[0]),
             self.first(),
             self.since(),
-            unsure.unwrap_or_default()
+            unsure.unwrap_or_default(),
+            self.state.says()
         )
     }
 
@@ -148,6 +156,8 @@ pub struct Ci {
     pub nights: Vec<night::Night>,
     /// Notices whose workflow cannot turn green; only [`read_gated`] looks.
     pub gone: Vec<gone::Finding>,
+    /// Jobs of a newest run whose machine GitHub lost or never gave: no red, one re-run.
+    pub lost: Vec<lost::Lost>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -162,6 +172,8 @@ const AT_ONCE: usize = 6;
 pub struct Cache {
     old: BTreeMap<String, Value>,
     used: Mutex<BTreeMap<String, Value>>,
+    /// Whether the last [`read`] with this cache found a red on a Mac.
+    mac_red: AtomicBool,
 }
 
 impl Cache {
@@ -173,7 +185,13 @@ impl Cache {
         Cache {
             old: old.unwrap_or_default(),
             used: Mutex::default(),
+            mac_red: AtomicBool::default(),
         }
+    }
+
+    /// #2775: a Mac job that has started may then be what proves a mend.
+    pub fn mac_red(&self) -> bool {
+        self.mac_red.load(Ordering::Relaxed)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -203,6 +221,22 @@ impl Cache {
             }
         };
         if finished && listed(&found).is_some() {
+            self.used.lock().unwrap().insert(key, found.clone());
+        }
+        Some(found)
+    }
+
+    /// GitHub's annotations of the job `id`; `None` when it did not give them. Kept once they
+    /// hold a failure: GitHub can list that one a moment after the job ended.
+    async fn annotations(&self, bin: &str, repo: &str, id: u64) -> Option<Value> {
+        let key = format!("{repo} job {id} annotations");
+        let kept = self.used.lock().unwrap().get(&key).cloned();
+        let found = match kept.or_else(|| self.old.get(&key).cloned()) {
+            Some(v) => v,
+            None => crate::forge::annotations(bin, repo, id).await.ok()?,
+        };
+        let mut all = found.as_array().into_iter().flatten();
+        if all.any(|a| a["annotation_level"] == "failure") {
             self.used.lock().unwrap().insert(key, found.clone());
         }
         Some(found)
@@ -393,7 +427,7 @@ fn no_job_failed(v: &Value) -> bool {
         .peekable();
     v["total_count"].as_u64() == Some(jobs.len() as u64)
         && bad.peek().is_some()
-        && bad.all(crate::merge::never_ran)
+        && bad.all(|j| crate::merge::never_ran(j) || lost::is(j))
 }
 
 /// The jobs of one run, when all of them are listed.
@@ -461,7 +495,7 @@ fn judge_with(
             let bad: Vec<String> = all
                 .into_iter()
                 .flatten()
-                .filter(|j| failed(j) && !crate::merge::never_ran(j))
+                .filter(|j| failed(j) && !crate::merge::never_ran(j) && !lost::is(j))
                 .map(name)
                 .collect();
             let hand = by_hand.get(&id_of(r));
@@ -494,6 +528,8 @@ fn judge_with(
         if !stands.is_empty() {
             out.push(Red {
                 unsure: None,
+                mac: false,
+                state: mend::State::Red,
                 workflow,
                 workflow_id,
                 green,
@@ -628,10 +664,18 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         .collect();
     let mut asked: BTreeMap<u64, Option<Value>> =
         stream::iter(asks).buffered(AT_ONCE).collect().await;
+    // #2713: before anything is judged, the jobs GitHub lost are marked.
+    let mut read: BTreeMap<u64, Value> = asked
+        .iter()
+        .filter_map(|(run, found)| Some((*run, found.clone()?)))
+        .collect();
+    lost::mark(bin, repo, cache, runs_of, &mut read).await;
+    let lost = lost::found(runs_of, &checks_prs, &read);
+    asked.extend(read.into_iter().map(|(run, found)| (run, Some(found))));
     let mut dropped = Vec::new();
     let mut jobs = BTreeMap::new();
     let mut unread = Vec::new();
-    for workflow in checks_prs {
+    for &workflow in &checks_prs {
         let (newer, green) = since_green(runs_of, workflow);
         let of_it = runs_of.iter().filter(|r| name_of(r) == workflow).count();
         if green.is_none() && of_it > 0 && runs_of.len() >= LISTED {
@@ -655,8 +699,10 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
                 match found.as_ref().filter(|j| no_job_failed(j)) {
                     // A re-run would help a cancelled job, not a refused one: only it is told.
                     Some(j) => {
-                        let cancelled =
-                            |a: &Vec<Value>| a.iter().any(crate::merge::cancelled_unrun);
+                        let cancelled = |a: &Vec<Value>| {
+                            a.iter()
+                                .any(|j| crate::merge::cancelled_unrun(j) && !lost::is(j))
+                        };
                         if j["jobs"].as_array().is_some_and(cancelled) {
                             dropped.push(Dropped {
                                 workflow: workflow.to_string(),
@@ -686,7 +732,19 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             jobs: &jobs,
         };
         (red, lifted) = lift(&look, branch, red).await;
+        let checks = &checks_prs;
+        mend::mark(
+            (bin, repo, branch),
+            runs_of,
+            checks,
+            &jobs,
+            &mut red,
+            &mut unread,
+        )
+        .await;
     }
+    let mac_red = red.iter().any(|r| r.mac);
+    cache.mac_red.store(mac_red, Ordering::Relaxed);
     Ok(Ci {
         red,
         lifted,
@@ -694,6 +752,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         unread,
         nights: Vec::new(),
         gone: Vec::new(),
+        lost,
     })
 }
 
@@ -743,7 +802,7 @@ pub fn fix_named(body: &str, reds: &[Red]) -> bool {
 const FILES: usize = 300;
 
 /// What of `reds` holds the PR whose changes are `base...head` (#2254), and what to say: a line
-/// for each red it goes past. The merge and the queue ask only here. A red is gone past only when
+/// for each red it goes past, and one with the reason for each that holds (#2713). The merge and the queue ask only here. A red is gone past only when
 /// its workflow would not run on those files, before the merge or after it; all that is not known
 /// holds.
 pub async fn holding(
@@ -757,6 +816,15 @@ pub async fn holding(
     let mut left = Vec::new();
     let mut said = Vec::new();
     for red in reds {
+        if matches!(red.state, mend::State::Mended { .. }) {
+            said.push(format!(
+                "goes past the red {} (run {}){}",
+                red.workflow,
+                red.run,
+                red.state.says()
+            ));
+            continue;
+        }
         match gone::removed_after(bin, repo, base, red).await {
             Ok(Some(by)) => said.push(format!(
                 "goes past the red {} (run {}): {} removed its workflow file, after the failed {}, and no workflow of that name is on {base}",
@@ -779,9 +847,10 @@ pub async fn holding(
         return (left, said);
     }
     match gone_past(bin, repo, base, head, &left).await {
-        Ok(past) => {
-            left.retain(|r| !past.iter().any(|(w, _)| *w == r.workflow));
-            said.extend(past.into_iter().map(|(_, line)| line));
+        Ok(judged) => {
+            let mut verdicts = judged.iter();
+            left.retain(|_| matches!(verdicts.next(), Some((false, _))));
+            said.extend(judged.into_iter().map(|(_, line)| line));
         }
         Err(e) => said.push(format!(
             "cannot tell what a red {base} concerns, so it holds: {e:#}"
@@ -808,7 +877,7 @@ async fn gone_past(
     base: &str,
     head: &str,
     reds: &[Red],
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(bool, String)>> {
     let base_ref = crate::merge::enc(base);
     let compare = format!("repos/{repo}/compare/{base_ref}...{head}");
     let jq = ".files[] | [.filename, .previous_filename] | @json";
@@ -821,42 +890,94 @@ async fn gone_past(
         files.extend(before);
     }
     let listed = out.lines().count();
-    // A PR runs its own copy of a workflow it changes, not the base's.
-    if listed == 0 || listed >= FILES || files.iter().any(|f| f.starts_with(".github/")) {
-        return Ok(Vec::new());
+    let held = |r: &Red, why: &str| {
+        let line = format!("held by the red {} (run {}): {why}", r.workflow, r.run);
+        (false, line)
+    };
+    if listed == 0 || listed >= FILES {
+        let why = format!("{listed} changed files are listed, so not all of them are known");
+        return Ok(reds.iter().map(|r| held(r, &why)).collect());
     }
     let folder = format!("repos/{repo}/contents/.github/workflows");
     let at = format!("{folder}?ref={base_ref}");
     let jq = ".[] | select(.type == \"file\") | .name";
     let out = crate::forge::github::text(bin, &["api", &at, "--jq", jq]).await?;
-    let mut texts = Vec::new();
+    let mut texts = BTreeMap::new();
     for name in out
         .lines()
         .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
     {
-        texts.push(workflow_file(bin, repo, base, name).await?);
+        texts.insert(name, workflow_file(bin, repo, base, name).await?);
     }
-    let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds
         .iter()
-        .filter_map(|r| {
-            let mut named = workflows.iter().filter(|w| w.0 == Some(r.workflow.as_str()));
-            // Two files of one name: which one failed is not known.
-            let (Some((_, Some(patterns))), None) = (named.next(), named.next()) else {
-                return None;
-            };
-            let reached = files
+        .map(|r| {
+            let mut named = texts
                 .iter()
-                .any(|f| patterns.iter().any(|p| filters::names(p, f)));
-            (!reached).then(|| {
-                let line = format!(
-                    "goes past the red {} (run {}): its push and pull_request paths on {base} match none of the {listed} changed files",
-                    r.workflow, r.run
-                );
-                (r.workflow.clone(), line)
-            })
+                .map(|(file, text)| (*file, filters::read(text)))
+                .filter(|(_, w)| w.0 == Some(r.workflow.as_str()));
+            // Two files of one name: which one failed is not known.
+            let (Some((file, (_, patterns))), None) = (named.next(), named.next()) else {
+                return held(r, &format!("not one workflow file on {base} has that name"));
+            };
+            if let Some(why) = reaches(repo, file, &texts, &files) {
+                return held(r, &why);
+            }
+            let Some(patterns) = patterns else {
+                let why = "its push and pull_request do not both have `paths` that can be read";
+                return held(r, why);
+            };
+            if let Some(f) = files
+                .iter()
+                .find(|f| patterns.iter().any(|p| filters::names(p, f)))
+            {
+                return held(r, &format!("its paths on {base} match {f}"));
+            }
+            let line = format!(
+                "goes past the red {} (run {}): its push and pull_request paths on {base} match none of the {listed} changed files",
+                r.workflow, r.run
+            );
+            (true, line)
         })
         .collect())
+}
+
+/// Why `files` change what the workflow of `file` is made of, whatever its `paths` say: a PR runs
+/// its own copy of it, of what it calls and of its local actions (#2713).
+fn reaches(
+    repo: &str,
+    file: &str,
+    texts: &BTreeMap<&str, String>,
+    files: &[String],
+) -> Option<String> {
+    let mut todo = vec![file.to_string()];
+    let mut seen = BTreeSet::new();
+    let mut actions = false;
+    while let Some(name) = todo.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let path = format!(".github/workflows/{name}");
+        if files.contains(&path) {
+            return Some(format!("it changes {path}"));
+        }
+        let Some(text) = texts.get(name.as_str()) else {
+            return Some(format!("{path} is called and cannot be read"));
+        };
+        let Some(used) = filters::local_uses(text, repo) else {
+            return Some(format!("{path} has a `uses` that is not plain text"));
+        };
+        for what in used {
+            match what.strip_prefix(".github/workflows/") {
+                Some(called) => todo.push(called.to_string()),
+                None => actions = true,
+            }
+        }
+    }
+    let action = files.iter().find(|f| f.starts_with(".github/actions/"));
+    action
+        .filter(|_| actions)
+        .map(|f| format!("it changes {f}, and the workflow uses a local action"))
 }
 
 /// The root and `repo`'s up leads: who hears of a red branch.
@@ -963,6 +1084,23 @@ pub fn dropped_rings(
         .collect()
 }
 
+const YOURS: &str = "It is yours";
+const TAKEN: &str = "has taken it";
+const NOBODY: &str = ". No one lead has it now";
+
+/// The one up lead of domain `ci`, in any case, among `to`; none, or several: nobody.
+fn owner<'a>(s: &crate::state::State, to: &BTreeSet<&'a str>) -> Option<&'a str> {
+    let mut ci = to.iter().copied().filter(|id| {
+        s.roles.get(*id).is_some_and(|r| {
+            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                && r.domain
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("ci"))
+        })
+    });
+    ci.next().filter(|_| ci.next().is_none())
+}
+
 /// The tells one tick owes for a red branch: one per workflow to the coordinator and each up
 /// lead that may work for `repo`, and none while the same one (the same last green run) is in
 /// its mail or in `spooled`.
@@ -975,6 +1113,7 @@ pub fn rings(
 ) -> Vec<MsgSent> {
     let reference = format!("{repo}@{branch}");
     let to = recipients(s, repo);
+    let owner = owner(s, &to);
     let mut out = Vec::new();
     for red in reds {
         let text = format!(
@@ -984,9 +1123,37 @@ pub fn rings(
         );
         let workflow = format!(" {} failed at ", red.workflow);
         let (first, since) = (red.first(), red.since());
-        for to in &to {
-            if !told(s, spooled, to, &reference, &[&workflow, &first, &since]) {
-                out.push(checks(to, &reference, text.clone()));
+        let marks = [workflow.as_str(), &first, &since];
+        for &to in &to {
+            // #2713: the owner hears that it is theirs, also after a plain tell or another
+            // owner's; with none, who was told of one hears once that nobody has it.
+            let (due, text) = match owner {
+                Some(owner) if owner == to => {
+                    let mine = [marks[0], marks[1], marks[2], YOURS];
+                    let due = !told(s, spooled, to, &reference, &mine);
+                    (due, format!("{text}. {YOURS}: your domain is ci, mend it"))
+                }
+                Some(owner) => (
+                    !told(s, spooled, to, &reference, &marks),
+                    format!("{text}. {owner} (domain ci) {TAKEN}: nothing for you to do"),
+                ),
+                None => {
+                    let ever = |mark| {
+                        let marks = [marks[0], marks[1], marks[2], mark];
+                        told(s, spooled, to, &reference, &marks)
+                    };
+                    let had_owner = ever(TAKEN) || ever(YOURS);
+                    let due = if had_owner {
+                        !ever(NOBODY)
+                    } else {
+                        !told(s, spooled, to, &reference, &marks)
+                    };
+                    let nobody = if had_owner { NOBODY } else { "" };
+                    (due, format!("{text}{nobody}"))
+                }
+            };
+            if due {
+                out.push(checks(to, &reference, text));
             }
         }
     }
@@ -1030,6 +1197,8 @@ mod tests {
                 first_run: 2,
                 jobs: Vec::new(),
                 unsure: None,
+                mac: false,
+                state: Default::default(),
                 // The running one is the newest: it may clear this.
                 waiting: Some(Waiting {
                     run: 5,
@@ -1062,6 +1231,8 @@ mod tests {
             jobs: vec!["test".into()],
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         }]
     }
 
@@ -1165,15 +1336,31 @@ mod tests {
             said[0].contains("goes past the red Phone app (run 3)"),
             "{said:?}"
         );
-        for files in [
-            &[("src/hub/phones.rs", None)][..],
-            &[("src/merge.rs", None), ("mobile/a.ts", None)],
-            &[("docs/a.ts", Some("mobile/a.ts"))],
-            &[(".github/workflows/rust.yml", None)],
-            &[],
-            &[("x", None); 300],
+        // #2574: a `.github` file the red workflow is not made of goes by its `paths`.
+        for file in [".github/workflows/rust.yml", ".github/actions/a/action.yml"] {
+            let (holds, said) = ask(&[(file, None)], "Phone app").await;
+            assert!(holds.is_empty(), "{said:?}");
+        }
+        for (files, why) in [
+            (
+                &[("src/hub/phones.rs", None)][..],
+                "match src/hub/phones.rs",
+            ),
+            (
+                &[("src/merge.rs", None), ("mobile/a.ts", None)],
+                "match mobile/a.ts",
+            ),
+            (&[("docs/a.ts", Some("mobile/a.ts"))], "match mobile/a.ts"),
+            (
+                &[(".github/workflows/mobile.yml", None)],
+                "it changes .github/workflows/mobile.yml",
+            ),
+            (&[], "not all of them are known"),
+            (&[("x", None); 300], "not all of them are known"),
         ] {
-            assert_eq!(ask(files, "Phone app").await.0.len(), 1, "{files:?}");
+            let (holds, said) = ask(files, "Phone app").await;
+            assert_eq!(holds.len(), 1, "{files:?}");
+            assert!(said[0].contains(why), "{said:?}");
         }
         for workflow in ["Rust", "a workflow no file names"] {
             assert_eq!(ask(&[("x", None)], workflow).await.0.len(), 1, "{workflow}");
@@ -1181,6 +1368,103 @@ mod tests {
         let (holds, said) = holding("/nonexistent/gh", "o/r", "main", "abc", &reds()).await;
         assert_eq!(holds, reds());
         assert!(said[0].contains("so it holds"), "{said:?}");
+    }
+
+    #[test]
+    fn a_red_holds_what_changes_the_workflows_it_calls_and_its_local_actions() {
+        let texts = |a: &str, b: &str| {
+            BTreeMap::from([
+                ("a.yml", format!("jobs:\n  one:\n    {a}\n")),
+                ("b.yml", format!("jobs:\n  two:\n    steps:\n    - {b}\n")),
+            ])
+        };
+        let why = |t: &BTreeMap<&str, String>, file: &str| {
+            reaches("o/r", "a.yml", t, &[file.to_string()]).unwrap_or_default()
+        };
+        let call = "uses: ./.github/workflows/b.yml";
+        let action = ".github/actions/x/action.yml";
+        // Through a call, by the path or by the repository's own name.
+        for call in [call, "uses: O/R/.github/workflows/b.yml@main"] {
+            let t = texts(call, "uses: ./.github/actions/x");
+            assert!(why(&t, ".github/workflows/b.yml").starts_with("it changes"));
+            assert!(why(&t, action).ends_with("uses a local action"));
+            assert_eq!(why(&t, ".github/workflows/c.yml"), "");
+            assert_eq!(why(&t, "src/x.rs"), "");
+        }
+        let t = texts(call, "uses: actions/checkout@v4 # uses: ./x");
+        assert_eq!(why(&t, action), "");
+        for odd in [
+            "\"uses\": ./x",
+            "- {uses: ./x}",
+            "uses : ./x",
+            "uses: >",
+            "uses:",
+            "uses: *a",
+        ] {
+            let t = texts(call, odd);
+            assert!(why(&t, "src/x.rs").ends_with("not plain text"), "{odd}");
+        }
+        let t = texts("uses: ./.github/workflows/gone.yml", "run: x");
+        assert!(why(&t, "src/x.rs").ends_with("cannot be read"));
+    }
+
+    #[test]
+    fn a_red_has_one_owner_the_up_lead_of_domain_ci() {
+        let mut s = crate::state::State::default();
+        let mut apply = |id: &str, body: Known| {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            s.apply(&Envelope::new(by, "p", body).into_event());
+            s.clone()
+        };
+        let (root, ci, other, second) = (
+            "agent:h/s/root",
+            "agent:h/s/ci",
+            "agent:h/s/other",
+            "agent:h/s/ci2",
+        );
+        let mut up = |id: &str, level: &str, domain: &str| {
+            let up = json!({"agent": id, "host": "host:h", "state": "idle"});
+            apply(id, Known::AgentUp(serde_json::from_value(up).unwrap()));
+            let role = json!({"agent": id, "level": level, "domain": domain});
+            apply(id, Known::AgentRole(serde_json::from_value(role).unwrap()))
+        };
+        up(root, "root-coordinator", "");
+        let without = up(other, "domain-lead", "docs");
+        let with = up(ci, "domain-lead", "CI");
+        let two = up(second, "domain-lead", "ci");
+        let reds = reds();
+        let tell =
+            |s: &crate::state::State, spooled: &[MsgSent]| rings(s, "o/r", "main", &reds, spooled);
+        let text = |out: &[MsgSent], to: &str| {
+            let found = out.iter().find(|m| m.to == to);
+            found.map(|m| m.text.clone()).unwrap_or_default()
+        };
+        let mut sent = tell(&with, &[]);
+        assert!(text(&sent, ci).ends_with("mend it"), "{sent:?}");
+        for to in [root, other] {
+            assert!(text(&sent, to).contains("agent:h/s/ci (domain ci) has taken it"));
+        }
+        assert!(tell(&with, &sent).is_empty());
+        // The owner gone, or two of them: who heard of one is told once that nobody has it.
+        for now in [&without, &two] {
+            let next = tell(now, &sent);
+            assert!(
+                text(&next, root).ends_with("No one lead has it now"),
+                "{next:?}"
+            );
+            let mut all = sent.clone();
+            all.extend(next);
+            assert!(tell(now, &all).is_empty());
+        }
+        // An owner that comes later is told it is theirs, after the plain tell.
+        sent = tell(&without, &[]);
+        assert!(!text(&sent, root).contains("taken"));
+        let next = tell(&with, &sent);
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert!(text(&next, ci).contains("It is yours"));
     }
 
     #[test]
@@ -1908,6 +2192,8 @@ esac
             jobs: Vec::new(),
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         };
         let mut said = rings(&s, "o/r", "main", &[red], &[]);
         let told = lifted_rings(&s, "o/r", "main", &lifted, &said);

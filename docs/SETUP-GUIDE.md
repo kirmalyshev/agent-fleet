@@ -92,11 +92,23 @@ agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --ag
 
 `--agreed work-without-asking` writes down, with the time, their yes to agents running commands
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
-Without that yes, leave it out. `--agreed test-task` is their yes to the test: without it nothing is
+Without that yes a new fleet is not set up at all: no yes, no fleet, and that is a fine answer. Leave
+it there and tell them so. `--agreed test-task` is their yes to the test: without it nothing is
 tested and nothing is spent on a test.
 
-With the test, setup runs for some minutes, at most about 15 in all. Many AI programs end a command
-after a few minutes: let it run up to 15 minutes, or run it in the background. If it was cut off,
+A new fleet may have more to ask than this: where they talk to the coordinator (a chat in T3 Code,
+when T3 Code is open on this computer, or herdr), and services. Then setup starts nothing and prints
+`Show this to the person and ask. Do not answer for them.` Show them all of it, do what it says,
+and run the command it names with the word of each yes added. Never pick for them.
+
+With the coordinator in a chat, the person approves in T3 Code what the new chat asks, right after
+the start: tell them so before you run the command. setup waits for that; if your command is cut
+off, the move goes on by itself, and `agent-fleet doctor` says where it is.
+
+With the test, setup runs for some minutes, at most about 15 in all. With the coordinator in a chat,
+the move before the test may also wait up to 30 minutes for the person to approve: at most about 45 in
+all. Many AI programs end a command after a few minutes: let it run that long, or run it in the
+background. If it was cut off,
 run `agent-fleet setup --test`, which goes on with the same task.
 
 The test ends with a card in the board's **Inbox**: "Your fleet
@@ -176,6 +188,9 @@ Tell the person all three in plain words. Do the next step, keeping the rules ab
 same command again: what is done stays. The same fix failing twice: stop, and tell the person what
 failed, what did work and what you tried.
 
+A stop before setup started anything says so in its first line. The command to run again then stands
+under **What needs you**, and there is no **What to do next**.
+
 Claude Code and a folder it was not told to trust: setup says so before it starts anything. The
 person does what it names, in a terminal of their own. Then run the command it prints, which keeps
 your choices.
@@ -227,8 +242,9 @@ Then tell the person:
 
 1. "I opened the board in your browser. To see it again, say to me: open the fleet board." Say
    the first sentence only if the command said `opened`.
-2. Whom they talk to from here on: the coordinator, on the board, in the tab **Panes**. This chat is
-   not part of the fleet, and the fleet cannot write into it.
+2. Whom they talk to from here on: where setup said `your coordinator is the chat "coordinator" in
+   T3 Code`, say what it says below that line. Else the coordinator, on the board, in the tab
+   **Panes**. This chat is not part of the fleet, and the fleet cannot write into it.
 3. Questions for them wait on the board, in **Inbox**, and they answer them there.
 4. What still waits for them, if anything, such as a sign-in or the question about the folder.
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and

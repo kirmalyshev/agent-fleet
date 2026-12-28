@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -255,7 +255,12 @@ fn write_line(path: &Path, line: &str) -> Result<File> {
         .create(true)
         .read(true)
         .append(true)
+        .mode(0o600)
         .open(path)?;
+    // A spool holds what a person typed (#2509): one made before is closed to others too.
+    if f.metadata()?.permissions().mode() & 0o077 != 0 {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     let mut out = String::new();
     let len = f.metadata()?.len();
     if len > 0 {
@@ -1610,6 +1615,11 @@ impl Client {
     /// `GET /did` (#2008).
     pub async fn did(&self) -> Result<crate::did::Report> {
         Ok(self.get("/did").await?.json().await?)
+    }
+
+    /// `GET /peers` (#2570): each link's side and state, for the shared token.
+    pub(crate) async fn peers(&self) -> Result<Vec<crate::peers::LinkState>> {
+        Ok(self.get("/peers").await?.json().await?)
     }
 
     /// `GET /phones/devices` (#1853).

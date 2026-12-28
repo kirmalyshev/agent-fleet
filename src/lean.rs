@@ -40,6 +40,22 @@ pub(crate) fn root_has_not_trusted(dir: &Path) -> bool {
     root_config().is_ok_and(|c| !c.exists()) || root_would_ask_trust(dir)
 }
 
+/// Whether the root coordinator's claude still has the questions of its first start open (the
+/// text style, the notices): a pane it is started in would ask them (#2227). `false` when its
+/// config cannot be read: nothing is known then.
+pub(crate) fn root_first_start_open() -> bool {
+    root_config().is_ok_and(|config| first_start_open(&config))
+}
+
+fn first_start_open(config: &Path) -> bool {
+    let text = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let read = serde_json::from_str::<Value>(&text);
+    read.is_ok_and(|v| v["hasCompletedOnboarding"] != true)
+}
+
 /// The config file the root coordinator's claude reads, started from here.
 fn root_config() -> Result<PathBuf> {
     let home = root_home()?;

@@ -152,6 +152,7 @@ jobs:
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
+      AGENT_FLEET_PAGE: built
       CARGO_INCREMENTAL: "0"
 
     steps:
@@ -169,6 +170,10 @@ jobs:
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
     # 26 Dec, eight runs of this step: 1129 to 1755 s, under a limit of 32 min. The tests took
     # about 690 s in the slowest as in others; the compile of the crate moved, 752 to 1007 s:
     # the machine's speed. About 1.4 times the slowest.
@@ -476,6 +481,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
+      AGENT_FLEET_PAGE: built
       TARGET: ${{ matrix.target }}
       FILE: ${{ matrix.file }}
       # The binary the hosts run is not built incrementally.
@@ -488,6 +494,10 @@ jobs:
         # Every commit and tag, no old trees: the number a build of main names (#2654).
         fetch-depth: 0
         filter: tree:0
+    # The program embeds the page built here, never the copy kept in git (#2006).
+    - name: The board page
+      timeout-minutes: 8
+      run: scripts/build-page.sh
     - name: Build
       timeout-minutes: 25
       run: |
@@ -498,6 +508,7 @@ jobs:
       run: |
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE "$FILE"
         grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
+        scripts/check-page.sh out/bin/agent-fleet
         newest=$(git tag --merged HEAD | sed -n 's/^v\{0,1\}\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -n 1)
         said=$(out/bin/agent-fleet --version | awk '{print $2}')
         echo "says $said, newest release before it ${newest:-none}"

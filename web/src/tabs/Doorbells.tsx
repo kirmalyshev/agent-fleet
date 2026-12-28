@@ -5,6 +5,7 @@ import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
 import {doorbellFacts, doorbellRows, lostRows, type Rest, type Stats} from '../rest.ts';
 import {useAsked} from '../useAsked.ts';
+import {Across} from './Across.tsx';
 import {Facts} from './Facts.tsx';
 import {Fold} from './marks.tsx';
 import type {TabProps} from './tab.ts';
@@ -78,6 +79,7 @@ export function DoorbellsTab({title, board, filter, onFilter, token}: TabProps) 
   return (
     <Page title={title} summary="Messages between agents that have not arrived or have not been read." filter={filter} onFilter={onFilter}>
       <VStack gap={6}>
+        <Across board={fleet} filter={filter} />
         <Facts facts={doorbellFacts(stats)} />
         {stats?.log?.doorbells?.lost_tells && (
           <Section title="Lost" note="Sent in the last 24 h, undelivered for more than 10 minutes, recipient still up.">

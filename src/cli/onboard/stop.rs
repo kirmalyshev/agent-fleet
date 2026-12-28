@@ -8,6 +8,7 @@ use super::made::{Made, Proven, Role};
 use super::run::Journal;
 use super::{Fleet, Hub, look_at_fleet, named};
 use crate::cli::ctx::Ctx;
+use crate::fleet_config::host_runs;
 
 /// What a stop says to do after `next`.
 #[derive(Debug)]
@@ -28,9 +29,27 @@ pub(super) struct Halt {
     what: String,
     next: String,
     then: Then,
+    /// The whole of what is said, when it is not the three parts.
+    whole: Option<String>,
 }
 
 impl Halt {
+    /// A failure said as it stands: `said` names what to do, and nothing is added to it.
+    pub(super) fn told(what: &str, said: String) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: true,
+            what: what.into(),
+            next: String::new(),
+            then: Then::Nothing,
+            whole: Some(said),
+        })
+    }
+
+    /// The one stop before a new fleet: what needs the person, said as it stands.
+    pub(super) fn asks(said: String) -> anyhow::Error {
+        Self::told("setup waits for the person", said)
+    }
+
     pub(super) fn failed(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
         Self::of(false, what, next)
     }
@@ -46,6 +65,22 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Nothing,
+            whole: None,
+        })
+    }
+
+    /// A failure after which this very command is to be run again.
+    pub(super) fn failed_then(
+        what: impl Into<String>,
+        next: impl Into<String>,
+        again: &str,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: false,
+            what: what.into(),
+            next: next.into(),
+            then: Then::Run(again.to_string()),
+            whole: None,
         })
     }
 
@@ -60,6 +95,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Run(again),
+            whole: None,
         })
     }
 
@@ -69,6 +105,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Setup,
+            whole: None,
         })
     }
 }
@@ -98,7 +135,8 @@ impl Ended {
             program.is_some_and(|p| !p.alive())
         };
         Ended {
-            host: ended(Role::Host),
+            // A host that moved into a service left its pane, and runs: its lock says so.
+            host: ended(Role::Host) && !host_runs(data_dir).unwrap_or(false),
             coordinator: ended(Role::Coordinator),
             server: made.server.is_some_and(Proven::alive),
         }
@@ -155,24 +193,43 @@ fn here(dir: &Path, f: &Fleet, ended: &Ended) -> Vec<String> {
     out
 }
 
-fn render(halt: &Halt, here: &[String]) -> String {
+/// The words go through `named`; a command of `Then::Run` is as it was given.
+fn render(halt: &Halt, here: &[String], named: impl Fn(&str) -> String) -> String {
+    let mut now = String::from("On this computer now:\n");
+    for line in here {
+        let _ = writeln!(now, "  {line}");
+    }
+    // Stopped before anything: what the person has to do comes first and whole.
+    if let Then::Run(command) = &halt.then
+        && halt.person
+    {
+        let mut out = named(
+            "\nsetup stopped. It has started nothing yet, and needs one thing from you first.\n\n\
+             What needs you:\n",
+        );
+        for line in halt.next.lines() {
+            let _ = writeln!(out, "  {}", named(line));
+        }
+        let _ = writeln!(out, "  Then run the same command again:\n    {command}\n");
+        return out + &named(&now);
+    }
     let title = match halt.person {
         true => "What needs you",
         false => "What failed",
     };
     let mut out = format!(
-        "\nsetup stopped.\n\n{title}:\n  {}\n\nOn this computer now:\n",
+        "\nsetup stopped.\n\n{title}:\n  {}\n\n{now}\nWhat to do next:\n",
         halt.what
     );
-    for line in here {
-        let _ = writeln!(out, "  {line}");
-    }
-    out.push_str("\nWhat to do next:\n");
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
     if matches!(halt.then, Then::Setup) {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
+    }
+    let mut out = named(&out);
+    if let Then::Run(command) = &halt.then {
+        let _ = writeln!(out, "  Then run the same command again:\n    {command}");
     }
     out
 }
@@ -186,6 +243,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
                can help"
             .into(),
         then: Then::Setup,
+        whole: None,
     });
     let token_file = ctx.cli.token_file.clone();
     let token = std::fs::read_to_string(token_file.unwrap_or_else(|| ctx.paths.token()));
@@ -197,23 +255,20 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
     if let Some(Err(e)) = journal.map(|j| j.stopped(halt.person, &clean(halt.what.clone()))) {
         eprintln!("setup could not write down that it stopped: {e:#}");
     }
+    if let Some(said) = &halt.whole {
+        print!("{}", named(&clean(said.clone())));
+        return;
+    }
     let here = match look_at_fleet(ctx, dir).await {
         Ok(fleet) => here(dir, &fleet, &Ended::look(&ctx.paths.dir)),
         Err(e) => vec![format!("could not be looked at: {e:#}")],
     };
-    let said = render(&halt, &here);
-    print!("{}", named(&clean(said)));
-    // As it was given, so not passed through `named`.
-    if let Then::Run(command) = &halt.then {
-        println!(
-            "  Then run the same command again:\n    {}",
-            clean(command.clone())
-        );
-    }
+    print!("{}", clean(render(&halt, &here, named)));
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::made::MadePane;
     use super::*;
     use crate::cli::remote_board::in_fleet;
 
@@ -234,6 +289,36 @@ mod tests {
             app_open: true,
             findings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_failure_with_its_own_command_is_not_said_to_have_started_nothing() {
+        let halt = Halt::failed_then("w", "n", "agent-fleet setup --port 1");
+        let halt = halt.downcast::<Halt>().unwrap();
+        let said = render(&halt, &[], str::to_string);
+        assert!(
+            said.starts_with("\nsetup stopped.\n\nWhat failed:\n  w"),
+            "{said}"
+        );
+        assert!(
+            said.ends_with(
+                "  n\n  Then run the same command again:\n    agent-fleet setup --port 1\n"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_stop_before_anything_says_what_is_needed_first_and_whole() {
+        let again = "cd ~/app && agent-fleet setup".to_string();
+        let halt = Halt::before_anything("w", "Type:  x\n  Leave: /exit", again);
+        let halt = halt.downcast::<Halt>().unwrap();
+        assert_eq!(
+            render(&halt, &["h".into()], str::to_string),
+            "\nsetup stopped. It has started nothing yet, and needs one thing from you first.\n\n\
+             What needs you:\n  Type:  x\n    Leave: /exit\n  Then run the same command again:\n    \
+             cd ~/app && agent-fleet setup\n\nOn this computer now:\n  h\n"
+        );
     }
 
     #[test]
@@ -258,14 +343,38 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_left_setups_pane_and_runs_is_not_said_to_have_ended() {
+        let d = tempfile::tempdir().unwrap();
+        let ran = Proven {
+            pid: std::process::id(),
+            started: chrono::DateTime::UNIX_EPOCH,
+        };
+        let mut made = Made::default();
+        made.panes.push(MadePane {
+            role: Role::Host,
+            pane: "w1:p1".into(),
+            workspace: "w1".into(),
+            shell: None,
+            program: Some(ran),
+            typed: true,
+        });
+        made.save(d.path()).unwrap();
+        assert!(Ended::look(d.path()).host, "nothing holds the host's lock");
+        let lock = d.path().join("served-repos.lock");
+        let _held = crate::lock::try_lock(&lock).unwrap().unwrap();
+        assert!(!Ended::look(d.path()).host);
+    }
+
+    #[test]
     fn every_command_of_a_stop_names_a_named_fleet_and_no_other() {
         let halt = Halt {
             person: false,
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
             then: Then::Setup,
+            whole: None,
         };
-        let said = render(&halt, &[]);
+        let said = render(&halt, &[], str::to_string);
         let tea = in_fleet(&said, "tea");
         assert!(
             tea.contains("run `agent-fleet --instance tea setup --remove` first"),
@@ -284,21 +393,22 @@ mod tests {
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
             then: Then::Setup,
+            whole: None,
             person,
             what: "w".into(),
             next: "n1\nn2".into(),
         };
-        let said = render(&halt(false), &["h".into()]);
+        let said = render(&halt(false), &["h".into()], str::to_string);
         assert_eq!(
             said,
             "\nsetup stopped.\n\nWhat failed:\n  w\n\nOn this computer now:\n  h\n\n\
              What to do next:\n  n1\n  n2\n  Then run `agent-fleet setup` again: what is done stays.\n"
         );
-        assert!(render(&halt(true), &[]).contains("What needs you:\n  w"));
+        assert!(render(&halt(true), &[], str::to_string).contains("What needs you:\n  w"));
         let alone = Halt {
             then: Then::Nothing,
             ..halt(false)
         };
-        assert!(render(&alone, &[]).ends_with("  n1\n  n2\n"));
+        assert!(render(&alone, &[], str::to_string).ends_with("  n1\n  n2\n"));
     }
 }

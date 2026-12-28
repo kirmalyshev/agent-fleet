@@ -170,6 +170,8 @@ const CLAIM: &str = "coordinator-claim.json";
 pub(crate) const TOKEN: &str = "coordinator-t3.token";
 pub(crate) const SESSION: &str = "coordinator-t3.session";
 const HOOKED: &str = "coordinator-hook.json";
+/// The chat the host launched: it is known where no hook ran in it, as when its turn failed.
+const LAUNCHED: &str = "coordinator-launched.json";
 
 /// Taken by whoever writes the first state of a move, and by whoever starts a coordinator after
 /// a crash (#2215): each reads what the other wrote before it writes its own.
@@ -280,6 +282,7 @@ pub(crate) fn write(data_dir: &Path, seat: &Seat) -> Result<()> {
 pub(crate) fn remove(data_dir: &Path) -> Result<()> {
     gone(&data_dir.join(CLAIM))?;
     gone(&data_dir.join(HOOKED))?;
+    gone(&data_dir.join(LAUNCHED))?;
     gone(&data_dir.join(TOKEN))?;
     gone(&data_dir.join(SESSION))?;
     gone(&path(data_dir))
@@ -320,6 +323,34 @@ pub(crate) fn hooked(data_dir: &Path, var: impl Fn(&str) -> Option<String>) {
     {
         eprintln!("agent-fleet: {e:#}");
     }
+}
+
+/// The host's note of the chat it launched for the attempt.
+pub(crate) fn launched(data_dir: &Path, attempt: &str, thread: &str) -> Result<()> {
+    let note = Claim {
+        attempt: attempt.into(),
+        thread: thread.into(),
+    };
+    replace(data_dir, LAUNCHED, &note)
+}
+
+/// The chat of a move under way that no claim has seated yet: known by the hook that ran in it,
+/// else by the host's note of its launch.
+pub(crate) fn starting(data_dir: &Path, session: &str) -> Option<(Place, String)> {
+    let Read::Seat(Seat {
+        attempt,
+        at: At::Starting { place, .. },
+        ..
+    }) = read(data_dir)
+    else {
+        return None;
+    };
+    let thread = [HOOKED, LAUNCHED].iter().find_map(|file| {
+        let note = std::fs::read(data_dir.join(file)).ok()?;
+        let note: Claim = serde_json::from_slice(&note).ok()?;
+        (note.attempt == attempt).then_some(note.thread)
+    })?;
+    (place.session == session).then_some((place, thread))
 }
 
 /// The chat gives up waiting to be seated. Under the lock the host seats under: either it is
@@ -635,6 +666,40 @@ mod unproved_tests {
         assert!(matches!(may_start_coordinator(data), MayStart::Unproved(_)));
         crate::ended::unproved::forget(data).unwrap();
         assert_eq!(may_start_coordinator(data), MayStart::Yes);
+    }
+
+    /// A note the host's look took refuses nothing where its records cannot be read, as after an
+    /// update of the program; one a rotation or a move left does, and a look never undoes that.
+    #[test]
+    fn a_note_only_seen_at_work_refuses_nothing_where_it_cannot_be_told() {
+        use crate::ended::unproved;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        // This process, so the note's one is still there.
+        let pid = std::process::id();
+        let held = crate::ended::Held {
+            kind: "nothing".into(),
+            pid,
+            started: crate::platform::started_exact(pid).unwrap(),
+            session: "s".into(),
+            folder: data.into(),
+            folder_set: None,
+            program: data.join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+        unproved::seen(data, Some(&held), later()).unwrap();
+        assert!(refuse_start_by_command(data, None).is_ok());
+        assert_eq!(may_start_coordinator(data), MayStart::Yes);
+        assert!(unproved::unread(data).is_some());
+
+        unproved::add(data, &held).unwrap();
+        unproved::seen(data, Some(&held), later()).unwrap();
+
+        assert!(refuse_start_by_command(data, None).is_err());
+        assert!(matches!(may_start_coordinator(data), MayStart::Unproved(_)));
+        assert_eq!(unproved::unread(data), None);
     }
 }
 

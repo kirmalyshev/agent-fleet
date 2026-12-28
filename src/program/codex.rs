@@ -18,6 +18,7 @@ use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const CODEX: Program = Program {
     kind: "codex",
+    title: "Codex",
     process: "codex",
     offered: Offer::Rules,
     queues_input: false,
@@ -27,6 +28,7 @@ pub(super) const CODEX: Program = Program {
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    typed: None,
     newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),

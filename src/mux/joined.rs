@@ -131,9 +131,28 @@ pub(crate) enum Away {
     Refused,
     /// A question in the chat has been open for long: nothing is sent into it meanwhile.
     Question,
+    /// The chat a move has just started asks the person before it has taken the role.
+    NewChat,
+    /// The chat a move has just started refused its first request and rests.
+    NewRefused,
+    /// A message waits unrun in the chat for long: nothing is sent into it meanwhile.
+    Queued,
     /// The `t3` program was not found, so nothing can be sent.
     NoCommand,
 }
+
+/// What [`SeatSide::new_chat`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewChat {
+    /// No new chat is known, or it is at work, or it cannot be read.
+    Unknown,
+    Asks,
+    Rests,
+}
+
+/// How long the new chat rests before its request counts as refused: with a host's passes, a
+/// person hears of it within a minute.
+const REFUSED_AFTER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 20 });
 
 /// The server took no connection or gave nothing back in time.
 #[derive(Debug)]
@@ -171,6 +190,12 @@ struct SeatSide {
     busy: Mutex<Option<(Instant, Question)>>,
     /// Since when the chat has waited for the person.
     asked: Mutex<Option<Instant>>,
+    /// Since when a queued message has held the tells up.
+    queued: Mutex<Option<Instant>>,
+    /// Whether the chat of a move under way asks the person.
+    new_asks: std::sync::atomic::AtomicBool,
+    /// Since when that chat has rested with nothing open and no claim.
+    new_rests: Mutex<Option<Instant>>,
     /// A send was due and there was no `t3` to do it with.
     no_t3: std::sync::atomic::AtomicBool,
     /// The `t3` program a test gives, by its full path.
@@ -221,6 +246,9 @@ impl Joined {
                 unread: Mutex::new(None),
                 busy: Mutex::new(None),
                 asked: Mutex::new(None),
+                queued: Mutex::new(None),
+                new_asks: Default::default(),
+                new_rests: Mutex::new(None),
                 no_t3: Default::default(),
                 #[cfg(test)]
                 t3_program: Mutex::new(None),
@@ -402,11 +430,35 @@ impl Joined {
         {
             return Some(why);
         }
+        if self
+            .seat
+            .new_asks
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // No time to wait out: the move stands still until the person says yes.
+            return Some(Away::NewChat);
+        }
+        if self.new_refused() {
+            return Some(Away::NewRefused);
+        }
         if self.seat.asked.lock().unwrap().is_some_and(long) {
             return Some(Away::Question);
         }
+        if self.seat.queued.lock().unwrap().is_some_and(long) {
+            return Some(Away::Queued);
+        }
         let no_t3 = self.seat.no_t3.load(std::sync::atomic::Ordering::Relaxed);
         no_t3.then_some(Away::NoCommand)
+    }
+
+    /// Whether the chat of a move under way has refused its first request: at rest for long
+    /// enough that no request is on its way.
+    pub(crate) fn new_refused(&self) -> bool {
+        let rests = *self.seat.new_rests.lock().unwrap();
+        rests.is_some_and(|since| since.elapsed() >= REFUSED_AFTER)
+            // The seat now: the last look may be older than the claim or the way back.
+            && matches!(crate::seat::read(&self.seat.data_dir), Read::Seat(s)
+                if matches!(s.at, At::Starting { .. }))
     }
 
     /// The program as a line in the chat names it: a chat started by a person has no
@@ -503,9 +555,21 @@ impl SeatSide {
     /// The chat's pane, or none. It never fails: a server that does not answer leaves the pane
     /// with its state unknown.
     async fn panes(&self) -> Panes {
-        let Some((place, thread)) = self.chat() else {
+        let chat = self.chat();
+        let new = match chat {
+            None => self.new_chat().await,
+            Some(_) => NewChat::Unknown,
+        };
+        self.new_asks
+            .store(new == NewChat::Asks, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut rests = self.new_rests.lock().unwrap();
+            *rests = (new == NewChat::Rests).then(|| rests.unwrap_or_else(Instant::now));
+        }
+        let Some((place, thread)) = chat else {
             *self.unread.lock().unwrap() = None;
             *self.asked.lock().unwrap() = None;
+            *self.queued.lock().unwrap() = None;
             self.no_t3
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             return Panes::new();
@@ -534,6 +598,14 @@ impl SeatSide {
                 _ => None,
             };
         }
+        // A queued message's time ends here: no tell may be due, and then nothing else asks
+        // again. A chat at work runs what is queued.
+        let held = self.queued.lock().unwrap().is_some();
+        if matches!(status, Ok(Some("working"))) {
+            *self.queued.lock().unwrap() = None;
+        } else if held {
+            self.question().await;
+        }
         let status = match status {
             Ok(Some(status)) => status,
             // Archived, or not found: proof that the chat is over.
@@ -548,6 +620,33 @@ impl SeatSide {
             server: 0,
         };
         Panes::from([(SEAT_PANE.to_string(), pane)])
+    }
+
+    /// What the chat a move has started does, while it is not yet seated and so not listed. The
+    /// first thing it runs is the claim: at rest with nothing open and no claim made, it stopped
+    /// short of it.
+    async fn new_chat(&self) -> NewChat {
+        let starting = self
+            .beside
+            .then(|| crate::seat::starting(&self.data_dir, &self.session));
+        let Some((place, thread)) = starting.flatten() else {
+            return NewChat::Unknown;
+        };
+        let Ok(t3) = self.server(&place) else {
+            return NewChat::Unknown;
+        };
+        let status = within_limit(t3.thread_status(&thread)).await;
+        if matches!(status, Ok(Some("blocked"))) {
+            return NewChat::Asks;
+        }
+        let claimed = match crate::seat::read(&self.data_dir) {
+            Read::Seat(s) => crate::seat::claimed(&self.data_dir, &s.attempt).is_some(),
+            _ => true,
+        };
+        match !claimed && look(&t3, &thread).await == Question::Clear {
+            true => NewChat::Rests,
+            false => NewChat::Unknown,
+        }
     }
 
     /// Whether the chat is there: `false` only when T3 Code itself says it is over, an error
@@ -595,6 +694,10 @@ impl SeatSide {
             return Question::Unread;
         };
         let found = look(&t3, &thread).await;
+        {
+            let mut queued = self.queued.lock().unwrap();
+            *queued = (found == Question::Queued).then(|| queued.unwrap_or_else(Instant::now));
+        }
         *self.busy.lock().unwrap() = (found != Question::Clear).then(|| (Instant::now(), found));
         found
     }
@@ -701,7 +804,7 @@ async fn send_into(
     send_line(t3, server, thread, text, before, looked).await
 }
 
-/// The most the look before a send may take: it is two calls, and nothing is listed with it.
+/// The most the look before a send may take: it is three calls, and nothing is listed with it.
 const LOOK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 });
 
 pub(super) async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {

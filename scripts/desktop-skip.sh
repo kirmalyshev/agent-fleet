@@ -31,13 +31,15 @@ for file in $changed; do
   # What this job reads. A test holds it against what the code includes.
   case "$job $file" in
   *" desktop/"*.md) ;;
-  *" desktop/"* | *" rust-toolchain.toml" | *" .github/workflows/desktop.yml" | *" scripts/desktop-skip.sh")
+  *" desktop/"* | *" rust-toolchain.toml" | *" .github/workflows/desktop.yml" | *" scripts/desktop-skip.sh" | \
+    "linux scripts/apt-install.sh" | "bundle-linux scripts/apt-install.sh")
     run "it reads $file"
     ;;
   # The app's tests: the board's title, and the fleet's version.
   "linux web/index.html" | "linux src/board-next.html" | "linux Cargo.toml") run "it reads $file" ;;
   # What the carried agent-fleet is built with. Its source alone never started this workflow.
-  "bundle-linux Cargo.toml" | "bundle-linux Cargo.lock" | "bundle-linux build.rs" | "bundle-linux src/version.rs")
+  "bundle-linux Cargo.toml" | "bundle-linux Cargo.lock" | "bundle-linux build.rs" | "bundle-linux src/version.rs" | "bundle-linux src/page_source.rs" | \
+    "bundle-linux scripts/check-page.sh")
     run "it reads $file"
     ;;
   # The pinned Bun, which bundles.

@@ -69,6 +69,7 @@ const COMM: usize = 15;
 
 const CAREFUL: Program = Program {
     kind: "",
+    title: "",
     process: "",
     offered: Offer::No,
     queues_input: false,
@@ -78,6 +79,7 @@ const CAREFUL: Program = Program {
     cache_dir: None,
     ends_turn_with: None,
     turn_prompt: None,
+    typed: None,
     newline: None,
     screen: ProgramScreen {
         blocking: None,
@@ -123,6 +125,8 @@ const CAREFUL: Program = Program {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    /// The name a person reads. Left out: the kind.
+    title: Option<String>,
     /// Left out: the kind.
     process: Option<String>,
     /// Shipped files only: `init` writes a profile from `docs/fleet.example.toml`, which holds
@@ -272,6 +276,7 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
     };
     Ok(Program {
         kind: leak(kind),
+        title: leak(file.title.as_deref().unwrap_or(kind)),
         process: leak(process),
         offered: match file.offered {
             Some(Offered::Alone) => Offer::Alone,
@@ -410,6 +415,7 @@ mod tests {
         let (kind, text) = SHIPPED[0];
         let Program {
             kind: k,
+            title: _,
             process,
             offered,
             queues_input,
@@ -418,6 +424,7 @@ mod tests {
             cache_dir,
             ends_turn_with,
             turn_prompt,
+            typed,
             newline,
             screen,
             start,
@@ -431,7 +438,7 @@ mod tests {
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
-        assert!(turn_prompt.is_none());
+        assert!(turn_prompt.is_none() && typed.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());

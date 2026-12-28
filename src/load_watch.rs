@@ -139,6 +139,22 @@ fn owner<'a>(cwd: &str, homes: &'a [(String, String)]) -> Option<&'a str> {
         .map(|(agent, _)| agent.as_str())
 }
 
+/// The job as the message names it, which goes into the log: its command line without the
+/// arguments, and its folder only outside `home` (#2663).
+fn said(job: &Job, owner: Option<&str>, home: Option<&Path>) -> String {
+    let scope = job.scope.as_deref().map(crate::short_cmd::ShortCmd::of);
+    let folder = (job.cwd.as_deref())
+        .filter(|c| !home.is_some_and(|h| Path::new(c).starts_with(h)))
+        .map(|c| format!("in {c}, "))
+        .unwrap_or_default();
+    format!(
+        "`{}` (pid {}, {folder}of {})",
+        scope.as_ref().map_or("?", |s| s.as_str()),
+        job.pid,
+        owner.unwrap_or("no agent the fleet knows")
+    )
+}
+
 /// The job's processes, the largest first: names only, as an argv may hold a secret.
 fn tree(procs: &Procs, root: u32) -> String {
     let mut pids = procs.tree(root);
@@ -233,7 +249,7 @@ async fn serve(host: &Arc<Host>, root: &Path, watch: &mut Watch) {
         let to = watch.untold(job, to);
         let text = format!(
             "HIGH LOAD on {}: for a minute while this heavy job runs, {}. Measured: load {:.1} a \
-             core, {} memory available, swap {}. The job: `{}` (pid {}, in {}, of {}). Its \
+             core, {} memory available, swap {}. The job: {}. Its \
              processes: {}. Nothing was stopped.",
             host.cfg.host,
             way.said(),
@@ -243,10 +259,7 @@ async fn serve(host: &Arc<Host>, root: &Path, watch: &mut Watch) {
                 0 => "none".to_string(),
                 total => format!("{} of {} in use", gb(m.swap_used), gb(total)),
             },
-            job.scope.as_deref().unwrap_or("?"),
-            job.pid,
-            job.cwd.as_deref().unwrap_or("?"),
-            owner.as_deref().unwrap_or("no agent the fleet knows"),
+            said(job, owner.as_deref(), crate::tmpdir::home().as_deref()),
             tree(&procs, job.pid),
         );
         let reference = format!("heavy:{}", job.pid);
@@ -272,6 +285,27 @@ fn gb(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2663: the message is logged, so it carries no argument and no folder under a home.
+    #[test]
+    fn the_job_is_named_without_its_arguments_or_a_home_folder() {
+        let mut job = Job {
+            pid: 5,
+            admitted: 0,
+            scope: Some("cargo test --token=s3cret".into()),
+            cwd: Some("/home/u/repo".into()),
+        };
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(
+            said(&job, Some("agent:h/s/a"), home),
+            "`cargo test` (pid 5, of agent:h/s/a)"
+        );
+        job.cwd = Some("/srv/repo".into());
+        assert_eq!(
+            said(&job, None, home),
+            "`cargo test` (pid 5, in /srv/repo, of no agent the fleet knows)"
+        );
+    }
 
     fn job(pid: u32) -> Job {
         Job {

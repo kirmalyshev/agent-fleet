@@ -5,6 +5,8 @@
 # AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>. Use it as `[merge] gate = "scripts/merge-gate.sh"` in
 # the machine fleet.toml of the merging host (the repository has no fleet.toml gate of its own).
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
+# A PR whose body lacks a line for what its files owe (#2836, `owes_table` below) is refused before
+# anything is built; `merge-gate.sh --owes` says the same by hand, for a plan or a branch.
 # It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result, and
 # for a change of the board page webkit-gate.sh (#2113), which needs Bun, docker and an image.
 # Then `cargo clippy --all-targets` and a short check (#2696): the tests of the changed files and
@@ -29,10 +31,128 @@
 # (`agent-fleet api replay`) and refuses on a difference in any path the PR body does not name in
 # a line `replay: expected /path ...` (#2055; a path covers what is below it). Only state paths
 # and counts print; the log stays on this host.
+# The merged program of the last gate that passed is kept beside the checkout (`merge-gate.program`,
+# one file, written over) and is the next gate's base program when its base is that very tree, built
+# by the same toolchain in the same environment (#2696). Anything else builds the base tip.
 # With AGENT_FLEET_MERGE_STACK="<pr>:<head> ..." (`agent-fleet merge --batch`, #2006), $1 is not a
 # PR head but the tip of the batch's stack on the base tip, one commit per PR in that order: the
 # gate fetches and checks every head, tests the tip as it is and prints `passed tree <tree>`.
 set -eu
+
+# What a change owes (#2836): each question is asked only where the change touches its subject, and
+# the file that asked is named. One table, for the plan, the pull request and the gate:
+# `<lines>;<paths>;<added line>`, the last two extended regexps, an empty one for any change.
+# tests/ and test modules in files of their own ask nothing.
+owes_table() {
+    cat <<'TABLE'
+onboarding documents;^docs/fleet\.example\.toml$;
+onboarding documents;^src/.*\.rs$;#\[(arg|command)\(
+onboarding documents roll-back;^src/fleet_config(\.rs$|/);^[[:space:]]*(pub(\([a-z]+\))? )?[a-z_0-9]+: [A-Z_a-z<(&].*,$|#\[serde\((default|rename|alias)
+onboarding analyses;^(agents/[^/]*\.md|docs/brief\.example\.md|src/merge/rules\.rs)$;
+diagram documents;^src/(setup\.rs|cli/onboard(\.rs$|/));"[^"]*[A-Za-z]+ [A-Za-z]+ [A-Za-z]+
+diagram documents;^(web/src|src/board-app)/.*\.(tsx|ts|js)$;>[A-Z][a-z]+( [a-z]+)+|['"`][A-Z][a-z]+( [a-z]+)+[.?:'"`]
+statistics;^src/(stats\.rs|per_pr\.rs|event\.rs)$;
+statistics;^src/state(\.rs$|/);Known::
+analyses;^src/(roles|decide|priority|spawn/routing|merge/mode|merge/readers)\.rs$;
+roll-back;^schema/.*\.json$;
+roll-back;^src/.*\.rs$;#\[serde\((default|rename|alias|tag|skip_serializing_if)
+removed-later;^src/(retire|sweep|kill|leftovers|tmpdir|merge)(\.rs$|/);(fn [a-z_]*refus|Refus[a-z]*[({:]|"[^"]*(refused|not removed|not merged|is kept|held))
+mac;^src/platform(\.rs$|/);
+TABLE
+}
+owes_question() {
+    case $1 in
+        onboarding) echo "what a new fleet is asked, told and given, and how a fleet that exists gets it" ;;
+        diagram) echo "a picture beside what a person must understand or choose, and the operator's yes with its link" ;;
+        statistics) echo "which numbers change their meaning, from which day" ;;
+        analyses) echo "whether the way of an analysis and of a proposed improvement still holds" ;;
+        documents) echo "README, START, FIRST-DAY, USE, GUIDE: changed here, or in the draft that goes with the release" ;;
+        roll-back) echo "the wire rule, a roll back with the last release's program, \`replay: expected\`" ;;
+        removed-later) echo "what removes later what a new refusal leaves waiting" ;;
+        mac) echo "where it was seen on a Mac, or that it was not" ;;
+    esac
+}
+# `<line>\t<file>` for each line owed by the files on stdin, with the first file that asked. With $1
+# and $2, two commits, a row's added line must be in the file's diff; without them the path asks,
+# and a row for any Rust file says nothing.
+owes_of() {
+    files=$(grep -Ev '^tests/|/tests(\.rs$|/)' || :)
+    owes_table | while IFS=';' read -r keys paths added; do
+        [ -n "${1-}" ] || [ "$paths" != '^src/.*\.rs$' ] || continue
+        for f in $(echo "$files" | grep -E "$paths" || :); do
+            [ -z "$added" ] || [ -z "${1-}" ] ||
+                git diff --no-renames -U0 "$1" "$2" -- ":(top)$f" </dev/null |
+                sed -n '/^+++ /d; s/^+//p' | grep -Eq "$added" || continue
+            for k in $keys; do printf '%s\t%s\n' "$k" "$f"; done
+        done
+    done | awk -F'\t' '!seen[$1]++'
+}
+# The lines that the body in the file $2 lacks of what is owed ($1, as `owes_of` prints it). A line
+# is `<name>: <answer>`, a list mark or bold around the name allowed. Refused: no line, an empty
+# one, and `none` with no reason. Whether a reason is good is the reader's to judge.
+owes_missing() {
+    text=$(tr -d '\r' <"$2" | tr '[:upper:]' '[:lower:]')
+    echo "$1" | while IFS="$(printf '\t')" read -r k f; do
+        [ -n "$k" ] || continue
+        name=$(echo "$k" | tr '-' ' ')
+        said=$(printf '%s\n' "$text" |
+            sed -n "s/^[[:space:]]*\([-*+] \)\{0,1\}[*_]*$name[*_]*:[*_]*\(.*\)/=\2/p")
+        if [ -z "$said" ]; then
+            why_="no line"
+        elif echo "$said" | grep -Eq '^=[[:space:]]*$'; then
+            why_="an empty line"
+        elif echo "$said" | grep -Eq '^=[[:space:]]*none[[:space:][:punct:]]*$'; then
+            why_="none with no reason"
+        else
+            continue
+        fi
+        echo "  $name: $why_ (asked by $f): $(owes_question "$k")"
+    done
+}
+# By hand, read only: `--owes <path>...` for a plan; `--owes [--body <file>]` for this branch against
+# origin/main; `--owes --pr <n>` for a pull request. Exit 1 when a line is missing.
+owes_by_hand() {
+    body=
+    pr_=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --body) body=${2:?--body <file>}; shift 2 ;;
+            --pr) pr_=${2:?--pr <number>}; shift 2 ;;
+            -*) echo "merge-gate.sh --owes [--body <file>] [--pr <n>] [<path>...]" >&2; exit 2 ;;
+            *) break ;;
+        esac
+    done
+    if [ $# -gt 0 ]; then
+        owed=$(printf '%s\n' "$@" | owes_of)
+    else
+        tip=HEAD
+        if [ -n "$pr_" ]; then
+            git fetch -q origin "refs/pull/$pr_/head"
+            tip=$(git rev-parse FETCH_HEAD)
+            body=$(mktemp)
+            trap 'rm -f "$body"' EXIT
+            gh pr view "$pr_" --json body --jq .body >"$body"
+        fi
+        from_=$(git merge-base "${AGENT_FLEET_MERGE_BASE:-origin/main}" "$tip")
+        owed=$(git diff --no-renames --name-only "$from_" "$tip" | owes_of "$from_" "$tip")
+    fi
+    [ $# -eq 0 ] ||
+        echo "by the paths alone; a new command or flag, or a serde field, in any file owes onboarding, documents or roll back too" >&2
+    if [ -z "$body" ]; then
+        echo "$owed" | while IFS="$(printf '\t')" read -r k f; do
+            [ -z "$k" ] || echo "$(echo "$k" | tr '-' ' '): asked by $f: $(owes_question "$k")"
+        done
+        return 0
+    fi
+    missing=$(owes_missing "$owed" "$body")
+    [ -z "$missing" ] || { printf 'the body lacks:\n%s\n' "$missing"; return 1; }
+    echo "the body answers every line owed"
+}
+if [ "${1-}" = --owes ]; then
+    shift
+    owes_by_hand "$@"
+    exit
+fi
 
 head=${1:?usage: merge-gate.sh <head sha>}
 pr=${AGENT_FLEET_MERGE_PR:?AGENT_FLEET_MERGE_PR is not set}
@@ -621,6 +741,33 @@ else
         fail "#$n does not merge cleanly into $base_tip"
 fi
 
+# What the change owes (#2836), before anything is built: each PR's body answers for its own files.
+# By the base's own table, so a PR cannot take a row from its own check.
+# owes_gate <pr> <from> <to>
+owes_gate() {
+    owed=$(git diff --no-renames --name-only "$2" "$3" | owes_of "$2" "$3")
+    [ -n "$owed" ] || return 0
+    step "what #$1 owes: $(echo "$owed" | cut -f1 | tr '\n' ' ')"
+    said_=$(gh pr view "$1" --repo "${pr%#*}" --json body --jq .body </dev/null) ||
+        fail "cannot read the body of #$1"
+    missing=$(printf '%s\n' "$said_" | owes_missing "$owed" /dev/stdin)
+    [ -z "$missing" ] || {
+        printf 'the body of #%s lacks:\n%s\n' "$1" "$missing" >&2
+        # A batch blames a PR by the words `tripped on the merge result` (src/merge/stack.rs).
+        fail "what #$1 owes tripped on the merge result: its body does not say it (above): add a line \`<name>: <answer>\` for each to its body, \`none, <reason>\` where nothing is owed; by hand: scripts/merge-gate.sh --owes --pr $1"
+    }
+}
+if [ -z "$stack" ]; then
+    owes_gate "$n" "$base_tip" HEAD
+else
+    commits=$(git rev-list --reverse --first-parent "$base_tip..$head")
+    for m in $stack; do
+        c=$(echo "$commits" | head -n 1)
+        commits=$(echo "$commits" | tail -n +2)
+        owes_gate "${m%%:*}" "$c^" "$c"
+    done
+fi
+
 # The reducer replay (#1052). What it is run for: the list in the base tip and the one in the merge
 # result together, so a PR can add to the list its own gate reads and never take from it (#2714).
 reducer=$({ git show "$base_tip:scripts/replay-files.txt" 2>/dev/null || :
@@ -650,7 +797,65 @@ build_base() {
     front sh -c 'cd "$1" && exec cargo build -q' sh "$old" ||
         fail "cannot build the base tip for the replay"
 }
-# The memory the fold beside the compile of the tests asks for, in MB: the compile takes some 13 GB
+# One program is kept (#2696): the merged one of the last gate that passed, as the next gate's base
+# program where its base is the very tree that was built. Beside it, in `.key`, what it is taken by.
+kept="$(dirname "$tree")/merge-gate.program"
+built_key=
+# What the program that cargo makes of the tree $1 depends on, run in a checkout of that tree. The
+# commit and the number built into the program differ under one tree; the fold reads neither.
+program_key() {
+    echo "tree $1"
+    echo "command cargo build"
+    echo "toolchain $(rustc -vV 2>/dev/null | tr '\n' ' ')"
+    echo "env $(env | grep -E '^(CARGO_[A-Z0-9_]*|RUSTC[A-Z0-9_]*|RUSTFLAGS|RUSTUP_TOOLCHAIN)=' | sort | git hash-object --stdin)"
+}
+# Why the kept program does not stand for a build of the base tip in $old; nothing when it does.
+not_kept() {
+    [ -f "$kept" ] && [ -f "$kept.key" ] || { echo "no program is kept"; return; }
+    now_=$(cd "$old" && program_key "$(git rev-parse 'HEAD^{tree}')")
+    for part in tree command toolchain env; do
+        line=$(echo "$now_" | grep "^$part ")
+        [ "$line" != "toolchain " ] || { echo "the toolchain cannot be read"; return; }
+        [ "$(grep "^$part " "$kept.key")" = "$line" ] ||
+            { echo "the kept program differs in its $part"; return; }
+    done
+    [ "$(grep '^program ' "$kept.key")" = "program $(git hash-object --no-filters "$kept")" ] ||
+        echo "the kept file is not the one that was noted"
+}
+# Sets `base_program`: the kept one, else built.
+base_ready() {
+    why_=$(not_kept)
+    if [ -z "$why_" ]; then
+        base_program=$kept
+        step "replay: the base program is the kept one, built from this very tree"
+        return 0
+    fi
+    step "replay: $why_: building the base tip"
+    from=$(now)
+    build_base
+    base_program="$old/target/debug/agent-fleet"
+    step "replay: building the base tip took $(($(now) - from))s"
+}
+# Takes a copy of the merged program that was just built, and notes what it was built from.
+copy_merged() {
+    cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    if git diff --quiet HEAD; then
+        built_key=$(program_key "$(git rev-parse 'HEAD^{tree}')")
+    else
+        step "replay: the tree was changed: this program is not kept"
+    fi
+}
+# Only after a pass. The note goes first and comes back last: cut short, nothing is taken.
+keep_program() {
+    [ -n "$built_key" ] || return 0
+    rm -f "$kept.key"
+    mv -f "$logs/$n.merged" "$kept" &&
+        { echo "$built_key"; echo "program $(git hash-object --no-filters "$kept")"; } >"$kept.key.new" &&
+        mv -f "$kept.key.new" "$kept.key" ||
+        { step "replay: could not keep the merged program"; return 0; }
+    step "replay: the merged program is kept for the next gate"
+}
+# The memory the fold beside the cargo steps asks for, in MB: the compile takes some 13 GB
 # and the fold 9 (#2696, measured here), and 8 GB stay for the rest of the machine.
 fold_min_mb=${AGENT_FLEET_GATE_FOLD_MIN_MB:-30720}
 # The memory available now, in MB; nothing where it cannot be read.
@@ -660,12 +865,12 @@ start_fold() {
     [ -n "$based" ] || return 0
     based=
     from=$(now)
-    front cargo build -q || fail "cannot build the merge result for the replay"
+    build build -q
     step "replay: building the merged program took $(($(now) - from))s"
-    cp target/debug/agent-fleet "$logs/$n.merged" || fail "cannot copy the merge result's program"
+    copy_merged
     step "replay: the fold starts"
     side fold "$logs/$n.merged" api replay "$AGENT_FLEET_REPLAY_DB" \
-        --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
+        --against "$base_program" --days "${AGENT_FLEET_REPLAY_DAYS:-7}"
 }
 
 skip=
@@ -697,27 +902,25 @@ else
         step "the board page changed: WebKit, $runs run(s), beside the cargo steps"
         side webkit sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit"
     fi
-    # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
-    # compiles the tests.
-    build clippy --all-targets -- -D warnings
-    # In the chain of builds, not beside it: with WebKit beside, two builds at once took more
-    # memory than the machine often has free.
+    # Both programs of the replay first, so that the fold runs beside clippy, the compile and the
+    # tests and is not the last to end. In the chain of builds, not beside it: with WebKit beside,
+    # two builds at once took more memory than the machine often has free. Short of memory, the
+    # merged program is built and the fold started after the compile of the tests.
     if replay_wanted; then
         prepare_old
-        from=$(now)
-        build_base
-        step "replay: building the base tip took $(($(now) - from))s"
+        base_ready
         based=1
-        # Beside the compile where the memory holds both, so that the fold is not the last to end;
-        # else after it, beside the tests.
         free=$(free_mb)
         if [ "${free:-0}" -ge "$fold_min_mb" ]; then
-            step "replay: ${free:-0} MB available: the fold runs beside the compile"
+            step "replay: ${free:-0} MB available: the fold runs beside the other steps"
             start_fold
         else
             step "replay: ${free:-0} MB available, under $fold_min_mb: the fold starts after the compile"
         fi
     fi
+    # No `cargo build` before these: `cargo test` builds the binary too, and alone it does that while
+    # it compiles the tests. The first red stops the fold.
+    build clippy --all-targets -- -D warnings
     if [ "${AGENT_FLEET_GATE_FULL:-}" = 1 ]; then
         step "whole suite: AGENT_FLEET_GATE_FULL is set"
         run_tests
@@ -773,12 +976,12 @@ if replay_wanted; then
         prepare_old
         from=$(now)
         front cargo build -q || fail "cannot build the merge result for the replay"
-        build_base
-        step "replay: building the base tip took $(($(now) - from))s"
+        copy_merged
+        base_ready
         from=$(now)
         folded=0
         out=$(target/debug/agent-fleet api replay "$AGENT_FLEET_REPLAY_DB" \
-            --against "$old/target/debug/agent-fleet" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) ||
+            --against "$base_program" --days "${AGENT_FLEET_REPLAY_DAYS:-7}" 2>&1) ||
             folded=$?
         echo "$out"
         step "replay: folding the log both ways took $(($(now) - from))s"
@@ -824,6 +1027,7 @@ if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
     git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
     echo "MERGE GATE: REPLAY SKIPPED: this changes the reducer or the event types and AGENT_FLEET_REPLAY_DB is not set, so nothing checked how the event log folds" >&2
 fi
+keep_program
 rm -f "$logs/$n."*.rc "$logs/$n."*.side.log
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"

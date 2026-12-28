@@ -165,6 +165,21 @@ async fn ack_shown(ctx: &Ctx, me: &Actor) -> Result<()> {
 fn tell_to(s: &State, agent: &str) -> Result<String> {
     if agent == COORDINATOR {
         if s.coordinator().is_none() {
+            if s.new_chat_refused(chrono::Utc::now()) {
+                bail!("not sent: {}", crate::state::AWAY_NEW_REFUSED);
+            }
+            // The coordinator's chat asks before it has taken the role (#2227).
+            let asking = s.agents.values().any(|a| {
+                a.state == AgentState::Blocked && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+            }) || s
+                .hosts
+                .values()
+                .any(|h| h.away.as_deref() == Some(crate::state::AWAY_NEW_CHAT));
+            if asking {
+                bail!(
+                    "not sent: the new coordinator waits for the person's yes in its chat in T3 Code and has not taken the role yet; tell again once it has"
+                );
+            }
             bail!(
                 "nobody holds the coordinator role: no agent that is up declared root-coordinator (`agent-fleet role me root-coordinator`)"
             );
@@ -186,6 +201,31 @@ fn tell_to(s: &State, agent: &str) -> Result<String> {
         bail!("{agent} is not up; nothing would deliver the message (see `agent-fleet ps`)");
     }
     Ok(agent.into())
+}
+
+/// `tell peer:<hub>/<name>`: this hub sends it over its link and says whether the other one
+/// took it. Never spooled: with no link it is refused.
+async fn tell_peer(
+    ctx: &Ctx,
+    to: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    answers: Option<&str>,
+) -> Result<()> {
+    let body = serde_json::json!({
+        "actor": ctx.me().await?,
+        "project": ctx.cli.project,
+        "to": to,
+        "kind": kind,
+        "ref": reference,
+        "text": text,
+        "answers": answers,
+    });
+    let sent = ctx.client()?.post_json("/peer/tell", &body).await?;
+    let id = sent["id"].as_str().unwrap_or_default();
+    println!("msg.sent {id}: {to} has it on its hub; `agent-fleet sent` shows how far it gets");
+    Ok(())
 }
 
 /// What `tell <short name>` says when an agent of another hub by that name told `me`: the tell
@@ -529,6 +569,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         text,
         force,
         goal,
+        answers,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -545,6 +586,15 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     }
     // `-`: from the standard input, for words that must not pass through a shell (#2192).
     let text = crate::cli::chat::words_or_stdin(text.join(" "))?;
+    if crate::agent_id::peer_of(agent).is_some() {
+        if goal.is_some() || *force {
+            bail!("--goal and --force do not go to another hub");
+        }
+        return tell_peer(ctx, agent, kind, reference, &text, answers.as_deref()).await;
+    }
+    if answers.is_some() {
+        bail!("--answers goes with a tell to another hub");
+    }
     if agent == event::BOARD_ACTOR {
         return answer_board(ctx, kind, reference, &text).await;
     }
@@ -624,6 +674,13 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .recipient(&to)
         .and_then(|r| state.agents.get(r))
         .is_some_and(|a| a.pane.as_deref().is_some_and(crate::mux::taken_pane));
+    // The seated chat at a question or a request of its own (#2227).
+    let chat_asks = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| {
+            a.state == AgentState::Blocked && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+        });
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
     // Before the tell: a GO whose goal is refused is not sent.
@@ -809,7 +866,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if let Some(note) = note {
         eprintln!("agent-fleet: {note}");
     }
-    if busy {
+    if chat_asks {
+        println!(
+            "queued: {} waits for the person's answer or yes in its chat in T3 Code; sent into the chat once that is at rest ({waiting} pending)",
+            short(agent)
+        );
+    } else if busy {
         let how = if recipient_chat {
             "sent into its chat once that is at rest"
         } else if recipient_queues {
@@ -1097,6 +1159,15 @@ mod tests {
         assert!(err(tell_to(&s, "agent:h/s/w9:p1")).contains("is not up"));
         assert!(err(tell_to(&s, "w9:p1")).contains("no agent named"));
         assert!(err(tell_to(&s, COORDINATOR)).contains("nobody holds the coordinator role"));
+        // A chat that asks before it has taken the role: the sender reads that (#2227).
+        up(&mut s, "agent:h/s/seat");
+        let seat = s.agents.get_mut("agent:h/s/seat").unwrap();
+        seat.pane = Some(crate::mux::SEAT_PANE.into());
+        assert!(err(tell_to(&s, COORDINATOR)).contains("nobody holds"));
+        let seat = s.agents.get_mut("agent:h/s/seat").unwrap();
+        seat.state = AgentState::Blocked;
+        assert!(err(tell_to(&s, COORDINATOR)).contains("waits for the person's yes"));
+        s.agents.remove("agent:h/s/seat");
         up(&mut s, "agent:h/s/w1:p1");
         assert_eq!(tell_to(&s, "agent:h/s/w1:p1").unwrap(), "agent:h/s/w1:p1");
         assert_eq!(tell_to(&s, "w1:p1").unwrap(), "agent:h/s/w1:p1");

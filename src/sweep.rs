@@ -22,6 +22,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 pub(crate) mod fetch_left;
+pub(crate) mod handover;
 pub(crate) mod images;
 mod keep;
 pub(crate) mod leftover;
@@ -156,12 +157,34 @@ pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[
 /// mtime shifts as files land beside it and proves nothing. `None` when neither reads.
 pub fn made_at(tree: &str) -> Option<SystemTime> {
     let gd = crate::scan::worktree_gitdir(tree)?;
+    #[cfg(test)]
+    if let Ok(m) = std::fs::metadata(gd.join(MADE_LONG_AGO)) {
+        return m.modified().ok();
+    }
     std::fs::metadata(&gd).ok()?.created().ok().or_else(|| {
         std::fs::metadata(gd.join("commondir"))
             .ok()?
             .modified()
             .ok()
     })
+}
+
+#[cfg(test)]
+const MADE_LONG_AGO: &str = "made-long-ago";
+
+/// For a fixture that writes its history in the past: a directory's birth cannot be set.
+#[cfg(test)]
+pub(crate) fn made_long_ago(tree: &std::path::Path) {
+    let days = Duration::from_secs(30 * 24 * 3600);
+    made_then(tree, SystemTime::now() - days);
+}
+
+/// The same for a tree made at `at`: the time of the mark's file.
+#[cfg(test)]
+pub(crate) fn made_then(tree: &std::path::Path, at: SystemTime) {
+    let gd = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+    let mark = std::fs::File::create(gd.join(MADE_LONG_AGO)).unwrap();
+    mark.set_modified(at).unwrap();
 }
 
 /// The stretch `agent` was last up: from its latest answered spawn's landing to `now` while it
@@ -2001,7 +2024,7 @@ const SCRATCH_MIN_DEPTH: usize = 4;
 
 /// Whether `m` (an lstat) is a real directory of this user that no one else may write in: no
 /// other user can then rename or replace it, or anything in a path made only of such dirs.
-fn private_dir(m: &std::fs::Metadata) -> bool {
+pub(crate) fn private_dir(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: getuid only reads the process's real user id.
     m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.permissions().mode() & 0o022 == 0
@@ -2147,13 +2170,14 @@ async fn judge_or_prove(
     prover: &mut proof::Prover,
     pr_head: PrHead,
 ) -> Result<String, Keep> {
-    match judge_clone(dir, pad, pr_head).await {
-        Err(why) if why == Keep::work(IGNORED) => {}
+    let why = match judge_clone(dir, pad, pr_head).await {
+        // A submodule's too, worded under its name.
+        Err(why) if why.to_string().ends_with(IGNORED) => why,
         judged => return judged,
-    }
+    };
     let verdict = prover.judge(dir, &BTreeSet::new()).await;
     if verdict.fails.is_some() {
-        return Err(Keep::work(IGNORED).seen_now(&verdict.line()));
+        return Err(why.seen_now(&verdict.line()));
     }
     Ok(ask(dir, &["rev-parse", "HEAD"]).await?.trim().to_string())
 }
@@ -2205,7 +2229,7 @@ async fn scratch_merge(dir: &Path) -> Result<bool, Keep> {
 /// own `modules/`, clean, pushed, with no stash and no commit only a reflog holds, and no
 /// other module in there. Any other layout keeps the clone: each has a place of its own for
 /// unique work. `Err` names what keeps it.
-async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
+async fn judge_submodules(dir: &Path, checkout: Option<&Path>) -> Result<(), Keep> {
     let modules = dir.join(".git/modules");
     let home = std::fs::canonicalize(&modules).ok();
     let mut checked_out = BTreeSet::new();
@@ -2217,7 +2241,9 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
                 return Err(Keep::unproven("an unreadable index entry"));
             };
             let name = at.join(path);
-            let gitdir = judge_submodule(&dir.join(&name), home.as_deref())
+            let sub = dir.join(&name);
+            let theirs = checkout.map(|c| (c.join(&name), dir));
+            let gitdir = judge_submodule(&sub, home.as_deref(), theirs)
                 .await
                 .map_err(|why| why.within(&format!("submodule {}: ", name.display())))?;
             checked_out.insert(gitdir);
@@ -2253,8 +2279,14 @@ async fn judge_submodules(dir: &Path) -> Result<(), Keep> {
 }
 
 /// The git dir of the submodule checked out at `sub`, when it is the standard layout under
-/// `modules` and holds no unique work.
-async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, Keep> {
+/// `modules` and holds no unique work. Its ignored files are compared with `theirs`, the same
+/// submodule of a connected checkout and the clone it may not lie in (#2567); without one they
+/// keep it.
+async fn judge_submodule(
+    sub: &Path,
+    modules: Option<&Path>,
+    theirs: Option<(PathBuf, &Path)>,
+) -> Result<PathBuf, Keep> {
     match std::fs::symlink_metadata(sub.join(".git")) {
         Ok(m) if m.is_file() => {}
         Ok(m) if m.is_dir() => return Err(Keep::plain("keeps its git dir in its checkout")),
@@ -2270,7 +2302,11 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
     if scratchpad::in_progress(&gitdir) {
         return Err(Keep::work(Phrase::Rebase.text()));
     }
-    only_build_output_ignored(sub, Phrase::Uncommitted).await?;
+    // Changes are listed before ignored files: this one says there are only those.
+    let ignored = match only_build_output_ignored(sub, Phrase::Uncommitted).await {
+        Err(why) if why == Keep::work(IGNORED) => true,
+        other => other.map(|()| false)?,
+    };
     let on = ask(sub, &["branch", "-r", "--contains", "HEAD"]).await?;
     if on.trim().is_empty() {
         return Err(Keep::work(Phrase::Unpushed.text()));
@@ -2288,6 +2324,20 @@ async fn judge_submodule(sub: &Path, modules: Option<&Path>) -> Result<PathBuf, 
     ];
     if ask(sub, &ahead).await?.trim() != "0" {
         return Err(Keep::work(Phrase::Reflog.text()));
+    }
+    if ignored {
+        let same = theirs.and_then(|(theirs, clone)| {
+            let theirs = std::fs::canonicalize(theirs).ok()?;
+            let outside = !theirs.starts_with(std::fs::canonicalize(clone).ok()?);
+            (outside && theirs.join(".git").exists()).then_some(theirs)
+        });
+        let Some(same) = same else {
+            return Err(Keep::work(IGNORED));
+        };
+        if let Some(why) = proof::compare_ignored(sub, &same).await.1 {
+            // Names and how they compare, never what is in them.
+            return Err(Keep::work(IGNORED).seen_now(&why));
+        }
     }
     Ok(gitdir)
 }
@@ -2334,7 +2384,7 @@ async fn judge_clone(dir: &Path, pad: Option<&Path>, pr_head: PrHead) -> Result<
         ));
     }
     // Before the clone's own status, which would call a submodule's work the clone's.
-    judge_submodules(dir).await?;
+    judge_submodules(dir, None).await?;
     only_build_output_ignored(dir, Phrase::Dirty).await?;
     if !ask(dir, &["stash", "list"]).await?.trim().is_empty() {
         return Err(Keep::work("has a stash"));
@@ -4110,6 +4160,12 @@ mod tests {
         s.agents
             .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
         assert_eq!(claim(&s, "h", &t, None, now), None, "long before the spawn");
+        let at = now - chrono::Duration::hours(3);
+        s.spawns
+            .insert("p".into(), landed(spawn_of("agent:h/s/x-1", at), at));
+        s.agents
+            .insert_away("agent:h/s/x-1".into(), now - chrono::Duration::hours(1));
+        assert_eq!(claim(&s, "h", &t, None, now), None, "made after its end");
         let s = State::default();
         assert_eq!(
             claim(&s, "h", &t, None, now),

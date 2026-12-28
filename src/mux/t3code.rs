@@ -412,7 +412,7 @@ impl T3Code {
         title: &str,
         model: &str,
         message: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let projects = self.pages("t3_project_list", json!({}), "projects").await?;
         let project = projects
             .iter()
@@ -432,7 +432,8 @@ impl T3Code {
             "modelSelection": { "instanceId": "claudeAgent", "model": model },
             "message": message,
         });
-        self.tool("t3_thread_launch", args).await.map(drop)
+        let launched = self.tool("t3_thread_launch", args).await?;
+        Ok(launched["threadId"].as_str().map(str::to_string))
     }
 
     pub fn describe(&self) -> String {
@@ -827,10 +828,22 @@ impl T3Code {
                 "idle" | "done"
             )
         };
-        if waiting == Some(false) && pending == Some(0) && at_rest(listed) && at_rest(read) {
-            Question::Clear
-        } else {
-            Question::Unread
+        if !(waiting == Some(false) && pending == Some(0) && at_rest(listed) && at_rest(read)) {
+            return Question::Unread;
+        }
+        // After a restart of the app a queued message stays unrun while the chat is at rest,
+        // and runs, beside the new one, on the next send. Only the queue says it: a read's
+        // `recentRuns` holds the newest run alone (seen on 0.1.17).
+        // A queue that cannot be read is held the same way, so that a T3 Code with no such tool
+        // is said and not only silent.
+        let queue = json!({"action": "list", "threadId": thread});
+        let queue = self.tool("t3_queue", queue).await;
+        match queue
+            .ok()
+            .and_then(|q| q["items"].as_array().map(Vec::is_empty))
+        {
+            Some(true) => Question::Clear,
+            _ => Question::Queued,
         }
     }
 

@@ -112,6 +112,15 @@ fn setup(t: &Path) -> (PathBuf, String) {
         .unwrap()
         .success();
     assert!(ok);
+    // The toolchain the kept program of the replay is noted with.
+    let ok = Command::new("sh")
+        .args(["-c", "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg("#!/bin/sh\n[ \"${FAKE_RUSTC-}\" = none ] || echo \"rustc ${FAKE_RUSTC:-1}\"\n")
+        .arg(bin.join("rustc"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
     std::fs::write(t.join("list"), guards("guard_tests").join("\n") + "\n").unwrap();
     (work, head)
 }
@@ -1191,13 +1200,14 @@ fn a_file_of_another_system_asks_for_no_test_of_its_own() {
         "macos" => "src/platform/linux.rs",
         _ => "src/platform/macos.rs",
     };
-    let (ok, out, err, args) = short_gate(&base, &[(other, A_TEST)], &[], &[]);
+    let seen = [("FAKE_SEEN", "mac: none, a test's own file")];
+    let (ok, out, err, args) = short_gate(&base, &[(other, A_TEST)], &seen, &[]);
     assert!(ok, "{out}{err}");
     assert!(out.contains("is of another system"), "{out}");
     assert!(!out.contains("whole suite: "), "{out}");
     assert!(!args.contains("--bins"), "{args}");
     let tools = [("src/platform/tools.rs", A_TEST)];
-    let (ok, out, err, _) = short_gate(&base, &tools, &[], &[]);
+    let (ok, out, err, _) = short_gate(&base, &tools, &seen, &[]);
     assert!(ok, "{out}{err}");
     let said = "whole suite: src/platform/tools.rs has tests and none is named platform::tools::";
     assert!(out.contains(said), "{out}");
@@ -1415,7 +1425,7 @@ fn a_red_step_refuses_and_leaves_nothing_running_beside_it() {
 fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
     for whole in [false, true] {
         for (min, said, early) in [
-            ("0", "the fold runs beside the compile", true),
+            ("0", "the fold runs beside the other steps", true),
             ("999999999", "the fold starts after the compile", false),
         ] {
             let mut env = vec![
@@ -1432,6 +1442,8 @@ fn the_fold_runs_beside_the_compile_where_the_memory_holds_both() {
             let at = |line: &str| out.find(line).unwrap_or_else(|| panic!("{line}: {out}"));
             let compile = at("merge gate: cargo test --no-run");
             assert_eq!(at("replay: the fold starts") < compile, early, "{out}");
+            let clippy = at("merge gate: cargo clippy");
+            assert_eq!(at("replay: the fold starts") < clippy, early, "{out}");
             at("replay: building the merged program took");
             at("replay: folding the log both ways took");
         }
@@ -1445,6 +1457,7 @@ fn a_fold_beside_the_compile_is_stopped_by_a_red_step_and_still_refuses() {
     let beside = ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0");
     let waits = "while [ ! -s \"$FAKE_CARGO_LOG.pid\" ]; do sleep 0.1; done; exit 101";
     for red in [
+        ("FAKE_CLIPPY", waits),
         ("FAKE_COMPILE", waits),
         ("FAKE_CARGO_FAIL", "test --no-fail-fast"),
     ] {
@@ -1487,4 +1500,347 @@ fn a_term_to_the_gate_alone_ends_it_at_once_with_its_steps() {
     for pid in [container, front] {
         assert!(!runs_still(&pid.unwrap()), "{out}{err}");
     }
+}
+
+/// A PR of the reducer as the head of #7: (the checkout, its head, the base tip).
+fn reducer_pr(t: &Path) -> (PathBuf, String, String) {
+    let (work, _) = setup(t);
+    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(&work, "src/state.rs", "x");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    (work, head, tip)
+}
+
+/// With memory to spare both programs are built before clippy, so that the fold runs beside every
+/// cargo step; short of it, the merged one after the compile. A red build of it blames the PR.
+#[test]
+fn both_programs_of_the_replay_are_built_first_when_the_memory_holds_the_fold() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let cargo = t.path().join("cargo.log.args");
+    for (min, order) in [
+        ("0", ["build -q", "build -q", "clippy", "test"]),
+        ("999999999", ["build -q", "clippy", "test", "build -q"]),
+    ] {
+        let _ = std::fs::remove_file(&cargo);
+        let env = [
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", min),
+        ];
+        let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+        assert!(ok, "{err}");
+        let ran = std::fs::read_to_string(&cargo).unwrap();
+        let at: Vec<&str> = ran
+            .lines()
+            .filter(|l| *l != "fmt --check")
+            .take(4)
+            .collect();
+        for (ran, meant) in at.iter().zip(order) {
+            assert!(ran.starts_with(meant), "{min}: {at:?}");
+        }
+    }
+    let env = [
+        ("AGENT_FLEET_REPLAY_DB", db),
+        ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ("FAKE_CARGO_FAIL", "build -q"),
+        // The base tip's build alone is let through.
+        ("FAKE_BASE", "FAKE_CARGO_FAIL=none"),
+    ];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(
+        !ok && err.contains("cargo build failed on the merge result"),
+        "{err}"
+    );
+}
+
+/// The merged program of a gate that passed is the next one's base program where its base is that
+/// very tree, built by the same toolchain in the same environment, and the file is the one noted.
+/// Anything else builds the base tip and says why; a red gate keeps nothing.
+#[test]
+fn the_kept_program_stands_for_the_base_only_where_everything_matches() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head, tip) = reducer_pr(t.path());
+    let db = t.path().join("events.db");
+    let db = db.to_str().unwrap();
+    let program = t.path().join("merge-gate.program");
+    let key = t.path().join("merge-gate.program.key");
+    let run = |base: &str, head: &str, more: &[(&str, &str)]| {
+        let mut env = vec![
+            ("AGENT_FLEET_REPLAY_DB", db),
+            ("AGENT_FLEET_GATE_FOLD_MIN_MB", "0"),
+        ];
+        env.extend_from_slice(more);
+        gate_output(t.path(), &work, head, base, &env)
+    };
+
+    // A red gate keeps nothing, nor does a build from a tree that was changed.
+    let differs = [("FAKE_REPLAY_EXIT", "1"), ("FAKE_REPLAY_SAYS", "no")];
+    let (ok, out, err) = run(&tip, &head, &differs);
+    assert!(!ok && !key.exists(), "{out}{err}");
+    let dirt = [("FAKE_BASE", "echo y >>../merge-gate.result/src/state.rs")];
+    let (ok, out, err) = run(&tip, &head, &dirt);
+    assert!(ok && !key.exists(), "{out}{err}");
+    assert!(out.contains("this program is not kept"), "{out}");
+
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && program.exists() && key.exists(), "{out}{err}");
+    assert!(out.contains("no program is kept: building"), "{out}");
+
+    // Main takes the PR: its tree is the one that was built. The next PR is on it.
+    git(&work, &["merge", "-q", "--no-ff", "--no-edit", "red"]);
+    let next_base = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "-q", "-b", "red2"]);
+    let next = commit(&work, "src/state.rs", "z");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red2:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let noted = (
+        std::fs::read(&program).unwrap(),
+        std::fs::read(&key).unwrap(),
+    );
+    let restore = || {
+        std::fs::write(&program, &noted.0).unwrap();
+        std::fs::write(&key, &noted.1).unwrap();
+    };
+
+    // Taken: the base tip is not built, which would fail here.
+    let (ok, out, err) = run(&next_base, &next, &[("FAKE_BASE", "exit 1")]);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("the base program is the kept one"), "{out}");
+
+    for (env, why) in [
+        (("FAKE_RUSTC", "2"), "differs in its toolchain"),
+        (("FAKE_RUSTC", "none"), "the toolchain cannot be read"),
+        (("RUSTFLAGS", "-Cdebuginfo=0"), "differs in its env"),
+    ] {
+        restore();
+        let (ok, out, err) = run(&next_base, &next, &[env]);
+        assert!(ok, "{out}{err}");
+        assert!(
+            out.contains(why) && out.contains("building the base tip took"),
+            "{out}"
+        );
+    }
+    restore();
+    let other_command = String::from_utf8_lossy(&noted.1).replace("cargo build", "cargo b");
+    std::fs::write(&key, other_command).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(ok && out.contains("differs in its command"), "{out}{err}");
+    restore();
+    let mut other = noted.0.clone();
+    other.extend_from_slice(b"# touched\n");
+    std::fs::write(&program, other).unwrap();
+    let (ok, out, err) = run(&next_base, &next, &[]);
+    assert!(
+        ok && out.contains("not the one that was noted"),
+        "{out}{err}"
+    );
+    // Another tree: the note is of the merge result, not of the tip before it.
+    restore();
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    let (ok, out, err) = run(&tip, &head, &[]);
+    assert!(ok && out.contains("differs in its tree"), "{out}{err}");
+}
+
+/// `merge-gate.sh --owes <args>` in `dir` (#2836): whether it passed, and what it said.
+fn owes(dir: &Path, base: &str, args: &[&str]) -> (bool, String) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/merge-gate.sh");
+    let out = Command::new("sh")
+        .arg(script)
+        .arg("--owes")
+        .args(args)
+        .current_dir(dir)
+        .env("AGENT_FLEET_MERGE_BASE", base)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    (out.status.success(), said.into_owned())
+}
+
+/// The lines `said` asks, in the table's order.
+fn asked(said: &str) -> Vec<&str> {
+    said.lines()
+        .filter_map(|l| l.split_once(": asked by ").map(|(name, _)| name))
+        .collect()
+}
+
+/// Each row of the table asks where its file has such a line, and is silent where it has none.
+#[test]
+fn each_row_of_what_a_change_owes_asks_where_it_should_and_is_silent_elsewhere() {
+    const DOCS: &[&str] = &["onboarding", "documents"];
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("docs/fleet.example.toml", "a = 1", DOCS),
+        ("src/a.rs", "    #[arg(long)]", DOCS),
+        ("src/a.rs", "fn f() {}", &[]),
+        (
+            "src/fleet_config.rs",
+            "    pub quiet: bool,",
+            &["onboarding", "documents", "roll back"],
+        ),
+        ("src/fleet_config/machine.rs", "fn f() {}", &[]),
+        ("agents/coordinator.md", "Ask.", &["onboarding", "analyses"]),
+        (
+            "src/cli/onboard/run.rs",
+            "say(\"Pick a merge mode\");",
+            &["diagram", "documents"],
+        ),
+        ("src/setup.rs", "let a = 1;", &[]),
+        (
+            "web/src/A.tsx",
+            "<b>Waiting for you</b>",
+            &["diagram", "documents"],
+        ),
+        ("web/src/a.ts", "const a = 1;", &[]),
+        ("src/stats.rs", "fn f() {}", &["statistics"]),
+        (
+            "src/state/pr.rs",
+            "Known::PrState(e) => {}",
+            &["statistics"],
+        ),
+        ("src/state.rs", "fn f() {}", &[]),
+        ("src/decide.rs", "fn f() {}", &["analyses"]),
+        ("schema/agent-fleet.schema.json", "{}", &["roll back"]),
+        ("src/a.rs", "#[serde(default)]", &["roll back"]),
+        ("src/retire.rs", "fn refuse_it() {}", &["removed later"]),
+        ("src/retire.rs", "fn f() {}", &[]),
+        ("src/platform/linux.rs", "fn f() {}", &["mac"]),
+        ("tests/a.rs", "#[arg(long)]", &[]),
+        ("src/fleet_config/tests.rs", "    pub a: u8,", &[]),
+        ("docs/GUIDE.md", "words", &[]),
+    ];
+    let t = tempfile::tempdir().unwrap();
+    git(t.path(), &["init", "-q", "-b", "main"]);
+    let base = commit(t.path(), "base.txt", "1");
+    for (file, line, want) in cases {
+        git(t.path(), &["checkout", "-q", "-B", "change", &base]);
+        std::fs::create_dir_all(t.path().join(file).parent().unwrap()).unwrap();
+        commit(t.path(), file, &format!("{line}\n"));
+        std::fs::write(t.path().join("body"), "").unwrap();
+        // Without a body: what is owed, and nothing refused.
+        let (ok, said) = owes(t.path(), &base, &[]);
+        assert!(ok, "{file} {line}: {said}");
+        assert_eq!(asked(&said), *want, "{file} {line}: {said}");
+    }
+    // For a plan, by the paths alone.
+    let (ok, said) = owes(t.path(), &base, &["src/retire.rs", "docs/GUIDE.md"]);
+    assert!(ok, "{said}");
+    assert_eq!(asked(&said), ["removed later"], "{said}");
+}
+
+#[test]
+fn a_line_that_is_missing_empty_or_none_without_a_reason_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    git(t.path(), &["init", "-q", "-b", "main"]);
+    let base = commit(t.path(), "base.txt", "1");
+    std::fs::create_dir_all(t.path().join("src")).unwrap();
+    commit(t.path(), "src/stats.rs", "fn f() {}\n");
+    let body = t.path().join("body");
+    let run = |text: &str| {
+        std::fs::write(&body, text).unwrap();
+        owes(t.path(), &base, &["--body", body.to_str().unwrap()])
+    };
+    for (text, why) in [
+        ("", "no line"),
+        ("Statistics, diagram: none.", "no line"),
+        ("statistics:", "an empty line"),
+        ("statistics: none", "none with no reason"),
+        ("- **Statistics:** none.\r", "none with no reason"),
+        // One good line does not stand for a bare one.
+        (
+            "statistics: none, no count\nStatistics: none.",
+            "none with no reason",
+        ),
+    ] {
+        let (ok, said) = run(text);
+        assert!(
+            !ok && said.contains(&format!("statistics: {why}")),
+            "{text}: {said}"
+        );
+    }
+    for text in [
+        "statistics: none, no count reads it",
+        "Statistics: none; no event is touched.",
+        "- **Statistics**: the wait of a PR, from the release",
+        "## Part 1\n- Statistics: none; a.\n## Part 2\n- Statistics: none; b.",
+    ] {
+        let (ok, said) = run(text);
+        assert!(ok, "{text}: {said}");
+    }
+}
+
+#[test]
+fn the_gate_refuses_a_body_without_its_lines_before_anything_is_built() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    let head = pr_that_writes(&work, "src/stats.rs");
+    let tip = git(&work, &["rev-parse", "HEAD"]);
+    let (ok, err) = gate(t.path(), &work, &head, &tip);
+    assert!(!ok && err.contains("statistics: no line"), "{err}");
+    assert!(!t.path().join("cargo.log.args").exists(), "{err}");
+    let env = [("FAKE_VIEW_EXIT", "1")];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(!ok && err.contains("cannot read the body of #7"), "{err}");
+    let env = [("FAKE_SEEN", "statistics: none, no number changes")];
+    let (ok, err) = gate_with(t.path(), &work, &head, &tip, &env);
+    assert!(ok, "{err}");
+}
+
+/// Git names a diff's files from the root, so a run by hand in a folder must look there too.
+#[test]
+fn what_is_owed_is_the_same_from_a_folder_of_the_repository() {
+    let t = tempfile::tempdir().unwrap();
+    git(t.path(), &["init", "-q", "-b", "main"]);
+    let base = commit(t.path(), "base.txt", "1");
+    for d in ["src", "web"] {
+        std::fs::create_dir(t.path().join(d)).unwrap();
+    }
+    commit(t.path(), "src/retire.rs", "fn refuse_it() {}\n");
+    let (ok, said) = owes(&t.path().join("web"), &base, &[]);
+    assert!(ok, "{said}");
+    assert_eq!(asked(&said), ["removed later"], "{said}");
+}
+
+/// A batch blames a PR only for a refusal that holds `tripped on the merge result`.
+#[test]
+fn a_stack_refused_for_a_body_names_its_pr_in_words_a_batch_blames_by() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, _) = setup(t.path());
+    let base = git(&work, &["rev-parse", "main"]);
+    let mut tip = base.clone();
+    let mut stack = Vec::new();
+    for (n, file) in [(7, "c.txt"), (8, "src/stats.rs")] {
+        git(&work, &["checkout", "-q", "-B", "s", "main"]);
+        std::fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
+        let head = commit(&work, file, "x");
+        let to = format!("s:refs/pull/{n}/head");
+        git(&work, &["push", "-q", "-f", "origin", &to]);
+        git(&work, &["checkout", "-q", "main"]);
+        let tree = git(&work, &["merge-tree", "--write-tree", &tip, &head]);
+        tip = git(&work, &["commit-tree", &tree, "-p", &tip, "-m", "batch"]);
+        stack.push(format!("{n}:{head}"));
+    }
+    let stack = stack.join(" ");
+    let env = [("AGENT_FLEET_MERGE_STACK", stack.as_str())];
+    let (ok, err) = gate_with(t.path(), &work, &tip, &base, &env);
+    assert!(!ok, "{err}");
+    assert!(
+        err.contains("what #8 owes tripped on the merge result"),
+        "{err}"
+    );
+    assert!(!err.contains("#7"), "{err}");
 }

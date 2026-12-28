@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use chrono::{DateTime, TimeDelta, Utc};
+
 use super::*;
 
 const AGENT: &str = "agent:h/s/t-1";
@@ -17,6 +19,8 @@ struct Fx {
     exe: HashMap<u32, String>,
     owner: HashMap<u32, u32>,
     listening: Option<Vec<Listening>>,
+    /// The mount namespace of a process that is not in this host's.
+    mounts: HashMap<u32, Option<String>>,
 }
 
 fn words(all: &[&str]) -> Vec<String> {
@@ -48,6 +52,7 @@ impl Fx {
             exe: HashMap::new(),
             owner: HashMap::new(),
             listening: None,
+            mounts: HashMap::new(),
         };
         let socket = format!("{scratch}/t/s.sock");
         fx.add(
@@ -94,7 +99,12 @@ impl Fx {
         };
         let owner = |pid| self.owner.get(&pid).copied();
         let listening = |_| self.listening.clone();
+        let mounts = |pid| {
+            let other = self.mounts.get(&pid).cloned();
+            other.unwrap_or_else(|| Some("mnt:[1]".into()))
+        };
         let look = Look {
+            mounts: &mounts,
             argv: &argv,
             environ: &environ,
             exe: &exe,
@@ -343,6 +353,151 @@ fn only_a_retired_agents_reparented_server_is_looked_at() {
     }
 }
 
+/// A removal of `agent`, asked at `gone` of the life that began at `up`.
+fn removal(
+    agent: &str,
+    up: Option<DateTime<Utc>>,
+    gone: DateTime<Utc>,
+) -> crate::retire_state::Retire {
+    let request = serde_json::from_value(serde_json::json!({ "agent": agent, "host": "h" }));
+    let life = up.map(|t| ulid::Ulid::from_datetime(t.into()).to_string());
+    crate::retire_state::Retire::requested(
+        request.unwrap(),
+        "human:p".into(),
+        "p".into(),
+        gone,
+        life,
+    )
+    .answered(crate::event::RetireOutcome::Retired)
+}
+
+fn hours(n: i64) -> DateTime<Utc> {
+    Utc::now() + TimeDelta::hours(n)
+}
+
+impl Fx {
+    /// The same server standing at `/`, its agent's life known and its scratch removed.
+    fn at_root() -> Self {
+        let mut fx = Self::new();
+        std::fs::remove_dir_all(fx.base.join("s/t-1")).unwrap();
+        fx.procs.0.get_mut(&10).unwrap().cwd = Some("/".into());
+        fx.state
+            .retires
+            .insert("r1".into(), removal(AGENT, Some(hours(-1)), hours(1)));
+        fx
+    }
+}
+
+#[test]
+fn a_server_at_the_root_is_its_agents_by_its_socket_once_the_scratch_is_gone() {
+    let fx = Fx::at_root();
+    assert_eq!(fx.ended(), [10, 11, 12]);
+    // Another agent's held copy, of a name that begins the same, says nothing of this one.
+    std::fs::create_dir_all(fx.base.join(".held/s/t-10@1")).unwrap();
+    assert_eq!(fx.ended(), [10, 11, 12]);
+}
+
+#[test]
+fn a_server_at_the_root_stays_on_any_doubt() {
+    type Change = fn(&mut Fx);
+    let cases: [(&str, Change, &str); 9] = [
+        (
+            "it started before that life",
+            |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(-2)),
+            "within that agent's life",
+        ),
+        (
+            "it started after the retire",
+            |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(2)),
+            "within that agent's life",
+        ),
+        (
+            "the agent was not up when the retire was asked",
+            |f| {
+                f.state
+                    .retires
+                    .insert("r1".into(), removal(AGENT, None, hours(1)));
+            },
+            "within that agent's life",
+        ),
+        (
+            "it is in another mount namespace",
+            |f| {
+                f.mounts.insert(10, Some("mnt:[2]".into()));
+            },
+            "file system",
+        ),
+        (
+            "its mount namespace cannot be read",
+            |f| {
+                f.mounts.insert(10, None);
+            },
+            "file system",
+        ),
+        (
+            "the scratch folder stands",
+            |f| std::fs::create_dir_all(f.base.join("s/t-1")).unwrap(),
+            "still stands",
+        ),
+        (
+            "a held copy stands",
+            |f| std::fs::create_dir_all(f.base.join(".held/s/t-1@5")).unwrap(),
+            "held copy",
+        ),
+        (
+            "only a held copy's note stands",
+            |f| {
+                std::fs::create_dir_all(f.base.join(".held/s")).unwrap();
+                std::fs::write(f.base.join(".held/s/t-1@5.from"), "x").unwrap();
+            },
+            "held copy",
+        ),
+        (
+            "the held copies cannot be listed",
+            |f| std::fs::write(f.base.join(".held"), "x").unwrap(),
+            "cannot be listed",
+        ),
+    ];
+    for (name, change, why) in cases {
+        let mut fx = Fx::at_root();
+        change(&mut fx);
+        match fx.judged().as_slice() {
+            [(10, _, Verdict::Kept(said))] => assert!(said.contains(why), "{name}: {said}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Not looked at at all: a socket elsewhere, and a server standing anywhere else.
+    let cases: [(&str, Change); 3] = [
+        ("its socket is elsewhere", |f| {
+            f.listening.as_mut().unwrap()[0].path = "/tmp/tmux-1000/default".into();
+        }),
+        ("it stands in /tmp", |f| {
+            f.procs.0.get_mut(&10).unwrap().cwd = Some("/tmp".into());
+        }),
+        ("where it stands cannot be read", |f| {
+            f.procs.0.get_mut(&10).unwrap().cwd = None;
+        }),
+    ];
+    for (name, change) in cases {
+        let mut fx = Fx::at_root();
+        change(&mut fx);
+        assert!(fx.judged().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_scratch_folder_that_cannot_be_read_is_not_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("s"),
+        "a file where the session's folder would be",
+    )
+    .unwrap();
+    let at = dir.path().join("s/t-1");
+    let why = gone(&at.to_string_lossy()).unwrap_err();
+    assert!(why.contains("cannot be read"), "{why}");
+}
+
 /// Real tmux servers on sockets of their own, ended with the test.
 struct Servers(Vec<PathBuf>);
 
@@ -355,8 +510,12 @@ impl Servers {
     }
 
     fn run(socket: &std::path::Path, args: &[&str]) -> String {
+        Self::run_in(socket.parent().unwrap(), socket, args)
+    }
+
+    fn run_in(folder: &std::path::Path, socket: &std::path::Path, args: &[&str]) -> String {
         let out = Self::tmux(socket)
-            .current_dir(socket.parent().unwrap())
+            .current_dir(folder)
             .env("SHELL", "/bin/sh")
             .args(args)
             .output()
@@ -369,6 +528,16 @@ impl Servers {
     /// A server in the scratch of `name` under `base`: a login shell, and a stand-in whose
     /// script lies there.
     fn start(&mut self, base: &std::path::Path, name: &str) -> (PathBuf, u32) {
+        self.start_in(base, name, &base.join("s").join(name))
+    }
+
+    /// `start`, the server standing in `folder`.
+    fn start_in(
+        &mut self,
+        base: &std::path::Path,
+        name: &str,
+        folder: &std::path::Path,
+    ) -> (PathBuf, u32) {
         let dir = base.join("s").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("claude");
@@ -379,7 +548,7 @@ impl Servers {
         std::os::unix::fs::symlink("/bin/bash", &link).unwrap();
         let socket = dir.join("s");
         self.0.push(socket.clone());
-        Self::run(&socket, &["new-session", "-d"]);
+        Self::run_in(folder, &socket, &["new-session", "-d"]);
         // Two words, so that tmux runs them as they are, under no `sh -c`.
         let script = script.to_str().unwrap();
         let link = link.to_str().unwrap();
@@ -465,4 +634,75 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
     );
     drop(client.stdin.take());
     client.wait().unwrap();
+}
+
+/// A server that stands at `/` goes by its socket, once nothing is left of its scratch.
+#[tokio::test]
+async fn a_real_server_at_the_root_is_ended_and_one_with_a_held_copy_stays() {
+    if crate::platform::listening(std::process::id()).is_none() {
+        return; // Where the system does not tell sockets, every server stays.
+    }
+    if std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(crate::scan::real(&dir.path().to_string_lossy()));
+    let mut servers = Servers(Vec::new());
+    let root = std::path::Path::new("/");
+    let mut view = crate::host::View::default();
+    for name in ["t-1", "t-2"] {
+        let agent = format!("agent:h/s/{name}");
+        let removed = removal(&agent, Some(hours(-1)), hours(1));
+        view.state.retires.insert(name.into(), removed);
+    }
+    let (_, left) = servers.start_in(&base, "t-1", root);
+    let _ends = Ends(left);
+    let (_, stays) = servers.start_in(&base, "t-2", root);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let procs = Procs::read();
+    assert_eq!(procs.0[&left].cwd.as_deref(), Some("/"));
+    let under = procs.tree(left);
+    // As a retire leaves them: one scratch removed, the other moved aside, socket and all.
+    std::fs::remove_dir_all(base.join("s/t-1")).unwrap();
+    let held = base.join(".held/s/t-2@1");
+    std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+    std::fs::rename(base.join("s/t-2"), &held).unwrap();
+    servers.0.push(held.join("s"));
+
+    let view = Arc::new(view);
+    for _ in 0..20 {
+        stop(view.clone(), "h", "s", &base, &Procs::read()).await;
+        if !crate::scan::alive(left) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    for pid in under {
+        assert!(!crate::scan::alive(pid), "pid {pid} of the server at /");
+    }
+    assert!(
+        crate::scan::alive(stays),
+        "a held copy of its scratch stands"
+    );
+}
+
+/// Ends a server this test started whose socket is removed, should the rule not have.
+struct Ends(u32);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if crate::scan::alive(self.0) {
+            // SAFETY: a signal to a server this test started.
+            unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+        }
+    }
 }

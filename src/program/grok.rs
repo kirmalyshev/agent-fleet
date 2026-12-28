@@ -15,6 +15,7 @@ pub(crate) const GROK: &str = "grok";
 
 pub(super) const PROGRAM: Program = Program {
     kind: GROK,
+    title: "Grok",
     process: GROK,
     offered: Offer::Alone,
     queues_input: false,
@@ -24,6 +25,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    typed: None,
     newline: Some("\x1b\r"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),

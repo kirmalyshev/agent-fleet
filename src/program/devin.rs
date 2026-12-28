@@ -16,6 +16,7 @@ use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const DEVIN: Program = Program {
     kind: "devin",
+    title: "Devin",
     process: "devin",
     offered: Offer::Rules,
     queues_input: false,
@@ -25,6 +26,7 @@ pub(super) const DEVIN: Program = Program {
     cache_dir: Some("devin"),
     ends_turn_with: Some(StuckCause::RateLimit),
     turn_prompt: None,
+    typed: None,
     newline: None,
     screen: ProgramScreen {
         blocking: None,
