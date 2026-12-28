@@ -1834,7 +1834,10 @@ never changes the rules of its own check.
   (`review.posted`) of N agents, none the PR's author nor the lead who wrote the `READY`, at the
   head or at a sha the head is carried from. The refusal says how many are missing and who has
   read. The fleet still starts one reviewer; the others are started by hand
-  (`agent-fleet spawn <repo> --reviews <n>`). `--skip-review` waives it as it does the review.
+  (`agent-fleet spawn <repo> --reviews <repo>#<n> --name <name>`); `review-posted` tells such a
+  one that its post is recorded. A new `READY` that opens a new review drops the extra readers'
+  posts, also after a clean merge of the base: they read again. `--skip-review` waives it as it
+  does the review.
 - `one_more_for = ["<glob>", ...]`: one reader more where the PR changes such a path (`*` is any
   run of characters).
 
@@ -1861,8 +1864,8 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
 - A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
   agent's, whose question names the full 40-hex head. It holds over clean merges of
-  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The
-  hub keeps an answer a day after the asker read it: later the merge asks again.
+  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The answer to a merge card, and a withdrawal with the operator's words, stay while
+  the PR is open (`ask.answered`).
 - A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)
   marks the change under `visible` and is never a yes: what is said in chat decides nothing, the
   press on the board does. One withdrawn with no answer leaves no mark: the lead took back its

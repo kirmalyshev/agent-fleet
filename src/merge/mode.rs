@@ -19,7 +19,13 @@ const RULE: &str = "merge approval";
 pub(super) async fn again(a: &Ask<'_>, base: &str, admitted: &Config) -> Result<Config> {
     match config(a.gh, a.repo, base, a.machine).await {
         Ok(now) => Ok(now),
-        Err(e) if admitted.mode.is_some() => Err(e),
+        Err(e)
+            if admitted.mode.is_some()
+                || admitted.review.readers.is_some()
+                || !admitted.review.one_more_for.is_empty() =>
+        {
+            Err(e)
+        }
         Err(_) => Ok(admitted.clone()),
     }
 }
@@ -175,7 +181,7 @@ pub(super) async fn hold(
         }
         Some(Card { yes: None, .. }) => bail!("#{n}: the operator has not answered its card yet"),
         None => bail!(
-            "#{n}: this merge needs the operator's yes at {head}, and none is on record (one is kept a day after it was read). Raise {card}"
+            "#{n}: this merge needs the operator's yes at {head}, and none is on record. Raise {card}"
         ),
     }
 }

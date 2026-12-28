@@ -1362,6 +1362,16 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         let text = show(&f);
         also.push(text.ok_or_else(|| anyhow!("[review] also: git show {base}:.agent-fleet/{f}"))?);
     }
+    // With no base file the working tree's own counts, as for the brief.
+    if at_base_src.is_none()
+        && let Some(d) = cfg_dir.as_deref().filter(|d| Some(*d) != machine)
+        && let Ok(src) = std::fs::read_to_string(d.join("fleet.toml"))
+        && let Some(f) = of(&src)?
+    {
+        let f = d.join(f);
+        let text = std::fs::read_to_string(&f);
+        also.push(text.with_context(|| format!("read [review] also {f:?}"))?);
+    }
     Ok((
         Repo {
             cfg,
@@ -4473,6 +4483,35 @@ mod tests {
         sh(&co, &["fetch", "-q", "origin"]);
         let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
         assert!(e.contains("review_brief: git show"), "{e}");
+    }
+
+    /// #2823: the machine's `also` and the base's both count, and a missing one is said.
+    #[test]
+    fn review_also_of_both_files_is_read_and_a_missing_one_is_said() {
+        let d = tempfile::tempdir().unwrap();
+        let (co, machine) = (d.path().join("co"), d.path().join("machine"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), "[review]\nalso = \"mine.md\"\n").unwrap();
+        std::fs::write(machine.join("mine.md"), "of the machine").unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let toml = format!("{TOML}\n[review]\nalso = \"theirs.md\"\n");
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let push = || {
+            sh(&co, &["add", "."]);
+            sh(&co, &["commit", "-q", "-m", "review"]);
+            sh(&co, &["push", "-q", "origin", "main"]);
+            sh(&co, &["fetch", "-q", "origin"]);
+        };
+        push();
+        let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
+        assert!(e.contains("[review] also: git show"), "{e}");
+        std::fs::write(co.join(".agent-fleet/theirs.md"), "of the base").unwrap();
+        push();
+        let (repo, _) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(repo.also, ["of the machine", "of the base"]);
     }
 
     #[test]

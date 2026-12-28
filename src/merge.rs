@@ -5199,6 +5199,94 @@ prefix = \"s-\"
         }
     }
 
+    /// #2823: the author and the lead who wrote READY are no readers; a post at a sha the head
+    /// is carried from is one; a lead names a second reviewer and its post counts while the
+    /// lead's READY stands.
+    #[tokio::test]
+    async fn who_counts_as_a_reader() {
+        let under = |n: u32| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\nreaders = {n}\n"));
+            f
+        };
+        let (a, b, dv) = ("agent:h/s/rv-a", "agent:h/s/rv-b", "agent:h/s/dv-7");
+        let post = |state: &mut crate::state::State, by: &str, sha: &str| {
+            let body = crate::event::Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            });
+            apply_agent(state, by, body);
+        };
+        let name = |state: &mut crate::state::State, reviewer: &str| {
+            let body = crate::event::Known::ReviewerNamed(crate::event::ReviewerNamed {
+                repo: "o/r".into(),
+                pr: 7,
+                reviewer: reviewer.into(),
+            });
+            apply_agent(state, "agent:h/s/root", body);
+        };
+
+        let mut state = verdict_state(H);
+        apply_agent(&mut state, dv, tell(dv, "READY", &format!("o/r#7 {H}")));
+        apply_lead_verdict(&mut state, crate::event::Verdict::Ready, H);
+        let lead = verdict("o/r", 7, Some(&state)).unwrap().1.to_string();
+        post(&mut state, dv, H);
+        post(&mut state, &lead, H);
+        let f = under(1);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("read by nobody"), "{e}");
+        assert!(e.contains("--reviews o/r#7 --name rv7-reader1"), "{e}");
+
+        name(&mut state, a);
+        post(&mut state, a, H);
+        name(&mut state, b);
+        post(&mut state, b, H);
+        let f = under(2);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+
+        let f = under(1);
+        let co = pair(&f);
+        let (h, x) = approved_at_x(&f, &co, &|co| {
+            sh(co, &["merge", "-q", "--no-edit", "main"]);
+        });
+        let mut state = verdict_state(&h);
+        post(&mut state, a, &x);
+        let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+    }
+
+    #[test]
+    fn a_repositorys_readers_do_not_lower_the_machines() {
+        let machine = machine_config_of("[review]\nreaders = 2\n", "o/r").unwrap();
+        let both = of_base("[review]\nreaders = 1\n", &machine).unwrap();
+        assert_eq!(both.review.readers, Some(2));
+    }
+
+    /// #2823: a no on a merge card is not forgotten while the PR is open.
+    #[tokio::test]
+    async fn a_refused_merge_card_still_holds_25_hours_later() {
+        let f = Fake::new();
+        let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+        f.put(
+            "fleet.toml",
+            &format!("{kept}[merge]\nmode = \"visible\"\n"),
+        );
+        let mut state = with_card(verdict_state(H), H, false, "merge approval");
+        let later = serde_json::json!({"id": "a3", "v": 1, "ts": "2026-12-02T01:00:00Z",
+            "project": "p", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+            "type": "ask.raised", "data": {"question": "Another?"}});
+        state.apply(&serde_json::from_value(later).unwrap());
+        assert!(state.asks.contains_key("a1"), "the refused card is kept");
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("was not an approval"), "{e}");
+    }
+
     /// #2823: a card withdrawn with the operator's words marks a visible change; one the lead
     /// withdrew by itself leaves nothing.
     #[tokio::test]

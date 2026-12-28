@@ -76,7 +76,9 @@ pub(super) async fn hold(
         false => read.iter().copied().collect::<Vec<_>>().join(", "),
     };
     bail!(
-        "#{n}: {} more posted review(s) needed at {head}, {need} in all ([review]); read by {have}. Start one more reader: `agent-fleet spawn {repo} --reviews {n}`; it ends with `agent-fleet review-posted`",
-        need - read.len()
+        "#{n}: {} more posted review(s) needed at {head}, {need} in all ([review]); read by {have}. Start one more reader: `agent-fleet spawn {repo} --reviews {} --name rv{n}-reader{}`; it ends with `agent-fleet review-posted`",
+        need - read.len(),
+        crate::forge::pr_name(repo, n),
+        read.len() + 1
     );
 }
