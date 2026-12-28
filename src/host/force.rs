@@ -619,6 +619,30 @@ mod tests {
         assert!(!marked(dir.path(), "01NEVERWRITTEN"));
     }
 
+    /// The replacement's brief carries the role its predecessor had (#2823).
+    #[tokio::test]
+    async fn a_handover_gives_a_goal_leads_text_unless_it_leads_the_repository() {
+        for (standing, role) in [(false, "role: goal lead"), (true, "role: project lead")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = lead(dir.path(), &Case::default()).await;
+            if standing {
+                let declared = Known::LeadDeclared(LeadDeclared {
+                    host: "h".into(),
+                    leads: vec![DeclaredLead {
+                        repo: "o/r".into(),
+                        agent: LEAD.into(),
+                        profile: "sonnet".into(),
+                        brief: "b.md".into(),
+                    }],
+                });
+                put(&host, by(&host_actor().id, declared), 100).await;
+            }
+            host.force_handovers().await;
+            let brief = replacements(&host).remove(0).1.request.brief;
+            assert!(brief.contains(role), "{brief}");
+        }
+    }
+
     /// A person types after the request: no replacement is started. Then one types while the
     /// replacement starts: the old pane is not closed, and the lead above hears why.
     #[tokio::test]

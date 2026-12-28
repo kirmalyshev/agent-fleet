@@ -773,9 +773,12 @@ impl Here<'_> {
             handoff_request(state, &cfg, &cfg_dir, sp, to, extra, title, self.config_dir)?;
         canonicalize_worktree_at_writer(&mut req, self.host);
         if let Some(level) = req.level {
+            // Its predecessor's lead goes over to it, so the predecessor is who is asked about.
+            let standing = crate::roles::standing(state, &req.repo, &sp.request.agent);
             req.brief = crate::roles::with_role(
                 req.brief,
                 level,
+                standing,
                 self.config_dir,
                 Some(checkout.as_path()),
             )?;

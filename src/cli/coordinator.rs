@@ -2488,5 +2488,6 @@ fn rules_text(
         },
     };
     let brief = crate::setup::with_card_rule(crate::brief::brief_body(&brief).to_string());
-    crate::roles::with_role(brief, level, Some(dir), checkout.as_deref())
+    let standing = matches!(role, RoleName::ProjectLead);
+    crate::roles::with_role(brief, level, standing, Some(dir), checkout.as_deref())
 }

@@ -183,9 +183,16 @@ pub fn leave_out(dir: &Path, name: &str, why: &str, by: &str, at: &str) -> Resul
 /// Writes the present text over each copy in `dir` that is byte for byte a text once shipped,
 /// so that nothing of the person's is in it (#2823), and returns one line for each.
 pub fn renew(dir: &Path) -> Vec<String> {
+    renew_of(&TEXTS, dir)
+}
+
+fn renew_of(texts: &[Text], dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    for copy in stale(dir).into_iter().filter(|s| s.behind == Behind::Old) {
-        let Some(text) = TEXTS.iter().find(|t| t.name == copy.name) else {
+    for copy in stale_of(texts, dir)
+        .into_iter()
+        .filter(|s| s.behind == Behind::Old)
+    {
+        let Some(text) = texts.iter().find(|t| t.name == copy.name) else {
             continue;
         };
         let tmp = copy.path.with_extension("renewing");
@@ -227,9 +234,13 @@ pub fn copies(dir: &Path) -> Vec<(&'static str, bool, usize)> {
 /// The copies in the config dir that are behind or do not read. A missing one is not: the
 /// shipped text is used for it.
 pub fn stale(dir: &Path) -> Vec<Stale> {
+    stale_of(&TEXTS, dir)
+}
+
+fn stale_of(texts: &[Text], dir: &Path) -> Vec<Stale> {
     // A list that does not read leaves nothing out: the passages are named again.
     let left = left_outs(dir).unwrap_or_default();
-    TEXTS
+    texts
         .iter()
         .filter_map(|text| {
             let path = dir.join(text.name);
@@ -455,5 +466,24 @@ mod tests {
         let lines = copies(dir.path());
         assert_eq!((lines[0].0, lines[0].1), ("brief.md", false));
         assert!(lines[1].1 && lines[1].2 > 0, "{lines:?}");
+    }
+
+    #[test]
+    fn a_text_once_shipped_is_renewed_and_one_changed_byte_keeps_it() {
+        let history: &'static str = Box::leak(hash(b"old\n").into_boxed_str());
+        let texts = [Text {
+            name: "brief.md",
+            now: "new\n",
+            history,
+            after: "",
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("brief.md");
+        for (had, has) in [("old!\n", "old!\n"), ("old\n", "new\n")] {
+            std::fs::write(&copy, had).unwrap();
+            let said = renew_of(&texts, dir.path());
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), has);
+            assert_eq!(said.is_empty(), had == has, "{said:?}");
+        }
     }
 }
