@@ -417,6 +417,10 @@ one that is set, say. `doctor` names such a value, and `agent-fleet repo rules` 
 that this reading changed in your connected repositories, and from which file it now comes. It
 changes nothing ([PROTOCOL](PROTOCOL.md#fleettoml-per-key) has the whole rule).
 
+A repository with merge settings of its own needs the `gate` among them: one that stands only under
+the machine's `[merge]` runs there too, but does not stand for missing
+[required checks](#give-a-repository-a-check).
+
 A file that leaves lines out needs this version or a newer one on every machine that reads it.
 Version 0.1.10 and older take nothing from the machine's file for such a repository: see
 [before you go back](#before-you-go-back-to-an-older-version).
