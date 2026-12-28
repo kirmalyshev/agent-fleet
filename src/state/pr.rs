@@ -3824,6 +3824,7 @@ mod tests {
             Known::SpawnRequested(Box::new(SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: name.clone(),
                 agent: "agent:h/s/dv-7".into(),
                 host: "h".into(),
@@ -3872,6 +3873,7 @@ mod tests {
             Known::SpawnRequested(Box::new(SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: name.clone(),
                 agent: format!("agent:h/s/{name}"),
                 host: "h".into(),
@@ -3938,6 +3940,7 @@ mod tests {
             Known::SpawnRequested(Box::new(SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: name.clone(),
                 agent: reviewer.clone(),
                 host: "h".into(),

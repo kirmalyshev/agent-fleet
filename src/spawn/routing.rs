@@ -482,11 +482,13 @@ pub fn decide(
     // one with no profile of the class holds as it is; a reader is refused there. The default
     // rule that names no repository either keeps nothing: it gives the class's list instead.
     let mut classed = None;
+    let mut estimate_said = false;
     if o.profile.is_none() && !cfg.classes.is_empty() {
         let role = o.role.unwrap_or_else(|| Role::of(level, o.reviews));
         let class = role.class(o.estimate, &cfg.roles);
         let mut step = format!("role {}", word(role));
         if let Some(e) = o.estimate.filter(|_| role == Role::Implementer) {
+            estimate_said = true;
             step.push_str(&format!(", estimate {}", word(e)));
         }
         why.push(format!("{step}: class {}", word(class)));
@@ -521,6 +523,10 @@ pub fn decide(
                 word(class)
             ));
         }
+    }
+    // An estimate that chose nothing is kept beside its reason all the same.
+    if let Some(e) = o.estimate.filter(|_| !estimate_said) {
+        why.push(format!("estimate {}", word(e)));
     }
     if let Some(reason) = o.reason {
         why.push(format!("reason: {reason}"));
@@ -721,6 +727,26 @@ mod tests {
         let today = pick(&plain, &s, "x", Some(Estimate::Hard), None).unwrap();
         assert_eq!(today.profile, "big");
         assert!(!today.why.contains("class"), "{}", today.why);
+        let o = Overrides {
+            estimate: Some(Estimate::Hard),
+            reason: Some("on the fold"),
+            ..Default::default()
+        };
+        let why = decide(&plain, &issue("x", &[]), &o, &s, "h").unwrap().why;
+        assert!(why.contains("estimate hard; reason: on the fold"), "{why}");
+        let named = |profile| {
+            let o = Overrides {
+                profile,
+                estimate: Some(Estimate::Hard),
+                reason: Some("on the fold"),
+                ..Default::default()
+            };
+            let why = decide(&classed, &issue("x", &[]), &o, &s, "h").unwrap().why;
+            assert_eq!(why.matches("estimate hard").count(), 1, "{why}");
+            why
+        };
+        assert!(named(Some("mid")).contains("estimate hard; reason: on the fold"));
+        named(None);
         let ordinary = pick(&classed, &s, "x", None, None).unwrap();
         assert_eq!(ordinary.profile, "mid");
         assert!(ordinary.why.contains("class medium"), "{}", ordinary.why);
@@ -1421,6 +1447,7 @@ host = ["rule-a", "rule-b"]
         let req = SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "p".into(),
             agent: "agent:h/s/p".into(),
@@ -1517,6 +1544,7 @@ profile = "work"
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: id.into(),
                 agent: id.into(),
@@ -1716,6 +1744,7 @@ profile = ["devin", "codex", "agy"]
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: name.into(),
                 agent: id,

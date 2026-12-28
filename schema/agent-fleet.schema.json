@@ -4465,6 +4465,13 @@
               "description": "`owner/repo`; the host maps it to a checkout (`agent-fleet repo add`, `host --repo`).",
               "type": "string"
             },
+            "role": {
+              "description": "The role the agent was started in, where its level does not say it: a reader, an\nanalysis (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "session": {
               "description": "The herdr session it runs in.",
               "type": "string"
@@ -15018,6 +15025,13 @@
             "repo": {
               "description": "`owner/repo`; the host maps it to a checkout (`agent-fleet repo add`, `host --repo`).",
               "type": "string"
+            },
+            "role": {
+              "description": "The role the agent was started in, where its level does not say it: a reader, an\nanalysis (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "session": {
               "description": "The herdr session it runs in.",
