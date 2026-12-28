@@ -335,10 +335,11 @@ pub(crate) enum Cmd {
     },
     /// The agent-fleet instances on this machine and the hub each one uses.
     Instances,
-    /// Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir
-    /// (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent
-    /// program on PATH and one default rule. Never overwrites an existing file. Lists the
-    /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
+    /// Write this machine's fleet.toml, brief.md, coordinator.md and rules.md (yours, for your own
+    /// rules) into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented
+    /// templates with a profile for each agent program on PATH and one default rule. Never
+    /// overwrites an existing file. Lists the user-level Claude and Codex skills that drive
+    /// terminals (herdr, tmux, cmux).
     Init,
     /// From the installed program to a working board: writes the settings, starts the hub and
     /// the host in panes, connects a repository, starts the coordinator and opens the board.
@@ -407,8 +408,8 @@ pub(crate) enum Cmd {
         again: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
-    /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
+    /// (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each
+    /// connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
     /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
     /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
