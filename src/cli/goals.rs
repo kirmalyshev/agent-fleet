@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::cli::writes;
 use crate::event::{MAX_REACHED, over_goal_limit};
 use crate::state::{Answers, Asked, Goal, GoalPhase};
 use crate::*;
@@ -470,6 +471,14 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         let of = (changes.clone(), corrects.clone());
         return decide(ctx, note, said, of, *new_project).await;
     }
+    if let GoalCmd::Check {
+        goal,
+        version,
+        seen,
+    } = cmd
+    {
+        return writes::goal_check(ctx, &goal_id(goal), *version, seen.as_deref()).await;
+    }
     if let GoalCmd::Before { goal, before } = cmd {
         let body = Known::GoalOrdered(GoalOrdered {
             goal: goal_id(goal),
@@ -625,7 +634,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalWaitAdded(wait))
         }
-        GoalCmd::Before { .. } => unreachable!("written above"),
+        GoalCmd::Before { .. } | GoalCmd::Check { .. } => unreachable!("written above"),
         GoalCmd::Waited { wait } => {
             let goal = (state.goals.iter())
                 .find(|(_, g)| g.waits.contains_key(wait))

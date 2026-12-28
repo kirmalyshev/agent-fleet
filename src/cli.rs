@@ -1622,6 +1622,14 @@ pub(crate) enum GoalCmd {
     },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
+    /// Say a proposed goal is fit for the person's yes: the lead of its project, not its own.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Check {
+        goal: String,
+        version: u32,
+        /// What you saw (at most 500 characters).
+        seen: Option<String>,
+    },
     /// One line on where the goal stands: its lead.
     Said {
         goal: String,

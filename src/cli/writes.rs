@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 
 use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, projects, too_long};
-use crate::event::{Actor, ActorKind, Envelope, Known, ProjectLead};
+use crate::event::{Actor, ActorKind, Envelope, GoalChecked, Known, ProjectLead};
 use crate::presence::Life;
-use crate::state::{State, is_lead_level};
+use crate::state::{GoalPhase, State, is_lead_level};
 use crate::writers;
 
 /// The writer and the state a command is checked against. Not spooled: what cannot be checked
@@ -95,7 +95,7 @@ fn lead_ended(state: &State, me: &Actor, agent: &str, project: &str) -> Result<P
 
 fn may_name_leads(state: &State, me: &Actor) -> Result<()> {
     if !root(state, me) {
-        bail!("only the coordinator names who leads a project; the person does it on the board");
+        bail!("only the coordinator names who leads a project");
     }
     Ok(())
 }
@@ -130,6 +130,64 @@ pub(crate) async fn project_lead(
     };
     send(ctx, Envelope::new(me, project, Known::ProjectLead(body))).await?;
     println!("lead.project: {said}");
+    Ok(())
+}
+
+/// What `goal check` writes: the version that stands, by the goal's one checker, once.
+fn checked(
+    state: &State,
+    me: &Actor,
+    goal: &str,
+    version: u32,
+    seen: Option<&str>,
+) -> Result<GoalChecked> {
+    let Some(g) = state.goals.get(goal) else {
+        bail!("no {goal}");
+    };
+    let Some(lead) = state.project_lead(&g.project) else {
+        bail!(
+            "nobody is named to lead `{}`, so nobody checks {goal}",
+            g.project
+        );
+    };
+    let Some(checker) = state.goal_checker(g) else {
+        bail!("{lead} leads {goal} itself: nobody checks its own goal");
+    };
+    if me.kind != ActorKind::Agent || me.id != checker {
+        bail!("only {checker} checks {goal}");
+    }
+    if *g.phase() != GoalPhase::Proposed {
+        bail!("{goal} is not proposed: a check comes before the person's yes");
+    }
+    if version != g.words.version {
+        let now = g.words.version;
+        bail!("{goal} is at version {now}: read it again (`agent-fleet goals`)");
+    }
+    if (g.versions.last()).is_none_or(|v| v.checked.is_some()) {
+        bail!("version {version} of {goal} is checked already");
+    }
+    Ok(GoalChecked {
+        goal: goal.into(),
+        version,
+        words: seen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Into::into),
+    })
+}
+
+pub(crate) async fn goal_check(
+    ctx: &Ctx,
+    goal: &str,
+    version: u32,
+    seen: Option<&str>,
+) -> Result<()> {
+    writers::require("a goal's check")?;
+    let (me, state) = read(ctx).await?;
+    let body = checked(&state, &me, goal, version, seen)?;
+    let project = state.goals[goal].project.clone();
+    send(ctx, Envelope::new(me, project, Known::GoalChecked(body))).await?;
+    println!("goal.checked {goal}; it opens nothing, the person still says yes");
     Ok(())
 }
 
@@ -213,5 +271,34 @@ mod tests {
         assert!(named(WORKER, "p").contains("has no lead's role"));
         assert!(named("agent:h/s/nobody", "p").contains("knows no agent"));
         assert!(named(LEAD, "q").contains("a project `q`"));
+    }
+
+    #[test]
+    fn only_the_project_lead_checks_the_proposed_version_once() {
+        const TOP: &str = "agent:h/s/top";
+        let mut s = fleet();
+        let proposed = json!({"goal": "goal:b", "project": "p", "text": "t", "proposed": true});
+        says(&mut s, ROOT, known("goal.created", proposed));
+        let none = why(checked(&s, &agent(LEAD), "goal:b", 1, None));
+        assert!(none.contains("nobody is named"), "{none}");
+        let named = json!({"project": "p", "lead": TOP});
+        says(&mut s, ROOT, known("lead.project", named));
+
+        let other = why(checked(&s, &agent(ROOT), "goal:b", 1, None));
+        assert_eq!(other, format!("only {TOP} checks goal:b"));
+        let open = why(checked(&s, &agent(TOP), "goal:a", 1, None));
+        assert!(open.contains("not proposed"), "{open}");
+        let old = why(checked(&s, &agent(TOP), "goal:b", 2, None));
+        assert!(old.contains("is at version 1"), "{old}");
+
+        let body = checked(&s, &agent(TOP), "goal:b", 1, Some(" seen ")).unwrap();
+        says(&mut s, TOP, Known::GoalChecked(body));
+        let kept = s.goals["goal:b"].versions.last().unwrap();
+        assert_eq!(
+            kept.checked.as_ref().unwrap().words.as_deref(),
+            Some("seen")
+        );
+        let again = why(checked(&s, &agent(TOP), "goal:b", 1, None));
+        assert!(again.contains("checked already"), "{again}");
     }
 }
