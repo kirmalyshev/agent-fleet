@@ -1439,6 +1439,7 @@ mod tests {
             Known::SpawnRequested(Box::new(SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: "worker".into(),
                 agent: WORKER.into(),
                 host: "h".into(),

@@ -2878,6 +2878,10 @@ pub struct SpawnRequested {
     /// `expect`. Read now, written once every host reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<String>,
+    /// The role the agent was started in, where its level does not say it: a reader, an
+    /// analysis (#2823). Read now, written once every host reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Where an expected task duration came from.
@@ -4355,8 +4359,14 @@ mod tests {
             "branch": "b", "profile": "p", "brief": "x", "why": "w"
         });
         let s: SpawnRequested = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!((&s.class, &s.estimate), (&None, &None));
+        assert_eq!((&s.class, &s.estimate, &s.role), (&None, &None, &None));
         assert_eq!(serde_json::to_value(&s).unwrap(), old);
+        // A role this binary does not know is kept, never refused.
+        let mut new = old.clone();
+        new["role"] = serde_json::json!("a role of later");
+        let s: SpawnRequested = serde_json::from_value(new.clone()).unwrap();
+        assert_eq!(s.role.as_deref(), Some("a role of later"));
+        assert_eq!(serde_json::to_value(&s).unwrap(), new);
     }
 
     /// #2823: every kind is placed, and only these four wait.

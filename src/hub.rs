@@ -7053,6 +7053,7 @@ mod tests {
         SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
             host: "h".into(),

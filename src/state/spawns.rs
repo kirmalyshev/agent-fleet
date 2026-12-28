@@ -1128,6 +1128,7 @@ impl State {
         let request = SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             name: short(&d.agent).into(),
             agent: d.agent.clone(),
             host,

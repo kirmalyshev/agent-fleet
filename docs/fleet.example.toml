@@ -336,8 +336,9 @@ prefix = "o-"
 # for it. With it, a rule's list is cut to the class of the role: coordinator, project-lead,
 # reader, analysis = strong; goal-lead = medium; implementer by `spawn --estimate` (small = cheap,
 # ordinary = medium, hard = strong), none = medium. No fallback leaves the class. `[roles]`, also
-# in a repository's file, gives a role another class (a reader's only a higher one).
-# Every machine runs a build that knows these: an older one refuses the whole file.
+# in a repository's file, gives a role another class (a repository's file never lowers a reader's).
+# Set them only once every machine runs a build that knows them: an older one refuses the whole
+# file.
 # [classes]
 # strong = ["opus"]
 # medium = ["sonnet"]
