@@ -627,7 +627,7 @@ async fn a_real_left_over_server_is_ended_and_one_with_a_client_attached_stays()
         let agent = format!("agent:h/s/{name}");
         let ended = serde_json::json!({
             "request": { "agent": agent, "host": "h" }, "by": "human:p", "project": "p",
-            "since": Utc::now(),
+            "since": hours(1),
             "result": { "agent": agent, "ok": true, "outcome": "retired", "text": "t" } });
         view.state
             .retires
