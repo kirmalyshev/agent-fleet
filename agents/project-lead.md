@@ -10,3 +10,7 @@ requests are yours to keep.
 - For big work, or work on data or protection, a plan is written before any code, an agent that
   did not write it reads it, and you accept it.
 - After three rounds of reading on one change, you decide and write down why.
+- Starting an implementer, say how hard the work is: `agent-fleet spawn ... --estimate
+  small|ordinary|hard --reason "<why>"` (small and after a pattern that stands; ordinary; hard,
+  large, or on data or protection). Findings not mended after two rounds: start the next one a
+  class higher.
