@@ -707,9 +707,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     )
     .task(&task);
     let agent_id = agent.clone();
+    let (recorded_class, recorded_estimate) =
+        spawn::recorded(d.class, *estimate, crate::writers::WRITERS_ON);
     let req = SpawnRequested {
-        class: None,
-        estimate: None,
+        class: recorded_class,
+        estimate: recorded_estimate,
         name,
         agent,
         host: d.host.clone(),

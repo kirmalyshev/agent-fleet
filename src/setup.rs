@@ -428,6 +428,25 @@ pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
     Some(block.join("\n").trim_end().to_string())
 }
 
+/// The `[classes]` of a new `fleet.toml` (#2823): only of profiles of programs found here, and
+/// none without Claude Code's, whose three are the ones the roles are told by. Nothing until
+/// `on`: an older binary refuses the table (`writers::WRITERS_ON`).
+fn classes_toml(found: &[&str], on: bool) -> String {
+    if !on || !(found.is_empty() || found.contains(&"claude")) {
+        return String::new();
+    }
+    // Devin takes the default rule's turns beside sonnet, so it is of its class.
+    let devin = found.is_empty() || found.contains(&"devin");
+    let medium = if devin {
+        "\"sonnet\", \"devin\""
+    } else {
+        "\"sonnet\""
+    };
+    format!(
+        "\n# A model by role: see above.\n[classes]\nstrong = [\"opus\"]\nmedium = [{medium}]\ncheap = [\"haiku\"]\n"
+    )
+}
+
 /// Writes `fleet.toml`, `brief.md`, `coordinator.md` and `rules.md` into `dir`, each only if it
 /// does not exist yet.
 /// Returns each file and whether it was written.
@@ -435,7 +454,10 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut out = Vec::new();
     for (name, body) in [
-        ("fleet.toml", fleet_toml(found)),
+        (
+            "fleet.toml",
+            fleet_toml(found) + &classes_toml(found, crate::writers::WRITERS_ON),
+        ),
         ("brief.md", BRIEF.to_string()),
         ("coordinator.md", COORDINATOR.to_string()),
         (crate::roles::RULES, crate::roles::RULES_START.to_string()),
