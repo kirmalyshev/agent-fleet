@@ -469,7 +469,9 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     hubs('remove', 'a', 'e2e');
     const since = Date.now();
     await click('#back');
+    console.log(`step 11: the press on #back answered after ${Date.now() - since} ms`);
     await driver.switchContext('NATIVE_APP');
+    console.log(`step 11: the next driver command answered ${Date.now() - since} ms after the press`);
     try {
       const strip = await driver.$(STRIP);
       await strip.waitForDisplayed({timeout: 5000});
