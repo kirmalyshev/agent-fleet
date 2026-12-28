@@ -84,7 +84,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
   const actions = useActions();
   const [isOpen, setOpen] = useState(false);
   const {draft = '', files = []} = kept;
-  const item = board.inbox?.find(i => i.id === ask.id) ?? ({id: ask.id, ask: {}} as Item);
+  const item = board.inbox?.find(i => i.id === ask.id) ?? ({id: ask.id, ask: {by: ask.by, question: ask.question}} as Item);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} heading={ask.question} />;
   if (item.answer && !kept.isChanging && mine?.phase !== 'failed') {

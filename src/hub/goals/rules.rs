@@ -23,7 +23,8 @@ pub(crate) struct Rules {
     project: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<Mode>,
-    /// The repository's own `mode`, looser than the person's, so it is not taken.
+    /// The repository's own `mode`, looser than the person's, so it is not taken. Absent once the
+    /// machine's section for the repository has a mode: the person has answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     asked: Option<&'static str>,
     rows: Vec<Line>,
@@ -67,37 +68,23 @@ pub(super) fn connected(machine: &Path, project: &str) -> Option<(String, PathBu
     named.next().is_none().then_some(one)
 }
 
-/// What `slug`, checked out at `checkout`, merges by: its fleet.toml as the default branch has
-/// it (`origin/HEAD`, as of the last fetch) over the machine's.
+/// What `slug`, checked out at `checkout`, merges by, as [`crate::merge::rules::modes`] reads it.
 fn read(machine: &Path, project: &str, slug: &str, checkout: &Path) -> Result<Rules> {
-    let git = |args: &[&str]| crate::worktree::git(checkout, args);
-    let path = ".agent-fleet/fleet.toml";
-    let on_base = match git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
-        Some(base) => git(&["show", &format!("{base}:{path}")]),
-        None => std::fs::read_to_string(checkout.join(path)).ok(),
-    };
-    let theirs = on_base.filter(|s| !crate::fleet_config::is_addition(s));
-    let yours = crate::merge::machine_config(Some(machine), slug)?;
-    let (merge, asked) = match &theirs {
-        Some(src) => {
-            let asked = crate::merge::merge_table(src)?
-                .get("mode")
-                .and_then(toml::Value::as_str)
-                .map(MergeMode::of);
-            (crate::merge::of_base(src, &yours)?, asked)
-        }
-        None => (yours.clone(), None),
-    };
-    let mode = merge.mode().map(|held| Mode {
+    let modes = crate::merge::rules::modes(slug, checkout, machine)?;
+    if let Some(e) = modes.unread {
+        return Err(e.context(format!("{slug}'s .agent-fleet/fleet.toml")));
+    }
+    let held = modes.held.as_deref().map(MergeMode::of);
+    let mode = held.map(|held| Mode {
         word: word(held),
-        from: if yours.mode() == Some(held) {
+        from: if modes.yours.as_deref().map(MergeMode::of) == Some(held) {
             "yours"
         } else {
             "repository"
         },
     });
-    let asked = asked
-        .filter(|a| merge.mode().is_some_and(|held| *a < held))
+    let asked = (modes.theirs.as_deref().map(MergeMode::of))
+        .filter(|a| !modes.own && held.is_some_and(|held| *a < held))
         .map(word);
     let rows = (crate::decide::rows().iter())
         .map(|r| Line {
@@ -166,11 +153,29 @@ pub(crate) async fn get_rules(
 mod tests {
     use super::*;
 
+    fn git(dir: &Path, args: &[&str]) {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        assert!(
+            git.args(args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    }
+
+    /// A checkout with an origin whose default branch has `theirs`, and a working tree that says
+    /// something else.
     fn read_with(yours: &str, theirs: &str) -> Rules {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("co");
-        std::fs::create_dir_all(checkout.join(".agent-fleet")).unwrap();
-        std::fs::write(checkout.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let (origin, checkout) = (dir.path().join("origin"), dir.path().join("co"));
+        std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "rules"]);
+        git(dir.path(), &["clone", "-q", "origin", "co"]);
+        let working = "[merge]\nmode = \"never\"";
+        std::fs::write(checkout.join(".agent-fleet/fleet.toml"), working).unwrap();
         let yours = format!("{yours}\n[repos]\n\"o/shop\" = {:?}\n", checkout);
         std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
         let (slug, co) = connected(dir.path(), "shop").unwrap();
@@ -191,6 +196,14 @@ mod tests {
             Some(("ask", "repository"))
         );
         assert_eq!(got.asked, None);
+        // "Allow it" or "Keep mine" wrote the section: the box is not shown again.
+        for said in ["visible", "leads"] {
+            let yours =
+                format!("[merge]\nmode = \"visible\"\n[merge.repos.\"o/shop\"]\nmode = \"{said}\"");
+            let got = read_with(&yours, "[merge]\nmode = \"leads\"");
+            assert_eq!(got.asked, None, "{said}");
+            assert_eq!(got.mode.map(|m| (m.word, m.from)), Some((said, "yours")));
+        }
         let got = read_with("", "");
         assert_eq!((got.mode, got.asked, got.writes), (None, None, false));
         assert_eq!(got.rows.len(), crate::decide::rows().len());

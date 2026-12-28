@@ -176,7 +176,7 @@ test('rules the hub cannot read say the hub’s reason', () => {
     await tab.route('**/board/goals/rules?*', route => route.fulfill({status: 409, json: {error: 'fleet.toml: expected a table'}}));
     await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
     await tab.getByText('fleet.toml: expected a table. Asking again.', {exact: true}).waitFor();
-  });
+  }, /409/);
 });
 
 test('a long group shows five, and the rest on a press', () => {

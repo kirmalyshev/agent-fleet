@@ -91,7 +91,7 @@ test('a file alone answers in a lead’s place', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};
     board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents?', since: new Date().toISOString()}];
-    const posted: {answer: string}[] = [];
+    const posted: {answer: string; avoidable?: boolean}[] = [];
     await tab.route(/\/files\?name=/, route => route.fulfill({json: {file: 'a.txt', name: 'notes.txt', marker: '[file "notes.txt" af:a.txt]'}}));
     await tab.route('**/board/answer', route => (posted.push(route.request().postDataJSON()), route.fulfill({json: {}})));
     await tab.getByRole('button', {name: 'Answer it yourself'}).click();
@@ -106,6 +106,8 @@ test('a file alone answers in a lead’s place', () =>
     await tab.getByRole('button', {name: 'Send', exact: true}).click();
     await until(tab, () => posted.length === 1);
     assert.match(posted[0].answer, /notes\.txt/);
+    // No tick was shown, so the hub is told nothing of it.
+    assert.equal(posted[0].avoidable, undefined);
   }));
 
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';

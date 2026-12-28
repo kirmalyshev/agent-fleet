@@ -673,7 +673,7 @@ export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; ac
 export function useActions(onPressed?: (ask: string) => void): Actions {
   // The card folds at once; the hub saves the answer and holds it for Undo (#1269).
   const press = (item: Item, answer: string, approve: boolean, replaces = cardOf(item.id).isChanging ? item.answer?.answer : undefined, id = pressId(),
-    avoidable = takesTick(item.ask) ? tickOf(item, cardOf(item.id).avoidable) : undefined) => {
+    avoidable = takesTick(item.ask) && !cardOf(item.id).beside ? tickOf(item, cardOf(item.id).avoidable) : undefined) => {
     if (!answers.press({ask: item.id, press: id, answer, approve, replaces, avoidable})) return;
     // The card folds and what is below moves under the pointer: the second click of a double one must not answer it.
     movedAt = Date.now();
