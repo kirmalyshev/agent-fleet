@@ -69,18 +69,26 @@ struct Done {
     /// The `merge::UpdateFirst` lock: no gate ran, a due self-update goes first (#1468).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     update_first: Option<PathBuf>,
+    /// The base commit a green gate ran against (#2852); none from an older binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
 }
 
 impl Done {
-    fn of(ran: Result<()>) -> Self {
-        let Err(e) = ran else {
-            return Self::default();
-        };
-        Self {
-            update_first: e
-                .downcast_ref::<crate::merge::UpdateFirst>()
-                .map(|u| u.0.clone()),
-            error: Some(format!("{e:#}")),
+    /// `ran`: the base commit of a green gate.
+    fn of(ran: Result<String>) -> Self {
+        match ran {
+            Ok(base) => Self {
+                base: Some(base),
+                ..Self::default()
+            },
+            Err(e) => Self {
+                update_first: e
+                    .downcast_ref::<crate::merge::UpdateFirst>()
+                    .map(|u| u.0.clone()),
+                error: Some(format!("{e:#}")),
+                base: None,
+            },
         }
     }
 }
@@ -133,6 +141,25 @@ pub(crate) fn dir(data_dir: &Path, s: &Spec) -> PathBuf {
         s.head,
         flat(&s.base)
     ))
+}
+
+/// The base of the green result kept for this request, which `run` would take again;
+/// `Some(None)` where it names none. None: `run` takes no kept green result.
+pub(crate) fn kept_green(data_dir: &Path, spec: &Spec) -> Option<Option<String>> {
+    let dir = dir(data_dir, spec);
+    if read::<Spec>(&dir.join(SPEC))?.request != spec.request {
+        return None;
+    }
+    match look(&dir) {
+        Seen::Done(done) if done.error.is_none() => Some(done.base),
+        _ => None,
+    }
+}
+
+/// Drop a result [`kept_green`] found, so that `run` starts the gate again.
+pub(crate) fn forget(data_dir: &Path, spec: &Spec) {
+    // lint-allow(proof): this gate's own directory, and its job has ended.
+    let _ = std::fs::remove_dir_all(dir(data_dir, spec));
 }
 
 fn dirs(data_dir: &Path) -> Vec<PathBuf> {

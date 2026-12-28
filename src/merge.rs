@@ -158,6 +158,9 @@ fn verdict<'a>(
             {
                 why.push_str("; a lead's or the root's is lifted only by its writer or the root");
             }
+            why.push_str(&format!(
+                "; next: answer it, then its writer runs `agent-fleet verdict {key} READY <sha>`, after the time named"
+            ));
             Err(why)
         }
         VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
@@ -1492,7 +1495,8 @@ fn holder(lock: &Path) -> crate::event::MergeWait {
 /// The repository's gate, `<base tree>/<gate> <head>`. A checkout already on the base branch is
 /// proven and used in place; any other checkout only lends its git objects to a detached
 /// worktree of the base, so neither its branch nor its local edits can judge the PR.
-/// `stack`: `head` is a batch's stack of these `<pr>:<head>`. Ok is the end of its output.
+/// `stack`: `head` is a batch's stack of these `<pr>:<head>`. Ok is the end of its output and
+/// the base commit it ran against.
 async fn run_gate(
     a: &Ask<'_>,
     gate: &str,
@@ -1501,7 +1505,7 @@ async fn run_gate(
     stack: Option<&str>,
     say: &(dyn Fn(String) + Sync),
     on: &(dyn Fn(GateStep) + Sync),
-) -> Result<String> {
+) -> Result<(String, String)> {
     let checkout = (a.checkout)()?;
     let checkout = checkout
         .canonicalize()
@@ -1562,6 +1566,7 @@ async fn run_gate(
     ));
     let merge_pr = format!("{}#{}", a.repo, a.pr);
     // The fetched base tip, not the tree's HEAD: a checkout on the base branch may lag it.
+    let mut ran_on = String::new();
     let out = match git(
         &checkout,
         &["rev-parse", &format!("refs/remotes/origin/{base}")],
@@ -1569,6 +1574,7 @@ async fn run_gate(
     .await
     {
         Ok(base_sha) => {
+            ran_on.clone_from(&base_sha);
             gate_output(
                 &script,
                 &gate_root,
@@ -1627,11 +1633,14 @@ async fn run_gate(
             gate_root.display()
         ));
     }
-    Ok(said)
+    Ok((said, ran_on))
 }
 
-/// The gate of one `agent-fleet job-run` (#1412).
-pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
+/// The gate of one `agent-fleet job-run` (#1412): Ok is the base commit it ran against.
+pub(crate) async fn gate_job(
+    s: &crate::job::Spec,
+    on: &(dyn Fn(GateStep) + Sync),
+) -> Result<String> {
     let gh = crate::forge::program();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
@@ -1655,7 +1664,7 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
     };
     run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
         .await
-        .map(drop)
+        .map(|(_, ran_on)| ran_on)
 }
 
 /// Where the host runs a gate apart from itself: its data dir and the request it serves.
@@ -1691,6 +1700,20 @@ impl Detach<'_> {
             allow_pin_rewind: a.allow_pin_rewind.map(str::to_string),
             survives,
         };
+        // A kept result was proved against the base of then (#2852): a host that stopped before
+        // the merge may come back hours later. Where the base's tree moved since, or nothing
+        // names it, the gate runs again. A server's gate runs on its merge commit, which holds
+        // the base's tip and so names another job once the base moves.
+        if crate::forge::remote_of(a.repo).is_none()
+            && let Some(ran_on) = crate::job::kept_green(&self.host.cfg.data_dir, &spec)
+            && let Err(why) = still_covers(a, base, head, &spec.checkout, ran_on.as_deref()).await
+        {
+            say(format!(
+                "#{}: the gate's kept result does not cover {base} as it is now ({why:#}): the gate runs again",
+                a.pr
+            ));
+            crate::job::forget(&self.host.cfg.data_dir, &spec);
+        }
         // The same label `serve` guards this merge with.
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
         let update = update_lock(&spec.checkout).await?;
@@ -1711,6 +1734,22 @@ impl Detach<'_> {
         )
         .await
     }
+}
+
+/// Whether a gate that ran `head` against `ran_on` still covers its merge into `base`, by the
+/// question a batch asks. A result that names no base covers nothing.
+async fn still_covers(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    checkout: &Path,
+    ran_on: Option<&str>,
+) -> Result<()> {
+    let ran_on = ran_on.context("it names no base commit")?;
+    stack::Covered::of_gate(checkout, ran_on, head)
+        .await?
+        .holds(a, base, head)
+        .await
 }
 
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
@@ -2317,15 +2356,25 @@ pub(crate) async fn run_detaching(
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
     }
-    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
-    // stops the merge.
-    last_state(a)
-        .await
-        .and_then(|state| brake(a, state.as_ref()))
-        .map_err(|e| with_retry(e, a, pushed, &head))?;
-    // The mode as the base branch has it now (#2823), and the yes as the hub has it now.
+    // The mode as the base branch has it now (#2823).
     let latest = mode::again(a, &pr.base, &cfg.merge).await?;
-    let latest_state = last_state(a).await?;
+    // The last read before GitHub (#2714): a STOP or HOLD sent while the gate ran, or since,
+    // stops the merge, and so does a verdict or a READY that folded since they were judged
+    // above (#2852), as the road of an own server does. What was said of them is not repeated.
+    let latest_state = last_state(a)
+        .await
+        .map_err(|e| with_retry(e, a, pushed, &head))?;
+    brake(a, latest_state.as_ref()).map_err(|e| with_retry(e, a, pushed, &head))?;
+    let approved_sha = approved(
+        a,
+        latest_state.as_ref(),
+        &pr.base,
+        &head,
+        &mut proven,
+        &|_| {},
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
     mode::hold(
         a,
         &latest,
@@ -2334,6 +2383,15 @@ pub(crate) async fn run_detaching(
         &head,
         &mut proven,
         say,
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
+    review_gate(
+        a,
+        &approved_sha,
+        latest_state.as_ref(),
+        &cfg.review,
+        &|_| {},
     )
     .await
     .map_err(|e| with_retry(e, a, pushed, &head))?;
@@ -3248,6 +3306,145 @@ esac
             assert!(e.contains(says), "{e}");
             assert!(!f.calls().contains("pr merge"), "{}", f.calls());
         }
+    }
+
+    /// #2852: the labels, the base's CI and a batch are asked after the verdict and the review
+    /// were judged, and take up to minutes. What folds meanwhile stops the merge.
+    #[tokio::test]
+    async fn a_verdict_or_review_that_changes_after_it_was_judged_merges_nothing() {
+        type Read = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+        >;
+        for (clean, later, says) in [
+            (
+                verdict_state(H),
+                verdict_state_at(crate::event::Verdict::Changes, H),
+                "CHANGES",
+            ),
+            (verdict_state(H), worker_ready(H), "review at"),
+        ] {
+            let f = Fake::new();
+            // The read after the gate still answers clean; the last one does not.
+            let (first, asked) = (clean.clone(), std::sync::atomic::AtomicUsize::new(0));
+            let hub_now = move || {
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let s = if before { first.clone() } else { later.clone() };
+                Box::pin(async move { Some(s) }) as Read
+            };
+            let (r, _) = f
+                .run_inner(H, None, None, Some(&clean), Some(&hub_now))
+                .await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{e}");
+            assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+        }
+    }
+
+    /// #2852: a host that stopped between the gate and the merge comes back to the gate's kept
+    /// result. It counts only for the base it ran against; else a new job is started (which this
+    /// test binary does not run as `job-run`, so it says the gate did not start).
+    #[tokio::test]
+    async fn a_kept_gate_result_counts_only_for_the_base_it_ran_against() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, co) = (tmp.path(), tmp.path().join("repo"));
+        sh(root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        let origin = root.join("origin.git");
+        sh(root, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+        let commit = |file: &str| {
+            std::fs::write(co.join(file), file).unwrap();
+            sh(&co, &["add", file]);
+            sh(&co, &["commit", "-qm", file]);
+            sh(&co, &["rev-parse", "HEAD"])
+        };
+        let base = commit("base");
+        sh(&co, &["push", "-q", "origin", "HEAD:main"]);
+        sh(&co, &["checkout", "-qb", "pr"]);
+        let head = commit("pr");
+        sh(&co, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux: crate::mux::Mux::herdr(root.join("sock")),
+            replica: data.join("replica.db"),
+            data_dir: data.clone(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: Some(root.join("config")),
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client =
+            crate::client::Client::new("http://127.0.0.1:1", "t".into(), data.join("spool.jsonl"));
+        let store = crate::store::Store::open(&data.join("replica.db")).unwrap();
+        let host = crate::host::Host::new(cfg, client, store);
+        let checkout = || Ok(co.clone());
+        let a = Ask {
+            gh: "false",
+            repo: "o/r",
+            pr: 7,
+            sha: &head,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &Config::default(),
+            checkout: &checkout,
+            tick: Duration::ZERO,
+            gh_limit: crate::forge::LIMIT,
+        };
+        let on = |_| {};
+        let detach = Detach {
+            host: &host,
+            request: "r1",
+            on: &on,
+        };
+        let spec = crate::job::Spec {
+            request: "r1".into(),
+            checkout: co.clone(),
+            repo: "o/r".into(),
+            pr: 7,
+            base: "main".into(),
+            gate: "gate.sh".into(),
+            head: head.clone(),
+            allow_pin_rewind: None,
+            survives: false,
+        };
+        let dir = crate::job::dir(&data, &spec);
+        // What the job left, then the host's next look at it.
+        let kept = async |result: serde_json::Value| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+            std::fs::write(dir.join("result.json"), result.to_string()).unwrap();
+            let ran = detach.run_gate(&a, "gate.sh", "main", &head, &|_| {}).await;
+            ran.map_err(|e| format!("{e:#}"))
+        };
+        let again = |r: Result<(), String>| {
+            let e = r.expect_err("the old result was taken again");
+            assert!(e.contains("did not start"), "{e}");
+        };
+        assert_eq!(kept(json!({ "base": base })).await, Ok(()));
+        // A result that names no base is an older binary's: nothing says what it covers.
+        again(kept(json!({})).await);
+        // A red one stays the answer.
+        let red = kept(json!({ "error": "MERGE GATE FAILED" })).await;
+        assert_eq!(red, Err("MERGE GATE FAILED".to_string()));
+        // The base gets a commit that leaves its tree as it was: still covered.
+        sh(&co, &["checkout", "-q", "main"]);
+        sh(&co, &["commit", "-qm", "empty", "--allow-empty"]);
+        sh(&co, &["push", "-q", "origin", "HEAD:main"]);
+        assert_eq!(kept(json!({ "base": base })).await, Ok(()));
+        // And then one that changes it.
+        commit("other");
+        sh(&co, &["push", "-q", "origin", "HEAD:main"]);
+        again(kept(json!({ "base": base })).await);
     }
 
     /// Stops the process a test's gate left, however the test ends.
