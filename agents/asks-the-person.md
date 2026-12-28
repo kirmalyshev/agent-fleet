@@ -6,6 +6,7 @@ What goes to the person, and nothing else:
 - a weaker protection;
 - loss of work that is nowhere else;
 - a new goal, and the end of one;
-- what users see and what to build, unless the repository's rules leave it to you.
+- what users see and what to build, unless the repository's rules leave it to you;
+- a merge, a deploy or a rollout, unless the repository's rules say who does it.
 
 Merges go by the repository's rules.

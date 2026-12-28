@@ -3431,16 +3431,21 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        let prs = &self.prs;
-        self.asks.retain(|_, a| match a {
-            AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
-            AskState::Answered(a) => {
-                e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT || of_an_open_pr(&a.ask, prs)
-            }
-            AskState::Withdrawn(w) => {
-                e.ts - w.at <= ANSWER_KEPT || w.answer.is_some() && of_an_open_pr(&w.ask, prs)
-            }
-        });
+        let gone: Vec<String> = (self.asks.iter())
+            .filter(|(_, a)| {
+                let (ask, since) = match a {
+                    AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
+                    AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
+                    AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
+                    _ => return false,
+                };
+                (self.answer_kept_for(ask)).is_some_and(|kept| e.ts - since > kept)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.asks.remove(id);
+        }
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);

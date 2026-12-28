@@ -1491,8 +1491,9 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
         }
     }
     format!(
-        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own.",
-        crate::decide::suggested().join(", ")
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own. {}",
+        crate::decide::suggested().join(", "),
+        crate::decide::DEPLOY_NAMES
     )
 }
 
