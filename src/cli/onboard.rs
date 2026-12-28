@@ -21,6 +21,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 mod board;
 mod chat;
 mod closing;
+mod downgrade;
 mod made;
 mod merge_mode;
 mod proof;
@@ -35,6 +36,7 @@ mod last_words;
 mod stop;
 mod units;
 
+pub(crate) use downgrade::prepare_downgrade;
 pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 

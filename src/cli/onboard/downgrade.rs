@@ -1,0 +1,499 @@
+//! `agent-fleet prepare-downgrade` (#2823): what to do on this machine before its program goes
+//! back to a release that does not read what this one writes. It lists every step that applies;
+//! `--apply` does one of them, taking those keys out of the machine's fleet.toml, every other
+//! line and comment kept.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use toml::{Table, Value};
+
+use super::Ctx;
+use crate::fleet_config::MergeMode;
+
+/// The newest release that reads none of the keys.
+const OLDER: &str = "0.1.10";
+
+/// Whether the key at `path` is one an older release refuses the file for.
+fn refused(path: &[String]) -> bool {
+    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        p.as_slice(),
+        ["classes" | "roles" | "decide", ..]
+            | ["merge", "mode", ..]
+            | ["merge", "repos", _, "mode", ..]
+            | ["review", "also" | "readers" | "one_more_for", ..]
+            | ["tells", "quiet_to_leads", ..]
+            | ["coordinator", "force_lead_handover", ..]
+    )
+}
+
+/// The paths of the values `t` holds; an empty table is one.
+fn leaves(t: &Table, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    for (k, v) in t {
+        at.push(k.clone());
+        match v {
+            Value::Table(sub) if !sub.is_empty() => leaves(sub, at, out),
+            _ => out.push(at.clone()),
+        }
+        at.pop();
+    }
+}
+
+/// The tables a header names, outermost first.
+fn header(line: &str) -> Vec<String> {
+    let mut path = Vec::new();
+    let Ok(mut t) = toml::from_str::<Table>(line) else {
+        return path;
+    };
+    while let Some((k, v)) = t.into_iter().next() {
+        path.push(k);
+        t = match v {
+            Value::Table(sub) => sub,
+            Value::Array(mut a) => match a.pop() {
+                Some(Value::Table(sub)) => sub,
+                _ => break,
+            },
+            _ => break,
+        };
+    }
+    path
+}
+
+/// `t` without the refused keys and the tables that leaves empty.
+fn without(t: &mut Table, at: &mut Vec<String>) {
+    t.retain(|k, v| {
+        at.push(k.to_string());
+        let keep = !refused(at) && {
+            if let Value::Table(sub) = v {
+                without(sub, at);
+                !sub.is_empty()
+            } else {
+                true
+            }
+        };
+        at.pop();
+        keep
+    });
+}
+
+/// One thing taken out: where it stands, and how it is shown.
+#[derive(Debug, PartialEq)]
+struct Gone {
+    line: usize,
+    shown: String,
+}
+
+/// `src` without what an older release refuses, and what went. Fails where that cannot be done
+/// line by line, as with a refused key inside a table written on one line beside another.
+fn taken_out(src: &str) -> Result<(String, Vec<Gone>)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut keep = vec![true; lines.len()];
+    let mut gone: Vec<Gone> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
+    // The row of `gone` the lines under a refused table add to.
+    let mut block: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.is_empty() || line.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if line.starts_with('[') {
+            table = header(line);
+            block = refused(&table).then(|| {
+                keep[i] = false;
+                gone.push(Gone {
+                    line: i + 1,
+                    shown: format!("[{}]", table.join(".")),
+                });
+                gone.len() - 1
+            });
+            i += 1;
+            continue;
+        }
+        // One entry: as many lines as make it TOML.
+        let mut end = i + 1;
+        let entry = loop {
+            match toml::from_str::<Table>(&lines[i..end].join("\n")) {
+                Ok(t) => break t,
+                Err(e) if end == lines.len() => return Err(e).context("not TOML"),
+                Err(_) => end += 1,
+            }
+        };
+        let mut paths = Vec::new();
+        leaves(&entry, &mut table.clone(), &mut paths);
+        let of = paths.iter().filter(|p| refused(p)).count();
+        if of == paths.len() && of > 0 {
+            keep[i..end].fill(false);
+            if block.is_none() {
+                let shown = match table.is_empty() {
+                    true => line.to_string(),
+                    false => format!("[{}] {line}", table.join(".")),
+                };
+                gone.push(Gone { line: i + 1, shown });
+            }
+        }
+        i = end;
+    }
+    let mut out: String = (lines.iter().zip(&keep))
+        .filter(|(_, k)| **k)
+        .map(|(l, _)| format!("{l}\n"))
+        .collect();
+    if !src.ends_with('\n') {
+        out.pop();
+    }
+    let said = |text: &str| -> Result<Table> {
+        let mut t: Table = text.parse()?;
+        without(&mut t, &mut Vec::new());
+        Ok(t)
+    };
+    let after: Table = out.parse().context("what is left is not TOML")?;
+    let mut left = Vec::new();
+    leaves(&after, &mut Vec::new(), &mut left);
+    if left.iter().any(|p| refused(p)) || said(&out)? != said(src)? {
+        bail!("cannot take the keys out line by line; edit the file by hand");
+    }
+    Ok((out, gone))
+}
+
+/// The merge choices the file holds, in the choice's own words.
+fn merge_choices(src: &str) -> Vec<&'static str> {
+    let Ok(t) = src.parse::<Table>() else {
+        return Vec::new();
+    };
+    let merge = t.get("merge");
+    let repos = merge.and_then(|m| m.get("repos")?.as_table());
+    let mut words: Vec<&str> = std::iter::once(merge)
+        .chain(repos.into_iter().flat_map(|r| r.values().map(Some)))
+        .filter_map(|m| m?.get("mode")?.as_str())
+        .map(|w| match MergeMode::of(w) {
+            MergeMode::Ask => "Ask me every time",
+            MergeMode::Visible => "Ask me about what a user sees",
+            MergeMode::Leads => "Leads decide",
+            MergeMode::Never => "The fleet does not merge",
+        })
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words
+}
+
+/// What applies to this machine.
+#[derive(Default)]
+struct Found {
+    file: PathBuf,
+    gone: Vec<Gone>,
+    choices: Vec<&'static str>,
+    chat: bool,
+    services: bool,
+    rules: bool,
+    /// A connected repository's own fleet.toml with such a key, and the keys.
+    repos: Vec<(PathBuf, Vec<String>)>,
+}
+
+const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
+
+/// The report: every step that applies, in the order to take them.
+fn report(f: &Found, applied: bool) -> String {
+    let mut steps: Vec<String> = Vec::new();
+    if f.chat {
+        steps.push(
+            "agent-fleet coordinator move --to herdr\n   an older version does not see the chat \
+             and may start a second coordinator"
+                .into(),
+        );
+    }
+    if f.services {
+        steps.push(
+            "agent-fleet setup --no-service\n   an older setup does not know the services, and \
+             its --remove leaves them running"
+                .into(),
+        );
+    }
+    if f.rules {
+        steps.push(
+            "agent-fleet rules --undo --all\n   an older release does not read rules.md".into(),
+        );
+    }
+    if !f.gone.is_empty() && !applied {
+        let mut s = String::from("agent-fleet prepare-downgrade --apply\n");
+        for choice in &f.choices {
+            s += &format!(
+                "   Your merge choice, \"{choice}\", goes too: {OLDER} does not know it. There a \
+                 lead's yes and the checks are enough to merge.\n"
+            );
+        }
+        s += &format!("   {}: {OLDER} and older refuse:\n", f.file.display());
+        for g in &f.gone {
+            s += &format!("     line {}  {}\n", g.line, g.shown);
+        }
+        s += &format!("   {COSTS}");
+        steps.push(s);
+    }
+    let mut out = String::new();
+    if !steps.is_empty() {
+        let head = match applied {
+            true => "Still to do",
+            false => "Before this machine goes back",
+        };
+        out += &format!("{head} to {OLDER} or older, in this order:\n");
+        for (n, s) in steps.iter().enumerate() {
+            out += &format!("{}. {s}\n", n + 1);
+        }
+    }
+    for (file, keys) in &f.repos {
+        out += &format!(
+            "{} has {} too: edit it in the repository.\n",
+            file.display(),
+            keys.join(", ")
+        );
+    }
+    if out.is_empty() {
+        out = format!("{}: nothing an older release refuses.\n", f.file.display());
+    } else if !applied {
+        out += "Nothing is changed.\n";
+    }
+    out
+}
+
+/// Whether a `rules --take` of this machine is not undone: `file` lists one, or cannot be read.
+fn taken(file: &Path) -> bool {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let json = serde_json::from_str::<serde_json::Value>(&text);
+    !json.is_ok_and(|j| j["takes"].as_array().is_some_and(Vec::is_empty))
+}
+
+fn look(ctx: &Ctx, dir: &Path) -> Result<(Found, String, String)> {
+    let file = dir.join("fleet.toml");
+    let src = match std::fs::read_to_string(&file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let (new, gone) = taken_out(&src).with_context(|| file.display().to_string())?;
+    let chat = match crate::seat::read(&ctx.paths.dir) {
+        crate::seat::Read::Missing => false,
+        crate::seat::Read::Seat(s) => s.at != crate::seat::At::Home,
+        crate::seat::Read::Unreadable(_) => true,
+    };
+    let repos = crate::fleet_config::registered(dir)
+        .unwrap_or_default()
+        .into_values()
+        .filter_map(|checkout| {
+            let file = checkout.join(".agent-fleet/fleet.toml");
+            let t: Table = std::fs::read_to_string(&file).ok()?.parse().ok()?;
+            let mut paths = Vec::new();
+            leaves(&t, &mut Vec::new(), &mut paths);
+            let mut keys: Vec<String> = (paths.iter())
+                .filter(|p| refused(p))
+                .map(|p| format!("[{}]", p[0]))
+                .collect();
+            keys.dedup();
+            (!keys.is_empty()).then_some((file, keys))
+        })
+        .collect();
+    let found = Found {
+        choices: merge_choices(&src),
+        gone,
+        chat,
+        services: !super::run::services(&ctx.paths.dir)?.units.is_empty(),
+        rules: taken(&dir.join("rules-taken.json")),
+        repos,
+        file,
+    };
+    Ok((found, src, new))
+}
+
+/// Keeps `src` beside `file`, never over an earlier one, then writes `new` where `file` is,
+/// through a link to the file it points to. Returns where `src` is kept.
+fn replace(file: &Path, src: &str, new: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    let real = std::fs::canonicalize(file).with_context(|| format!("{}", file.display()))?;
+    let mut n = 1;
+    let kept = loop {
+        let mut name = file.as_os_str().to_owned();
+        name.push(".before-downgrade");
+        if n > 1 {
+            name.push(format!(".{n}"));
+        }
+        let kept = PathBuf::from(name);
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&kept);
+        match open {
+            Ok(mut f) => {
+                f.write_all(src.as_bytes())
+                    .with_context(|| format!("write {}", kept.display()))?;
+                break kept;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("create {}", kept.display())),
+        }
+    };
+    let tmp = real.with_extension("toml.tmp");
+    std::fs::write(&tmp, new).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::metadata(&real)?.permissions())?;
+    std::fs::rename(&tmp, &real).with_context(|| format!("replace {}", real.display()))?;
+    Ok(kept)
+}
+
+pub(crate) async fn prepare_downgrade(ctx: &Ctx, apply: bool) -> Result<()> {
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
+        .context("no config dir on this machine")?;
+    let (found, src, new) = look(ctx, &dir)?;
+    if !apply || found.gone.is_empty() {
+        print!("{}", report(&found, false));
+        return Ok(());
+    }
+    if super::merge_mode::an_agents(ctx).await? {
+        bail!(
+            "an agent of the fleet does not take these keys out: a merge choice goes with them. \
+             The person runs, in a terminal of their own: agent-fleet prepare-downgrade --apply"
+        );
+    }
+    let kept = replace(&found.file, &src, &new)?;
+    let file = found.file.display();
+    println!("Taken out of {file}. {COSTS}");
+    println!("The way back: cp '{}' '{file}'", kept.display());
+    println!("Every other line and comment is as it was.");
+    let left = report(&found, true);
+    if found.chat || found.services || found.rules || !found.repos.is_empty() {
+        print!("{left}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = r#"# mine
+brief = "b.md"
+
+[merge]
+# who says yes
+mode = "ask"
+host = "h"
+
+[merge.repos."o/r"]
+mode = "never"
+
+[review]
+readers = 2
+one_more_for = [
+  "src/*",  # these
+]
+release = "ready"
+
+[tells]
+quiet_to_leads = true
+
+[coordinator]
+force_lead_handover = true
+
+[classes]
+# a model by role
+strong = ["opus"]
+
+[roles]
+goal-lead = "strong"
+
+[profiles.opus]
+kind = "claude"
+"#;
+
+    #[test]
+    fn only_what_an_older_release_refuses_goes_and_comments_stay() {
+        let (new, gone) = taken_out(FILE).unwrap();
+        assert_eq!(
+            new,
+            "# mine\nbrief = \"b.md\"\n\n[merge]\n# who says yes\nhost = \"h\"\n\n[merge.repos.\"o/r\"]\n\n\
+             [review]\nrelease = \"ready\"\n\n[tells]\n\n[coordinator]\n\n# a model by role\n\n\n\
+             [profiles.opus]\nkind = \"claude\"\n"
+        );
+        let lines: Vec<(usize, &str)> = gone.iter().map(|g| (g.line, g.shown.as_str())).collect();
+        assert_eq!(lines[0], (6, "[merge] mode = \"ask\""));
+        assert_eq!(lines.len(), 8, "{lines:?}");
+        assert_eq!(taken_out(&new).unwrap(), (new, Vec::new()), "a second run");
+        assert_eq!(
+            merge_choices(FILE),
+            ["Ask me every time", "The fleet does not merge"]
+        );
+    }
+
+    #[test]
+    fn a_take_not_undone_is_one_listed_or_a_file_nothing_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rules-taken.json");
+        assert!(!taken(&file));
+        for (text, not_undone) in [
+            (r#"{"takes": []}"#, false),
+            (r#"{"takes": [{"phase": "taken"}]}"#, true),
+            ("half", true),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(taken(&file), not_undone, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_key_beside_another_on_one_line_is_left_to_a_person() {
+        let e = taken_out("tells = { quiet_to_leads = true, digest_sec = 3 }\n").unwrap_err();
+        assert!(e.to_string().contains("by hand"), "{e}");
+        let (new, gone) = taken_out("merge.mode = \"ask\"\nbrief = \"b\"").unwrap();
+        assert_eq!((new.as_str(), gone.len()), ("brief = \"b\"", 1));
+    }
+
+    #[test]
+    fn the_steps_stand_in_order_and_nothing_says_so() {
+        let file = PathBuf::from("/c/fleet.toml");
+        let none = Found {
+            file: file.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            report(&none, false),
+            "/c/fleet.toml: nothing an older release refuses.\n"
+        );
+        let all = Found {
+            file,
+            gone: taken_out(FILE).unwrap().1,
+            choices: merge_choices(FILE),
+            chat: true,
+            services: true,
+            rules: true,
+            repos: vec![("/r/fleet.toml".into(), vec!["[roles]".into()])],
+        };
+        let said = report(&all, false);
+        let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+        assert!(at("move --to herdr") < at("--no-service"));
+        assert!(at("--no-service") < at("rules --undo --all"));
+        assert!(at("rules --undo --all") < at("prepare-downgrade --apply"));
+        assert!(at("goes too") < at("0.1.10 and older refuse"));
+        at(COSTS);
+        at("has [roles] too");
+        assert!(said.ends_with("Nothing is changed.\n"));
+    }
+
+    #[test]
+    fn the_old_file_is_kept_beside_and_a_link_is_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let link = dir.path().join("fleet.toml");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let first = replace(&link, "old", "new").unwrap();
+        let second = replace(&link, "new", "newer").unwrap();
+        assert_eq!(first, dir.path().join("fleet.toml.before-downgrade"));
+        assert_eq!(second, dir.path().join("fleet.toml.before-downgrade.2"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "newer");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+}
