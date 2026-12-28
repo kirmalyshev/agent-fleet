@@ -77,6 +77,16 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
+test('the coordinator that does not answer is a card with a way to answer and to its pane', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents change the payment code at once?', since: new Date(Date.now() - 20 * 60_000).toISOString()}];
+    for (const words of ['The coordinator does not answer', 'No answer for 20 min', 'asks it: “May two agents change the payment code at once?”']) await tab.getByText(words, {exact: false}).first().waitFor();
+    await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+    await tab.getByText('Goes to shop-lead, who asked. coordinator is told, so the question is closed for it.').waitFor();
+    await fits(tab);
+  }));
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>

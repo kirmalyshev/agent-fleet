@@ -1,7 +1,7 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
 import {ChatAnswered} from './FromChats.tsx';
-import {useLayoutEffect, useRef, type ReactNode} from 'react';
+import {Fragment, useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
 import {firstSteps} from './firstSteps.ts';
 import {Button} from '@astryxdesign/core/Button';
@@ -134,7 +134,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         description={
           <>
             {item.blocks && <><span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>Blocks work</span>{' · '}</>}
-            {[short(item.ask.by), spelled(item.ask.since, Date.now() + skew), mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
+            {[short(item.lead?.agent ?? item.ask.by), spelled(item.ask.since, Date.now() + skew), mine[item.id]?.phase === 'failed' && 'not sent'].filter(Boolean).join(' · ')}
           </>
         }
       />
@@ -143,6 +143,21 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
   const goalRows = goals.map(goal => (
     <Row key={goal.id} to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`${goal.checked ? `Checked by ${short(goal.checked.by)}` : `Written by ${short(goal.by)}`} · ${spelled(goal.at, Date.now() + skew)}`} />
   ));
+  const stuckAsks = board.goals?.unanswered ?? [];
+  const [shown, setShown] = useState<string>();
+  const notices = stuckAsks.map(ask =>
+    shown === ask.id && onGoals.notice ? (
+      <Fragment key={ask.id}>{onGoals.notice(ask.id)}</Fragment>
+    ) : (
+      <ListItem
+        key={ask.id}
+        onClick={() => setShown(ask.id)}
+        startContent={<StateMark state="asking" label="needs you" />}
+        label={<Text display="block" weight="medium" textWrap="wrap">The coordinator does not answer</Text>}
+        description={<Text type="supporting" color="secondary" display="block" wordBreak="break-word">{`A question of ${short(ask.by)} waits · ${spelled(ask.since, Date.now() + skew)}`}</Text>}
+      />
+    ),
+  );
   const groups: [string, Item[], Mark?][] = [
     ['Needs you', open(now), 'asking'],
     ['Not urgent', open(later)],
@@ -176,10 +191,10 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
       ) : (
-        !waiting && !onGoals.waiting && !onGoals.proposed && !onGoals.failed && <Text color="secondary">Nothing is waiting for you.</Text>
+        !waiting && !onGoals.waiting && !onGoals.proposed && !onGoals.unanswered && !onGoals.failed && <Text color="secondary">Nothing is waiting for you.</Text>
       )}
       {groups.map(([title, items, mark]) => {
-        const more = mark ? goalRows : [];
+        const more = mark ? [...goalRows, ...notices] : [];
         return items.length + more.length > 0 && (
           <Group key={title} title={title} count={items.length + more.length} mark={mark}>
             {rows(items)}
@@ -188,7 +203,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         );
       })}
       {onGoals.sections}
-      {waiting + goals.length > 0 && <Text type="supporting" color="secondary" display="block">Press a line to open it and answer.</Text>}
+      {waiting + goals.length + stuckAsks.length > 0 && <Text type="supporting" color="secondary" display="block">Press a line to open it and answer.</Text>}
       {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
         <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
       )}

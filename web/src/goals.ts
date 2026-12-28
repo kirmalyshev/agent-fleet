@@ -31,6 +31,8 @@ export type GoalsBoard = {
   waiting: InboxWait[];
   /** "New goals, written by a lead". */
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string; /** The project lead's check of these words. */ checked?: {by: string; words?: string}}[];
+  /** Questions the coordinator was reminded of and has not answered, the oldest first. */
+  unanswered?: {id: string; by: string; to: string; question: string; since: string}[];
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
   /** "What you told your leads": the ones the person has not seen, newest first. */
@@ -168,7 +170,7 @@ export type GoalPage = {
   steps?: {is: 'proposed' | 'checked' | 'yes' | 'open' | 'close'; mark: 'done' | 'now' | 'later'; by?: string; at?: string}[];
   projectLead?: Lead;
   /** Open questions of the goal's tasks that an agent answers. */
-  between?: {id: string; question: string; by: string; to: string; since: string}[];
+  between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
   decided?: {id: string; words: string; by: string; at: string; why?: string}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */

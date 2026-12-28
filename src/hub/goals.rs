@@ -17,8 +17,10 @@ use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
-    Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
+    Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, Reminder, State, Task, TaskRow,
+    is_lead_level,
 };
+use crate::tell::MailState;
 
 pub(super) mod decisions;
 pub(super) mod press;
@@ -34,6 +36,8 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
+    /// Questions the coordinator was reminded of and still has not answered.
+    unanswered: Vec<Unanswered>,
     /// The goals that wait for the person's yes, a card each in the Inbox.
     proposed: Vec<Fresh>,
     /// The ones the person has not seen on the goals page.
@@ -213,6 +217,44 @@ struct FreshCheck {
     by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Unanswered {
+    id: String,
+    by: String,
+    /// The coordinator, whose pane the card opens.
+    to: String,
+    question: String,
+    since: DateTime<Utc>,
+}
+
+/// The open questions the coordinator has been reminded of: one for it after its reminder, or
+/// one that came up to it because the one it was for did not answer. The oldest first.
+fn unanswered(state: &State) -> Vec<Unanswered> {
+    let Some(root) = state.coordinator() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Unanswered> = (state.asks.iter())
+        .filter_map(|(id, a)| {
+            let AskState::Open(ask) = a else { return None };
+            let waits_on = state.answerer(ask)?;
+            let stuck = match ask.reminder {
+                Reminder::Escalated => true,
+                Reminder::Reminded { .. } => waits_on == root,
+                Reminder::Asked { .. } => false,
+            };
+            stuck.then(|| Unanswered {
+                id: id.clone(),
+                by: ask.by.clone(),
+                to: root.into(),
+                question: ask.question.clone(),
+                since: ask.since,
+            })
+        })
+        .collect();
+    out.sort_by_key(|u| u.since);
+    out
 }
 
 /// What one pass over the tasks and the questions gives every goal.
@@ -462,6 +504,7 @@ pub(super) fn board(
         waiting,
         fresh,
         proposed: asked_for,
+        unanswered: unanswered(state),
         noted_all: noted.len(),
         noted,
     }
@@ -666,6 +709,35 @@ struct LeadAsk {
     /// The agent it waits on now.
     to: String,
     since: DateTime<Utc>,
+    /// `to` did not answer in time: the coordinator was rung.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    escalated: bool,
+    /// What became of the reminder to `to`; absent: none, or not delivered yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reminder: Option<Reminded>,
+}
+
+/// `read`: when the reminder was read; absent: delivered and not read.
+#[derive(Serialize)]
+struct Reminded {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<DateTime<Utc>>,
+}
+
+fn reminded(state: &State, ask: &crate::state::Ask) -> Option<Reminded> {
+    let Reminder::Reminded { tell, .. } = &ask.reminder else {
+        return None;
+    };
+    let fate = |id: &str| state.mail.get(id).map(|m| m.state());
+    let mut at = fate(tell.as_deref()?)?;
+    if let MailState::Digested { digest } = at {
+        at = fate(digest)?;
+    }
+    match at {
+        MailState::Delivered { .. } => Some(Reminded { read: None }),
+        MailState::Read { at, .. } => Some(Reminded { read: Some(*at) }),
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -679,7 +751,7 @@ struct LeadDecided {
 }
 
 /// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
-/// open, their yes to close. A goal keeps no time of a yes, so those steps have none.
+/// open, their yes to close. A yes from before its time was kept shows none.
 fn steps(state: &State, g: &Goal) -> Vec<Step> {
     let step = |is, mark| Step {
         is,
@@ -716,7 +788,11 @@ fn steps(state: &State, g: &Goal) -> Vec<Step> {
         (false, true) => "now",
         (false, false) => "later",
     };
-    out.extend([step("yes", yes), step("open", open), step("close", close)]);
+    let said = Step {
+        at: g.versions.iter().find_map(|v| v.accepted_at),
+        ..step("yes", yes)
+    };
+    out.extend([said, step("open", open), step("close", close)]);
     out
 }
 
@@ -731,12 +807,15 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
         match a {
             AskState::Open(ask) if under(ask) => {
                 if let Some(to) = state.answerer(ask) {
+                    let escalated = ask.reminder == Reminder::Escalated;
                     open.push(LeadAsk {
                         id: ask_id.clone(),
                         question: ask.question.clone(),
                         by: ask.by.clone(),
                         to,
                         since: ask.since,
+                        escalated,
+                        reminder: reminded(state, ask),
                     });
                 }
             }

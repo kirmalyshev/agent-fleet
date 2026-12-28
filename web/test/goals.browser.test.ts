@@ -125,6 +125,24 @@ test('links: "Add a link" shows where the hub says that it writes them', () => {
   });
 });
 
+test('a question between the leads says where it stands', () => {
+  const since = new Date(Date.now() - 14 * 60_000).toISOString();
+  const ask = {by: agent('checkout-lead'), to: agent('shop-lead'), since};
+  page = {
+    ...goalPage(),
+    steps: [{is: 'proposed', mark: 'done', by: agent('checkout-lead'), at: since}, {is: 'yes', mark: 'done'}, {is: 'open', mark: 'now'}, {is: 'close', mark: 'later'}],
+    between: [{...ask, id: 'b1', question: 'Keep the old address form?', reminder: {read: new Date(Date.now() - 3 * 60_000).toISOString()}}, {...ask, id: 'b2', question: 'May two agents change the code?', escalated: true}],
+  };
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('heading', {name: 'Questions between the leads 2'}).waitFor();
+    for (const words of ['Reminder read 3 min ago', 'Now with the coordinator', 'shop-lead did not answer in time.', 'The leads settle these. You can step in.', 'Your yes to close', 'not yet']) await tab.getByText(words).first().waitFor();
+    await tab.getByRole('button', {name: 'Answer it yourself'}).first().click();
+    await tab.getByText('Goes to checkout-lead, who asked. shop-lead is told, so the question is closed for it.').waitFor();
+    await fits(tab);
+  });
+});
+
 test('a long group shows five, and the rest on a press', () => {
   const [first] = goalPage().tasks;
   page = {...goalPage(), tasks: Array.from({length: 40}, (_, i) => ({...first, id: `task:${i}`, kind: 'todo', title: `Measure step ${i + 1} of an order`}))};

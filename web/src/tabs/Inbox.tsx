@@ -406,17 +406,17 @@ export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; acti
   const {isMobile} = useAppShellMobile();
   const {draft = '', files = []} = kept;
   const label = (item.ask.options?.length ?? 0) > 0 ? 'Or answer in your own words' : 'Your answer';
+  // With a phone's keyboard up the field and its press are kept in sight together (#1659).
   return (
-    <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))}>
+    <VStack gap={2} onKeyDown={sendFromField(() => actions.send(item))} data-keep-seen="">
       {/* The field has the same words as its name. */}
       <Text type="supporting" color="secondary" display="block" aria-hidden="true">{label}</Text>
-      <div data-keep-seen="">
-        <Composer field={item.id} hasNoSend onSend={() => actions.send(item)} text={{'aria-label': label, rows: 2, ...text, onChange: event => setCard(item.id, {draft: event.target.value})}} />
-      </div>
-      <Tick item={item} kept={kept} />
-      <HStack>
+      <Composer field={item.id} hasNoSend onSend={() => actions.send(item)} text={{'aria-label': label, rows: 2, ...text, onChange: event => setCard(item.id, {draft: event.target.value})}} />
+      {/* A phone's long answer scrolls in the footer: the press stays at its foot. */}
+      <HStack style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
         <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
       </HStack>
+      <Tick item={item} kept={kept} />
     </VStack>
   );
 }
@@ -771,10 +771,10 @@ export function InboxTab(props: TabProps) {
 }
 
 /** The line under the title: what waits, by kind. */
-function summary(questions: number, goals: number, things: number) {
-  const parts = [(questions || !(goals || things)) && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`].filter(Boolean) as string[];
+function summary(questions: number, goals: number, things: number, notices: number) {
+  const parts = [(questions || !(goals || things || notices)) && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`, notices && plural(notices, 'notice')].filter(Boolean) as string[];
   const said = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]!;
-  return `${said} ${questions + goals + things === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
+  return `${said} ${questions + goals + things + notices === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
 }
 
 function Cards({board, token, skew, askedAt, address}: TabProps) {
@@ -853,7 +853,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
               <Text color="secondary">
-                {summary(waiting, onGoals.proposed, onGoals.waiting)}
+                {summary(waiting, onGoals.proposed, onGoals.waiting, onGoals.unanswered)}
               </Text>
             )}
           </VStack>

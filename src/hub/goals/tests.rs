@@ -141,6 +141,30 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
 }
 
 #[test]
+fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    l.task("task:p/1", Some("goal:a"));
+    let q = json!({"question": "keep it?", "addressee": LEAD});
+    let q = Known::AskRaised(serde_json::from_value(q).unwrap());
+    l.say(IDLE, q, Some("task:p/1"));
+    let page = l.page("goal:a");
+    assert_eq!(page["between"][0]["to"], LEAD);
+    assert!(page["between"][0].get("escalated").is_none());
+    assert!(
+        unanswered(&l.s).is_empty(),
+        "the lead has not been reminded"
+    );
+    let marks: Vec<_> = page["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["is"].clone())
+        .collect();
+    assert_eq!(marks, ["proposed", "yes", "open", "close"]);
+}
+
+#[test]
 fn goals_that_all_ended_leave_their_project_with_each_outcome_counted() {
     let mut l = Log::new();
     for (id, outcome) in [

@@ -7,6 +7,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
+import {Token} from '@astryxdesign/core/Token';
 import {folded} from '../answers.ts';
 import {Composer} from '../Attach.tsx';
 import {composed, isUploading} from '../attach.ts';
@@ -68,8 +69,14 @@ export function Steps({steps}: {steps: GoalPage['steps']}) {
 
 type Between = NonNullable<GoalPage['between']>[number];
 
-/** One question between two agents, which the person can answer in the leads' place. */
-function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}) {
+type Asked = {id: string; by: string; to: string; question: string};
+
+/**
+ * The person's answer to a question that waits on an agent: the press that opens the field, the
+ * field, and then the Inbox's own lines of an answer on its way and sent. `head` and `beside` are
+ * what stands over it and beside its press while it is open.
+ */
+export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; board: Board; skew: number; head: ReactNode; beside?: ReactNode}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('lg' as const) : ('sm' as const);
   const mine = useAnswers()[ask.id];
@@ -77,7 +84,6 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
   const actions = useActions();
   const [isOpen, setOpen] = useState(false);
   const {draft = '', files = []} = kept;
-  // What the hub and the press say of it once it is answered: the Inbox's own lines.
   const item = board.inbox?.find(i => i.id === ask.id) ?? ({id: ask.id, ask: {}} as Item);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} heading={ask.question} />;
@@ -90,13 +96,7 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
   return (
     <Card padding={4}>
       <VStack gap={2}>
-        <Words><Text weight="semibold">{ask.question}</Text></Words>
-        <HStack gap={1} vAlign="center" wrap="wrap">
-          <Name>{short(ask.by)}</Name>
-          <Text type="supporting" color="secondary">asks</Text>
-          <Name>{short(ask.to)}</Name>
-          <Text type="supporting" color="secondary">{`, ${spelled(ask.since, Date.now() + skew)}`}</Text>
-        </HStack>
+        {head}
         {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
         {isOpen ? (
           <VStack gap={2} onKeyDown={sendFromField(send)}>
@@ -109,12 +109,45 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
             </HStack>
           </VStack>
         ) : (
-          <HStack>
+          <HStack gap={2} wrap="wrap">
             <Button size={size} variant="secondary" label="Answer it yourself" onClick={() => setOpen(true)} />
+            {beside}
           </HStack>
         )}
       </VStack>
     </Card>
+  );
+}
+
+/** One question between two agents. */
+function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}) {
+  const now = Date.now() + skew;
+  const {reminder} = ask;
+  const late = reminder && (reminder.read ? `Reminder read ${spelled(reminder.read, now)} ago` : 'Reminder delivered, not read');
+  return (
+    <InLeadsPlace
+      ask={ask}
+      board={board}
+      skew={skew}
+      head={
+        <>
+          <Words><Text weight="semibold">{ask.question}</Text></Words>
+          <HStack gap={1} vAlign="center" wrap="wrap">
+            <Name>{short(ask.by)}</Name>
+            <Text type="supporting" color="secondary">asks</Text>
+            {!ask.escalated && <Name>{short(ask.to)}</Name>}
+            <Text type="supporting" color="secondary">{`, ${spelled(ask.since, now)}`}</Text>
+          </HStack>
+          {ask.escalated && (
+            <>
+              <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>
+              <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>
+            </>
+          )}
+          {late && <Dim>{late}</Dim>}
+        </>
+      }
+    />
   );
 }
 

@@ -44,18 +44,22 @@ export function useInboxGoals(board: Board, token: string, skew: number) {
   const {late, error} = useLate(!!board.goals);
   const {goals} = board;
   const proposed = goals?.counts.proposed ?? 0;
+  const unanswered = goals?.unanswered?.length ?? 0;
   // Decisions that cannot be read are a line in the Inbox too: it is not empty then.
   const failed = !!goals?.decisionsFailed;
-  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + (goals?.noted.length ?? 0) + proposed + Number(failed);
+  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + (goals?.noted.length ?? 0) + proposed + unanswered + Number(failed);
   return {
     count,
     /** Things on goals that wait for the person. */
     waiting: goals?.waiting.length ?? 0,
     proposed,
+    unanswered,
     failed,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
     /** A card for each proposed goal, among the questions. */
-    cards: goals && late ? <late.NewGoals goals={goals} token={token} now={Date.now() + skew} /> : null,
+    cards: goals && late ? <late.NewGoals goals={goals} board={board} token={token} now={Date.now() + skew} /> : null,
+    /** One of the coordinator's unanswered questions, opened from its line on a phone. */
+    notice: goals && late ? (id: string) => <late.NewGoals goals={{...goals, proposed: [], unanswered: goals.unanswered?.filter(u => u.id === id)}} board={board} token={token} now={Date.now() + skew} /> : null,
     under: (given: Given) => (given.goal && late ? <late.GivenGoalLine given={given} goal={given.goal} goals={goals!} token={token} /> : null),
   };
 }

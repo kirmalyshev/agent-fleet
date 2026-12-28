@@ -14,8 +14,11 @@ import {Token} from '@astryxdesign/core/Token';
 import {Banner} from '@astryxdesign/core/Banner';
 import {ChevronRight, Target} from 'lucide-react';
 import type {GivenGoal, GoalsBoard, InboxWait} from '../goals.ts';
-import {ago, brief, goalAddress, plural, short} from '../goalsView.ts';
+import {ago, brief, goalAddress, plural, short, spelled} from '../goalsView.ts';
 import {Accept, Failed, Foot, Reword, usePress, Window, type Wording} from './GoalActs.tsx';
+import type {Board} from '../board.ts';
+import {usePanes} from '../OpenPane.tsx';
+import {InLeadsPlace} from './GoalLeads.tsx';
 import {sayNotAGoal} from '../goalNo.ts';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {Dim, Shape, Words} from './goalParts.tsx';
@@ -92,8 +95,38 @@ function NewGoal({goal, goals, token, now}: {goal: GoalsBoard['fresh'][number]; 
   );
 }
 
-export function NewGoals({goals, token, now}: {goals: GoalsBoard; token: string; now: number}) {
-  return <>{goals.proposed?.map(goal => <NewGoal key={goal.id} goal={goal} goals={goals} token={token} now={now} />)}</>;
+/** A question the coordinator was reminded of and has not answered. */
+function Unanswered({ask, board, token, now}: {ask: NonNullable<GoalsBoard['unanswered']>[number]; board: Board; token: string; now: number}) {
+  const {isMobile} = useAppShellMobile();
+  const paneOf = usePanes(token, true);
+  const pane = paneOf(ask.to);
+  return (
+    <InLeadsPlace
+      ask={ask}
+      board={board}
+      skew={now - Date.now()}
+      head={
+        <>
+          <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
+            <Heading level={2}>The coordinator does not answer</Heading>
+            <Token size="sm" color="yellow" label={`No answer for ${spelled(ask.since, now)}`} />
+          </HStack>
+          <Words><Text type="code">{short(ask.by)}</Text>{` asks it: “${ask.question}”`}</Words>
+        </>
+      }
+      beside={pane && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Open the coordinator’s pane" href={pane} />}
+    />
+  );
+}
+
+export function NewGoals({goals, board, token, now}: {goals: GoalsBoard; board: Board; token: string; now: number}) {
+  return (
+    <>
+      {goals.proposed?.map(goal => <NewGoal key={goal.id} goal={goal} goals={goals} token={token} now={now} />)}
+      {/* On a phone each is a line of the list, which opens to this. */}
+      {goals.unanswered?.map(ask => <Unanswered key={ask.id} ask={ask} board={board} token={token} now={now} />)}
+    </>
+  );
 }
 
 export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: string; now: number}) {
