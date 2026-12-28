@@ -82,6 +82,7 @@ pub struct FleetConfig {
     pub roles: Roles,
     /// The roles the repository's own file sets.
     #[serde(skip)]
+    // lint-allow(wire): skipped by serde, so no file has the key.
     pub repo_roles: std::collections::BTreeSet<Role>,
     /// First match wins; a rule with no `match` is the default.
     #[serde(default)]
