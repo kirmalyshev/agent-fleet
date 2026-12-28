@@ -118,7 +118,11 @@ async fn held_to(a: &Ask<'_>, cfg: &Config, head: &str) -> Result<Option<MergeMo
     if !matches!(mode, Some(MergeMode::Leads | MergeMode::Visible)) {
         return Ok(mode);
     }
-    let theirs = match fleet_toml(a.gh, a.repo, head).await? {
+    let file = match &cfg.on_server {
+        Some((co, _)) => super::server::head_file(co, head).await?,
+        None => fleet_toml(a.gh, a.repo, head).await?,
+    };
+    let theirs = match file {
         Some(src) => of_base(&src, a.machine).map_err(|e| {
             anyhow!(
                 "#{}: the head's .agent-fleet/fleet.toml does not load: {e:#}",
@@ -262,5 +266,78 @@ mod tests {
     fn only_a_full_head_names_a_head() {
         assert_eq!(head_named("Merge o/r#7 at 0123456?"), None);
         assert_eq!(head_named(&format!("at {}.", HEAD)).as_deref(), Some(HEAD));
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    /// A server's merge reads the head's mode and its changed paths from the checkout: `gh`
+    /// fails here if it is called.
+    #[tokio::test]
+    async fn a_server_merge_reads_the_head_from_the_checkout_and_asks_no_gh() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let out = cmd.arg("-C").arg(&co).args(id).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |path: &str, text: &str| {
+            std::fs::create_dir_all(co.join(path).parent().unwrap()).unwrap();
+            std::fs::write(co.join(path), text).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", path]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let file = |mode: &str| {
+            format!(
+                "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[merge]\nmode = \"{mode}\"\n"
+            )
+        };
+        git(&["init", "-q"]);
+        let gh = co.join("../no-gh").display().to_string();
+        let tip = commit(".agent-fleet/fleet.toml", &file("visible"));
+        let other = commit("docs/a.md", "a");
+        let loosens = commit(".agent-fleet/fleet.toml", &file("leads"));
+
+        let machine = Config::default();
+        let checkout = || -> Result<std::path::PathBuf> { panic!("no carry is asked for") };
+        let ask = Ask {
+            gh: &gh,
+            repo: "o/r",
+            pr: 7,
+            sha: &other,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: None,
+            hub: None,
+            hub_now: None,
+            machine: &machine,
+            checkout: &checkout,
+            tick: std::time::Duration::ZERO,
+            gh_limit: std::time::Duration::from_secs(5),
+        };
+        let held = async |mode: &str, head: &str, paths: &[&str]| {
+            let mut cfg = super::super::of_base(&file(mode), &machine).unwrap();
+            cfg.review.one_more_for = paths.iter().map(|p| p.to_string()).collect();
+            cfg.on_server = Some((co.clone(), tip.clone()));
+            let state = State::default();
+            let mut proven = HashSet::new();
+            hold(&ask, &cfg, Some(&state), "main", head, &mut proven, &|_| {})
+                .await
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(held("leads", &other, &[]).await, Ok(()));
+        // Nothing raised a card, so `visible` alone holds nothing and a loosening head asks.
+        assert_eq!(held("visible", &other, &[]).await, Ok(()));
+        let asks = held("visible", &loosens, &[]).await.unwrap_err();
+        assert!(asks.contains("needs the operator's yes"), "{asks}");
+        let read = held("leads", &other, &["docs/*"]).await.unwrap_err();
+        assert!(read.contains("no reader shows"), "{read}");
+        assert_eq!(held("leads", &other, &["src/*"]).await, Ok(()));
     }
 }

@@ -56,6 +56,35 @@ async fn base_config(co: &Path, repo: &str, tip: &str, machine: &Config) -> Resu
     })
 }
 
+/// The head's own `.agent-fleet/fleet.toml`, from the checkout; `None` where it has none, or one
+/// that only adds to the machine's.
+pub(super) async fn head_file(co: &Path, head: &str) -> Result<Option<String>> {
+    let path = ".agent-fleet/fleet.toml";
+    let listed = git(co, &["ls-tree", "--name-only", head, "--", path])
+        .await
+        .map_err(|e| anyhow!("git ls-tree {head}: {e}"))?;
+    if listed.trim().is_empty() {
+        return Ok(None);
+    }
+    let src = git(co, &["show", &format!("{head}:{path}")])
+        .await
+        .map_err(|e| anyhow!("git show {head}:{path}: {e}"))?;
+    Ok(Some(src).filter(|s| !crate::fleet_config::is_addition(s)))
+}
+
+/// The paths `head` changes since it left `tip`, a rename's old name too.
+pub(super) async fn head_paths(co: &Path, tip: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{tip}...{head}");
+    let listed = git(co, &["diff", "--name-only", "--no-renames", "-z", &range])
+        .await
+        .map_err(|e| anyhow!("git diff {range}: {e}"))?;
+    Ok(listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// The jobs a merge of `repo` wants green, or the refusal that says where to name them.
 pub(crate) fn required(repo: &str, pr: u64) -> Result<Vec<String>> {
     let required = crate::forge::required_jobs(repo)?;
@@ -405,6 +434,7 @@ pub(super) async fn run(
             .unreadable
             .insert(wr, "not read for a repository on a server".into());
     }
+    cfg.merge.on_server = Some((co.clone(), tip.clone()));
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
     mode::hold(a, &cfg.merge, a.hub, &base, &head, &mut proven, say).await?;

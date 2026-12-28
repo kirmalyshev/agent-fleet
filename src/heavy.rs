@@ -775,6 +775,12 @@ fn next<'a>(
     let yields =
         held || build_runs || (rule.builds_last() && waiting.iter().any(|t| !t.is_build()));
     let turn = |t: &&Ticket| !(yields && t.is_build());
+    // Read by age, before the order: it has no place for work on no goal.
+    let oldest_other = waiting
+        .iter()
+        .filter(turn)
+        .filter(|t| !t.gate)
+        .min_by_key(|t| (t.at, t.pid));
     // In the one order; with no ranks on disk it is the age the slice already has.
     let gate_runs = running(root)
         .iter()
@@ -782,11 +788,7 @@ fn next<'a>(
     let waiting = ordered(waiting, &priority::load(root), now, gate_runs);
     let gate = waiting.iter().copied().find(|t| t.gate);
     let first = if after_gate_path(root).exists() {
-        waiting
-            .iter()
-            .copied()
-            .filter(turn)
-            .find(|t| !t.gate)
+        oldest_other
             .filter(|t| load < usual || now - t.at >= RELEASE_AFTER_S)
             .or(gate)
     } else if gate_runs {
@@ -2457,6 +2459,49 @@ mod tests {
             ("o/r#2".to_string(), at(5)),
         ]);
         assert_eq!(order(&ranks), [4, 3, 2, 1]);
+    }
+
+    /// An old job with no place behind younger ones with a place is not kept behind the gates:
+    /// after a gate it is the oldest that goes, and its age is the one asked.
+    #[test]
+    fn after_a_gate_the_oldest_job_goes_also_with_no_place_in_the_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ticket = |pid, at, gate: bool, who: &str| Ticket {
+            pid,
+            at,
+            gate,
+            scope: Some(
+                if gate {
+                    "agent-fleet merge o/r#1"
+                } else {
+                    "cargo test"
+                }
+                .into(),
+            ),
+            who: Some(who.into()),
+        };
+        let waiting = [
+            ticket(1, 100, false, "old"),
+            ticket(2, 800, false, "placed"),
+            ticket(3, 810, true, "m"),
+        ];
+        let placed = Rank {
+            class: Class::Work,
+            place: Some(0),
+        };
+        priority::store(root, "i", &Ranks::from([("placed".into(), placed)])).unwrap();
+        std::fs::write(after_gate_path(root), "").unwrap();
+        let goes = |load, now| {
+            next(root, &rule(), load, &waiting, now, false)
+                .0
+                .unwrap()
+                .pid
+        };
+        assert_eq!(goes(0.0, 900), 1);
+        // Over the load the gate goes, until the oldest has waited long enough.
+        assert_eq!(goes(2.5, 99 + RELEASE_AFTER_S), 3);
+        assert_eq!(goes(2.5, 100 + RELEASE_AFTER_S), 1);
     }
 
     #[test]
