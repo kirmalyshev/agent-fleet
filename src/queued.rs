@@ -227,7 +227,11 @@ pub enum Step {
 
 /// The queued spawns of `host` in the one order (`priority`): a reviewer's first, then the
 /// place of the issue's task in the order of goals, then age.
-fn ordered<'a>(s: &'a State, host: &str, now: DateTime<Utc>) -> Vec<(&'a String, &'a Queued)> {
+pub(crate) fn ordered<'a>(
+    s: &'a State,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Vec<(&'a String, &'a Queued)> {
     let places = priority::places(s);
     let key = |q: &Queued| {
         let task = (q.request.target.rsplit_once('#'))

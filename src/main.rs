@@ -74,6 +74,7 @@ mod pane_input;
 mod pane_setup;
 mod pane_shell;
 mod peers;
+mod per_pr;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -1200,11 +1201,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 let events = client.all_events().await?;
                 let days = since.map_or(7, |s| s.unsigned_abs().div_ceil(86_400));
                 let today = chrono::Utc::now().date_naive();
-                let v = stats::per_pr(&events, &state, today, days);
+                let v = per_pr::per_pr(&events, &state, today, days);
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {
-                    print!("{}", stats::render_per_pr(&v));
+                    print!("{}", per_pr::render(&v));
                 }
             } else if *tokens {
                 let state = client.state().await?;
@@ -1844,6 +1845,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
+        Cmd::Priority { json } => {
+            let state = ctx.state().await?;
+            if *json {
+                let v = cli::priority::listed(&state, now);
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                let v = cli::priority::listed(&state, now);
+                print!("{}", cli::priority::render(&v));
+            }
+        }
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, link, .. } => {

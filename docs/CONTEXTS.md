@@ -17,6 +17,7 @@ the others ask it and do not write it again. The file list is the
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host; one to or from another hub also `state/peers.rs` (`PeerPhase::next`) |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
+| Order of the queues | who goes next of what waits, for the heavy queue, the spawn queue, a batch merge and offers | `priority::key`, `priority::places` (the order of goals and tasks itself: `State::in_order`) |
 | Phones | who may connect as a phone: the hub's key, the paired devices, the open code | `Phones::admit`, `is_paired` (`hub/phones/store.rs`) |
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |

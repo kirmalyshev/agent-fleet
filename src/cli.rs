@@ -18,6 +18,7 @@ pub(crate) mod panes;
 pub(crate) mod peek;
 pub(crate) mod peers;
 pub(crate) mod phones;
+pub(crate) mod priority;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod said;
@@ -1203,6 +1204,12 @@ pub(crate) enum Cmd {
         events: usize,
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
+    },
+    /// The one order the queues go by: the open tasks of goals, the first first, and what
+    /// waits now. Changed with `goal order` and `task order`.
+    Priority {
+        #[arg(long)]
+        json: bool,
     },
     /// The folded state.
     State {
