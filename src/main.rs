@@ -2134,7 +2134,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             lead,
             domain,
             clear,
+            leads,
+            no_longer_leads,
         } => {
+            if leads.is_some() || no_longer_leads.is_some() {
+                let (named, ended) = (leads.as_deref(), no_longer_leads.as_deref());
+                return cli::writes::project_lead(&ctx, agent, named, ended, now).await;
+            }
             let id = ctx.role_agent(agent).await?;
             if let (None, false) = (level, clear) {
                 print!("{}", ui::role(&ctx.state().await?, &id, now));

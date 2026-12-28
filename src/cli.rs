@@ -27,6 +27,7 @@ pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
 pub(crate) mod tells;
+pub(crate) mod writes;
 
 use crate::*;
 
@@ -756,6 +757,15 @@ pub(crate) enum Cmd {
         /// Remove the agent's role.
         #[arg(long, conflicts_with = "level")]
         clear: bool,
+        /// Name the agent the lead of this project, above the leads of its goals. The
+        /// coordinator.
+        #[arg(long, value_name = "PROJECT", hide = !crate::writers::WRITERS_ON,
+              conflicts_with_all = ["level", "lead", "domain", "clear", "no_longer_leads"])]
+        leads: Option<String>,
+        /// The agent leads this project no more. The coordinator.
+        #[arg(long, value_name = "PROJECT", hide = !crate::writers::WRITERS_ON,
+              conflicts_with_all = ["level", "lead", "domain", "clear"])]
+        no_longer_leads: Option<String>,
     },
     /// Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile
     /// and host, the host agent runs it (worktree, env scrub, agent start, the brief) and

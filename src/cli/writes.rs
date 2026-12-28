@@ -1,0 +1,217 @@
+//! The commands that write what #2823 added to the log. Each is behind `writers::WRITERS_ON`,
+//! and refuses, read off the state, what the fold would drop without a word.
+
+use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+
+use crate::cli::ctx::Ctx;
+use crate::cli::goals::{connected_repos, projects, too_long};
+use crate::event::{Actor, ActorKind, Envelope, Known, ProjectLead};
+use crate::presence::Life;
+use crate::state::{State, is_lead_level};
+use crate::writers;
+
+/// The writer and the state a command is checked against. Not spooled: what cannot be checked
+/// is not written.
+async fn read(ctx: &Ctx) -> Result<(Actor, State)> {
+    let me = ctx.me().await?;
+    let state =
+        ctx.client()?.state().await.map_err(|err| {
+            anyhow::anyhow!("hub unreachable ({err}); this is refused, not spooled")
+        })?;
+    Ok((me, state))
+}
+
+async fn send(ctx: &Ctx, e: Envelope<Known>) -> Result<()> {
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
+    ctx.client()?.write_unspooled(&e).await
+}
+
+fn root(state: &State, me: &Actor) -> bool {
+    me.kind == ActorKind::Agent && state.is_root(&me.id)
+}
+
+/// A name that no connected repository, task or goal has is most likely a typing slip.
+fn known_project(state: &State, repos: &[String], project: &str) -> Result<()> {
+    let known = projects(state, repos);
+    if known.contains(project) {
+        return Ok(());
+    }
+    let known: Vec<&str> = known.into_iter().collect();
+    bail!(
+        "no connected repository, task or goal is in a project `{project}`; there are: {}",
+        known.join(", ")
+    )
+}
+
+/// What `role <agent> --leads` writes; `None`: it is so already.
+fn lead_named(
+    state: &State,
+    me: &Actor,
+    agent: &str,
+    project: &str,
+    repos: &[String],
+    now: DateTime<Utc>,
+) -> Result<Option<ProjectLead>> {
+    may_name_leads(state, me)?;
+    known_project(state, repos, project)?;
+    let id = state.running_now(agent);
+    match state.life(&id, now) {
+        Life::Gone { .. } | Life::Retired => bail!("{id} is gone: name an agent that runs"),
+        Life::Unknown if !state.agents.contains_key(&id) => {
+            bail!("the hub knows no agent {id}")
+        }
+        _ => {}
+    }
+    if !(state.roles.get(&id)).is_some_and(|r| is_lead_level(r.level)) {
+        bail!(
+            "{id} has no lead's role: `agent-fleet role {id} domain-lead --lead <agent>` gives \
+             it one"
+        );
+    }
+    if state.project_lead(project).as_ref() == Some(&id) {
+        return Ok(None);
+    }
+    Ok(Some(ProjectLead {
+        project: project.into(),
+        lead: Some(id),
+    }))
+}
+
+/// What `role <agent> --no-longer-leads` writes.
+fn lead_ended(state: &State, me: &Actor, agent: &str, project: &str) -> Result<ProjectLead> {
+    may_name_leads(state, me)?;
+    match state.project_lead(project) {
+        Some(lead) if lead == state.running_now(agent) => Ok(ProjectLead {
+            project: project.into(),
+            lead: None,
+        }),
+        Some(lead) => bail!("{agent} does not lead `{project}`: {lead} does"),
+        None => bail!("nobody leads `{project}`"),
+    }
+}
+
+fn may_name_leads(state: &State, me: &Actor) -> Result<()> {
+    if !root(state, me) {
+        bail!("only the coordinator names who leads a project; the person does it on the board");
+    }
+    Ok(())
+}
+
+pub(crate) async fn project_lead(
+    ctx: &Ctx,
+    agent: &str,
+    named: Option<&str>,
+    ended: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    writers::require("who leads a project")?;
+    let id = ctx.role_agent(agent).await?;
+    let (me, state) = read(ctx).await?;
+    let (project, body) = match (named, ended) {
+        (Some(project), _) => {
+            let repos = connected_repos(ctx)?;
+            match lead_named(&state, &me, &id, project, &repos, now)? {
+                Some(body) => (project, body),
+                None => {
+                    println!("{id} leads {project} already");
+                    return Ok(());
+                }
+            }
+        }
+        (None, Some(project)) => (project, lead_ended(&state, &me, &id, project)?),
+        (None, None) => unreachable!("one of the two flags"),
+    };
+    let said = match &body.lead {
+        Some(lead) => format!("{lead} leads {project}"),
+        None => format!("nobody leads {project}"),
+    };
+    send(ctx, Envelope::new(me, project, Known::ProjectLead(body))).await?;
+    println!("lead.project: {said}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const ROOT: &str = "agent:h/s/root";
+    const LEAD: &str = "agent:h/s/lead";
+    const WORKER: &str = "agent:h/s/worker";
+
+    fn agent(id: &str) -> Actor {
+        Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        }
+    }
+
+    fn says(state: &mut State, actor: &str, body: Known) {
+        state.apply(&Envelope::new(agent(actor), "p", body).into_event());
+    }
+
+    fn known(kind: &str, data: Value) -> Known {
+        serde_json::from_value(json!({"type": kind, "data": data})).unwrap()
+    }
+
+    /// A root, a lead and a worker, all up, and a goal of the project `p`.
+    fn fleet() -> State {
+        let mut s = State::default();
+        for (id, level) in [
+            (ROOT, "root-coordinator"),
+            (LEAD, "domain-lead"),
+            (WORKER, "implementer"),
+        ] {
+            let up = json!({"agent": id, "host": "h", "state": "idle"});
+            says(&mut s, id, known("agent.up", up));
+            let role = json!({"agent": id, "level": level});
+            says(&mut s, ROOT, known("agent.role", role));
+        }
+        let goal = json!({"goal": "goal:a", "project": "p", "text": "t"});
+        says(&mut s, LEAD, known("goal.created", goal));
+        s
+    }
+
+    fn why<T: std::fmt::Debug>(r: Result<T>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn the_coordinator_names_a_project_lead_and_the_fold_takes_it() {
+        let (mut s, now) = (fleet(), Utc::now());
+        let body = lead_named(&s, &agent(ROOT), LEAD, "p", &[], now);
+        says(&mut s, ROOT, Known::ProjectLead(body.unwrap().unwrap()));
+        assert_eq!(s.project_lead("p").as_deref(), Some(LEAD));
+        let again = lead_named(&s, &agent(ROOT), LEAD, "p", &[], now);
+        assert_eq!(again.unwrap(), None);
+
+        let other = why(lead_ended(&s, &agent(ROOT), WORKER, "p"));
+        assert!(other.contains(LEAD), "{other}");
+        let ended = lead_ended(&s, &agent(ROOT), LEAD, "p").unwrap();
+        says(&mut s, ROOT, Known::ProjectLead(ended));
+        assert_eq!(s.project_lead("p"), None);
+        let nobody = why(lead_ended(&s, &agent(ROOT), LEAD, "p"));
+        assert!(nobody.contains("nobody leads"), "{nobody}");
+    }
+
+    #[test]
+    fn who_may_not_name_a_project_lead_and_who_may_not_be_one() {
+        let (s, now) = (fleet(), Utc::now());
+        for me in [LEAD, WORKER] {
+            let refused = why(lead_named(&s, &agent(me), LEAD, "p", &[], now));
+            assert!(refused.starts_with("only the coordinator"), "{refused}");
+            assert!(why(lead_ended(&s, &agent(me), LEAD, "p")).starts_with("only"));
+            let mut dropped = s.clone();
+            let body = json!({"project": "p", "lead": LEAD});
+            says(&mut dropped, me, known("lead.project", body));
+            assert_eq!(dropped.project_lead("p"), None);
+        }
+        let named = |who, project| why(lead_named(&s, &agent(ROOT), who, project, &[], now));
+        assert!(named(WORKER, "p").contains("has no lead's role"));
+        assert!(named("agent:h/s/nobody", "p").contains("knows no agent"));
+        assert!(named(LEAD, "q").contains("a project `q`"));
+    }
+}

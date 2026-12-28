@@ -109,6 +109,7 @@ installers goes there.
 | `src/cli/tasks.rs` | `task`, `dep`, `block`, `unblock` and `ask`; `task add`'s claim (`claim_of`) and its `--after` dependencies; `task rm --orphaned`, the one-shot sweep of open tasks with no live owner; the one-shot `migrate` (#785); `repo rm`, which disconnects a repository and cancels its open tasks unless another live host still serves it. |
 | `src/cli/teardown.rs` | `agent-fleet sweep`, `keep`, `retire` and `restart`. |
 | `src/cli/tells.rs` | `tell`, `broadcast`, `read` and `sent`: who a tell may go to (`tell_to`), the text of a report-kind tell and its refusal while you have unread tells (`report_text`), and the `msg.read` acks of `read` (`read_acks`, also used by `coordinator rotate` and `hook unread`). |
+| `src/cli/writes.rs` | The commands that write what #2823 added to the log (`role --leads`, `goal check`, links, the order of projects, proposals), each off behind `writers::WRITERS_ON` and refusing what the fold would drop. |
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/batch.rs` | A batch merge (#2006): its phases, its PRs' states and the one table that moves them, pure. |
