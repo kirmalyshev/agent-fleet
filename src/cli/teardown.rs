@@ -292,9 +292,66 @@ async fn gate(
         return Ok(None);
     }
     let state = hub_state(ctx).await?;
-    by_agent_may(&state, by, agent, card, plain, chrono::Utc::now()).map_err(|(refused, next)| {
-        anyhow::anyhow!("nothing was retired: {refused} ({why}). {next} {PERSON}")
-    })
+    let now = chrono::Utc::now();
+    match by_agent_may(&state, by, agent, card, plain, now) {
+        Ok(ask) => Ok(ask),
+        Err((mut refused, next)) => {
+            if refused.contains(crate::idle::NOT_RESTED) {
+                refused.push_str(&state_changes(ctx, &state, agent, now).await);
+            }
+            anyhow::bail!("nothing was retired: {refused} ({why}). {next} {PERSON}")
+        }
+    }
+}
+
+/// The state changes of `agent` the log holds of the last 5 minutes, to end a refusal for want
+/// of rest with: a state that flips is then told from one that has just stopped (#2838). Empty
+/// when the log does not answer: the refusal stands without it.
+async fn state_changes(
+    ctx: &Ctx,
+    state: &State,
+    agent: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let since = now - crate::quiet::QUIET_BEFORE_RETIRE;
+    let read = async {
+        ctx.client()?
+            .events_of(
+                &["agent.state", "agent.up"],
+                crate::room::cursor(state, since),
+            )
+            .await
+    };
+    read.await
+        .map(|events| said_changes(&events, agent, since))
+        .unwrap_or_default()
+}
+
+fn said_changes(
+    events: &[crate::event::Event],
+    agent: &str,
+    since: chrono::DateTime<chrono::Utc>,
+) -> String {
+    use crate::event::{Body, Known};
+    let changes: Vec<String> = events
+        .iter()
+        .filter(|e| e.ts >= since)
+        .filter_map(|e| {
+            let state = match &e.body {
+                Body::Known(Known::AgentState(d)) if d.agent == agent => d.state,
+                Body::Known(Known::AgentUp(d)) if d.agent == agent => d.state,
+                _ => return None,
+            };
+            let state = format!("{state:?}").to_lowercase();
+            Some(format!("{} {state}", e.ts.format("%H:%M:%SZ")))
+        })
+        .collect();
+    // A flipping agent writes many: the newest say it.
+    let newest = &changes[changes.len().saturating_sub(12)..];
+    match newest {
+        [] => String::new(),
+        _ => format!("; its state changes since then: {}", newest.join(", ")),
+    }
 }
 
 /// Whether `by` may retire `agent`: with a good card (`Ok(None)`), or, with none, as an agent
@@ -703,6 +760,42 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #2838: the refusal for want of rest names the changes it saw, of that agent and of the
+    /// last 5 minutes alone.
+    #[test]
+    fn a_refusal_for_want_of_rest_names_the_state_changes() {
+        use crate::event::{Actor, ActorKind, AgentState, AgentStateChanged, Envelope, Known};
+        let since = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let say = |agent: &str, state, seconds| {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let body = Known::AgentState(AgentStateChanged {
+                agent: agent.into(),
+                state,
+                session: None,
+                bg_job: None,
+            });
+            let mut e = Envelope::new(actor, "p", body).into_event();
+            e.ts = since + chrono::Duration::seconds(seconds);
+            e
+        };
+        let events = [
+            say("a", AgentState::Blocked, -1),
+            say("b", AgentState::Blocked, 1),
+            say("a", AgentState::Working, 2),
+            say("a", AgentState::Done, 3),
+        ];
+        let said = super::said_changes(&events, "a", since);
+        assert!(
+            said.contains("working, ") && said.ends_with(" done"),
+            "{said}"
+        );
+        assert!(!said.contains("blocked"), "{said}");
+        assert_eq!(super::said_changes(&events, "c", since), "");
+    }
+
     /// #2674: with no card only an agent above it may, and only of one the cleanup would take.
     #[test]
     fn only_a_lead_above_retires_with_no_card() {

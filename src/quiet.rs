@@ -5,6 +5,14 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 
+/// A lookup of a rule's retire under way (`idle`): whose it is, the rest it was asked for, and
+/// why the agent is kept.
+pub(crate) struct PrAsking {
+    pub(crate) agent: String,
+    pub(crate) stretch: String,
+    pub(crate) why: tokio::task::JoinHandle<Option<String>>,
+}
+
 /// How long a finished agent's pane must show the same screen and an empty input box before
 /// the `task.ended` retire asks (#1390). Any input restarts it.
 pub const QUIET_BEFORE_RETIRE: Duration = Duration::minutes(5);

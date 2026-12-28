@@ -182,6 +182,36 @@ impl State {
                 || !self.numbers_apart(repo) && names_pr(&text, &format!("#{pr}")))
     }
 
+    /// #2830: whether `sp` is a reviewer's spawn by the record: a host's (`made`), or one with
+    /// no issue that a lead or root asked for with the `reviewer` profile and that came up (a
+    /// `--reviews` one). What a retire may believe of its tree follows from this alone.
+    pub(crate) fn reviewer_record(&self, sp: &Spawn) -> bool {
+        self.asked_to_review(sp) && (crate::state::made(sp) || sp.result().is_some_and(|r| r.ok))
+    }
+
+    /// Whether `sp` asked for a reviewer, whatever became of it.
+    fn asked_to_review(&self, sp: &Spawn) -> bool {
+        crate::state::made(sp)
+            || sp.request.profile == "reviewer"
+                && sp.request.issue.is_none()
+                && self.lead_or_root(&sp.by)
+    }
+
+    /// #2839: whether `id`, named `<repo>#<pr>`'s reviewer, was started as a reviewer and owns
+    /// no task but that spawn's: its READY is then no claim of work. Without all of it, as for an
+    /// adopted agent or one that also implements, the READY stands as it did.
+    fn named_review_only(&self, repo: &str, pr: u64, id: &str) -> bool {
+        self.open_pr(repo, pr)
+            .and_then(|o| o.named_reviewer.as_ref())
+            .is_some_and(|n| n.reviewer == id)
+            && crate::state::find_spawn(self, id).is_some_and(|sp| {
+                let own = crate::state::task_of(sp);
+                self.asked_to_review(sp)
+                    && (self.tasks.iter())
+                        .all(|(task, t)| *task == own || t.owner_or_finisher() != Some(id))
+            })
+    }
+
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
     pub fn reviewer_of(&self, repo: &str, pr: u64, agent: &str) -> Option<&Spawn> {
         self.spawns
@@ -286,7 +316,10 @@ impl State {
                 _ => false,
             }
         });
-        !self.lead_or_root(id) && !lifecycle_reviewer && self.reviewer_of(repo, pr, id).is_none()
+        !self.lead_or_root(id)
+            && !lifecycle_reviewer
+            && self.reviewer_of(repo, pr, id).is_none()
+            && !self.named_review_only(repo, pr, id)
     }
 
     /// Whether `id`'s READY on `<repo>#<pr>` can only mean that it did the work: it may bind as
@@ -445,6 +478,12 @@ impl State {
         at: DateTime<Utc>,
     ) -> Option<String> {
         let open = self.open_pr(repo, pr)?;
+        if self.named_review_only(repo, pr, sender) {
+            let key = Self::verdict_key(repo, pr);
+            return Some(format!(
+                "you are {key}'s named reviewer: your READY claims no work on it, and a verdict is `agent-fleet verdict {key} READY|CHANGES <full head sha>`"
+            ));
+        }
         let old = open.implementer.as_deref().filter(|old| *old != sender)?;
         if self.lead_or_root(sender) || !self.tells_own_ready(repo, pr, sender) {
             return None;
@@ -3179,6 +3218,91 @@ mod tests {
             s.verdict_of("o/r", 7),
             Some(crate::pr_lifecycle::VerdictState::Changes { by, .. }) if by == "agent:h/s/old"
         ));
+    }
+
+    /// #2839: a named reviewer that was started as one and owns no other task binds nothing by
+    /// its READY. Anyone else named stays as before: its READY binds, and it cannot approve.
+    #[test]
+    fn a_named_reviewers_ready_binds_nothing() {
+        const ROOT: &str = "agent:h/s/root";
+        const V: &str = "agent:h/s/v";
+        const X: &str = "agent:h/s/x";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let naming = || {
+            let mut e = ev(
+                ActorKind::Agent,
+                Known::ReviewerNamed(crate::event::ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    reviewer: V.into(),
+                }),
+            );
+            e.actor.id = ROOT.into();
+            e.into_event()
+        };
+        let spawn = |profile: &str| {
+            let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "v", "agent": V, "host": "h", "session": "s", "repo": "o/r",
+                "branch": "v", "profile": profile, "brief": "", "why": "asked"
+            }))
+            .unwrap();
+            let mut e = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request)));
+            e.actor.id = ROOT.into();
+            e.into_event()
+        };
+        let other_task = || {
+            let assigned = Known::TaskAssigned(crate::event::TaskAssigned {
+                expect: None,
+                agent: V.into(),
+                lead: None,
+            });
+            ev(ActorKind::Agent, assigned).task("task:r/9").into_event()
+        };
+        let start = |events: Vec<Event>| {
+            let mut s = State::default();
+            // The events above are made before this one, and it must be the older.
+            let mut root = role(ROOT, Level::RootCoordinator);
+            root.ts -= chrono::Duration::hours(1);
+            s.apply(&root);
+            for e in events {
+                s.apply(&e);
+            }
+            s
+        };
+        let implementer = |s: &State| s.implementer_of("o/r", 7).map(str::to_string);
+        let refused = |s: &State| {
+            s.verdict_refused(V, &ready_verdict(sha), Utc::now())
+                .is_some()
+        };
+        let ready = |who: &str| ready_by(who, "o/r", 7, sha);
+
+        let mut s = start(vec![spawn("reviewer"), naming(), ready(V)]);
+        assert_eq!(implementer(&s), None);
+        assert!(refused(&s), "it alone said READY: it may be the author");
+        let note = s.ready_note("o/r", 7, V, Utc::now()).expect("told");
+        assert!(note.contains("`agent-fleet verdict o/r#7"), "{note}");
+        s.apply(&ready(X));
+        assert_eq!(implementer(&s).as_deref(), Some(X));
+        assert!(!refused(&s));
+
+        let s = start(vec![spawn("reviewer"), naming(), ready(X), ready(V)]);
+        assert_eq!(implementer(&s).as_deref(), Some(X));
+        assert!(
+            !refused(&s),
+            "bound first: its post and verdict still count"
+        );
+
+        // No spawn of a reviewer, or work of its own: the READY stands as it did.
+        for events in [
+            vec![naming(), ready(V)],
+            vec![spawn("sonnet"), naming(), ready(V)],
+            vec![spawn("reviewer"), other_task(), naming(), ready(V)],
+        ] {
+            let mut s = start(events);
+            assert_eq!(implementer(&s).as_deref(), Some(V));
+            s.apply(&ready(X));
+            assert!(refused(&s), "the author, named, cannot approve");
+        }
     }
 
     /// #1493, step by step: A's review and CHANGES, the author's READY again at that sha, B
