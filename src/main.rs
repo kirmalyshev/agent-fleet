@@ -1968,10 +1968,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::heavy::admit(
                         &queue(),
                         rule,
-                        &scope,
-                        cwd.to_string_lossy().as_ref(),
-                        &who,
-                        &token,
+                        &crate::heavy::Asking {
+                            scope: &scope,
+                            cwd: cwd.to_string_lossy().as_ref(),
+                            who: &who,
+                            token: &token,
+                        },
                         &crate::heavy::measure,
                         &mut register,
                     )?;
@@ -2034,10 +2036,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::heavy::admit(
                         &queue(),
                         rule,
-                        &scope,
-                        cwd.to_string_lossy().as_ref(),
-                        &who,
-                        &token,
+                        &crate::heavy::Asking {
+                            scope: &scope,
+                            cwd: cwd.to_string_lossy().as_ref(),
+                            who: &who,
+                            token: &token,
+                        },
                         &crate::heavy::measure,
                         &mut spawn_it,
                     )?
