@@ -1583,9 +1583,19 @@ pub async fn check(
     Some((cause, tail))
 }
 
-/// The agent is not stopped: clear its `agent.stuck` record and its episode.
+/// The agent is not stopped: clear its `agent.stuck` record and its episode. One that still
+/// rests the rest its episode began in has done nothing since: both stay (#2858), for `done`
+/// is read for no cause and would else be "back at work" at each change from `idle`.
 async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
-    if s.episodes.get(id).is_some_and(|e| e.recorded) {
+    let record = s.episodes.get(id).filter(|e| e.recorded);
+    let resting = s
+        .agents
+        .get(id)
+        .filter(|a| crate::presence::at_rest(a.state));
+    if record.zip(resting).is_some_and(|(e, a)| e.since >= a.since) {
+        return;
+    }
+    if record.is_some() {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: None,
@@ -4945,6 +4955,88 @@ profile = "work"
         }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
+    }
+
+    /// #2858: `done` is read for no cause, yet a change to it from `idle` ends nothing: one
+    /// record over the flaps, and one "back at work" when it works.
+    #[tokio::test]
+    async fn a_flap_between_idle_and_done_writes_no_agent_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let a = s.agents.get_mut("agent:h/s/a").unwrap();
+        a.since = Utc::now() - chrono::Duration::minutes(30);
+        s.episodes.clear();
+        s.stalls.clear();
+        let records = || {
+            let all = host.replica.lock().unwrap().all().unwrap().to_vec();
+            all.into_iter()
+                .filter(|e| matches!(&e.body, Body::Known(Known::AgentStuck(_))))
+                .collect::<Vec<Event>>()
+        };
+        let mut seen = crate::stuck::Seen::default();
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(records().len(), 1, "stopped and recorded");
+        s.apply(&records()[0]);
+        let report = |s: &mut State, state: AgentState| {
+            let body = Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state,
+                session: None,
+            });
+            s.apply(&Envelope::new(host_actor(), "p", body).into_event());
+        };
+        for n in 0..10 {
+            report(&mut s, [AgentState::Done, AgentState::Idle][n % 2]);
+            stuck(&host, &s, &[], &mut seen).await;
+            assert_eq!(records().len(), 1, "flap {n}");
+        }
+        // A wait that ends without work seen (a prompt answered) is a new rest: written.
+        report(&mut s, AgentState::Blocked);
+        report(&mut s, AgentState::Done);
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(records().len(), 2, "the cause ended");
+        s.apply(&records()[1]);
+        // Work ends the record in the fold itself; the next rest is recorded anew.
+        report(&mut s, AgentState::Working);
+        report(&mut s, AgentState::Idle);
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(records().len(), 3, "a new episode");
+    }
+
+    /// #2858 (and #2838): `done` and `idle` in turn every 30 s for 6 minutes is one rest, so a
+    /// retire is not refused for want of it and one IDLE is all the lead is rung.
+    #[test]
+    fn six_minutes_of_flaps_are_one_rest() {
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let start = Utc::now() - chrono::Duration::minutes(6);
+        let report = |s: &mut State, secs: i64, state: AgentState| {
+            let body = Known::AgentState(crate::event::AgentStateChanged {
+                bg_job: None,
+                agent: "agent:h/s/a".into(),
+                state,
+                session: None,
+            });
+            let mut e = Envelope::new(host_actor(), "p", body).into_event();
+            e.ts = start + chrono::Duration::seconds(secs);
+            s.apply(&e);
+        };
+        report(&mut s, -30, AgentState::Working);
+        for n in 0..12 {
+            report(
+                &mut s,
+                n * 30,
+                [AgentState::Done, AgentState::Idle][n as usize % 2],
+            );
+        }
+        assert_eq!(s.agents["agent:h/s/a"].since, start);
+        let missing = crate::idle::cleanup_missing(&s, "agent:h/s/a", Utc::now());
+        assert!(
+            !missing.iter().any(|m| m == crate::idle::NOT_RESTED),
+            "{missing:?}"
+        );
     }
 
     #[tokio::test]
