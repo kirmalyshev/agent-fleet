@@ -514,7 +514,6 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     }
 }
 
-/// Tells the root `BLOCKED`; whether it was written.
 /// The text of a standing lead's start: its brief as declared, then the project lead's layers.
 fn briefed(req: &mut crate::event::SpawnRequested, dir: &Path, checkout: Option<&Path>) {
     let level = crate::event::Level::DomainLead;
@@ -524,6 +523,7 @@ fn briefed(req: &mut crate::event::SpawnRequested, dir: &Path, checkout: Option<
     }
 }
 
+/// Tells the root `BLOCKED`; whether it was written.
 async fn tell(host: &Arc<Host>, repo: &str, text: String) -> bool {
     let m = Known::MsgSent(MsgSent {
         to: COORDINATOR.into(),
