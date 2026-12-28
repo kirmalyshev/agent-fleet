@@ -1267,9 +1267,12 @@ pub(crate) enum Cmd {
     },
     /// The one order the queues go by: the open tasks of goals, the first first, and what
     /// waits now. Changed with `goal before` and `task before`.
+    #[command(disable_help_subcommand = true)]
     Priority {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        cmd: Option<PriorityCmd>,
     },
     /// The folded state.
     State {
@@ -1559,6 +1562,17 @@ pub(crate) enum PrCmd {
         /// The text, from a file; `-` or nothing reads stdin.
         #[arg(long)]
         body_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PriorityCmd {
+    /// Put a project before another one; with no other, last of the placed ones. The
+    /// coordinator. What the person placed, only the person moves.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Before {
+        project: String,
+        before: Option<String>,
     },
 }
 

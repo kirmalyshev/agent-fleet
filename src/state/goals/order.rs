@@ -166,21 +166,28 @@ impl State {
         Some(moved(order, &all, id, before, by.person).map(|order| Move { goal, order }))
     }
 
-    /// Why the hub refuses a `goal.ordered` or a `task.ordered`; the fold leaves the order as it
+    /// Why the hub refuses a `goal.ordered`, a `task.ordered` or a `project.ordered`; the fold leaves the order as it
     /// is for the same ones.
     pub(crate) fn refuses_order(&self, e: &Event) -> Option<String> {
         let Body::Known(k) = &e.body else {
             return None;
         };
+        if let Known::ProjectOrdered(d) = k {
+            return self.project_move(&e.actor, d).err();
+        }
         self.order_move(&e.actor, e.task.as_deref(), k)?.err()
     }
 
-    /// The order of the projects. The state has no list of them, so what can be placed is what
-    /// is placed and the two named here.
-    pub(super) fn order_project(&mut self, e: &Event, d: &crate::event::ProjectOrdered) {
-        let by = self.goal_by(&e.actor, None);
+    /// The order of the projects with `d` done. The state has no list of them, so what can be
+    /// placed is what is placed and the two named here.
+    pub(crate) fn project_move(
+        &self,
+        actor: &Actor,
+        d: &crate::event::ProjectOrdered,
+    ) -> Result<Vec<Place>, String> {
+        let by = self.goal_by(actor, None);
         if !(by.person || by.root) {
-            return;
+            return Err("only the coordinator sets the order of projects".into());
         }
         let mut all: Vec<&str> = self.project_order.iter().map(|p| p.id.as_str()).collect();
         for named in [d.before.as_deref(), Some(d.project.as_str())]
@@ -191,13 +198,17 @@ impl State {
                 all.push(named);
             }
         }
-        if let Ok(order) = moved(
+        moved(
             &self.project_order,
             &all,
             &d.project,
             d.before.as_deref(),
             by.person,
-        ) {
+        )
+    }
+
+    pub(super) fn order_project(&mut self, e: &Event, d: &crate::event::ProjectOrdered) {
+        if let Ok(order) = self.project_move(&e.actor, d) {
             self.project_order = order;
         }
     }

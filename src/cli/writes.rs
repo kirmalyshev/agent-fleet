@@ -8,7 +8,8 @@ use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, projects, too_long};
 use crate::decide;
 use crate::event::{
-    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead, TaskLinked,
+    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
+    ProjectOrdered, TaskLinked,
 };
 use crate::presence::Life;
 use crate::state::{GoalPhase, Link, MAX_LINKS, State, is_lead_level, web_address};
@@ -333,6 +334,39 @@ pub(crate) async fn task_link(ctx: &Ctx, task: &str, link: NewLink) -> Result<()
     Ok(())
 }
 
+/// What `priority before` writes.
+fn project_placed(
+    state: &State,
+    me: &Actor,
+    project: &str,
+    before: Option<&str>,
+    repos: &[String],
+) -> Result<ProjectOrdered> {
+    let body = ProjectOrdered {
+        project: project.into(),
+        before: before.map(Into::into),
+    };
+    let moved = state.project_move(me, &body);
+    // Who may is said before what is wrong with a name.
+    if root(state, me) {
+        for name in [Some(project), before].into_iter().flatten() {
+            known_project(state, repos, name)?;
+        }
+    }
+    moved.map_err(anyhow::Error::msg)?;
+    Ok(body)
+}
+
+pub(crate) async fn project_before(ctx: &Ctx, project: &str, before: Option<&str>) -> Result<()> {
+    writers::require("the order of projects")?;
+    let (me, state) = read(ctx).await?;
+    let repos = connected_repos(ctx)?;
+    let body = project_placed(&state, &me, project, before, &repos)?;
+    send(ctx, Envelope::new(me, project, Known::ProjectOrdered(body))).await?;
+    println!("project.ordered {project}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +588,31 @@ mod tests {
         assert_eq!(s.tasks["task:p/1"].links[0].url, url);
         let none = task_linked(&s, &agent(WORKER), "task:p/2", link(url, false));
         assert_eq!(why(none.map(|(id, _)| id)), "no task:p/2");
+    }
+
+    #[test]
+    fn only_the_coordinator_orders_the_projects_there_are() {
+        let mut s = fleet();
+        let repos = ["owner/shop".to_string()];
+        let body = project_placed(&s, &agent(ROOT), "shop", Some("p"), &repos).unwrap();
+        says(&mut s, ROOT, Known::ProjectOrdered(body));
+        let order: Vec<&str> = s.project_order.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(order, ["shop", "p"]);
+
+        let lead = why(project_placed(&s, &agent(LEAD), "p", None, &repos));
+        assert_eq!(lead, "only the coordinator sets the order of projects");
+        let slip = why(project_placed(&s, &agent(ROOT), "shpo", None, &repos));
+        assert!(slip.contains("a project `shpo`"), "{slip}");
+        let itself = why(project_placed(&s, &agent(ROOT), "p", Some("p"), &repos));
+        assert!(itself.contains("cannot stand before"), "{itself}");
+        s.project_order[0].person = true;
+        let held = why(project_placed(&s, &agent(ROOT), "shop", None, &repos));
+        assert!(held.contains("the person placed it"), "{held}");
+        let e = Envelope::new(
+            agent(ROOT),
+            "p",
+            known("project.ordered", json!({"project": "shop"})),
+        );
+        assert_eq!(s.refuses_order(&e.into_event()), Some(held));
     }
 }

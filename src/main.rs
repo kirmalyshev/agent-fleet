@@ -1869,7 +1869,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
-        Cmd::Priority { json } => {
+        Cmd::Priority {
+            cmd: Some(cli::PriorityCmd::Before { project, before }),
+            ..
+        } => return cli::writes::project_before(&ctx, project, before.as_deref()).await,
+        Cmd::Priority { json, cmd: None } => {
             let state = ctx.state().await?;
             if *json {
                 let v = cli::priority::listed(&state, now);
