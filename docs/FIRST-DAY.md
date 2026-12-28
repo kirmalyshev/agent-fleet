@@ -47,7 +47,8 @@ cleanup, starting agents. These come to you:
 - losing work that exists nowhere else;
 - a new goal, and the end of one;
 - what your users see and what to build, unless your own rules leave it to the leads;
-- a merge or a release to your users, unless the repository's rules say who does it.
+- a merge or a release to your users, unless the repository's rules say who does it. What holds
+  the agents to this for a merge is in [step 3](#3-give-the-coordinator-the-first-task).
 
 ## What to prepare
 
@@ -85,9 +86,11 @@ decide. For example:
 > Update the services page: add three packages with the prices from prices.md. Do not change the
 > design. Show me the text and the page before anything is merged or published. Ask me and wait.
 
-Say the last two sentences whenever you want to see the work first. Without them, the fleet may
-merge a change into your repository after an agent's review, without asking you, unless the
-repository's settings ask for your yes. If merging publishes your site, that puts it online.
+Say the last two sentences whenever you want to see the work first. The agents are told to ask you
+before a merge where the repository's rules do not say who does it. That is an instruction to them:
+no program holds them to it unless the repository's settings ask for your yes. So without those two
+sentences a change may be merged into your repository after an agent's review, without asking you.
+If merging publishes your site, that puts it online.
 
 ### 4. Answer in the Inbox
 

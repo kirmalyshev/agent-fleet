@@ -22,9 +22,10 @@ say.
 | **Lead** | Carries one goal, or looks after one repository: answers its agents and sees its changes merged. |
 | **Agents** | Do one task each and report. |
 
-Money, access, anything published in your name, risk to data or to your work, and what your users
-see always come to you ([the whole list](docs/FIRST-DAY.md#what-comes-to-you)). The fleet can also
-look through your repository and propose improvements, when you ask the coordinator.
+The leads bring these to you: money, access, anything published in your name, risk to data or to
+your work, and what your users see, unless your own rules leave that to them
+([the whole list](docs/FIRST-DAY.md#what-comes-to-you)). The fleet can also look through your
+repository and propose improvements, when you ask the coordinator.
 
 ## What you see
 
