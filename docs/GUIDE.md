@@ -426,7 +426,11 @@ agent-fleet repo add team/app ~/code/app --forge gitlab --url https://git.exampl
 `origin` that is not on GitHub. It writes `[forge."team/app"]`, names a token's file of its own
 under the config folder, and asks the server at once, as `doctor` does. The token is never typed
 into the fleet: it prints the command that writes the file, for your own terminal and not an
-agent's chat. An entry that is there is not written over.
+agent's chat. An entry that is there is not written over; `required_jobs` alone is added to one that
+has none.
+
+`agent-fleet setup` takes `--forge`, `--url` and `--required-job` too, asks for the first two on a
+terminal, and ends by saying what still stands between the fleet and the server.
 
 A Developer's token on GitLab merges only if the main branch lets Developers push, which opens it to
 every Developer of the project; a Maintainer's works with the usual protection, and can also change

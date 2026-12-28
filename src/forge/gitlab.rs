@@ -122,11 +122,11 @@ impl Server {
         sent: &[&str],
     ) -> anyhow::Error {
         if status == StatusCode::UNAUTHORIZED {
-            return anyhow::anyhow!(
+            return anyhow::Error::new(server::TokenRefused(format!(
                 "{} refuses the token in {}: make a new access token there and put it in the file",
                 self.base,
                 self.token_file.display()
-            );
+            )));
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
             return anyhow::anyhow!(

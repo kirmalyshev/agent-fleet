@@ -141,6 +141,8 @@ pub(super) struct Stop {
     pub services: Option<&'static str>,
     pub test: bool,
     pub gh: bool,
+    /// The question of where a project that is not on GitHub is kept.
+    pub kept: Option<String>,
     /// Each folder to be trusted: what it is, and the command that asks.
     pub trust: Vec<(&'static str, String)>,
     /// Claude is to be started once, where no folder is left to trust.
@@ -159,6 +161,7 @@ impl Stop {
                 self.unasked.join(" or ")
             ));
         }
+        parts.extend(self.kept.clone());
         parts.extend(self.choice.as_deref().map(choice));
         if self.closed {
             parts.push(OPEN_T3.into());
