@@ -1189,11 +1189,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             did,
             tokens,
             parts,
+            per_pr,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *tokens {
+            if *per_pr {
+                let state = client.state().await?;
+                let events = client.all_events().await?;
+                let days = since.map_or(7, |s| s.unsigned_abs().div_ceil(86_400));
+                let today = chrono::Utc::now().date_naive();
+                let v = stats::per_pr(&events, &state, today, days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", stats::render_per_pr(&v));
+                }
+            } else if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
                 let own = match fleet_config::machine_dir(&ctx.cli.instance) {

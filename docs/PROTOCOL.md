@@ -1790,6 +1790,13 @@ digest is read; the latencies time the digest's ring only. A tell still undelive
 the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is
 no doorbell.
 
+`agent-fleet stats --per-pr` is tells and tokens per merged PR, per day and in all, over the whole
+UTC days before today (`--since`, default `7d`; at most the 90 days tokens are kept). The command
+computes it from the log and the state, so it asks nothing new of the hub. Merged PRs are those of
+`stats --did`; tells are every `msg.sent`; `quiet` is the share that is `INFO`, `FYI`, `NOTE` or
+`ACK`; `to leads` the share sent to `coordinator` or to an agent declared a lead by then; tokens are
+cache read and output of `tokens.used`. It changes no number of the other views.
+
 `agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another

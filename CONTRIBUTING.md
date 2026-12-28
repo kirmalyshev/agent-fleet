@@ -353,7 +353,7 @@ installers goes there.
 | `src/tui.rs` | The operator's screen. |
 | `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
-| `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
+| `src/stats.rs`, `src/bench.rs` | Metrics read off the log (`stats --log`, and `stats --per-pr`: tells and tokens per merged PR), and the hub load test. |
 | `src/board-csp.txt` | The board page's content security policy, one line with no newline: the hub sends it, the web tests' fake hubs read it |
 | `src/cleanup_watch.rs` | The daily look at a repository's own cleanup (#1891): the verdicts, the offer's state table and the card; pure. The host runs the scripts (`src/host/disk.rs`). |
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |

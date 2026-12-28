@@ -517,7 +517,7 @@ pub fn report(state: &State, today: NaiveDate, days: u64, prices: Option<&Table>
     r
 }
 
-fn count(n: u64) -> String {
+pub(crate) fn count(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
         1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
