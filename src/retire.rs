@@ -972,11 +972,11 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let file = dir.join(format!("{}-{stamp}.patch", name.replace('/', "-")));
     if let Some(line) = tree_line(&crate::scan::real(&wt.to_string_lossy())) {
         patch.splice(0..0, line.into_bytes());
     }
-    std::fs::write(&file, &patch).with_context(|| format!("write {}", file.display()))?;
+    let stem = format!("{}-{stamp}", name.replace('/', "-"));
+    let (file, made) = write_beside(dir, &stem, &patch)?;
     // Proof it gives the work back: applied to HEAD in a scratch index, never this tree's.
     let index = dir.join(format!(".check-{stamp}.index"));
     let applies = git_bytes(wt, &["read-tree", "HEAD"], Some(&index)).is_some()
@@ -988,10 +988,42 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         .is_some();
     let _ = std::fs::remove_file(&index);
     if !applies {
-        let _ = std::fs::remove_file(&file);
+        if made {
+            let _ = std::fs::remove_file(&file);
+        }
         bail!("the patch does not apply back to HEAD");
     }
     Ok(file)
+}
+
+/// Writes `body` to `<dir>/<stem>.patch`, else `<stem>-2.patch` and on: a file that holds
+/// anything else is never written over (#2851). Whether this call made the file.
+fn write_beside(dir: &Path, stem: &str, body: &[u8]) -> Result<(PathBuf, bool)> {
+    use std::io::Write;
+    for n in 1u32.. {
+        let file = match n {
+            1 => dir.join(format!("{stem}.patch")),
+            _ => dir.join(format!("{stem}-{n}.patch")),
+        };
+        let new = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&file);
+        match new {
+            Ok(mut f) => {
+                f.write_all(body)
+                    .with_context(|| format!("write {}", file.display()))?;
+                return Ok((file, true));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&file).is_ok_and(|held| held == body) {
+                    return Ok((file, false));
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("write {}", file.display())),
+        }
+    }
+    bail!("no free name for {stem}.patch in {}", dir.display())
 }
 
 /// The first line of a saved patch, naming the tree it was saved from: `git apply` skips what
@@ -1067,10 +1099,25 @@ fn patches_of(
     // worse than an older one named, whose time is in its name.
     let since = since.map(|t| std::time::SystemTime::from(t - chrono::Duration::minutes(10)));
     let line = tree_line(tree);
-    let commits_names: Vec<String> = names
+    let commits_stems: Vec<String> = names
         .iter()
-        .map(|n| format!("{}-commits.patch", n.replace('/', "-")))
+        .map(|n| format!("{}-commits", n.replace('/', "-")))
         .collect();
+    // `<stem>.patch`, or numbered beside one with other commits.
+    let is_commits = |file: &Path| {
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        commits_stems.iter().any(|c| {
+            stem.strip_prefix(c.as_str()).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('-')
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        })
+    };
     let (mut changes, mut commits) = (Vec::new(), Vec::new());
     for entry in entries {
         let entry = entry.with_context(|| format!("list {}", dir.display()))?;
@@ -1089,10 +1136,7 @@ fn patches_of(
         if !meta.is_file() || since.is_some_and(|s| meta.modified().is_ok_and(|m| m < s)) {
             continue;
         }
-        if commits_names
-            .iter()
-            .any(|n| entry.file_name().as_os_str() == std::ffi::OsStr::new(n))
-        {
+        if is_commits(&file) {
             commits.push(file);
         } else if let Some(line) = &line {
             let mut head = Vec::new();
@@ -1117,9 +1161,8 @@ pub(crate) fn stash_commits(wt: &Path, ahead: u64, dir: &Path, name: &str) -> Re
     let patch = git(wt, &["format-patch", "--stdout", &format!("-{ahead}")])
         .context("git format-patch failed")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let file = dir.join(format!("{}-commits.patch", name.replace('/', "-")));
-    std::fs::write(&file, patch).with_context(|| format!("write {}", file.display()))?;
-    Ok(file)
+    let stem = format!("{}-commits", name.replace('/', "-"));
+    Ok(write_beside(dir, &stem, patch.as_bytes())?.0)
 }
 
 /// (A) this worktree's lock, then (B) the repository's, both in the WORKTREE's git common dir —
@@ -7340,6 +7383,60 @@ mod tests {
                 confirmed: true,
                 sid: None,
             },
+        );
+    }
+
+    /// #2851: two trees on one branch name stashed in the same second, and two kept trees'
+    /// commits under one name: each patch stays.
+    #[test]
+    fn a_patch_never_replaces_one_with_other_content() {
+        let (a, b) = (fx(), fx());
+        let dir = tempfile::tempdir().unwrap();
+        let stash = |f: &Fx, text: &str| {
+            std::fs::write(f.wt.join("a.txt"), text).unwrap();
+            let found = changes(&f.wt, "main", "feat", false).unwrap();
+            save_patch(&f.wt, dir.path(), "feat", &found).unwrap()
+        };
+        // Retried across a second's turn, so that both names have one stamp.
+        let stamped = |p: &Path| {
+            p.to_string_lossy()
+                .split("-2.patch")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let mut made = (stash(&a, "first\n"), stash(&b, "second\n"));
+        for _ in 0..3 {
+            if stamped(&made.1) == made.0.to_string_lossy().trim_end_matches(".patch") {
+                break;
+            }
+            made = (stash(&a, "first\n"), stash(&b, "second\n"));
+        }
+        let (one, two) = made;
+        assert_ne!(one, two);
+        assert!(std::fs::read_to_string(&one).unwrap().contains("+first"));
+        assert!(std::fs::read_to_string(&two).unwrap().contains("+second"));
+
+        let commit = |f: &Fx, text: &str| {
+            std::fs::write(f.wt.join("a.txt"), text).unwrap();
+            sh(&f.wt, &["commit", "-qam", text.trim()]);
+            stash_commits(&f.wt, 1, dir.path(), "feat").unwrap()
+        };
+        let one = commit(&a, "third\n");
+        let two = commit(&b, "fourth\n");
+        assert_ne!(one, two);
+        assert!(std::fs::read_to_string(&one).unwrap().contains("third"));
+        // The same commits again are the file that is there.
+        assert_eq!(stash_commits(&b.wt, 1, dir.path(), "feat").unwrap(), two);
+        let mut unread = None;
+        let (_, commits) = patches_of(dir.path(), "/x", None, &["feat"], &mut unread).unwrap();
+        assert_eq!(
+            commits,
+            [two, one]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
         );
     }
 
