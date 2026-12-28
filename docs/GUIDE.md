@@ -1333,8 +1333,9 @@ once per job. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
 minutes, then reviewers, then the order of your goals and tasks, then age. The same order picks
-among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal order`
-and `agent-fleet task order` change it ([PROTOCOL](PROTOCOL.md#the-one-order)).
+among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
+and `agent-fleet task before` change it, for the coordinator or you
+([PROTOCOL](PROTOCOL.md#the-one-order)).
 
 ## On battery
 
@@ -2879,7 +2880,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `doctor` | What needs a look, printed with what was not checked first, then each finding that may need an act, and large kinds (duplicate pairs, temp folders, waiting orphan PRs, holds) as one line with a count; `--json` has every finding: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
 | `migrate` | One-shot: end every open task the record already decided, and count what stays. A dry run until `--apply`; for the root coordinator |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
-| `priority` | The one order the queues go by: the open tasks of goals, the first first, and what waits now. Changed with `goal order` and `task order` |
+| `priority` | The one order the queues go by: the open tasks of goals, the first first, and what waits now. Changed with `goal before` and `task before` |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
 | `pair` | Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one phone. Only in a terminal of your own |
