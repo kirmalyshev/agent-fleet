@@ -47,8 +47,13 @@ pub fn text(level: Level, standing: bool) -> Option<(&'static str, &'static str)
     }
 }
 
-/// Whether `agent` is the declared standing lead of `repo`, or holds that lead now.
+/// Whether `agent` is the project lead of `repo`: its declared standing lead or the one who
+/// holds that lead now, or the lead the log names for its project.
 pub fn standing(state: &State, repo: &str, agent: &str) -> bool {
+    let named = state.project_leads.get(crate::state::task_project(repo));
+    if named.is_some_and(|a| a == agent) {
+        return true;
+    }
     state
         .standing_leads
         .values()
@@ -213,6 +218,9 @@ mod tests {
         assert!(standing(&state, "o/r", "agent:h/s/r-lead"));
         assert!(!standing(&state, "o/r", "agent:h/s/goal-lead"));
         assert!(!standing(&state, "o/other", "agent:h/s/r-lead"));
+        let project = crate::state::task_project("o/other").to_string();
+        state.project_leads.insert(project, "agent:h/s/p".into());
+        assert!(standing(&state, "o/other", "agent:h/s/p"));
 
         let of = |level, standing| with_role("t".into(), level, standing, None, None).unwrap();
         let project = of(Level::DomainLead, true);
