@@ -46,6 +46,10 @@ pub struct Ask {
     pub since: DateTime<Utc>,
 }
 
+/// The host's `--waiting-min` when not set, in minutes: the term of a reminder. The hub, which
+/// does not know a host's flag, reads it too.
+pub const WAITING_MIN: u64 = 10;
+
 /// The reminders of a question: the one it waits on once, then the project lead where one is
 /// named above that one (#2823), then the root coordinator once.
 /// `tell` carries the question as it was last put: its fate (`MailState`) says when the term
@@ -65,11 +69,14 @@ pub enum Reminder {
         at: Option<DateTime<Utc>>,
     },
     /// The project lead was rung too.
-    Raised {
-        tell: String,
-        at: DateTime<Utc>,
+    Raised { tell: String, at: DateTime<Utc> },
+    /// The root coordinator was rung. `None` both: read from the flags of an older binary.
+    Escalated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tell: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<DateTime<Utc>>,
     },
-    Escalated,
 }
 
 pub enum ReminderMove<'a> {
@@ -113,8 +120,15 @@ impl Reminder {
             },
             (
                 Self::Reminded { .. } | Self::Raised { .. },
-                ReminderMove::Rang { middle: false, .. },
-            ) => Self::Escalated,
+                ReminderMove::Rang {
+                    tell,
+                    at,
+                    middle: false,
+                },
+            ) => Self::Escalated {
+                tell: Some((*tell).into()),
+                at: Some(*at),
+            },
             _ => return None,
         })
     }
@@ -140,7 +154,7 @@ mod reminder_wire {
         Wire {
             reminder: (*r != Reminder::default()).then(|| r.clone()),
             rung_lead: !matches!(r, Reminder::Asked { .. }),
-            rung_root: *r == Reminder::Escalated,
+            rung_root: matches!(r, Reminder::Escalated { .. }),
         }
         .serialize(s)
     }
@@ -148,7 +162,11 @@ mod reminder_wire {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Reminder, D::Error> {
         let w = Wire::deserialize(d)?;
         Ok(match (w.reminder, w.rung_lead, w.rung_root) {
-            (_, _, true) => Reminder::Escalated,
+            (Some(r @ Reminder::Escalated { .. }), _, true) => r,
+            (_, _, true) => Reminder::Escalated {
+                tell: None,
+                at: None,
+            },
             // An older binary rang after this one wrote: its flag is further along.
             (None | Some(Reminder::Asked { .. }), true, _) => Reminder::Reminded {
                 tell: None,
@@ -605,7 +623,21 @@ pub mod ask_wire {
     }
 }
 
-/// How long an acked answer stays in the state, measured against later events' `ts`.
+/// Whether `ask` is a merge card of a pull request that is still open in `prs`: its answer, a no
+/// among them, stays as long as the pull request does (#2823).
+pub(super) fn of_an_open_pr(
+    ask: &Ask,
+    prs: &BTreeMap<String, crate::pr_lifecycle::PrLifecycle>,
+) -> bool {
+    let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
+    rule.eq_ignore_ascii_case("merge approval")
+        && (ask.reference.as_ref())
+            .and_then(|r| prs.get(&r.to_ascii_lowercase()))
+            .is_some_and(|p| matches!(p, crate::pr_lifecycle::PrLifecycle::Open(_)))
+}
+
+/// How long an acked answer stays in the state, measured against later events' `ts`; that of a
+/// merge card of an open pull request stays longer ([`of_an_open_pr`]).
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
@@ -952,7 +984,7 @@ impl State {
                         let rung = self.project_lead(&a.project).unwrap_or(waits_on);
                         (root, rung, Some(tell.as_str()), *at)
                     }
-                    Reminder::Escalated => return None,
+                    Reminder::Escalated { .. } => return None,
                 };
                 // Nobody is rung twice over, and nobody about its own question.
                 let again = !matches!(a.reminder, Reminder::Asked { .. })
@@ -961,6 +993,27 @@ impl State {
                 (!again && over && to.starts_with(prefix)).then_some((id, to, a))
             })
             .collect()
+    }
+
+    /// Since when the root coordinator has had the question `ask` with no answer, once that is
+    /// a whole term: one rung to it for the second time, or waiting on it and reminded. `None`
+    /// also for an answered one, and where an older binary kept no time of the ring.
+    #[allow(dead_code)] // the board reads it (#2823, part 14)
+    pub fn coordinator_silent_since(&self, ask: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let AskState::Open(a) = self.asks.get(ask)? else {
+            return None;
+        };
+        let root = self.coordinator()?;
+        let (tell, at) = match &a.reminder {
+            Reminder::Escalated { tell, at } => (tell, (*at)?),
+            Reminder::Reminded { tell, at } if self.answerer(a).as_deref() == Some(root) => {
+                (tell, (*at)?)
+            }
+            _ => return None,
+        };
+        let term = chrono::Duration::minutes(WAITING_MIN as i64);
+        self.term_over(tell.as_deref(), at, root, now, term)
+            .then(|| self.question_reached(tell.as_deref(), at).unwrap_or(at))
     }
 
     /// The project lead as a level of its own between `waits_on` and the coordinator. `None`
@@ -1541,7 +1594,10 @@ mod tests {
                 tell: "t".into(),
                 at,
             },
-            Reminder::Escalated,
+            Reminder::Escalated {
+                tell: tell(),
+                at: Some(at),
+            },
         ];
         let rang = |middle| ReminderMove::Rang {
             tell: "t",
@@ -1698,8 +1754,136 @@ mod tests {
         assert_eq!(rung(&s, &ask, 19), None);
         assert_eq!(rung(&s, &ask, 20).as_deref(), Some(ROOT));
         s.apply(&at(tell(ROOT, STILL_WAITING, &ask, "q", Some(&ask)), 20));
-        assert_eq!(s.asks[&ask].ask().reminder, Reminder::Escalated);
+        assert!(matches!(
+            s.asks[&ask].ask().reminder,
+            Reminder::Escalated { .. }
+        ));
         assert_eq!(rung(&s, &ask, 999), None);
+    }
+
+    /// #2823: an answer to a merge card stays while its pull request is open, then goes like any
+    /// other; one of another rule, or of a pull request the state does not know, goes as before.
+    #[test]
+    fn a_merge_answer_stays_while_its_pull_request_is_open() {
+        let answered = |rule: &str, pr: &str, end: &str| {
+            let (mut s, _) = asked();
+            let mut card = agent_ev(Known::AskRaised(AskRaised {
+                rule: Some(rule.into()),
+                reference: Some(pr.into()),
+                ..raised("merge?")
+            }));
+            card.actor.id = ROOT.into();
+            let card = at(card.into_event(), 1);
+            s.apply(&card);
+            let mut answer = ev(
+                ActorKind::Human,
+                Known::AskAnswered(AskAnswered {
+                    rule: None,
+                    why: None,
+                    avoidable: None,
+                    answer: "no".into(),
+                    approve: false,
+                    approves: None,
+                    msg: "m".into(),
+                }),
+            );
+            if end != "answered" {
+                let words = (end == "withdrawn with words").then(|| "no".into());
+                answer = ev(
+                    ActorKind::Agent,
+                    Known::AskWithdrawn(AskWithdrawn {
+                        answer: words,
+                        reason: "r".into(),
+                        standing: None,
+                    }),
+                );
+                answer.actor.id = ROOT.into();
+            } else {
+                answer.actor.id = crate::event::BOARD_ACTOR.into();
+            }
+            answer.re = Some(card.id.clone());
+            s.apply(&at(answer.into_event(), 2));
+            assert!(s.asks[&card.id].open().is_none());
+            (s, card.id)
+        };
+        let pr = |s: &mut State, phase, mins| {
+            let body = Known::PrState(crate::event::PrState {
+                repo: "o/r".into(),
+                pr: 7,
+                state: phase,
+                head: Some("a".repeat(40)),
+                checks: None,
+                review: None,
+                mergeable: None,
+                ci: None,
+                title: None,
+            });
+            s.apply(&at(host_ev(body), mins));
+        };
+        // 25 hours after the card ended, its answer never read.
+        let later = 25 * 60 + 2;
+        for (rule, reference, end, kept) in [
+            ("Merge Approval", "O/R#7", "answered", true),
+            ("merge approval", "o/r#7", "withdrawn with words", true),
+            ("merge approval", "o/r#7", "withdrawn", false),
+            ("money", "o/r#7", "answered", false),
+            ("merge approval", "o/r#8", "answered", false),
+        ] {
+            let (mut s, card) = answered(rule, reference, end);
+            // A READY opens the lifecycle of #7; a `pr.state` alone opens none.
+            let sha = "a".repeat(40);
+            let ready = format!("o/r#7 done {sha}");
+            s.apply(&at(tell(ROOT, "READY", "o/r#7", &ready, None), 3));
+            assert!(s.open_pr("o/r", 7).is_some());
+            pr(&mut s, crate::event::PrPhase::Open, 3);
+            pr(&mut s, crate::event::PrPhase::Open, later);
+            assert_eq!(s.asks.contains_key(&card), kept, "{rule} {reference}");
+            pr(&mut s, crate::event::PrPhase::Merged, later + 1);
+            assert!(!s.asks.contains_key(&card), "{rule} {reference}");
+        }
+    }
+
+    /// #2823: the coordinator is silent once it had the question for a whole term: after a
+    /// reminder to it, or after the second ring.
+    #[test]
+    fn the_coordinator_is_silent_after_a_term_with_the_question() {
+        let (mut s, ask) = asked();
+        let silent = |s: &State, mins| s.coordinator_silent_since(&ask, minute(mins));
+        assert_eq!(silent(&s, 500), None);
+        s.apply(&at(tell(LEAD, STILL_WAITING, &ask, "q", Some(&ask)), 10));
+        assert_eq!(silent(&s, 500), None, "the lead has it");
+        let second = at(tell(ROOT, STILL_WAITING, &ask, "q", Some(&ask)), 20);
+        s.apply(&second);
+        put_mail(&mut s, &second.id, Some(22));
+        assert_eq!(silent(&s, 31), None);
+        assert_eq!(silent(&s, 32), Some(minute(22)));
+        let back: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(silent(&back, 32), Some(minute(22)));
+        let mut old = serde_json::to_value(&s).unwrap();
+        old["asks"][&ask]
+            .as_object_mut()
+            .unwrap()
+            .remove("reminder");
+        let old: State = serde_json::from_value(old).unwrap();
+        assert_eq!(silent(&old, 500), None, "no time of the ring is known");
+
+        let (mut s, ask) = asked();
+        s.apply(&at(
+            host_ev(Known::AgentDown(crate::event::AgentDown {
+                agent: LEAD.into(),
+                reason: None,
+                session: None,
+            })),
+            1,
+        ));
+        let first = at(tell(ROOT, STILL_WAITING, &ask, "q", Some(&ask)), 10);
+        s.apply(&first);
+        put_mail(&mut s, &first.id, Some(10));
+        assert_eq!(s.coordinator_silent_since(&ask, minute(19)), None);
+        assert_eq!(
+            s.coordinator_silent_since(&ask, minute(20)),
+            Some(minute(10))
+        );
     }
 
     /// #2823: with a project lead named, a question goes on to it before the coordinator, and it
@@ -1746,7 +1930,10 @@ mod tests {
         assert!(wire["asks"][&ask].get("rung_root").is_none());
         assert_eq!(late(&s, 300).as_deref(), Some(ROOT));
         s.apply(&at(tell(ROOT, STILL_WAITING, &ask, "q", Some(&ask)), 300));
-        assert_eq!(s.asks[&ask].ask().reminder, Reminder::Escalated);
+        assert!(matches!(
+            s.asks[&ask].ask().reminder,
+            Reminder::Escalated { .. }
+        ));
 
         same.apply(&named(LEAD));
         same.apply(&at(tell(LEAD, STILL_WAITING, &ask, "q", Some(&ask)), 100));
@@ -1786,7 +1973,10 @@ mod tests {
                 .remove("reminder");
             let back: State = serde_json::from_value(without).unwrap();
             let want = match (old_lead, old_root) {
-                (_, true) => Reminder::Escalated,
+                (_, true) => Reminder::Escalated {
+                    tell: None,
+                    at: None,
+                },
                 (true, false) => Reminder::Reminded {
                     tell: None,
                     at: None,

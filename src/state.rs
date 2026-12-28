@@ -3431,10 +3431,15 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
+        let prs = &self.prs;
         self.asks.retain(|_, a| match a {
             AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
-            AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
-            AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
+            AskState::Answered(a) => {
+                e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT || of_an_open_pr(&a.ask, prs)
+            }
+            AskState::Withdrawn(w) => {
+                e.ts - w.at <= ANSWER_KEPT || w.answer.is_some() && of_an_open_pr(&w.ask, prs)
+            }
         });
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);

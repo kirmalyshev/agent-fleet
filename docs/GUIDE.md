@@ -2572,8 +2572,7 @@ tell to a lead or the coordinator, raise a question for its addressee, not a car
 answers it (`agent-fleet ask answer <id> "<text>"`) or passes it on to the operator in its own name
 (`--passes <id>` on its card), and the operator's answer reaches both. With the lead gone it waits
 on the coordinator, and with no coordinator either, on the operator. One left unanswered rings the
-addressee again, then the coordinator (`host --waiting-min`), and that time runs from when they got
-it, not while they work. A `BLOCKED` tell raises a blocker its
+addressee again, then the coordinator (`host --waiting-min`). A `BLOCKED` tell raises a blocker its
 recipient owns, as before.
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
