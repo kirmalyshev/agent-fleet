@@ -4785,10 +4785,12 @@ the machine knows it (an older one refuses the whole file), and take it out befo
 
 An agent's brief is followed by three layers, put together at each start (`spawn`, a handover, a
 standing lead the host starts): the program's text for its role (`agents/implementer.md`,
-`goal-lead.md` for an implementation-lead, `project-lead.md` for a domain-lead), the operator's
+`project-lead.md` for the standing lead of the repository or the one the log names for its
+project, `goal-lead.md` for every other domain lead and implementation lead), the operator's
 `rules.md` in the settings folder, and `.agent-fleet/rules.md` of the repository, read from its
 default branch alone (`origin/HEAD`, else the local `main` or `master`; never a working tree). A
-`rules.md` with only headings and comments says nothing. The coordinator's prompt is
+`rules.md` with only headings and comments says nothing; comments and the file's own first
+heading are not given to agents, and a comment that is never closed hides nothing. The coordinator's prompt is
 `coordinator.md` followed by the operator's `rules.md`. The layers are words to an agent; no guard
 moves. A host renews at start a `brief.md` or `coordinator.md` that is byte for byte a text once
 shipped; an edited copy stays in full force. `agent-fleet rules` says which copies were edited,

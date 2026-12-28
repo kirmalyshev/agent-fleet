@@ -34,6 +34,15 @@ fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
 #[test]
 fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let Some(home) = tmux_machine() else { return };
+    // A GitHub that knows `o/r`, whose branch requires no check.
+    common::write_script(
+        &home.at("bin/gh"),
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *fleet.toml*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n\
+         *default_branch*) echo main ;;\n\
+         *repos/o/r/branches/main) echo '{\"protected\":false}' ;;\n\
+         *) echo '[]' ;;\nesac\n",
+    );
     let file = home.at("cfg/fleet.toml");
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
@@ -46,6 +55,18 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         said.contains("the coordinator runs on the model `opus`"),
         "{said}"
     );
+    // #2823: what a new fleet is told once, and that nothing could merge.
+    let rules = home.at("cfg/rules.md");
+    let once = [
+        format!("the agents go into {}.", rules.display()),
+        "look through your repository and propose improvements".into(),
+    ];
+    for line in &once {
+        assert!(said.contains(line), "no {line:?} in:\n{said}");
+    }
+    assert!(rules.is_file());
+    let unproven = "  ! o/r requires no checks on GitHub and has no gate of its own";
+    assert!(said.contains(unproven), "{said}");
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.starts_with("session = \"fleet\"\n"), "{written}");
 
@@ -55,6 +76,10 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     // #2151: with no yes there is no test; with it, a coordinator that does nothing is said.
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
     assert!(ok && said.contains("not tested:"), "{said}");
+    assert!(said.contains(unproven), "{said}");
+    for line in &once {
+        assert!(!said.contains(line), "said again: {line:?} in:\n{said}");
+    }
     let test = [
         "setup",
         "--program",
