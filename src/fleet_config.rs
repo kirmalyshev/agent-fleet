@@ -14,9 +14,12 @@ use crate::program::start::{browser_arg_conflict, chosen_log, claude_setup};
 pub(crate) mod layers;
 mod machine;
 mod project;
+mod roles;
 
 pub(crate) use machine::*;
 pub(crate) use project::*;
+#[allow(unused_imports)] // `Model` and `SetIn` are the board's (#2823, part 14)
+pub use roles::{Class, Classes, Estimate, Model, Role, Roles, SetIn, word};
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -70,6 +73,17 @@ pub struct FleetConfig {
     pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    /// `[classes]`: the profiles of each class, a model by role (#2823). Read now; setup writes
+    /// none.
+    #[serde(default)]
+    pub classes: Classes,
+    /// `[roles]`: a role's class where it is not the built-in one.
+    #[serde(default)]
+    pub roles: Roles,
+    /// The roles the repository's own file sets.
+    #[serde(skip)]
+    // lint-allow(wire): skipped by serde, so no file has the key.
+    pub repo_roles: std::collections::BTreeSet<Role>,
     /// First match wins; a rule with no `match` is the default.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -1441,28 +1455,30 @@ pub(crate) fn parse_over(
     machine: Option<&Path>,
     checkout: &Path,
 ) -> Result<(FleetConfig, Vec<layers::Difference>, Option<String>)> {
+    let alone = || -> Result<FleetConfig> {
+        let mut cfg = FleetConfig::parse(src)?;
+        cfg.keep_machines(src, None);
+        Ok(cfg)
+    };
     let Some(m) = machine.filter(|m| m.join("fleet.toml").exists()) else {
-        return Ok((FleetConfig::parse(src)?, Vec::new(), None));
+        return Ok((alone()?, Vec::new(), None));
     };
     let both = || -> Result<_> {
         let repo: toml::Table = src.parse()?;
         let file = m.join("fleet.toml");
-        let theirs: toml::Table = std::fs::read_to_string(&file)
-            .with_context(|| format!("read {}", file.display()))?
-            .parse()
-            .with_context(|| file.display().to_string())?;
+        let read =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let theirs: toml::Table = read.parse().with_context(|| file.display().to_string())?;
         let has_ready_sh = checkout.join(".agent-fleet/ready.sh").exists();
         let (table, found) = layers::over_machine(&repo, &theirs, m, has_ready_sh);
         let merged = toml::to_string(&table)?;
-        Ok((FleetConfig::parse(&merged)?, found))
+        let mut cfg = FleetConfig::parse(&merged)?;
+        cfg.keep_machines(src, Some(&read));
+        Ok((cfg, found))
     };
     match both() {
         Ok((cfg, found)) => Ok((cfg, found, None)),
-        Err(why) => Ok((
-            FleetConfig::parse(src)?,
-            Vec::new(),
-            Some(format!("{why:#}")),
-        )),
+        Err(why) => Ok((alone()?, Vec::new(), Some(format!("{why:#}")))),
     }
 }
 
