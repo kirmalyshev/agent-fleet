@@ -724,7 +724,13 @@ are of the project the goal is in now.
   way to close it: `agent-fleet retire <old> --pane-only`, which only an agent a handoff
   replaced may take — its host closes the pane and nothing else; a downed agent's recorded
   pane is closed only on a positive name match (herdr reuses pane ids) — a pane another agent
-  took, an unnamed holder, and an `agent_not_found` answer leave it open and say so. The
+  took, an unnamed holder, and an `agent_not_found` answer leave it open and say so. A retire
+  asks the same of the pane of an agent that is up, and refuses, with nothing removed, where
+  the answer is not that agent (#2851): the pane asked is the one its presence names, else the
+  spawn answer's. A pane id is given out again after the multiplexer restarted: tmux starts at
+  `%0`, and herdr 0.9.5 gives the id of a workspace closed before the restart to the next one,
+  and starts at `w1:p1` when its session file is gone. The refusal ends when presence names the
+  agent's pane again, or a person closes it. The
   replaced incarnation holds the tree
   no longer either way: it went to the replacement, so its own `retire` closes only its pane,
   and the `retire` of the chain's last agent closes it with its own before the tree
