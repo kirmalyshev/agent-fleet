@@ -5,11 +5,12 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::cli::ctx::Ctx;
-use crate::cli::goals::{connected_repos, projects, too_long};
+use crate::cli::goals::{connected_repos, projects, too_long, writers_project};
+use crate::cli::{Cmd, ProposalCmd};
 use crate::decide;
 use crate::event::{
     Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
-    ProjectOrdered, TaskLinked,
+    ProjectOrdered, ProposalMade, TaskLinked,
 };
 use crate::presence::Life;
 use crate::state::{GoalPhase, Link, MAX_LINKS, State, is_lead_level, web_address};
@@ -367,6 +368,51 @@ pub(crate) async fn project_before(ctx: &Ctx, project: &str, before: Option<&str
     Ok(())
 }
 
+/// What `proposal add` writes: a name is taken once, and the fold leaves a second one.
+fn proposed(state: &State, me: &Actor, body: ProposalMade) -> Result<ProposalMade> {
+    let name = &body.proposal;
+    if me.kind != ActorKind::Agent {
+        bail!("only an agent of the fleet proposes work");
+    }
+    if name.trim().is_empty() || body.text.trim().is_empty() {
+        bail!("a proposal has a name and words");
+    }
+    if state.proposals.contains_key(name) {
+        bail!("there is a proposal {name} already");
+    }
+    Ok(body)
+}
+
+pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
+    let Cmd::Proposal { cmd } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    writers::require("a proposal")?;
+    let (me, state) = read(ctx).await?;
+    match cmd {
+        ProposalCmd::Add {
+            name,
+            text,
+            gain,
+            cost,
+            new_project,
+        } => {
+            let project = writers_project(ctx, &state, &me.id, *new_project).await?;
+            let body = ProposalMade {
+                proposal: name.clone(),
+                project: project.clone(),
+                text: text.clone(),
+                gain: gain.clone(),
+                cost: cost.clone(),
+            };
+            let body = Known::ProposalMade(proposed(&state, &me, body)?);
+            send(ctx, Envelope::new(me, &project, body)).await?;
+            println!("proposal.made {name} in {project}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +660,26 @@ mod tests {
             known("project.ordered", json!({"project": "shop"})),
         );
         assert_eq!(s.refuses_order(&e.into_event()), Some(held));
+    }
+
+    fn work(name: &str, text: &str) -> ProposalMade {
+        ProposalMade {
+            proposal: name.into(),
+            project: "p".into(),
+            text: text.into(),
+            gain: None,
+            cost: None,
+        }
+    }
+
+    #[test]
+    fn any_agent_proposes_under_a_name_of_its_own() {
+        let mut s = fleet();
+        let body = proposed(&s, &agent(WORKER), work("faster", "cache it")).unwrap();
+        says(&mut s, WORKER, Known::ProposalMade(body));
+        assert_eq!(s.proposals["faster"].by, WORKER);
+        let again = why(proposed(&s, &agent(LEAD), work("faster", "other")));
+        assert_eq!(again, "there is a proposal faster already");
+        assert!(why(proposed(&s, &agent(LEAD), work("x", " "))).contains("name and words"));
     }
 }

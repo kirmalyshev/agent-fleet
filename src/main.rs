@@ -1869,6 +1869,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
+        Cmd::Proposal { .. } => return cli::writes::proposal(&ctx).await,
         Cmd::Priority {
             cmd: Some(cli::PriorityCmd::Before { project, before }),
             ..

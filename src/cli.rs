@@ -1267,6 +1267,12 @@ pub(crate) enum Cmd {
     },
     /// The one order the queues go by: the open tasks of goals, the first first, and what
     /// waits now. Changed with `goal before` and `task before`.
+    /// Work an agent proposes, and what becomes of it.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Proposal {
+        #[command(subcommand)]
+        cmd: ProposalCmd,
+    },
     #[command(disable_help_subcommand = true)]
     Priority {
         #[arg(long)]
@@ -1573,6 +1579,26 @@ pub(crate) enum PriorityCmd {
     Before {
         project: String,
         before: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProposalCmd {
+    /// Propose work: any agent.
+    Add {
+        /// Its name from here on, taken once (at most 100 characters).
+        name: String,
+        /// The work (at most 500 characters).
+        text: String,
+        /// What it brings (at most 500 characters).
+        #[arg(long)]
+        gain: Option<String>,
+        /// What it costs (at most 500 characters).
+        #[arg(long)]
+        cost: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
 }
 
