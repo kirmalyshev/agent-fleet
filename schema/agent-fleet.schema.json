@@ -8333,6 +8333,16 @@
                 "null"
               ]
             },
+            "reminder": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Reminder"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "rule": {
               "description": "`ask.raised`'s `rule` (#1741).",
               "type": [
@@ -8341,7 +8351,6 @@
               ]
             },
             "rung_lead": {
-              "description": "A host rang the one it waits on again (#1750), then the root coordinator: once each.",
               "type": "boolean"
             },
             "rung_root": {
@@ -13727,6 +13736,67 @@
           ],
           "type": "object"
         },
+        "Reminder": {
+          "description": "The reminders of a question: the one it waits on once, then the root coordinator once.\n`tell` carries the question as it was last put: its fate (`MailState`) says when the term\nbegins.",
+          "oneOf": [
+            {
+              "properties": {
+                "at_step": {
+                  "const": "asked",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "description": "`None`: read from the flags of an older binary, which kept no time.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "at_step": {
+                  "const": "reminded",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at_step": {
+                  "const": "escalated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Report": {
           "description": "An agent's last `msg.sent`.",
           "properties": {
@@ -16205,6 +16275,14 @@
             "accepted": {
               "description": "The person said yes to it.",
               "type": "boolean"
+            },
+            "accepted_at": {
+              "description": "When the person said yes to it by `goal.accepted`.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "at": {
               "format": "date-time",

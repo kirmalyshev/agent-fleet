@@ -39,12 +39,100 @@ pub struct Ask {
     /// `ask.raised`'s `passes` (#1750).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<String>,
-    /// A host rang the one it waits on again (#1750), then the root coordinator: once each.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rung_lead: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rung_root: bool,
+    /// How far the reminders of the one it waits on are (#1750, #2823).
+    #[serde(flatten, with = "reminder_wire")]
+    #[schemars(with = "reminder_wire::Wire")]
+    pub reminder: Reminder,
     pub since: DateTime<Utc>,
+}
+
+/// The reminders of a question: the one it waits on once, then the root coordinator once.
+/// `tell` carries the question as it was last put: its fate (`MailState`) says when the term
+/// begins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "at_step", rename_all = "snake_case")]
+pub enum Reminder {
+    Asked {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tell: Option<String>,
+    },
+    Reminded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tell: Option<String>,
+        /// `None`: read from the flags of an older binary, which kept no time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<DateTime<Utc>>,
+    },
+    Escalated,
+}
+
+pub enum ReminderMove<'a> {
+    /// The tell that first puts the question to its addressee.
+    Carried { tell: &'a str },
+    /// A host's `STILL-WAITING` about it.
+    Rang { tell: &'a str, at: DateTime<Utc> },
+}
+
+impl Default for Reminder {
+    fn default() -> Self {
+        Self::Asked { tell: None }
+    }
+}
+
+impl Reminder {
+    /// The transition table. `None`: refused.
+    pub fn next(&self, e: &ReminderMove) -> Option<Reminder> {
+        Some(match (self, e) {
+            (Self::Asked { tell: None }, ReminderMove::Carried { tell }) => Self::Asked {
+                tell: Some((*tell).into()),
+            },
+            (Self::Asked { .. }, ReminderMove::Rang { tell, at }) => Self::Reminded {
+                tell: Some((*tell).into()),
+                at: Some(*at),
+            },
+            (Self::Reminded { .. }, ReminderMove::Rang { .. }) => Self::Escalated,
+            _ => return None,
+        })
+    }
+}
+
+/// The wire of [`Reminder`]. An older binary reads and writes the two flags alone, so both are
+/// written on for one release, and a state without `reminder` is what its flags mean.
+mod reminder_wire {
+    use super::Reminder;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct Wire {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reminder: Option<Reminder>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rung_lead: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rung_root: bool,
+    }
+
+    pub fn serialize<S: serde::Serializer>(r: &Reminder, s: S) -> Result<S::Ok, S::Error> {
+        Wire {
+            reminder: (*r != Reminder::default()).then(|| r.clone()),
+            rung_lead: !matches!(r, Reminder::Asked { .. }),
+            rung_root: *r == Reminder::Escalated,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Reminder, D::Error> {
+        let w = Wire::deserialize(d)?;
+        Ok(match (w.reminder, w.rung_lead, w.rung_root) {
+            (_, _, true) => Reminder::Escalated,
+            // An older binary rang after this one wrote: its flag is further along.
+            (None | Some(Reminder::Asked { .. }), true, _) => Reminder::Reminded {
+                tell: None,
+                at: None,
+            },
+            (r, _, _) => r.unwrap_or_default(),
+        })
+    }
 }
 
 /// An answered ask, and how far the answer got.
@@ -797,9 +885,10 @@ impl State {
         }
     }
 
-    /// The questions waiting on the agents under `prefix` (one host's session, `agent_prefix`) to ring again (#1750), as `(ask, whom, question)`: after
-    /// `min` without an answer the one it waits on, after twice that the root coordinator. It
-    /// never becomes the operator's by this.
+    /// The questions waiting on the agents under `prefix` (one host's session, `agent_prefix`) to
+    /// ring again (#1750), as `(ask, whom, question)`: the one it waits on, then the root
+    /// coordinator, each after a term of `min` ([`State::term_over`]). It never becomes the
+    /// operator's by this.
     pub fn asks_to_ring<'a>(
         &'a self,
         prefix: &str,
@@ -814,25 +903,82 @@ impl State {
             })
             .filter_map(|(id, a)| {
                 let waits_on = self.answerer(a)?;
-                let to = if !a.rung_lead {
-                    (now - a.since >= min).then_some(waits_on)?
-                } else {
-                    let root = self.coordinator()?;
-                    let due = !a.rung_root && now - a.since >= min * 2;
-                    (due && root != waits_on && root != a.by).then(|| root.to_string())?
+                let (to, tell, from) = match &a.reminder {
+                    Reminder::Asked { tell } => (waits_on, tell, a.since),
+                    Reminder::Reminded { tell, at } => {
+                        let root = self.coordinator()?;
+                        let from = at.unwrap_or(a.since + min);
+                        // The first reminder went to `waits_on`: the term is over its turns.
+                        let over = self.term_over(tell.as_deref(), from, &waits_on, now, min);
+                        return (over && root != waits_on && root != a.by)
+                            .then(|| (id, root.to_string(), a))
+                            .filter(|(_, to, _)| to.starts_with(prefix));
+                    }
+                    Reminder::Escalated => return None,
                 };
-                to.starts_with(prefix).then_some((id, to, a))
+                let over = self.term_over(tell.as_deref(), from, &to, now, min);
+                (over && to.starts_with(prefix)).then_some((id, to, a))
             })
             .collect()
     }
 
-    /// A host's `STILL-WAITING` about the question `ask`.
-    pub(super) fn ask_rung(&mut self, ask: &str) {
-        if let Some(AskState::Open(a)) = self.asks.get_mut(ask) {
-            if a.rung_lead {
-                a.rung_root = true;
-            }
-            a.rung_lead = true;
+    /// Whether the term of a reminder to `to` is over. It begins when the tell that carries the
+    /// question was delivered, or at `from` where no tell is known, and begins again when a turn
+    /// of `to` ends. Three terms after `from` it is over whatever the tell and the turn say.
+    fn term_over(
+        &self,
+        tell: Option<&str>,
+        from: DateTime<Utc>,
+        to: &str,
+        now: DateTime<Utc>,
+        min: chrono::Duration,
+    ) -> bool {
+        if now - from >= min * 3 {
+            return true;
+        }
+        let Some(delivered) = self.question_reached(tell, from) else {
+            return false;
+        };
+        match self.agents.get(to) {
+            Some(a) if a.state == AgentState::Working => false,
+            Some(a) => now - delivered.max(a.since) >= min,
+            None => now - delivered >= min,
+        }
+    }
+
+    /// When `tell` reached its reader; `None`: not yet. A tell the state no longer has, and one
+    /// that was closed some other way, counts from `from`.
+    fn question_reached(&self, tell: Option<&str>, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let state = |id: &str| self.mail.get(id).map(Mail::state);
+        let at = match tell.and_then(state) {
+            Some(MailState::Digested { digest }) => state(digest),
+            other => other,
+        };
+        match at {
+            Some(MailState::Sent) => None,
+            Some(MailState::Delivered { at, .. } | MailState::Read { at, .. }) => Some(*at),
+            _ => Some(from),
+        }
+    }
+
+    /// The question that the tell `d` puts to somebody: `agent-fleet ask` names it as the ref,
+    /// `tell <x> ASK` only in the words of [`how_to_answer`].
+    pub(super) fn ask_carried<'a>(&self, d: &'a crate::event::MsgSent) -> Option<&'a str> {
+        if d.kind != "ASK" {
+            return None;
+        }
+        if self.asks.contains_key(&d.reference) {
+            return Some(&d.reference);
+        }
+        let (_, tail) = d.text.rsplit_once("[ask ")?;
+        tail.split_once(':').map(|(id, _)| id)
+    }
+
+    pub(super) fn move_reminder(&mut self, ask: &str, e: &ReminderMove) {
+        if let Some(AskState::Open(a)) = self.asks.get_mut(ask)
+            && let Some(next) = a.reminder.next(e)
+        {
+            a.reminder = next;
         }
     }
 
@@ -1151,8 +1297,7 @@ impl State {
                         why: d.why.clone(),
                         addressee: d.addressee.clone(),
                         passes: d.passes.clone(),
-                        rung_lead: false,
-                        rung_root: false,
+                        reminder: Reminder::default(),
                         since: ts,
                     }),
                 );
@@ -1326,6 +1471,216 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_reminder_table_lists_every_legal_move_and_no_other() {
+        let at = chrono::Utc::now();
+        let tell = || Some("t".to_string());
+        let states = [
+            Reminder::Asked { tell: None },
+            Reminder::Asked { tell: tell() },
+            Reminder::Reminded {
+                tell: tell(),
+                at: Some(at),
+            },
+            Reminder::Escalated,
+        ];
+        let moves = [
+            ReminderMove::Carried { tell: "t" },
+            ReminderMove::Rang { tell: "t", at },
+        ];
+        // (from, move) -> to
+        let legal = [(0, 0, 1), (0, 1, 2), (1, 1, 2), (2, 1, 3)];
+        for (from, state) in states.iter().enumerate() {
+            for (m, step) in moves.iter().enumerate() {
+                let want = (legal.iter())
+                    .find(|(f, v, _)| (*f, *v) == (from, m))
+                    .map(|(_, _, to)| states[*to].clone());
+                assert_eq!(state.next(step), want, "{from} {m}");
+            }
+        }
+    }
+
+    const ROOT: &str = "agent:h/s/root";
+    const LEAD: &str = "agent:h/s/lead";
+    const ASKER: &str = "agent:h/s/a";
+
+    fn minute(at: i64) -> DateTime<Utc> {
+        "2026-01-05T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::Duration::minutes(at)
+    }
+
+    fn at(mut e: Event, mins: i64) -> Event {
+        e.ts = minute(mins);
+        e
+    }
+
+    /// A root, a lead, an implementer and its question at minute 0, carried by the tell `tell`.
+    fn asked() -> (State, String) {
+        let mut log = vec![
+            role(ROOT, Level::RootCoordinator),
+            role_led(ASKER, Level::Implementer, Some(LEAD)),
+        ];
+        for id in [ROOT, LEAD, ASKER] {
+            log.push(at(
+                host_ev(Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                })),
+                -60,
+            ));
+        }
+        let mut ask = agent_ev(Known::AskRaised(AskRaised {
+            addressee: Some(LEAD.into()),
+            ..raised("q")
+        }));
+        ask.actor.id = ASKER.into();
+        let ask = at(ask.into_event(), 0);
+        let id = ask.id.clone();
+        log.push(ask);
+        let mut s = State::default();
+        for e in &log {
+            s.apply(e);
+        }
+        (s, id)
+    }
+
+    fn tell(to: &str, kind: &str, reference: &str, text: &str, re: Option<&str>) -> Event {
+        let body = Known::MsgSent(MsgSent {
+            to: to.into(),
+            kind: kind.into(),
+            reference: reference.into(),
+            text: text.into(),
+            closes: Vec::new(),
+            group: None,
+        });
+        let kind = match re {
+            Some(_) => ActorKind::Host,
+            None => ActorKind::Agent,
+        };
+        let mut e = ev(kind, body);
+        e.actor.id = if re.is_some() { "host:h" } else { ASKER }.into();
+        e.re = re.map(str::to_string);
+        e.into_event()
+    }
+
+    fn rung(s: &State, ask: &str, mins: i64) -> Option<String> {
+        let min = chrono::Duration::minutes(5);
+        (s.asks_to_ring("agent:h/s/", minute(mins), min).into_iter())
+            .find(|(id, ..)| *id == ask)
+            .map(|(_, to, _)| to)
+    }
+
+    fn put_mail(s: &mut State, id: &str, delivered: Option<i64>) {
+        let msg = crate::state::Msg {
+            from: ASKER.into(),
+            to: LEAD.into(),
+            kind: "ASK".into(),
+            reference: "r".into(),
+            text: "q".into(),
+            since: minute(0),
+        };
+        let mail = match delivered {
+            Some(m) => Mail::delivered(msg, minute(m), 1),
+            None => Mail::sent(msg),
+        };
+        s.mail.insert(id.into(), mail);
+    }
+
+    /// #2823: the term runs from the delivery of the tell that carries the question, begins again
+    /// when a turn of the one rung ends, and is over three terms after the question anyway.
+    #[test]
+    fn a_reminder_waits_for_the_delivery_and_for_the_end_of_a_turn() {
+        let (mut s, ask) = asked();
+        let put = tell(LEAD, "ASK", &ask, "q", None);
+        s.apply(&at(put.clone(), 0));
+        let carried = Reminder::Asked {
+            tell: Some(put.id.clone()),
+        };
+        assert_eq!(s.asks[&ask].ask().reminder, carried);
+        put_mail(&mut s, &put.id, None);
+        assert_eq!(rung(&s, &ask, 14), None, "not delivered");
+        assert_eq!(rung(&s, &ask, 15).as_deref(), Some(LEAD), "three terms");
+        put_mail(&mut s, &put.id, Some(3));
+        assert_eq!(rung(&s, &ask, 7), None);
+        assert_eq!(rung(&s, &ask, 8).as_deref(), Some(LEAD));
+        let turn = |state, mins| {
+            let body = Known::AgentState(AgentStateChanged {
+                agent: LEAD.into(),
+                state,
+                session: None,
+                bg_job: None,
+            });
+            at(host_ev(body), mins)
+        };
+        s.apply(&turn(AgentState::Working, 4));
+        assert_eq!(rung(&s, &ask, 14), None, "a long turn stops the term");
+        assert_eq!(rung(&s, &ask, 15).as_deref(), Some(LEAD));
+        s.apply(&turn(AgentState::Idle, 9));
+        assert_eq!(rung(&s, &ask, 13), None);
+        assert_eq!(rung(&s, &ask, 14).as_deref(), Some(LEAD));
+
+        // The reminder's own tell carries the question from here on; then the root, once.
+        let again = tell(LEAD, STILL_WAITING, &ask, "q", Some(&ask));
+        s.apply(&at(again.clone(), 14));
+        put_mail(&mut s, &again.id, Some(15));
+        assert_eq!(rung(&s, &ask, 19), None);
+        assert_eq!(rung(&s, &ask, 20).as_deref(), Some(ROOT));
+        s.apply(&at(tell(ROOT, STILL_WAITING, &ask, "q", Some(&ask)), 20));
+        assert_eq!(s.asks[&ask].ask().reminder, Reminder::Escalated);
+        assert_eq!(rung(&s, &ask, 999), None);
+    }
+
+    /// `tell <x> ASK` names the question only in the words the answerer is given.
+    #[test]
+    fn a_tell_that_asks_carries_the_question_its_words_name() {
+        let (mut s, ask) = asked();
+        let text = format!("q {}", crate::state::how_to_answer(&ask));
+        let put = tell(LEAD, "ASK", "o/r#1", &text, None);
+        s.apply(&put);
+        let carried = Reminder::Asked {
+            tell: Some(put.id.clone()),
+        };
+        assert_eq!(s.asks[&ask].ask().reminder, carried);
+    }
+
+    /// The wire rule: the two flags are written on, a state without `reminder` is what they mean,
+    /// and one log folds to the flags the last release set for it (its rule: each `STILL-WAITING`
+    /// sets `rung_lead`, or `rung_root` where that one is set).
+    #[test]
+    fn the_flags_of_an_older_binary_are_written_and_read() {
+        let (mut s, ask) = asked();
+        let (mut old_lead, mut old_root) = (false, false);
+        for n in 0..4 {
+            let wire = serde_json::to_value(&s).unwrap();
+            let w = &wire["asks"][&ask];
+            assert_eq!(w["rung_lead"].as_bool().unwrap_or(false), old_lead, "{n}");
+            assert_eq!(w["rung_root"].as_bool().unwrap_or(false), old_root, "{n}");
+            // What an older binary writes back has no `reminder`.
+            let mut without = wire.clone();
+            without["asks"][&ask]
+                .as_object_mut()
+                .unwrap()
+                .remove("reminder");
+            let back: State = serde_json::from_value(without).unwrap();
+            let want = match (old_lead, old_root) {
+                (_, true) => Reminder::Escalated,
+                (true, false) => Reminder::Reminded {
+                    tell: None,
+                    at: None,
+                },
+                _ => Reminder::default(),
+            };
+            assert_eq!(back.asks[&ask].ask().reminder, want, "{n}");
+            let back: State = serde_json::from_value(wire).unwrap();
+            assert_eq!(back.asks[&ask], s.asks[&ask], "{n}");
+            s.apply(&tell(LEAD, STILL_WAITING, &ask, "q", Some(&ask)));
+            old_root |= old_lead;
+            old_lead = true;
+        }
+    }
+
     /// #1750: who may answer a question for a lead, whom it waits on, and what the operator
     /// sees of it: folded from events, as the hub replays them.
     #[test]
@@ -1468,10 +1823,11 @@ mod tests {
         assert_eq!(rings(&r, 1), [lead]);
         // Another session's host on the same machine rings nothing.
         assert!(r.asks_to_ring("agent:h/t/", t + min, min).is_empty());
-        r.ask_rung(&q.id);
+        let rang = |tell| ReminderMove::Rang { tell, at: t + min };
+        r.move_reminder(&q.id, &rang("r1"));
         assert!(rings(&r, 1).is_empty());
         assert_eq!(rings(&r, 2), [root]);
-        r.ask_rung(&q.id);
+        r.move_reminder(&q.id, &rang("r2"));
         assert!(rings(&r, 9).is_empty());
         r.roles.remove(root);
         r.apply(&role(other, Level::RootCoordinator));

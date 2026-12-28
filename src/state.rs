@@ -2619,6 +2619,9 @@ impl State {
                         sp.handoff = next;
                     }
                 }
+                if let Some(ask) = self.ask_carried(d) {
+                    self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
+                }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
                     && e.actor.id != to
@@ -2736,7 +2739,13 @@ impl State {
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {
                         if let Some(re) = &e.re {
-                            self.ask_rung(re);
+                            self.move_reminder(
+                                re,
+                                &ReminderMove::Rang {
+                                    tell: &e.id,
+                                    at: ts,
+                                },
+                            );
                         }
                         if let Some(w) = self
                             .waiting
