@@ -5704,6 +5704,45 @@ profile = "work"
         }
     }
 
+    /// #2823: `on_quota` stays within the class of the role.
+    #[tokio::test]
+    async fn a_quota_handoff_keeps_the_class() {
+        for (classes, moved) in [
+            (None, true),
+            (Some("[classes]\nstrong = [\"sonnet\", \"sub\"]\n"), true),
+            (
+                Some("[classes]\nstrong = [\"sonnet\"]\ncheap = [\"sub\"]\n"),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            std::fs::write(
+                co.join(".agent-fleet/fleet.toml"),
+                "session = \"s\"\nbrief = \"b.md\"\n[profiles.sonnet]\nkind = \"claude\"\non_quota = \"sub\"\n[profiles.sub]\nkind = \"codex\"\nprefix = \"sub-\"\n[[rules]]\nprofile = \"sonnet\"\n",
+            )
+            .unwrap();
+            std::fs::write(co.join(".agent-fleet/b.md"), "do it").unwrap();
+            let machine = dir.path().join("machine");
+            std::fs::create_dir(&machine).unwrap();
+            if let Some(classes) = classes {
+                std::fs::write(machine.join("fleet.toml"), classes).unwrap();
+            }
+            let (mut host, _stub) = run_act(dir.path(), &[]).await;
+            Arc::get_mut(&mut host).unwrap().cfg.config_dir = Some(machine);
+            let mut s = stalled_state(Some("agent:h/s/lead"));
+            let mut r = req(None);
+            r.agent = "agent:h/s/a".into();
+            r.name = "a".into();
+            r.profile = "sonnet".into();
+            r.issue = None;
+            r.worktree = Some(co.to_string_lossy().into_owned());
+            s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+            let got = on_quota(&host, &s, "agent:h/s/a", Utc::now());
+            assert_eq!(got.as_deref(), moved.then_some("sub"), "{classes:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_quota_handoff_never_targets_the_same_account() {
         let cfg = |to: &str, kind: &str| {

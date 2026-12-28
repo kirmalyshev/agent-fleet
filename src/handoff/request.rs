@@ -1893,6 +1893,28 @@ mod tests {
         assert!(out.brief.contains("HANDOFF from renamed:"), "{}", out.brief);
     }
 
+    /// #2823: without `--to` a fallback is taken only within the class of the role.
+    #[test]
+    fn a_handoffs_fallback_keeps_the_class() {
+        let toml = |classes: &str| {
+            FleetConfig::parse(&format!(
+                "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\nfallback = \"mid\"\n[profiles.mid]\nkind = \"claude\"\n[[rules]]\nprofile = \"big\"\n{classes}"
+            ))
+            .unwrap()
+        };
+        let to = |c: &FleetConfig, lead| handoff_to(c, "big", None, lead);
+        assert_eq!(to(&toml(""), false).as_deref(), Some("mid"));
+        let within = toml("[classes]\nstrong = [\"big\", \"mid\"]\n");
+        assert_eq!(to(&within, false).as_deref(), Some("mid"));
+        let out = toml("[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n");
+        assert_eq!(to(&out, false), None);
+        assert_eq!(
+            to(&out, true).as_deref(),
+            Some("big"),
+            "a lead keeps its own"
+        );
+    }
+
     /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.
     #[test]
     fn a_leads_handoff_without_to_keeps_its_profile_where_it_has_no_fallback() {

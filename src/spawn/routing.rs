@@ -8,7 +8,7 @@ use super::quota_kind;
 use crate::brief::Issue;
 use crate::cmdline::has_word;
 use crate::event::*;
-use crate::fleet_config::{Estimate, Role, word};
+use crate::fleet_config::{Class, Estimate, Role, word};
 use crate::fleet_config::{FleetConfig, SPAWN_DISK};
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
@@ -380,6 +380,15 @@ pub(crate) fn profile_load(state: &State, profile: &str, repo: &str) -> usize {
         .count()
 }
 
+/// Every profile of `class` is out of quota, at its cap or held: the queue keeps the spawn.
+fn held(class: Class, why: &[String]) -> OverLimits {
+    OverLimits(format!(
+        "no profile of class {} is free now ({})",
+        word(class),
+        why.join("; ")
+    ))
+}
+
 /// Pick the rule (or the `--profile` override), then walk fallbacks past a profile out of
 /// quota on the target host (at `cap` it waits for a seat), and apply the target host's machine-pressure limits.
 pub fn decide(
@@ -391,6 +400,8 @@ pub fn decide(
 ) -> Result<Decision> {
     let mut why = Vec::new();
     let mut rule_named = "the default rule".to_string();
+    // The default rule that names no repository either says nothing about an account.
+    let mut plain_rule = false;
     let (mut profile, rule_host, rule_level, mut listed) = match o.profile {
         Some(p) => {
             if !cfg.profiles.contains_key(p) {
@@ -415,6 +426,7 @@ pub fn decide(
             if rule.repos.is_some() {
                 step.push_str(&format!(" for {}", issue.repo));
             }
+            plain_rule = rule.is_default() && rule.repos.is_none();
             why.push(step);
             (
                 rule.profile
@@ -467,7 +479,8 @@ pub fn decide(
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
     // A model by role (#2823): with `[classes]`, the rule's list is cut to the profiles of the
     // role's class, and no fallback leaves that. A rule may keep a repository on one account, so
-    // one with no profile of the class holds as it is; a reader is refused there.
+    // one with no profile of the class holds as it is; a reader is refused there. The default
+    // rule that names no repository either keeps nothing: it gives the class's list instead.
     let mut classed = None;
     if o.profile.is_none() && !cfg.classes.is_empty() {
         let role = o.role.unwrap_or_else(|| Role::of(level, o.reviews));
@@ -485,6 +498,17 @@ pub fn decide(
         if !kept.is_empty() {
             profile = kept[0].clone();
             listed = kept;
+            classed = Some(class);
+        } else if plain_rule {
+            if of_class.is_empty() {
+                bail!(
+                    "[classes] {0} of fleet.toml names no profile that there is, and a {1} takes that class",
+                    word(class),
+                    word(role)
+                );
+            }
+            profile = of_class[0].clone();
+            listed = of_class;
             classed = Some(class);
         } else if role == Role::Reader {
             bail!(
@@ -572,19 +596,16 @@ pub fn decide(
                 why: why.join("; "),
             });
         }
+        // All of the class held just now: queued and tried again, not lost.
+        if let Some(class) = classed {
+            return Err(held(class, &why).into());
+        }
         // A seat may free up: wait. Only when every one is out of quota does the first one's
         // fallback chain take over.
         if any_full {
             bail!(
                 "no seat among [{}]: {}; wait for one to free",
                 listed.join(", "),
-                why.join("; ")
-            );
-        }
-        if let Some(class) = classed {
-            bail!(
-                "no profile of class {} can take it now, it waits ({})",
-                word(class),
                 why.join("; ")
             );
         }
@@ -606,6 +627,9 @@ pub fn decide(
         }
         if full {
             why.push(format!("{profile} at cap {}", p.cap.unwrap_or(0)));
+            if let Some(class) = classed {
+                return Err(held(class, &why).into());
+            }
             bail!("no seat: {}; wait for one to free", why.join("; "));
         }
         why.push(format!(
@@ -617,11 +641,7 @@ pub fn decide(
             bail!("--profile {profile} cannot start: {}", why.join("; "));
         }
         if let Some(class) = classed {
-            bail!(
-                "no profile of class {} can take it now, it waits ({})",
-                word(class),
-                why.join("; ")
-            );
+            return Err(held(class, &why).into());
         }
         match &p.fallback {
             Some(f) => profile = f.clone(),
@@ -719,7 +739,23 @@ mod tests {
         held(&mut s, "big");
         assert_eq!(pick(&plain, &s, "x", None, None).unwrap().profile, "mid");
         let e = pick(&classed, &s, "x", Some(Estimate::Hard), None).unwrap_err();
-        assert!(format!("{e:#}").contains("it waits"), "{e:#}");
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+
+        // The plain default rule with no profile of the class gives the class's list, a reader
+        // too; a class that names none that is there is a plain refusal.
+        let narrow = cfg(&format!(
+            "{}[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n",
+            base.replace("[\"big\", \"mid\"]", "[\"mid\"]")
+        ))
+        .unwrap();
+        let none = State::default();
+        let got = pick(&narrow, &none, "x", Some(Estimate::Hard), None).unwrap();
+        assert_eq!(got.profile, "big");
+        let got = pick(&narrow, &none, "x", None, Some(Role::Reader)).unwrap();
+        assert_eq!(got.profile, "big");
+        let e = pick(&narrow, &none, "x", Some(Estimate::Small), None).unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_none(), "{e:#}");
+        assert!(format!("{e:#}").contains("names no profile"), "{e:#}");
     }
 
     /// #1881: a profile whose agents never start is routed round, like one out of quota.

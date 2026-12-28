@@ -89,6 +89,20 @@ impl FleetConfig {
             .collect()
     }
 
+    /// Whether `profile` may read a plan or a pull request: of a reader's class, or of none.
+    pub fn may_read(&self, profile: &str) -> bool {
+        let has = |l: &Vec<String>| l.iter().any(|n| n == profile);
+        let class = Role::Reader.class(None, &self.roles);
+        self.classes.get(&class).is_some_and(has) || !self.classes.values().any(has)
+    }
+
+    /// The profile `spawn --reviews` takes with no `--profile`: `reviewer`, unless `[classes]`
+    /// says it is none to read with, then the rules and the reader's class choose.
+    pub fn default_reviewer(&self) -> Option<&'static str> {
+        let fits = self.profiles.contains_key("reviewer") && self.may_read("reviewer");
+        (self.classes.is_empty() || fits).then_some("reviewer")
+    }
+
     /// Whether a fallback from `from` to `to` keeps the class: always where `from` is of none.
     pub fn same_class(&self, from: &str, to: &str) -> bool {
         let has = |l: &Vec<String>, p: &str| l.iter().any(|n| n == p);
@@ -202,6 +216,19 @@ mod tests {
         assert!(cfg.same_class("elsewhere", "q"));
         cfg.keep_machines(&ours, None);
         assert!(cfg.classes.is_empty() && cfg.same_class("p", "q"));
+    }
+
+    #[test]
+    fn the_default_reviewer_holds_where_it_may_read() {
+        let base = "brief = \"b.md\"\n[profiles.reviewer]\nkind = \"claude\"\n[profiles.big]\nkind = \"claude\"\n[[rules]]\nprofile = \"big\"\n";
+        let with = |classes: &str| FleetConfig::parse(&format!("{base}{classes}")).unwrap();
+        assert_eq!(with("").default_reviewer(), Some("reviewer"));
+        let other = with("[classes]\nstrong = [\"big\"]\n");
+        assert_eq!(other.default_reviewer(), Some("reviewer"), "of no class");
+        let strong = with("[classes]\nstrong = [\"reviewer\"]\n");
+        assert_eq!(strong.default_reviewer(), Some("reviewer"));
+        let cheap = with("[classes]\nstrong = [\"big\"]\ncheap = [\"reviewer\"]\n");
+        assert_eq!(cheap.default_reviewer(), None);
     }
 
     /// The table the operator approved.

@@ -361,7 +361,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let profile = profile
         .as_deref()
-        .or_else(|| reviews.is_some().then_some("reviewer"));
+        .or_else(|| reviews.as_ref().and_then(|_| cfg.default_reviewer()));
     if reviews.is_some()
         && let Some(p) = profile
         && !cfg.profiles.contains_key(p)
