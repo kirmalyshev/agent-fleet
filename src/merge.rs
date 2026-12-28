@@ -1816,6 +1816,7 @@ pub(crate) const NO_PROOF_BY_AN_INHERITED_GATE: &str = "no required checks, and 
 
 /// The required checks, waited on while they run. All that `base` requires must be listed:
 /// GitHub lists a check once its job exists, and one that needs other jobs comes late.
+///
 /// `merge`: whether a `[merge] gate` of the repository's own already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
 ///
