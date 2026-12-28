@@ -31,6 +31,7 @@ mod cmdline;
 mod comeback;
 mod context_snapshot;
 mod daemon_log;
+mod decide;
 mod dev;
 mod devin;
 mod did;
@@ -100,6 +101,7 @@ mod retire_state;
 mod returns;
 mod review;
 mod right;
+mod roles;
 mod room;
 mod rotate;
 mod run_mode;
@@ -524,7 +526,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
+    if let Cmd::Init | Cmd::Rules { .. } | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
@@ -641,6 +643,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
@@ -840,6 +843,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
+            }
+            // A copy of a shipped text that nobody edited follows the program (#2823).
+            if let Some(dir) = config_dir.as_deref() {
+                for line in shipped::renew(dir) {
+                    eprintln!("agent-fleet host: {line}");
+                }
             }
             let mut port = mux::for_host(
                 kind,

@@ -112,6 +112,9 @@ pub struct Version {
     /// The person said yes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
+    /// When the person said yes to it by `goal.accepted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
     /// The project lead's `goal.checked` of this version (#2823). A new version has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<Checked>,
@@ -544,6 +547,7 @@ impl Goal {
             at: words.at,
             why: words.why.clone(),
             accepted: false,
+            accepted_at: None,
             checked: None,
         });
         self.words = GoalWords {
@@ -905,6 +909,7 @@ impl State {
                     at: e.ts,
                     why: None,
                     accepted: false,
+                    accepted_at: None,
                     checked: None,
                 }],
                 start: e.re.clone(),
@@ -919,9 +924,17 @@ impl State {
         Some((self.goals.get_mut(id)?, by))
     }
 
-    /// Only the named lead of the goal's project checks it, the version that stands, once.
+    /// Who checks the proposed goal before the person's yes (#2823): the named lead of its
+    /// project. `None` where nobody is named, or the goal's own lead is that one.
+    pub fn goal_checker(&self, goal: &Goal) -> Option<String> {
+        let lead = self.project_lead(&goal.project)?;
+        let own = goal.answers.lead().map(|l| self.running_now(l));
+        (own.as_ref() != Some(&lead)).then_some(lead)
+    }
+
+    /// Only the goal's checker checks it, the version that stands, once.
     fn goal_checked(&mut self, e: &Event, d: &crate::event::GoalChecked) {
-        let lead = |g: &Goal| self.project_leads.get(&g.project) == Some(&e.actor.id);
+        let lead = |g: &Goal| self.goal_checker(g).as_deref() == Some(e.actor.id.as_str());
         if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(lead) {
             return;
         }
@@ -983,6 +996,7 @@ impl State {
                     g.words.persons = true;
                     if let Some(v) = g.versions.last_mut() {
                         v.accepted = true;
+                        v.accepted_at.get_or_insert(e.ts);
                     }
                 }
             }

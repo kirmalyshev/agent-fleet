@@ -59,6 +59,35 @@ fn unmark(data: &Path, request: &str) {
     let _ = std::fs::remove_file(mark_of(data, request));
 }
 
+/// How long the `said` files of an agent that is not up are kept.
+const SAID_KEPT: Duration = Duration::days(7);
+
+/// Drops the read cursor and the two marks beside it of each agent that is not up and left them
+/// alone for [`SAID_KEPT`]: retired, or gone by any other way. One taken up again is read from
+/// its last turn.
+fn drop_old_said(data: &Path, state: &State, now: DateTime<Utc>) {
+    let Ok(files) = std::fs::read_dir(data.join("said")) else {
+        return;
+    };
+    let up: std::collections::HashSet<String> = state
+        .agents
+        .keys()
+        .map(|id| crate::signal::file_part(id))
+        .collect();
+    for entry in files.flatten() {
+        let name = entry.file_name();
+        // A `file_part` holds no dot: what follows one is the mark's kind.
+        let agent = name.to_str().and_then(|n| n.split('.').next());
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now - DateTime::<Utc>::from(at) >= SAID_KEPT);
+        if old && agent.is_some_and(|a| !up.contains(a)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// A mark whose request the log still lacks after this long was never written.
 const UNWRITTEN: Duration = Duration::hours(1);
 
@@ -192,6 +221,7 @@ impl Host {
     pub(super) async fn force_handovers(&self) {
         if let Ok(view) = self.view() {
             self.drop_dead_marks(&view.state, Utc::now());
+            drop_old_said(&self.cfg.data_dir, &view.state, Utc::now());
         }
         let on = self.cfg.config_dir.as_deref().is_some_and(|d| {
             crate::fleet_config::coordinator_config(d).is_ok_and(|c| c.force_lead_handover)
@@ -251,6 +281,24 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_said_files_of_an_agent_that_is_gone_go_after_a_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::create_dir_all(data.join("said")).unwrap();
+        let cursor = data
+            .join("said")
+            .join(crate::signal::file_part("agent:h/s/gone"));
+        let files = [cursor.clone(), crate::signal::heard_file(&cursor)];
+        for f in &files {
+            std::fs::write(f, "").unwrap();
+        }
+        drop_old_said(data, &State::default(), Utc::now());
+        assert!(files.iter().all(|f| f.exists()), "lately written");
+        drop_old_said(data, &State::default(), Utc::now() + Duration::days(8));
+        assert!(!files.iter().any(|f| f.exists()));
+    }
 
     #[test]
     fn without_proof_that_no_person_spoke_nothing_is_forced() {
@@ -569,6 +617,30 @@ mod tests {
         assert!(marked(dir.path(), "01NEVERWRITTEN"), "it may still arrive");
         host.drop_dead_marks(&state, Utc::now() + Duration::hours(2));
         assert!(!marked(dir.path(), "01NEVERWRITTEN"));
+    }
+
+    /// The replacement's brief carries the role its predecessor had (#2823).
+    #[tokio::test]
+    async fn a_handover_gives_a_goal_leads_text_unless_it_leads_the_repository() {
+        for (standing, role) in [(false, "role: goal lead"), (true, "role: project lead")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, _stub) = lead(dir.path(), &Case::default()).await;
+            if standing {
+                let declared = Known::LeadDeclared(LeadDeclared {
+                    host: "h".into(),
+                    leads: vec![DeclaredLead {
+                        repo: "o/r".into(),
+                        agent: LEAD.into(),
+                        profile: "sonnet".into(),
+                        brief: "b.md".into(),
+                    }],
+                });
+                put(&host, by(&host_actor().id, declared), 100).await;
+            }
+            host.force_handovers().await;
+            let brief = replacements(&host).remove(0).1.request.brief;
+            assert!(brief.contains(role), "{brief}");
+        }
     }
 
     /// A person types after the request: no replacement is started. Then one types while the

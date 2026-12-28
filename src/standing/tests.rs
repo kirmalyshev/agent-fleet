@@ -1424,3 +1424,13 @@ fn a_machine_file_without_leads_is_not_read_as_a_project_config() {
         "unreadable: nothing is known of its leads"
     );
 }
+
+#[test]
+fn a_standing_leads_start_carries_the_project_leads_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = crate::spawn::tests::req(None);
+    req.brief = "as declared".into();
+    super::briefed(&mut req, dir.path(), None);
+    let start = "as declared\n\n## Your role: project lead";
+    assert!(req.brief.starts_with(start), "{}", req.brief);
+}

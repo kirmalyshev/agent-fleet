@@ -48,6 +48,9 @@ pub(crate) struct Program {
     /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
     /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
     pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// Its `Stop` hook can refuse the end of a turn and hands over the last message and the
+    /// transcript, so the check for a step left without a card runs there (#1538).
+    pub stop_check: bool,
     /// What a person typed in its session since a byte of the transcript (#2509), and where the
     /// read ended; `None`: not known, and nothing typed in its pane is kept.
     pub typed: Option<crate::typed::Since>,

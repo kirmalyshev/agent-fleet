@@ -67,6 +67,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut advice_seen = crate::lead_watch::Seen::default();
     let mut orphans_seen = crate::host::orphans::Seen::default();
     let mut unblocked_told = HashSet::new();
+    let mut whose_told = HashSet::new();
     let mut profiles_told = HashSet::new();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -109,6 +110,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::stuck::stuck(&host, state, events, &mut stuck_seen).await;
         crate::idle::still_waiting(&host, state).await;
         crate::idle::tell_unblocked(&host, state, &mut unblocked_told).await;
+        crate::idle::tell_whose(&host, state, &mut whose_told).await;
         crate::idle::idle(&host, state).await;
         crate::slow::slow(&host, state, events).await;
         // A missing standing lead goes ahead of reviewers and the queue (#1265).
