@@ -1825,6 +1825,24 @@ A standing reviewer handed a new sha reads only the delta (`review.handoff`). A 
 cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
 `git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
 
+## What a repository adds to the check
+
+`[review]` in `fleet.toml`, read now and written by nothing yet. The machine's file and the base
+branch's both count, so a repository only adds: the larger number, both lists, both files. A PR
+never changes the rules of its own check.
+
+- `also = "<file>"`: added to the reviewer's brief, whichever brief is used.
+- `readers = N`: `agent-fleet merge` asks, on top of the lead's `READY`, for posted reviews
+  (`review.posted`) of N agents, none the PR's author nor the lead who wrote the `READY`, at the
+  head or at a sha the head is carried from. The refusal says how many are missing and who has
+  read. The fleet still starts one reviewer; the others are started by hand
+  (`agent-fleet spawn <repo> --reviews <repo>#<n> --name <name>`); `review-posted` tells such a
+  one that its post is recorded. A new `READY` that opens a new review drops the extra readers'
+  posts, also after a clean merge of the base: they read again. `--skip-review` waives it as it
+  does the review.
+- `one_more_for = ["<glob>", ...]`: one reader more where the PR changes such a path (`*` is any
+  run of characters).
+
 ## Who says yes to a merge
 
 `[merge] mode` in `fleet.toml`, per key like the rest of `[merge]`, read from the PR's base
@@ -1848,8 +1866,9 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
 - A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
   agent's, whose question names the full 40-hex head. It holds over clean merges of
-  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The
-  hub keeps an answer a day after the asker read it: later the merge asks again.
+  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
+  The answer to a merge card, and a withdrawal with the operator's words, stay while the PR is
+  open (`ask.answered`), 30 days where the hub does not know it.
 - A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)
   marks the change under `visible` and is never a yes: what is said in chat decides nothing, the
   press on the board does. One withdrawn with no answer leaves no mark: the lead took back its

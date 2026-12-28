@@ -120,6 +120,28 @@ fn review_post_outcome(
         }
         _ => {}
     }
+    // Another's review already settled this sha: an independent agent's post still counts for
+    // `[review] readers` (#2823).
+    let extra = open.is_some_and(|o| {
+        let mine = |p: &crate::pr_lifecycle::ReviewPost| {
+            p.by == me && p.findings == findings && same_sha(&p.sha, sha)
+        };
+        let settled = matches!(&o.review, ReviewState::Reviewed { sha: at, by, .. }
+                if by != me && same_sha(at, sha))
+            || o.recorded_reviews
+                .iter()
+                .any(|p| p.by != me && same_sha(&p.sha, sha));
+        let worker = o.ready.as_ref().map_or("", |r| r.worker.as_str());
+        settled
+            && o.review_posts.iter().any(mine)
+            && crate::pr_lifecycle::independent_reviewer(o, me, worker)
+            && !crate::pr_lifecycle::lead_author(o, me)
+    });
+    if extra {
+        return Ok(Some(
+            "recorded; it counts as one more reader ([review] readers)".into(),
+        ));
+    }
     let cfg = cfg();
     Err(format!(
         "the review does not count at {}: {}; the lead or the root may give the verdict",
