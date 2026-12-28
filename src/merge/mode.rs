@@ -42,7 +42,9 @@ fn head_named(text: &str) -> Option<String> {
 }
 
 /// The operator's merge cards, those of [`RULE`] whose `--ref` is this pull request, the newest
-/// first. An answer that another agent gave is not the operator's.
+/// first. An answer that another agent gave is not the operator's. One withdrawn with the
+/// operator's words from the chat marks the change and is no yes; with none, the lead took back
+/// its own judgement and it leaves nothing.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
     let about = |a: &crate::state::Ask| {
         let rule = a.rule.as_deref();
@@ -62,6 +64,13 @@ fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
                     head: head_named(a.approves.as_deref().unwrap_or(&a.ask.question)),
                     at: a.at,
                     yes: Some(a.approve),
+                })
+            } else if let AskState::Withdrawn(w) = ask {
+                // No head: what is said in chat decides nothing, the press on the board does.
+                (w.answer.is_some() && about(&w.ask)).then_some(Card {
+                    head: None,
+                    at: w.at,
+                    yes: None,
                 })
             } else {
                 let a = ask.open()?;
@@ -169,18 +178,34 @@ pub(super) async fn hold(
     }
 }
 
-/// Why no merge card for `repo#pr` should be raised: nothing could prove its merge, neither a
-/// required check of its base nor a gate of the repository's own. What cannot be read counts as
+/// Whether nothing could prove a merge into `base` of `repo`, by what the merge itself asks: a
+/// check the base requires by name, which `gh pr checks --required` would list, or a gate of the
+/// repository's own. A ruleset with an empty list names none. What cannot be read counts as
 /// possible.
+pub(crate) async fn nothing_could_prove(
+    gh: &str,
+    repo: &str,
+    base: &str,
+    machine: &Config,
+) -> bool {
+    if crate::forge::remote_of(repo).is_some() {
+        return false;
+    }
+    match config(gh, repo, base, machine).await {
+        Ok(cfg) if !cfg.gate_proves() => crate::red_main::required_names(gh, repo, base)
+            .await
+            .is_ok_and(|names| names.is_empty()),
+        _ => false,
+    }
+}
+
+/// Why no merge card for `repo#pr` should be raised ([`nothing_could_prove`]).
 pub(crate) async fn no_card_here(
     gh: &str,
     repo: &str,
     pr: u64,
     machine: &Config,
 ) -> Option<String> {
-    if crate::forge::remote_of(repo).is_some() {
-        return None;
-    }
     let n = pr.to_string();
     let view = [
         "pr",
@@ -195,15 +220,12 @@ pub(crate) async fn no_card_here(
     ];
     let base = crate::forge::github::text(gh, &view).await.ok()?;
     let base = base.trim();
-    if base.is_empty() || config(gh, repo, base, machine).await.ok()?.gate_proves() {
+    if base.is_empty() || !nothing_could_prove(gh, repo, base, machine).await {
         return None;
     }
-    let required = crate::red_main::required_names(gh, repo, base).await.ok()?;
-    required.is_empty().then(|| {
-        format!(
-            "nothing was raised: {repo}#{pr} cannot be merged whatever the answer: {base} requires no status check and the repository has no [merge] gate. Require a check in {base}'s branch protection, or set [merge] gate in .agent-fleet/fleet.toml on {base}"
-        )
-    })
+    Some(format!(
+        "nothing was raised: {repo}#{pr} cannot be merged whatever the answer: {base} requires no status check and the repository has no [merge] gate. Require a check in {base}'s branch protection, or set [merge] gate in .agent-fleet/fleet.toml on {base}: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#give-a-repository-a-check"
+    ))
 }
 
 #[cfg(test)]

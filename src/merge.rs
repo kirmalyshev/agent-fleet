@@ -30,6 +30,8 @@ mod gate_trees;
 mod labels;
 mod mode;
 pub(crate) use mode::no_card_here;
+#[allow(unused_imports)] // `onboard` asks it (#2823).
+pub(crate) use mode::nothing_could_prove;
 mod old_runs;
 mod rebuild;
 pub(crate) mod rules;
@@ -2736,7 +2738,7 @@ case "$*" in
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
   "pr view 7 -R o/r --json baseRefName --jq .baseRefName") echo main ;;
   "api repos/o/r/branches/"*) cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
-  "api repos/o/r/rules/branches/"*) echo '[]' ;;
+  "api repos/o/r/rules/branches/"*) cat $d/rules 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
   "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
@@ -5156,6 +5158,38 @@ prefix = \"s-\"
         }
     }
 
+    /// #2823: a card withdrawn with the operator's words marks a visible change; one the lead
+    /// withdrew by itself leaves nothing.
+    #[tokio::test]
+    async fn a_withdrawn_merge_card_marks_only_with_the_operators_words() {
+        for (answer, passes) in [(Some("not now"), false), (None, true)] {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let mut state = verdict_state(H);
+            let events = [
+                serde_json::json!({"id": "a1", "type": "ask.raised", "data":
+                    {"question": format!("Merge o/r#7 at {H}?"), "reference": "o/r#7",
+                     "rule": "merge approval"}}),
+                serde_json::json!({"id": "a2", "re": "a1", "type": "ask.withdrawn",
+                    "data": {"reason": "settled", "answer": answer}}),
+            ];
+            for mut e in events {
+                e["v"] = 1.into();
+                e["ts"] = "2026-12-01T00:00:00Z".into();
+                e["project"] = "p".into();
+                e["actor"] = serde_json::json!({"kind": "agent", "id": "agent:h/s/lead"});
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            assert!(state.asks["a1"].open().is_none(), "withdrawn");
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.is_ok(), passes, "{answer:?}: {:?} {said:?}", r.err());
+        }
+    }
+
     #[tokio::test]
     async fn no_merge_card_where_nothing_could_prove_the_merge() {
         let off = r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#;
@@ -5177,6 +5211,13 @@ prefix = \"s-\"
         );
         assert_eq!(why(Some(off), "[merge]\ngate = \"gate.sh\"\n").await, None);
         assert_eq!(why(None, "").await, None);
+        let f = Fake::new();
+        f.put("branch", off);
+        let empty =
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[]}}]"#;
+        f.put("rules", empty);
+        let gh = f.dir.path().join("gh").display().to_string();
+        assert!(nothing_could_prove(&gh, "o/r", "main", &f.machine).await);
         assert_eq!(why(Some("not json"), "").await, None);
     }
 
