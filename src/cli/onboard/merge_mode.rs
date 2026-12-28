@@ -98,7 +98,7 @@ pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
     match agent {
         true => Err(Halt::told(
             "an agent asked for another merge mode",
-            super::named(&format!("{REFUSED_AGENT} {word}")),
+            super::named(&format!("{REFUSED_AGENT} {word}\n")),
         )),
         false => Ok(()),
     }
