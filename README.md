@@ -23,7 +23,7 @@ say.
 | **Agents** | Do one task each and report. |
 
 The leads bring these to you: money, access, anything published in your name, risk to data or to
-your work, and what your users see, unless your own rules leave that to them
+your work, and, unless your own rules leave it to them, what your users see
 ([the whole list](docs/FIRST-DAY.md#what-comes-to-you)). The fleet can also look through your
 repository and propose improvements, when you ask the coordinator.
 
