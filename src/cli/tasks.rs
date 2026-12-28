@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::cli::writes;
 use crate::client::Refused;
 use crate::state::decisions::search::{self, Sought};
 use crate::*;
@@ -1013,15 +1014,25 @@ where
                 crate::state::YES
             );
         }
-        Some(AskCmd::Answer { ask, text }) => {
+        Some(AskCmd::Answer {
+            ask,
+            text,
+            rule: own_rule,
+            why: own_why,
+        }) => {
+            // Both are taken before `answer` too, where they are `ask`'s own.
+            let (rule, why) = writes::answered_by(
+                [rule.as_deref(), own_rule.as_deref()],
+                [why.as_deref(), own_why.as_deref()],
+            )?;
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;
             if me.kind != ActorKind::Agent {
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
-                rule: None,
-                why: None,
+                rule,
+                why,
                 avoidable: None,
                 answer: text.trim().into(),
                 approve: false,

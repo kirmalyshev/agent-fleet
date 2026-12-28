@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, projects, too_long};
+use crate::decide;
 use crate::event::{Actor, ActorKind, Envelope, GoalChecked, Known, ProjectLead};
 use crate::presence::Life;
 use crate::state::{GoalPhase, State, is_lead_level};
@@ -191,6 +192,50 @@ pub(crate) async fn goal_check(
     Ok(())
 }
 
+/// The row and the reason an agent's `ask answer` records, each as it was given before or
+/// after `answer`. A flag given is written or refused, never dropped.
+pub(crate) fn answered_by(
+    rule: [Option<&str>; 2],
+    why: [Option<&str>; 2],
+) -> Result<(Option<String>, Option<String>)> {
+    if rule.iter().chain(&why).all(Option::is_none) {
+        return Ok((None, None));
+    }
+    writers::require("the rule of an answer")?;
+    by_row(rule, why)
+}
+
+/// The rows an agent decides by are the leads' of `decide`, by the names `ask` gives them.
+fn by_row(
+    rule: [Option<&str>; 2],
+    why: [Option<&str>; 2],
+) -> Result<(Option<String>, Option<String>)> {
+    let one = |flag: &str, [a, b]: [Option<&str>; 2]| match (a, b) {
+        (Some(_), Some(_)) => bail!("--{flag} is given twice"),
+        (a, b) => Ok(a
+            .or(b)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)),
+    };
+    let (Some(rule), Some(why)) = (one("rule", rule)?, one("why", why)?) else {
+        bail!("--rule and --why go together: the row you decided by, and one sentence why");
+    };
+    let names = || {
+        decide::rows()
+            .iter()
+            .flat_map(|r| r.leads_rules.iter().copied())
+    };
+    let Some(name) = names().find(|n| n.eq_ignore_ascii_case(&rule)) else {
+        let names: Vec<&str> = names().collect();
+        bail!(
+            "`{rule}` is no row you decide by; --rule takes one of: {}",
+            names.join(", ")
+        );
+    };
+    Ok((Some(name.into()), Some(why)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +345,65 @@ mod tests {
         );
         let again = why(checked(&s, &agent(TOP), "goal:b", 1, None));
         assert!(again.contains("checked already"), "{again}");
+    }
+
+    #[test]
+    fn an_answer_records_a_leads_row_and_no_other() {
+        let by = |rule, why| by_row([rule, None], [None, why]);
+        let taken = by(Some(" Cleanup "), Some(" ours "));
+        assert_eq!(
+            taken.unwrap(),
+            (Some("cleanup".into()), Some("ours".into()))
+        );
+        for row in decide::rows().iter().flat_map(|r| r.leads_rules) {
+            by(Some(row), Some("y")).unwrap();
+        }
+        let persons = why(by(Some("money"), Some("y")));
+        assert!(persons.contains("starting agents"), "{persons}");
+        for half in [
+            by(Some("cleanup"), None),
+            by(None, Some("y")),
+            by(Some("cleanup"), Some(" ")),
+        ] {
+            assert!(why(half).contains("go together"));
+        }
+        let twice = by_row([Some("cleanup"); 2], [Some("y"), None]);
+        assert_eq!(why(twice), "--rule is given twice");
+    }
+
+    #[test]
+    fn with_the_switch_off_a_given_rule_is_refused_wherever_it_stands() {
+        assert_eq!(answered_by([None; 2], [None; 2]).unwrap(), (None, None));
+        for flags in [[Some("cleanup"), None], [None, Some("cleanup")]] {
+            let refused = why(answered_by(flags, [None; 2]));
+            assert_eq!(
+                refused,
+                "this release does not write the rule of an answer yet"
+            );
+        }
+        for line in [
+            "agent-fleet ask --rule cleanup answer a yes --why y",
+            "agent-fleet ask answer a yes --rule cleanup --why y",
+        ] {
+            crate::cli::Cli::try_parse_from(line.split(' ')).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_fold_keeps_the_row_and_reason_of_an_agents_answer() {
+        let mut s = fleet();
+        let ask = json!({"question": "q?", "options": [], "addressee": LEAD});
+        let e = Envelope::new(agent(WORKER), "p", known("ask.raised", ask)).into_event();
+        s.apply(&e);
+        let answer = json!({"answer": "yes", "approve": false, "msg": "m", "rule": "cleanup", "why": "ours"});
+        let answered = Envelope::new(agent(LEAD), "p", known("ask.answered", answer)).re(&e.id);
+        s.apply(&answered.into_event());
+        let crate::state::AskState::Answered(a) = &s.asks[&e.id] else {
+            panic!("not answered");
+        };
+        assert_eq!(
+            (a.rule.as_deref(), a.why.as_deref()),
+            (Some("cleanup"), Some("ours"))
+        );
     }
 }

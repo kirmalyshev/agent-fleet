@@ -1815,7 +1815,16 @@ pub(crate) enum AskCmd {
     },
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
-    Answer { ask: String, text: String },
+    Answer {
+        ask: String,
+        text: String,
+        /// The row of who decides what by which you decided, with --why.
+        #[arg(long, hide = !crate::writers::WRITERS_ON)]
+        rule: Option<String>,
+        /// One sentence: why that row applies here.
+        #[arg(long, hide = !crate::writers::WRITERS_ON)]
+        why: Option<String>,
+    },
     /// Ask the person to let you retire an agent: a card with `yes` and `no` that serves one
     /// `retire <agent> --card <id>`. Prefer closing the agent's task: the cleanup takes it.
     Retire {
