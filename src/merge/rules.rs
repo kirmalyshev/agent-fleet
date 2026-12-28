@@ -96,16 +96,24 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
     out
 }
 
+/// The word of the `[merge] mode` that `repo`'s merges are held to, as its default branch at
+/// `checkout` and the `machine`'s settings have it: `Some(None)` where none is set, `None` where
+/// that cannot be read.
+pub(crate) fn mode_of(repo: &str, checkout: &Path, machine: &Path) -> Option<Option<String>> {
+    let under = super::machine_config(Some(machine), repo).ok()?;
+    let theirs = on_base(checkout).and_then(|src| super::of_base(&src, &under).ok());
+    Some(theirs.unwrap_or(under).mode)
+}
+
 /// `merge-mode`: a `[merge] mode` this program does not know, and the repositories with none.
 fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut unset = Vec::new();
     for (repo, dir) in checkouts {
-        let Ok(under) = super::machine_config(Some(machine), repo) else {
+        let Some(mode) = mode_of(repo, dir, machine) else {
             continue;
         };
-        let theirs = on_base(dir).and_then(|src| super::of_base(&src, &under).ok());
-        match theirs.unwrap_or(under).mode {
+        match mode {
             None => unset.push(repo.as_str()),
             Some(word) if !MergeMode::known(&word) => out.push(finding(
                 "merge-mode",
@@ -121,7 +129,8 @@ fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<F
             "merge-mode",
             "merges",
             format!(
-                "no [merge] mode for {}: only the agents' texts say who says yes to a merge",
+                "not set for {}, so only the agents' texts say who decides. To set it: \
+                 agent-fleet setup --merges ask (or visible, leads, never)",
                 unset.join(", ")
             ),
         ));

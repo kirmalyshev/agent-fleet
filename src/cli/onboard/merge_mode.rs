@@ -3,7 +3,7 @@
 //! means is `src/merge/`'s. All of it is behind [`crate::writers::WRITERS_ON`]: an older hub or
 //! host refuses a fleet.toml with the key.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -11,21 +11,28 @@ use super::stop::Halt;
 use super::{Line, fyi, good, note};
 use crate::cli::ctx::Ctx;
 use crate::cli::remote_board;
+use crate::fleet_config::MergeMode;
 use crate::forge::{self, Forge};
+use crate::merge::rules::mode_of;
 use crate::state::State;
 use crate::writers::WRITERS_ON;
 use crate::{doctor, setup};
 
 /// The words of `--merges` in the order the question numbers them, and what the end of a run
 /// says of each.
-const MODES: [(&str, &str); 4] = [
-    ("ask", "the fleet asks you every time"),
+const MODES: [(&str, MergeMode, &str); 4] = [
+    ("ask", MergeMode::Ask, "the fleet asks you every time"),
     (
         "visible",
+        MergeMode::Visible,
         "the fleet asks you about what a user sees, leads decide the rest",
     ),
-    ("leads", "leads decide"),
-    ("never", "the fleet does not merge, people do it"),
+    ("leads", MergeMode::Leads, "leads decide"),
+    (
+        "never",
+        MergeMode::Never,
+        "the fleet does not merge, people do it",
+    ),
 ];
 
 /// What a fleet gets whose person chose nothing.
@@ -76,8 +83,8 @@ fn given_with(word: Option<&str>, on: bool) -> Result<Option<&'static str>> {
     if !on {
         bail!("unexpected argument '--merges' found");
     }
-    match MODES.iter().find(|(known, _)| *known == word) {
-        Some((known, _)) => Ok(Some(known)),
+    match MODES.iter().find(|(known, ..)| *known == word) {
+        Some((known, ..)) => Ok(Some(known)),
         None => bail!(
             "--merges takes ask, visible, leads or never, not \"{word}\". Nothing was changed."
         ),
@@ -91,7 +98,7 @@ pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
     match agent {
         true => Err(Halt::told(
             "an agent asked for another merge mode",
-            format!("{REFUSED_AGENT} {word}"),
+            super::named(&format!("{REFUSED_AGENT} {word}")),
         )),
         false => Ok(()),
     }
@@ -105,13 +112,39 @@ async fn is_coordinator(ctx: &Ctx) -> Result<bool> {
     Ok(ctx.state().await?.coordinator() == Some(me.as_str()))
 }
 
-/// Writes the mode into the fleet.toml of `dir`: what was chosen, or for a new fleet the careful
-/// one. Answers whether a choice was written.
-pub(super) fn write(dir: &Path, chosen: Option<&str>, new: bool) -> Result<()> {
-    match chosen.or(new.then_some(CAREFUL)) {
-        Some(word) if WRITERS_ON => setup::edit_machine(dir, |src| set(src, word)),
-        _ => Ok(()),
+/// What a run did about the mode of the fleet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Done {
+    /// Nothing: it stands as it stood.
+    Kept,
+    Chosen(&'static str),
+    /// A new fleet whose person did not choose has the careful one.
+    NobodyChose,
+}
+
+/// Writes the mode into the fleet.toml of `dir`: the one chosen, or in a `new` fleet that has
+/// none the careful one.
+pub(super) fn write(dir: &Path, chosen: Option<&str>, new: bool) -> Result<Done> {
+    write_with(dir, chosen, new, WRITERS_ON)
+}
+
+fn write_with(dir: &Path, chosen: Option<&str>, new: bool, on: bool) -> Result<Done> {
+    if !on {
+        return Ok(Done::Kept);
     }
+    let done = match given_with(chosen, on)? {
+        Some(word) => Done::Chosen(word),
+        None if new && crate::merge::machine_config(Some(dir), "")?.mode.is_none() => {
+            Done::NobodyChose
+        }
+        None => return Ok(Done::Kept),
+    };
+    let word = match done {
+        Done::Chosen(word) => word,
+        _ => CAREFUL,
+    };
+    setup::edit_machine(dir, |src| set(src, word))?;
+    Ok(done)
 }
 
 /// `src` with `mode = "<word>"` in its `[merge]` table, every other line kept. The result is
@@ -150,44 +183,103 @@ fn set(src: &str, word: &str) -> Result<String> {
     Ok(out)
 }
 
-/// What the end of a run that set the mode, or began the fleet, says of it: the choice, a
-/// repository that no program holds to it, and the hosts that may not hold a merge to it.
-/// Nothing while the switch is off, or where neither happened.
-pub(super) fn said(
-    chosen: Option<&str>,
-    new: bool,
-    repo: &str,
-    state: Option<&State>,
-    here: &str,
-) -> Vec<Line> {
-    if !WRITERS_ON || (chosen.is_none() && !new) {
+/// The repository a run is about, and what is known of the fleet around it.
+pub(super) struct About<'a> {
+    pub dir: &'a Path,
+    pub repo: &'a str,
+    pub checkout: &'a Path,
+    pub state: Option<&'a State>,
+    /// This machine's name.
+    pub here: &'a str,
+}
+
+/// What the end of a good run says of merges: who says yes, where a repository has a mode of its
+/// own, one that no program holds to it, and the hosts that may not hold a merge to it. Nothing
+/// while the switch is off.
+pub(super) fn said(done: Done, about: &About<'_>) -> Vec<Line> {
+    if !WRITERS_ON {
         return Vec::new();
     }
-    let mut out = vec![mode_line(chosen)];
-    if forge::to_ask(repo) != Forge::GitHub {
+    said_on(done, about)
+}
+
+fn said_on(done: Done, about: &About<'_>) -> Vec<Line> {
+    let repo = about.repo;
+    let now = mode_of(repo, about.checkout, about.dir);
+    let word = match done {
+        Done::Kept => {
+            return now
+                .map(|mode| mode_line(mode.as_deref()))
+                .into_iter()
+                .collect();
+        }
+        Done::Chosen(word) => word,
+        Done::NobodyChose => CAREFUL,
+    };
+    let mut out = vec![match done {
+        Done::NobodyChose => fyi(NOBODY_CHOSE),
+        _ => mode_line(Some(word)),
+    }];
+    if let Some(Some(own)) = now.map(|m| m.map(|own| MergeMode::of(&own)))
+        && own != MergeMode::of(word)
+    {
+        out.push(fyi(format!(
+            "{repo} has a setting of its own, which counts there: {}",
+            says(own)
+        )));
+    }
+    if forge::to_ask(repo) != Forge::GitHub && forge::remote_of(repo).is_none() {
         out.push(not_held(repo));
     }
-    if chosen.is_some()
-        && let Some(state) = state
-    {
-        out.extend(hosts(
-            state,
-            here,
-            crate::cmdline::build(),
-            chrono::Utc::now(),
-        ));
+    if let (Done::Chosen(_), Some(state)) = (done, about.state) {
+        let (mine, now) = (crate::cmdline::build(), chrono::Utc::now());
+        out.extend(hosts(state, about.here, mine, now));
     }
     out
 }
 
-fn mode_line(chosen: Option<&str>) -> Line {
-    match chosen.and_then(|word| MODES.iter().find(|(known, _)| *known == word)) {
-        Some((_, says)) => good(format!("merges: {says}")),
-        None => fyi(
-            "merges: the fleet asks you every time, as nobody chose. To change it: `agent-fleet \
-             setup --merges visible` (or leads, or never)",
-        ),
+const NOBODY_CHOSE: &str = "merges: the fleet asks you every time, as nobody chose. To change it: \
+                            agent-fleet setup --merges visible (or leads, or never)";
+
+const NOT_SET: &str = "merges: not set, so only the agents' texts say who decides. To set it: \
+                       agent-fleet setup --merges ask (or visible, leads, never)";
+
+fn says(mode: MergeMode) -> &'static str {
+    MODES
+        .iter()
+        .find(|(_, known, _)| *known == mode)
+        .map_or("", |(.., says)| says)
+}
+
+/// The mode in force as one line; `None`: none is set.
+fn mode_line(word: Option<&str>) -> Line {
+    match word {
+        Some(word) => good(format!("merges: {}", says(MergeMode::of(word)))),
+        None => fyi(NOT_SET),
     }
+}
+
+/// What `setup --check` says where a connected repository has no mode.
+pub(super) fn not_set<'a>(
+    dir: &Path,
+    repos: impl IntoIterator<Item = (&'a String, &'a PathBuf)>,
+) -> Option<Line> {
+    if !WRITERS_ON {
+        return None;
+    }
+    let mut repos = repos.into_iter();
+    repos
+        .any(|(repo, checkout)| mode_of(repo, checkout, dir) == Some(None))
+        .then(|| fyi(NOT_SET))
+}
+
+/// What `repo add` says of the mode the repository now has; `None` while the switch is off.
+pub(crate) fn of_added(dir: &Path, repo: &str, checkout: &Path) -> Option<String> {
+    if !WRITERS_ON {
+        return None;
+    }
+    let mode = mode_of(repo, checkout, dir)?;
+    Some(super::named(&mode_line(mode.as_deref()).text))
 }
 
 fn not_held(repo: &str) -> Line {
@@ -235,7 +327,7 @@ mod tests {
 
     #[test]
     fn the_flag_takes_the_four_words_and_refuses_the_rest() {
-        for (word, _) in MODES {
+        for (word, ..) in MODES {
             assert_eq!(given_with(Some(word), true).unwrap(), Some(word));
             assert!(
                 CHOICE.contains(&format!("yes: --merges {word}\n")),
@@ -260,8 +352,21 @@ mod tests {
         const { assert!(!WRITERS_ON) }
         let dir = tempfile::tempdir().unwrap();
         // No fleet.toml is there: a write would fail.
-        write(dir.path(), Some("leads"), true).unwrap();
-        assert!(said(Some("leads"), true, "o/r", None, "h").is_empty());
+        for chosen in [Some("leads"), None] {
+            let done = write_with(dir.path(), chosen, true, false).unwrap();
+            assert_eq!(done, Done::Kept);
+        }
+        let about = About {
+            dir: dir.path(),
+            repo: "o/r",
+            checkout: dir.path(),
+            state: None,
+            here: "h",
+        };
+        assert!(said(Done::NobodyChose, &about).is_empty());
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), dir.path().into())]);
+        assert!(not_set(dir.path(), &repos).is_none());
+        assert!(of_added(dir.path(), "o/r", dir.path()).is_none());
     }
 
     #[test]
@@ -304,17 +409,95 @@ mod tests {
     #[test]
     fn the_lines_have_the_agreed_words() {
         let shown = |l: Line| l.render(false);
-        assert_eq!(
-            shown(mode_line(Some("visible"))),
-            "  ✓ merges: the fleet asks you about what a user sees, leads decide the rest\n"
-        );
+        for (word, line) in [
+            ("ask", "the fleet asks you every time"),
+            (
+                "visible",
+                "the fleet asks you about what a user sees, leads decide the rest",
+            ),
+            ("leads", "leads decide"),
+            ("never", "the fleet does not merge, people do it"),
+            // Read as the careful one.
+            ("later", "the fleet asks you every time"),
+        ] {
+            assert_eq!(
+                shown(mode_line(Some(word))),
+                format!("  ✓ merges: {line}\n")
+            );
+        }
         assert_eq!(
             shown(mode_line(None)),
-            "  · merges: the fleet asks you every time, as nobody chose. To change it: \
-             `agent-fleet setup --merges visible` (or leads, or never)\n"
+            "  · merges: not set, so only the agents' texts say who decides. To set it: \
+             agent-fleet setup --merges ask (or visible, leads, never)\n"
         );
-        assert!(
-            shown(not_held("o/r")).starts_with("  · o/r is not on GitHub: its agents are told")
+        assert_eq!(
+            shown(not_held("o/r")),
+            "  · o/r is not on GitHub: its agents are told this choice, but no program holds \
+             them to it\n"
+        );
+    }
+
+    /// A machine whose fleet.toml and whose repository's own say `machine` and `own`.
+    fn fleet(machine: &str, own: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, checkout) = (t.path().join("cfg"), t.path().join("co"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(checkout.join(".agent-fleet")).unwrap();
+        std::fs::write(dir.join("fleet.toml"), machine).unwrap();
+        if let Some(own) = own {
+            let file = checkout.join(".agent-fleet/fleet.toml");
+            std::fs::write(file, format!("brief = \"b.md\"\n{own}")).unwrap();
+        }
+        (t, dir, checkout)
+    }
+
+    fn end(machine: &str, own: Option<&str>, chosen: Option<&str>, new: bool) -> Vec<String> {
+        let (_t, dir, checkout) = fleet(machine, own);
+        let done = write_with(&dir, chosen, new, true).unwrap();
+        let about = About {
+            dir: &dir,
+            repo: "o/r",
+            checkout: &checkout,
+            state: None,
+            here: "h",
+        };
+        let lines = said_on(done, &about);
+        lines.iter().map(|l| l.text.clone()).collect()
+    }
+
+    #[test]
+    fn the_end_of_a_run_says_the_mode_that_is_in_force() {
+        let ask = "merges: the fleet asks you every time";
+        // A new fleet: chosen, and not.
+        assert_eq!(
+            end("", None, Some("leads"), true)[0],
+            "merges: leads decide"
+        );
+        assert_eq!(end("", None, None, true)[0], NOBODY_CHOSE);
+        // One that stands: as it is, and none is written for it.
+        assert_eq!(end("", None, None, false), [NOT_SET]);
+        assert_eq!(end("[merge]\nmode = \"ask\"\n", None, None, false), [ask]);
+        // Settings that were there before the first run are not written over.
+        assert_eq!(
+            end("[merge]\nmode = \"leads\"\n", None, None, true),
+            ["merges: leads decide"]
+        );
+    }
+
+    /// The choice is the fleet's; a stricter one of the repository's file counts there.
+    #[test]
+    fn a_repository_with_a_mode_of_its_own_is_not_promised_the_fleets() {
+        let own = "o/r has a setting of its own, which counts there: ";
+        let strict = end("", Some("[merge]\nmode = \"ask\"\n"), Some("leads"), false);
+        assert_eq!(strict[0], "merges: leads decide");
+        assert_eq!(strict[1], format!("{own}the fleet asks you every time"));
+        let softer = end("", Some("[merge]\nmode = \"leads\"\n"), Some("ask"), false);
+        assert!(!softer.iter().any(|l| l.starts_with(own)), "{softer:?}");
+        let section = "[merge.repos.\"o/r\"]\nmode = \"never\"\n";
+        let section = end(section, None, Some("visible"), false);
+        assert_eq!(
+            section[1],
+            format!("{own}the fleet does not merge, people do it")
         );
     }
 

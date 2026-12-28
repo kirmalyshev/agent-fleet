@@ -2506,8 +2506,7 @@ async fn steps(
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
     let merges = answers.merges.as_deref();
-    merge_mode::write(dir, merges, new)?;
-    let begun = new;
+    let merge_mode = merge_mode::write(dir, merges, new)?;
     let new: Vec<PathBuf> = written
         .into_iter()
         .filter_map(|(file, wrote)| wrote.then_some(file))
@@ -2576,8 +2575,19 @@ async fn steps(
     };
     let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
     say_limits(ctx);
-    let now = self::state(ctx).await;
-    for line in merge_mode::said(merges, begun, &slug, now.as_ref(), &ctx.host_name()) {
+    let repos = fleet_config::registered(dir)?;
+    let checkout = repos
+        .get(&slug)
+        .context("the repository is not connected")?;
+    let (now, here) = (self::state(ctx).await, ctx.host_name());
+    let about = merge_mode::About {
+        dir,
+        repo: &slug,
+        checkout,
+        state: now.as_ref(),
+        here: &here,
+    };
+    for line in merge_mode::said(merge_mode, &about) {
         say(line);
     }
     if let Some(line) = closing::unproven(dir, &slug).await {
@@ -2631,10 +2641,6 @@ async fn steps(
         run::note_first_end(&ctx.paths.dir, false)?;
     }
     // Last: a test that does not pass leaves nothing else unsaid or undone.
-    let repos = fleet_config::registered(dir)?;
-    let checkout = repos
-        .get(&slug)
-        .context("the repository is not connected")?;
     if !tested {
         proof::run(ctx, journal, &slug, checkout, wanted).await?;
     }

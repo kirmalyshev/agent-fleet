@@ -35,6 +35,7 @@ mod last_words;
 mod stop;
 mod units;
 
+pub(crate) use merge_mode::of_added as merges_of_added;
 pub(crate) use run::Agreed;
 
 /// Whether the person told `setup` yes to the coordinator's chat, and no no (#2227).
@@ -610,12 +611,17 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     if crate::forge::no_connected_repo_on_github() {
         needed.retain(|program| *program != "gh");
     }
+    let mut settled = settings(&dir);
+    settled.extend(merge_mode::not_set(
+        &dir,
+        looked.repos.iter().map(|(repo, checkout)| (repo, checkout)),
+    ));
     let mut report = Report(vec![
         (
             "Programs",
             programs(&needed, &setup::missing(&path, Some(mux)), &agents),
         ),
-        ("Settings", settings(&dir)),
+        ("Settings", settled),
         ("Fleet", fleet(&looked)),
     ]);
     let mut stopped = units::failed(&ctx.cli.instance);
