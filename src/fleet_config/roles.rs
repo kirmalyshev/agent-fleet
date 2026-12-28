@@ -186,7 +186,7 @@ pub fn word(x: impl std::fmt::Debug) -> String {
 mod tests {
     use super::*;
 
-    /// The machine's `[classes]` and `[roles]` reach a repository however its configuration is
+    /// The machine's `[classes]`, `[roles]` and `[decide]` reach a repository however its configuration is
     /// put together: with no file of its own (the usual fleet after `init`), with one that only
     /// adds rules, and with a whole one.
     #[test]
@@ -198,7 +198,8 @@ mod tests {
             machine.join("fleet.toml"),
             "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n\
              [classes]\nstrong = [\"p\"]\nmedium = [\"p\"]\n[roles]\nreader = \"medium\"\n\
-             [review]\nalso = \"a.md\"\nreaders = 2\none_more_for = [\"src/*\"]\n[merge]\nmode = \"ask\"\n",
+             [review]\nalso = \"a.md\"\nreaders = 2\none_more_for = [\"src/*\"]\n[merge]\nmode = \"ask\"\n\
+             [decide]\ndeploy = \"you\"\ncode = \"lead\"\n",
         )
         .unwrap();
         let whole =
@@ -228,6 +229,12 @@ mod tests {
             assert_eq!(
                 (asks.also.as_deref(), asks.readers, asks.one_more_for.len()),
                 (Some("a.md"), Some(2), 1),
+                "{name}"
+            );
+            let word = |key: &str| cfg.decide.get(key).and_then(toml::Value::as_str);
+            assert_eq!(
+                (word("deploy"), word("code")),
+                (Some("you"), Some("lead")),
                 "{name}"
             );
             // A merge reads the machine's word by itself, under the repository's.
