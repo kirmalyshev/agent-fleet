@@ -628,8 +628,8 @@ the fleet, also with your yes. Add one of the two:
   gate = "scripts/merge-gate.sh"
   ```
 
-A repository with merge settings of its own needs the `gate` among them: one that stands only under
-the machine's `[merge]` runs there too, but does not stand for the missing checks.
+You need not write the workflow or the script yourself: ask the coordinator for it. Turning the
+rule on at GitHub, or naming the gate in `fleet.toml`, is yours.
 
 ### A repository's own scripts
 

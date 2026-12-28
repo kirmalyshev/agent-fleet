@@ -601,7 +601,7 @@ pub async fn required_names(bin: &str, repo: &str, branch: &str) -> Result<BTree
 }
 
 /// Whether `branch` requires any status check, by its protection or a ruleset.
-pub(crate) async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
+async fn requires_checks(bin: &str, repo: &str, branch: &str) -> Result<bool> {
     Ok(required(bin, repo, branch, false).await?.0)
 }
 
