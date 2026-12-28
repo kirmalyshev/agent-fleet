@@ -3,6 +3,7 @@
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, goal_id, projects, too_long, writers_project};
@@ -14,7 +15,8 @@ use crate::event::{
 };
 use crate::presence::Life;
 use crate::state::{
-    GoalPhase, Link, MAX_LINKS, ProposalMove, State, WorkProposalState, is_lead_level, web_address,
+    GoalPhase, Link, MAX_LINKS, ProposalMove, State, WorkProposal, WorkProposalState,
+    is_lead_level, web_address,
 };
 use crate::writers;
 
@@ -370,6 +372,72 @@ pub(crate) async fn project_before(ctx: &Ctx, project: &str, before: Option<&str
     Ok(())
 }
 
+/// One proposal as `proposal ls` shows it.
+#[derive(Serialize)]
+struct Listed<'a> {
+    name: &'a str,
+    #[serde(flatten)]
+    proposal: &'a WorkProposal,
+}
+
+/// The oldest first. Without `all`, those somebody still owes a word on: not decided, or
+/// accepted with no outcome.
+fn listed<'a>(state: &'a State, project: Option<&str>, all: bool) -> Vec<Listed<'a>> {
+    use WorkProposalState::{Accepted, Made};
+    let mut found: Vec<Listed> = (state.proposals.iter())
+        .filter(|(_, p)| project.is_none_or(|only| p.project == only))
+        .filter(|(_, p)| all || matches!(p.state, Made | Accepted { .. }))
+        .map(|(name, proposal)| Listed { name, proposal })
+        .collect();
+    found.sort_by_key(|l| (l.proposal.at, l.name));
+    found
+}
+
+/// Another agent's words: what cannot be seen is written out, and a further line stays under its
+/// own proposal.
+fn rendered(found: &[Listed]) -> String {
+    let shown = |text: &str| crate::ui::visible(text).replace('\n', "\n      ");
+    let mut out = String::new();
+    for Listed { name, proposal: p } in found {
+        let state = match &p.state {
+            WorkProposalState::Made => "not decided".into(),
+            WorkProposalState::Accepted { goal, task, .. } => {
+                let became: Vec<&str> = [goal, task]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                match became.is_empty() {
+                    true => "accepted".into(),
+                    false => format!("accepted as {}", became.join(", ")),
+                }
+            }
+            WorkProposalState::Declined { why, .. } => match why {
+                Some(why) => format!("declined: {why}"),
+                None => "declined".into(),
+            },
+            WorkProposalState::Ended { outcome, .. } => format!("ended: {outcome}"),
+        };
+        out += &format!(
+            "{}  [{}]  {}  by {}\n    {}\n",
+            shown(name),
+            shown(&p.project),
+            shown(&state),
+            shown(&p.by),
+            shown(&p.text),
+        );
+        for (word, text) in [("gain", &p.gain), ("cost", &p.cost)] {
+            if let Some(text) = text {
+                out += &format!("    {word}: {}\n", shown(text));
+            }
+        }
+    }
+    if out.is_empty() {
+        out = "no proposals\n".into();
+    }
+    out
+}
+
 /// What `proposal add` writes: a name is taken once, and the fold leaves a second one.
 fn proposed(state: &State, me: &Actor, body: ProposalMade) -> Result<ProposalMade> {
     let name = &body.proposal;
@@ -390,8 +458,19 @@ pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     writers::require("a proposal")?;
+    if let ProposalCmd::Ls { all, json } = cmd {
+        let state = ctx.state_to_show().await?;
+        let project = ctx.cli.project_given.then_some(ctx.cli.project.as_str());
+        let found = listed(&state, project, *all);
+        match json {
+            true => println!("{}", serde_json::to_string_pretty(&found)?),
+            false => print!("{}", rendered(&found)),
+        }
+        return Ok(());
+    }
     let (me, state) = read(ctx).await?;
     match cmd {
+        ProposalCmd::Ls { .. } => unreachable!("answered above"),
         ProposalCmd::Add {
             name,
             text,
@@ -409,7 +488,10 @@ pub(crate) async fn proposal(ctx: &Ctx) -> Result<()> {
             };
             let body = Known::ProposalMade(proposed(&state, &me, body)?);
             send(ctx, Envelope::new(me, &project, body)).await?;
-            println!("proposal.made {name} in {project}");
+            println!(
+                "proposal.made {name} in {project}. Nobody is told of it: tell your lead, who \
+                 takes it or turns it down"
+            );
         }
         ProposalCmd::Accept { name, goal, task } => {
             let goal = goal.as_deref().map(goal_id);
@@ -837,5 +919,40 @@ mod tests {
             s.proposals["b"].state,
             WorkProposalState::Accepted { .. }
         ));
+    }
+
+    #[test]
+    fn the_list_shows_what_still_waits_and_all_shows_the_rest() {
+        let mut s = fleet();
+        for name in ["a", "b"] {
+            let body = ProposalMade {
+                gain: Some("speed".into()),
+                ..work(name, "first\nsecond\u{202e}")
+            };
+            let body = proposed(&s, &agent(WORKER), body).unwrap();
+            says(&mut s, WORKER, Known::ProposalMade(body));
+        }
+        let (_, body) = declined(&s, &agent(LEAD), "b", Some("no")).unwrap();
+        says(&mut s, LEAD, Known::ProposalDeclined(body));
+        let names =
+            |found: Vec<Listed>| found.iter().map(|l| l.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(listed(&s, None, false)), ["a"]);
+        assert_eq!(names(listed(&s, Some("p"), true)), ["a", "b"]);
+        assert!(listed(&s, Some("q"), true).is_empty());
+        let (_, body) = accepted(&s, &agent(LEAD), "a", Some("goal:a".into()), None).unwrap();
+        says(&mut s, LEAD, Known::ProposalAccepted(body));
+
+        let found = listed(&s, None, false);
+        let text = rendered(&found);
+        assert_eq!(
+            text,
+            format!(
+                "a  [p]  accepted as goal:a  by {WORKER}\n    first\n      second⟨U+202E⟩\n    gain: speed\n"
+            )
+        );
+        let json = serde_json::to_value(&found).unwrap();
+        assert_eq!(json[0]["name"], "a");
+        assert_eq!(json[0]["state"]["state"], "accepted");
+        assert_eq!(rendered(&[]), "no proposals\n");
     }
 }

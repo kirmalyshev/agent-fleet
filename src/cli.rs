@@ -1584,6 +1584,15 @@ pub(crate) enum PriorityCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ProposalCmd {
+    /// The proposals that wait: not decided, and accepted with no outcome yet. `--project`
+    /// shows one project's.
+    Ls {
+        /// Declined and ended ones too.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Propose work: any agent.
     Add {
         /// Its name from here on, taken once (at most 100 characters).
