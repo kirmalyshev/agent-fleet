@@ -9,6 +9,14 @@ if [ "$system" = ios ]; then
   [ "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = "$("$here/../platform/name.sh")" ]
   [ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = io.github.kirmalyshev.agentfleet.phone ]
 fi
+# An emulator can say it has booted before it has a network: then nothing pairs.
+if [ "$system" != ios ]; then
+  end=$((SECONDS + 120))
+  until timeout 10 adb shell ping -c 1 -W 2 "${PHONE_HOST:-10.0.2.2}" </dev/null >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || { echo "the emulator had no network" >&2; exit 1; }
+    sleep 2
+  done
+fi
 "$here/hubs.sh" up a "$work"
 # The release run pairs one hub alone.
 [ "$system" = android-release ] || "$here/hubs.sh" up b "$work"
