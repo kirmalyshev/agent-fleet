@@ -170,7 +170,7 @@ export type GoalPage = {
   steps?: {is: 'proposed' | 'checked' | 'yes' | 'open' | 'close'; mark: 'done' | 'now' | 'later'; by?: string; at?: string}[];
   projectLead?: Lead;
   /** Open questions of the goal's tasks that an agent answers. */
-  between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
+  between?: {id: string; question: string; by: string; to: string; since: string; /** The coordinator has it now. */ escalated?: true; /** And `to` is up: it did not answer in time. */ silent?: true; /** Of the reminder to `to`: read when, or delivered only. */ reminder?: {read?: string}}[];
   /** The ones an agent answered, the newest first. */
   decided?: {id: string; words: string; by: string; at: string; why?: string}[];
   /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */

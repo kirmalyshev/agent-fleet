@@ -152,8 +152,8 @@ fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() 
     assert_eq!(page["between"][0]["to"], LEAD);
     assert!(page["between"][0].get("escalated").is_none());
     assert!(
-        unanswered(&l.s).is_empty(),
-        "the lead has not been reminded"
+        unanswered(&l.s, Utc::now()).is_empty(),
+        "the coordinator has not had it"
     );
     let marks: Vec<_> = page["steps"]
         .as_array()

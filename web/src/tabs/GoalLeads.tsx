@@ -138,12 +138,8 @@ function Question({ask, board, skew}: {ask: Between; board: Board; skew: number}
             {!ask.escalated && <Name>{short(ask.to)}</Name>}
             <Text type="supporting" color="secondary">{`, ${spelled(ask.since, now)}`}</Text>
           </HStack>
-          {ask.escalated && (
-            <>
-              <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>
-              <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>
-            </>
-          )}
+          {ask.escalated && <HStack><Token size="sm" color="yellow" label="Now with the coordinator" /></HStack>}
+          {ask.silent && <Dim>{`${short(ask.to)} did not answer in time.`}</Dim>}
           {late && <Dim>{late}</Dim>}
         </>
       }

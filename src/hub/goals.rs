@@ -226,30 +226,25 @@ struct Unanswered {
     /// The coordinator, whose pane the card opens.
     to: String,
     question: String,
+    /// Since when the coordinator has had it.
     since: DateTime<Utc>,
 }
 
-/// The open questions the coordinator has been reminded of: one for it after its reminder, or
-/// one that came up to it because the one it was for did not answer. The oldest first.
-fn unanswered(state: &State) -> Vec<Unanswered> {
+/// The questions the coordinator has had for a whole term with no answer
+/// ([`State::coordinator_silent_since`] decides), the longest first.
+fn unanswered(state: &State, now: DateTime<Utc>) -> Vec<Unanswered> {
     let Some(root) = state.coordinator() else {
         return Vec::new();
     };
     let mut out: Vec<Unanswered> = (state.asks.iter())
         .filter_map(|(id, a)| {
             let AskState::Open(ask) = a else { return None };
-            let waits_on = state.answerer(ask)?;
-            let stuck = match ask.reminder {
-                Reminder::Escalated => true,
-                Reminder::Reminded { .. } => waits_on == root,
-                Reminder::Asked { .. } => false,
-            };
-            stuck.then(|| Unanswered {
+            Some(Unanswered {
+                since: state.coordinator_silent_since(id, now)?,
                 id: id.clone(),
                 by: ask.by.clone(),
                 to: root.into(),
                 question: ask.question.clone(),
-                since: ask.since,
             })
         })
         .collect();
@@ -504,7 +499,7 @@ pub(super) fn board(
         waiting,
         fresh,
         proposed: asked_for,
-        unanswered: unanswered(state),
+        unanswered: unanswered(state, now),
         noted_all: noted.len(),
         noted,
     }
@@ -709,9 +704,13 @@ struct LeadAsk {
     /// The agent it waits on now.
     to: String,
     since: DateTime<Utc>,
-    /// `to` did not answer in time: the coordinator was rung.
+    /// The coordinator was rung about it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     escalated: bool,
+    /// Escalated, and `to` is up: it did not answer in time. Not so where the question is with
+    /// the coordinator because the one it was for is down.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
     /// What became of the reminder to `to`; absent: none, or not delivered yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     reminder: Option<Reminded>,
@@ -807,7 +806,8 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
         match a {
             AskState::Open(ask) if under(ask) => {
                 if let Some(to) = state.answerer(ask) {
-                    let escalated = ask.reminder == Reminder::Escalated;
+                    let escalated = matches!(ask.reminder, Reminder::Escalated { .. });
+                    let silent = escalated && state.coordinator() != Some(to.as_str());
                     open.push(LeadAsk {
                         id: ask_id.clone(),
                         question: ask.question.clone(),
@@ -815,6 +815,7 @@ fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
                         to,
                         since: ask.since,
                         escalated,
+                        silent,
                         reminder: reminded(state, ask),
                     });
                 }

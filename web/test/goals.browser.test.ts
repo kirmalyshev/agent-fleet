@@ -131,7 +131,7 @@ test('a question between the leads says where it stands', () => {
   page = {
     ...goalPage(),
     steps: [{is: 'proposed', mark: 'done', by: agent('checkout-lead'), at: since}, {is: 'yes', mark: 'done'}, {is: 'open', mark: 'now'}, {is: 'close', mark: 'later'}],
-    between: [{...ask, id: 'b1', question: 'Keep the old address form?', reminder: {read: new Date(Date.now() - 3 * 60_000).toISOString()}}, {...ask, id: 'b2', question: 'May two agents change the code?', escalated: true}],
+    between: [{...ask, id: 'b1', question: 'Keep the old address form?', reminder: {read: new Date(Date.now() - 3 * 60_000).toISOString()}}, {...ask, id: 'b2', question: 'May two agents change the code?', escalated: true, silent: true}],
   };
   return open('#tab=goals&token=good', COMPUTER, async tab => {
     await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
