@@ -468,14 +468,20 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     held = 4500;
     hubs('remove', 'a', 'e2e');
     const since = Date.now();
-    await click('#back');
+    // Two held answers: from then on the refusal may be heard, and a press tries nothing.
+    const early = () => assert.ok(Date.now() - since < 2 * held, `the test was late: ${Date.now() - since} ms after the way back, the refusal may have come before the strip was pressed`);
+    // The press answers first: a driver command that sees the navigation begin waits for the
+    // board's load, which the relay holds back until past the refusal.
+    await page(`setTimeout(() => document.querySelector('#back').click(), 0)`);
     console.log(`step 11: the press on #back answered after ${Date.now() - since} ms`);
     await driver.switchContext('NATIVE_APP');
     console.log(`step 11: the next driver command answered ${Date.now() - since} ms after the press`);
     try {
+      early();
       const strip = await driver.$(STRIP);
       await strip.waitForDisplayed({timeout: 5000});
       await strip.click();
+      early();
       // A page that did not say is asked about.
       const go = await driver.$(isIos ? button('== "Go"') : 'android=new UiSelector().textMatches("(?i)go")');
       if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();
