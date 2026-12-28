@@ -11,6 +11,8 @@ export type Ask = {
   context?: string | null;
   note_options?: string[];
   not_urgent?: boolean;
+  /** The agent it is for; absent: the person. */
+  addressee?: string | null;
   /** The rule by which this is the operator's decision, and why it applies (#1741). */
   rule?: string | null;
   why?: string | null;

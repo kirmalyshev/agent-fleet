@@ -58,6 +58,58 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a proposed goal is a card of the Inbox where the hub sends it, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      board = {...board, inbox: []};
+      board.goals!.counts.proposed = 1;
+      board.goals!.proposed = [{id: 'goal:orders', project: 'storefront', text: 'Orders reach the warehouse by themselves', known: 'every paid order is there within one minute.', version: 1, by: agent('orders-lead'), at: new Date().toISOString()}];
+      if (name === 'a phone') {
+        await tab.getByRole('link', {name: /New goal: Orders reach the warehouse/}).waitFor();
+        await tab.getByText('Written by orders-lead · 0 min').waitFor();
+      } else {
+        await tab.getByRole('button', {name: 'Yes, start'}).waitFor();
+        for (const words of ['New goal', 'Written by orders-lead.', 'Reached when:', '1 goal waits for you. What blocks work comes first.']) await tab.getByText(words).first().waitFor();
+        for (const press of ['Reword', 'Not a goal']) await tab.getByRole('button', {name: press}).first().waitFor();
+      }
+      assert.equal(await tab.getByText('proposed goal waits for your yes', {exact: false}).count(), 0);
+      await fits(tab);
+    }));
+}
+
+test('the coordinator that does not answer is a card with a way to answer and to its pane', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents change the payment code at once?', since: new Date(Date.now() - 20 * 60_000).toISOString()}];
+    for (const words of ['The coordinator does not answer', 'No answer for 20 min', 'asks it: “May two agents change the payment code at once?”']) await tab.getByText(words, {exact: false}).first().waitFor();
+    await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+    await tab.getByText('Goes to shop-lead, who asked. coordinator is told, so the question is closed for it.').waitFor();
+    await fits(tab);
+  }));
+
+test('a file alone answers in a lead’s place', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents?', since: new Date().toISOString()}];
+    const posted: {answer: string; avoidable?: boolean}[] = [];
+    await tab.route(/\/files\?name=/, route => route.fulfill({json: {file: 'a.txt', name: 'notes.txt', marker: '[file "notes.txt" af:a.txt]'}}));
+    await tab.route('**/board/answer', route => (posted.push(route.request().postDataJSON()), route.fulfill({json: {}})));
+    await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+    const chooser = tab.waitForEvent('filechooser');
+    await tab.getByRole('button', {name: 'Add files'}).click();
+    await tab.getByRole('menuitem', {name: 'Add photos & files'}).click();
+    await (await chooser).setFiles({name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+    await tab.locator('[data-attached="done"]').waitFor();
+    // A new board keeps what is in the field.
+    await tab.clock.runFor(11_000);
+    await tab.locator('[data-attached="done"]').waitFor();
+    await tab.getByRole('button', {name: 'Send', exact: true}).click();
+    await until(tab, () => posted.length === 1);
+    assert.match(posted[0].answer, /notes\.txt/);
+    // No tick was shown, so the hub is told nothing of it.
+    assert.equal(posted[0].avoidable, undefined);
+  }));
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
@@ -85,7 +137,7 @@ test('the Inbox counts no question where only a goal waits', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};
     board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
-    await tab.getByText('1 thing on goals waits for you.').waitFor();
+    await tab.getByText('2 goals and 1 thing on goals wait for you.', {exact: false}).waitFor();
     // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
     await tab.getByRole('button', {name: /Start new/}).click();
     await tab.getByRole('dialog').waitFor();

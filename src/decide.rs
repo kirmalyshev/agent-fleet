@@ -37,7 +37,7 @@ impl Source {
     pub fn words(self) -> &'static str {
         match self {
             Self::BuiltIn => "Built in",
-            Self::Repository => "Repository",
+            Self::Repository => "Default",
         }
     }
 }
