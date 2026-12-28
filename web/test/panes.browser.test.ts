@@ -654,7 +654,7 @@ test('with a phone keyboard up the terminal keeps its input line and keys in sig
       await keyboard(page, 420, 60);
       await inSight(page, page.getByRole('button', {name: 'Back'}), 420, 60);
       await inSight(page, note, 420, 60);
-      await inSight(page, card.getByRole('button', {name: 'Send', exact: true}), 420, 60);
+      await inSight(page, card.getByRole('button', {name: 'Send my words', exact: true}), 420, 60);
       await keyboard(page, 844);
       await inSight(page, page.locator('[data-talk]'), 844);
       await shows(page, count => count === 30);
@@ -670,7 +670,7 @@ test('with a phone keyboard up the note that grows as it is typed keeps its Send
       const card = page.locator('[data-talk] [data-card="q9"]');
       await page.getByRole('button', {name: 'Answer', exact: true}).tap();
       const note = card.getByRole('textbox');
-      const send = card.getByRole('button', {name: 'Send', exact: true});
+      const send = card.getByRole('button', {name: 'Send my words', exact: true});
       await note.focus();
       await keyboard(page, 420);
       await inSight(page, note, 420);
