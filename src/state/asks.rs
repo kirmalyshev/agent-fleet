@@ -1,6 +1,7 @@
 //! Asks: an ask's state and its transition table, its wire maps, and the lead-level inbox.
 
 use super::*;
+use crate::event::PrPhase;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Ask {
@@ -623,21 +624,45 @@ pub mod ask_wire {
     }
 }
 
-/// Whether `ask` is a merge card of a pull request that is still open in `prs`: its answer, a no
-/// among them, stays as long as the pull request does (#2823).
-pub(super) fn of_an_open_pr(
-    ask: &Ask,
-    prs: &BTreeMap<String, crate::pr_lifecycle::PrLifecycle>,
-) -> bool {
-    let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
-    rule.eq_ignore_ascii_case("merge approval")
-        && (ask.reference.as_ref())
-            .and_then(|r| prs.get(&r.to_ascii_lowercase()))
-            .is_some_and(|p| matches!(p, crate::pr_lifecycle::PrLifecycle::Open(_)))
+/// How long a merge card's answer stays where the state knows nothing of its pull request: a card
+/// answered before the READY that opens its lifecycle must not be forgotten in between.
+const UNKNOWN_PR_KEPT: chrono::Duration = chrono::Duration::days(30);
+
+impl State {
+    /// How long the answer of `ask` stays once read; `None`: as long as its pull request has not
+    /// ended. Longer than `ANSWER_KEPT` for a merge card alone, so that a no is not forgotten
+    /// (#2823).
+    pub(super) fn answer_kept_for(&self, ask: &Ask) -> Option<chrono::Duration> {
+        let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
+        let Some(reference) = ask
+            .reference
+            .as_deref()
+            .filter(|_| rule.eq_ignore_ascii_case("merge approval"))
+        else {
+            return Some(ANSWER_KEPT);
+        };
+        let Some((repo, pr)) = self.referred_pr(reference) else {
+            return Some(ANSWER_KEPT);
+        };
+        let key = Self::verdict_key(repo, pr);
+        if let Some(lifecycle) = self.prs.get(&key) {
+            return match lifecycle {
+                crate::pr_lifecycle::PrLifecycle::Open(_) => None,
+                crate::pr_lifecycle::PrLifecycle::Ended(_) => Some(ANSWER_KEPT),
+            };
+        }
+        match self.pr_states.get(&key) {
+            Some(seen) => match seen.state.state {
+                PrPhase::Merged | PrPhase::Closed => Some(ANSWER_KEPT),
+                PrPhase::Open | PrPhase::Draft => None,
+            },
+            None => Some(UNKNOWN_PR_KEPT),
+        }
+    }
 }
 
 /// How long an acked answer stays in the state, measured against later events' `ts`; that of a
-/// merge card of an open pull request stays longer ([`of_an_open_pr`]).
+/// merge card stays longer ([`State::answer_kept_for`]).
 pub const ANSWER_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 /// One Inbox row: a question from a lead or the root coordinator, open or answered.
@@ -1822,25 +1847,47 @@ mod tests {
         };
         // 25 hours after the card ended, its answer never read.
         let later = 25 * 60 + 2;
+        let merged = crate::event::PrPhase::Merged;
+        let ready = |s: &mut State, mins| {
+            let ready = format!("o/r#7 done {}", "a".repeat(40));
+            s.apply(&at(tell(ROOT, "READY", "o/r#7", &ready, None), mins));
+            assert!(s.open_pr("o/r", 7).is_some());
+        };
         for (rule, reference, end, kept) in [
             ("Merge Approval", "O/R#7", "answered", true),
+            ("merge approval", "o/r#pr7", "answered", true),
             ("merge approval", "o/r#7", "withdrawn with words", true),
             ("merge approval", "o/r#7", "withdrawn", false),
             ("money", "o/r#7", "answered", false),
-            ("merge approval", "o/r#8", "answered", false),
         ] {
-            let (mut s, card) = answered(rule, reference, end);
-            // A READY opens the lifecycle of #7; a `pr.state` alone opens none.
-            let sha = "a".repeat(40);
-            let ready = format!("o/r#7 done {sha}");
-            s.apply(&at(tell(ROOT, "READY", "o/r#7", &ready, None), 3));
-            assert!(s.open_pr("o/r", 7).is_some());
-            pr(&mut s, crate::event::PrPhase::Open, 3);
-            pr(&mut s, crate::event::PrPhase::Open, later);
-            assert_eq!(s.asks.contains_key(&card), kept, "{rule} {reference}");
-            pr(&mut s, crate::event::PrPhase::Merged, later + 1);
-            assert!(!s.asks.contains_key(&card), "{rule} {reference}");
+            // The card is answered before the READY, or after it.
+            for ready_first in [true, false] {
+                let (mut s, card) = answered(rule, reference, end);
+                if ready_first {
+                    ready(&mut s, 3);
+                }
+                pr(&mut s, crate::event::PrPhase::Open, later);
+                assert_eq!(s.asks.contains_key(&card), kept, "{rule} {reference} {end}");
+                if !ready_first {
+                    ready(&mut s, later);
+                }
+                pr(&mut s, merged, later + 1);
+                assert!(!s.asks.contains_key(&card), "{rule} {reference} {end}");
+            }
         }
+        // Where an issue and a pull request are numbered apart, `#7` names the issue: as any
+        // other card.
+        let (mut s, card) = answered("merge approval", "o/r#7", "answered");
+        ready(&mut s, 3);
+        s.numbers_apart.insert("o/r".into());
+        pr(&mut s, crate::event::PrPhase::Open, later);
+        assert!(!s.asks.contains_key(&card));
+        // A pull request the state does not know: 30 days.
+        let (mut s, card) = answered("merge approval", "o/r#8", "answered");
+        pr(&mut s, crate::event::PrPhase::Open, later);
+        assert!(s.asks.contains_key(&card));
+        pr(&mut s, merged, 30 * 24 * 60 + 3);
+        assert!(!s.asks.contains_key(&card));
     }
 
     /// #2823: the coordinator is silent once it had the question for a whole term: after a

@@ -2,6 +2,10 @@
 //! refusals, the check at the end of a turn, the words that come with a question and the chat's
 //! rules for closing a card all ask it. A repository may only have the person asked more often,
 //! never less.
+//!
+//! Two rule names are close. `deploy or shared environment` is the operator's: a deploy or a
+//! shared environment where the repository's rules name nobody. `test environment` is the
+//! lead's: a test server those rules leave to the lead.
 
 /// Who decides the things of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +78,13 @@ const fn leads(decision: &'static str, leads_rules: &'static [&'static str]) -> 
     }
 }
 
-const ROWS: [Row; 7] = [
+/// What `ask` prints under the rule names.
+pub const DEPLOY_NAMES: &str = "`deploy or shared environment` is for a deploy or a shared environment where the repository's rules name nobody; `test environment` is for a test server those rules leave to the lead, and raises no card.";
+
+const DEPLOY: &str = "Deploy, rollout";
+const TEST_SERVER: &str = "Shared test server";
+
+const ROWS: [Row; 8] = [
     persons(
         "Money, new keys and access",
         Source::BuiltIn,
@@ -100,7 +110,12 @@ const ROWS: [Row; 7] = [
         Source::Repository,
         &["what users see and what to build"],
     ),
-    leads("Shared test server, rollout", &["test environment"]),
+    persons(
+        DEPLOY,
+        Source::Repository,
+        &["a merge, a deploy or a rollout"],
+    ),
+    leads(TEST_SERVER, &["test environment"]),
     leads(
         "Code design, size of a pull request, cleanup, starting agents",
         &[
@@ -153,21 +168,36 @@ pub fn leads_row(rule: &str) -> Option<&'static Row> {
     (rows().iter()).find(|r| r.leads_rules.iter().any(|n| n.eq_ignore_ascii_case(rule)))
 }
 
+/// The rows of `who` as words, `DEPLOY` apart: its sentence names the merge too.
 fn decisions_of(who: Who) -> String {
     let of: Vec<String> = (rows().iter())
-        .filter(|r| r.who == who)
-        .map(|r| r.decision.to_lowercase())
+        .filter(|r| r.who == who && r.decision != DEPLOY)
+        .map(|r| match r.decision {
+            TEST_SERVER => format!(
+                "the {}, as the repository's rules say",
+                r.decision.to_lowercase()
+            ),
+            d => d.to_lowercase(),
+        })
         .collect();
     of.join("; ")
 }
 
 /// What a lead or the coordinator is told about what is theirs, where it matters: at the end of
 /// a turn that leaves the operator a step, and by the host to a program that has no such check.
-pub fn whose_it_is() -> String {
+pub fn whose_it_is(root: bool) -> String {
+    let unsure = match root {
+        // The root is the coordinator: it asks who runs the work.
+        true => {
+            "ask the lead of the work (`agent-fleet tell <lead> ASK <ref> \"<question>\"`); where there is none, decide it and say what you decided;"
+        }
+        false => "ask the coordinator (`agent-fleet tell coordinator ASK <ref> \"<question>\"`)",
+    };
     format!(
-        "The operator decides only: {}; and a merge where the repository's rules say so. All else ({}) is a lead's: decide it, do it and say what you decided. Not sure: ask the coordinator (`agent-fleet tell coordinator ASK <ref> \"<question>\"`), never the operator.",
+        "The operator decides only: {}; and a merge, a deploy or a rollout, unless the repository's rules say who does it. All else ({}) is a lead's: decide it, do it and say what you decided. Not sure: {unsure}{} never the operator.",
         decisions_of(Who::Person),
         decisions_of(Who::GoalLead),
+        if root { "" } else { "," },
     )
 }
 
@@ -189,6 +219,24 @@ mod tests {
         for (line, begins) in listed.iter().zip(of_rows) {
             assert!(line.starts_with(begins), "{line:?} is not {begins:?}");
         }
+    }
+
+    /// The shipped brief and the Stop text give one answer on deploys.
+    #[test]
+    fn the_brief_and_this_table_agree_on_deploys() {
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let same = "unless the repository's rules say who does it";
+        for text in [crate::setup::BRIEF, &whose_it_is(false)] {
+            let text = words(text);
+            assert!(text.contains("deploy") && text.contains(same), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_coordinator_is_not_told_to_ask_itself() {
+        assert!(whose_it_is(false).contains("ask the coordinator"));
+        let root = whose_it_is(true);
+        assert!(root.contains("ask the lead of the work") && !root.contains("ask the coordinator"));
     }
 
     #[test]

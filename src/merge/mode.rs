@@ -206,19 +206,9 @@ pub(crate) async fn no_card_here(
     pr: u64,
     machine: &Config,
 ) -> Option<String> {
-    let n = pr.to_string();
-    let view = [
-        "pr",
-        "view",
-        &n,
-        "-R",
-        repo,
-        "--json",
-        "baseRefName",
-        "--jq",
-        ".baseRefName",
-    ];
-    let base = crate::forge::github::text(gh, &view).await.ok()?;
+    let base = crate::forge::base_branch(super::forge_of(gh), repo, pr)
+        .await
+        .ok()?;
     let base = base.trim();
     if base.is_empty() || !nothing_could_prove(gh, repo, base, machine).await {
         return None;

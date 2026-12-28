@@ -2735,7 +2735,7 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
-  "pr view 7 -R o/r --json baseRefName --jq .baseRefName") echo main ;;
+  "pr view 7 -R o/r --json baseRefName") echo '{{"baseRefName":"main"}}' ;;
   "api repos/o/r/branches/"*) cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
   "api repos/o/r/rules/branches/"*) cat $d/rules 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
