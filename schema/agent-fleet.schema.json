@@ -1097,6 +1097,19 @@
           ],
           "type": "object"
         },
+        "DecisionClaimed": {
+          "additionalProperties": false,
+          "description": "The person says of the answer `re` names that the decision was theirs to make (#2823). Read\nnow, written once every host reads it.",
+          "properties": {
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "DecisionNoted": {
           "additionalProperties": false,
           "description": "What the person said in a chat, written down by an agent; no question had to be asked. It is\nnever an approval.",
@@ -7703,6 +7716,22 @@
             },
             "type": {
               "const": "decision.restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionClaimed"
+            },
+            "type": {
+              "const": "decision.claimed",
               "type": "string"
             }
           },

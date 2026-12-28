@@ -869,6 +869,7 @@ mod tests {
             "decision.noted",
             "decision.struck",
             "decision.restored",
+            "decision.claimed",
             "said.kept",
             "lead.project",
             "goal.checked",

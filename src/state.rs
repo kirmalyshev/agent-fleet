@@ -3108,7 +3108,8 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_) => {}
+            | Known::DecisionRestored(_)
+            | Known::DecisionClaimed(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its

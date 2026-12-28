@@ -470,6 +470,8 @@ pub enum Known {
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
     DecisionRestored(DecisionRestored),
+    #[serde(rename = "decision.claimed")]
+    DecisionClaimed(DecisionClaimed),
     #[serde(rename = "said.kept")]
     SaidKept(SaidKept),
     #[serde(rename = "lead.project")]
@@ -991,6 +993,15 @@ pub struct DecisionStruck {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionRestored {}
+
+/// The person says of the answer `re` names that the decision was theirs to make (#2823). Read
+/// now, written once every host reads it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionClaimed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
 
 /// Who spoke the words of a `said.kept`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -3733,6 +3744,7 @@ impl Known {
             Self::RedDismissed(_) => "red.dismissed",
             Self::SaidKept(_) => "said.kept",
             Self::DecisionRestored(_) => "decision.restored",
+            Self::DecisionClaimed(_) => "decision.claimed",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
@@ -3943,7 +3955,9 @@ impl Known {
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
             Self::DecisionNoted(_) | Self::RedDismissed(_) | Self::SaidKept(_) => &[Agent],
-            Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
+            Self::DecisionStruck(_) | Self::DecisionRestored(_) | Self::DecisionClaimed(_) => {
+                &[Human]
+            }
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],
             _ => &[Agent, Host],
@@ -4045,6 +4059,7 @@ impl Known {
                 | Self::AnswerMarked(_)
                 | Self::DecisionStruck(_)
                 | Self::DecisionRestored(_)
+                | Self::DecisionClaimed(_)
         )
     }
 }
@@ -4752,6 +4767,21 @@ mod tests {
         let mut v = created();
         v["extra"] = 1.into();
         assert!(matches!(parse_strict(&v), Err(Reject::BadRequest(_))));
+    }
+
+    #[test]
+    fn a_claimed_decision_reads_with_and_without_words_and_only_from_the_person() {
+        let mut v = json!({
+            "id": new_id(), "v": TYPE_VERSION, "ts": "2026-01-01T00:00:00Z",
+            "type": "decision.claimed", "actor": {"kind": "human", "id": "human:board"},
+            "project": "p", "re": new_id(), "data": {},
+        });
+        assert!(parse_human(&v).is_ok());
+        v["data"] = json!({"words": "mine"});
+        let read = parse_human(&v).unwrap().body;
+        assert!(matches!(read, Known::DecisionClaimed(c) if c.words.as_deref() == Some("mine")));
+        v["actor"] = json!({"kind": "agent", "id": "agent:h/s/a"});
+        assert!(matches!(parse_strict(&v), Err(Reject::Forbidden(_))));
     }
 
     #[test]
