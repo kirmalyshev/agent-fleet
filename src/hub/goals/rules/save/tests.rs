@@ -44,9 +44,11 @@ impl Fleet {
         git(&co, &["config", "user.email", "t@example.com"]);
         std::fs::write(
             dir.path().join("fleet.toml"),
-            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nprefix = \"p-\"\n",
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nprefix = \"p-\"\n\
+             [[rules]]\nprofile = [\"p\"]\n",
         )
         .unwrap();
+        crate::fleet_config::load_in(&dir.path().join("co"), Some(dir.path())).unwrap();
         Fleet { dir }
     }
 
@@ -167,13 +169,25 @@ fn the_repositorys_hook_runs_at_the_push_and_its_words_are_the_reason() {
 }
 
 #[test]
-fn no_file_is_made_where_it_would_change_what_the_agents_start_with() {
-    for theirs in [None, Some("ready = \"make\"\n")] {
+fn a_file_is_made_only_where_the_agents_start_as_before() {
+    for (theirs, after) in [
+        (None, "[merge]\nmode = \"never\"\n"),
+        (
+            Some("ready = \"make\"\n"),
+            "ready = \"make\"\n[merge]\nmode = \"never\"\n",
+        ),
+    ] {
         let f = Fleet::new(theirs);
-        let e = f.press(&Fake::default(), "never", &mut Unopened::new());
-        assert!(e.unwrap_err().to_string().contains("by hand"), "{theirs:?}");
-        assert_eq!(f.origin(&["branch", "--list", BRANCH]), "");
+        f.press(&Fake::default(), "never", &mut Unopened::new())
+            .unwrap();
+        assert_eq!(f.origin(&["show", &format!("{BRANCH}:{FILE}")]), after);
     }
+    // Where that cannot be told, nothing is pushed.
+    let f = Fleet::new(None);
+    std::fs::write(f.dir.path().join("fleet.toml"), "[repos]\n").unwrap();
+    let e = f.press(&Fake::default(), "never", &mut Unopened::new());
+    assert!(format!("{:#}", e.unwrap_err()).contains("which brief, profiles or rules"));
+    assert_eq!(f.origin(&["branch", "--list", BRANCH]), "");
 }
 
 #[test]
@@ -242,4 +256,21 @@ fn a_computer_on_another_build_or_none_is_named() {
         host("elsewhere", "o/other", None),
     ];
     assert_eq!(older(&hosts, SLUG, Some("c1")), ["old", "mute"]);
+}
+
+#[test]
+fn a_stricter_mode_is_written_here_at_the_press_and_a_looser_one_is_not() {
+    for (mode, written) in [("never", true), ("leads", false), ("ask", false)] {
+        let f = Fleet::new(Some(THEIRS));
+        let seen = Seen {
+            machine: f.dir.path().to_path_buf(),
+            local: Default::default(),
+            hosts: Vec::new(),
+            unopened: Unopened::new(),
+        };
+        stricter_here(&seen, SLUG, &f.checkout(), mode).unwrap();
+        let said = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+        let section = format!("[merge.repos.\"o/shop\"]\nmode = \"{mode}\"");
+        assert_eq!(said.contains(&section), written, "{mode}: {said}");
+    }
 }
