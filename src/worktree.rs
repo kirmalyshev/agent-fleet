@@ -1101,8 +1101,14 @@ async fn scan(
     groups: &Procs,
 ) -> Result<Scan> {
     let mut notes = Vec::new();
-    if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_none() {
+    let fetched = git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT);
+    // What this repository last heard of `origin` proves nothing is there still.
+    let unheard = fetched.is_none() && git(dir, &["remote", "get-url", "origin"]).is_some();
+    if fetched.is_none() {
         notes.push("fetch failed, origin may be stale".into());
+    }
+    if unheard {
+        notes.push("no branch is deleted as pushed or in main until a fetch answers".into());
     }
     let Judging { of, base, default } = judging(slug, dir);
     notes.extend(of.note.clone());
@@ -1110,7 +1116,9 @@ async fn scan(
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };
-    let why = |b: &str, tip: &str| why_finished(dir, &of, &base, b, tip);
+    let why = |b: &str, tip: &str| {
+        why_finished(dir, &of, &base, b, tip).filter(|&r| !unheard || r == "pr")
+    };
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
         let Judged {
@@ -2793,6 +2801,50 @@ mod tests {
             Path::new(&tree).exists() && Path::new(&next).exists(),
             "{out}"
         );
+    }
+
+    /// #2851: with a fetch that failed, a stale remote ref is no proof that a branch is pushed
+    /// or in main.
+    #[tokio::test]
+    async fn no_branch_is_deleted_on_a_remote_ref_a_failed_fetch_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, repo) = (dir.path().join("origin.git"), dir.path().join("repo"));
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        )
+        .unwrap();
+        git(dir.path(), &["clone", "-q", "origin.git", "repo"]).unwrap();
+        for args in [
+            &["checkout", "-qb", "main"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "i",
+                "--allow-empty",
+            ],
+            &["push", "-q", "origin", "main"],
+            &["remote", "set-head", "origin", "main"],
+            &["branch", "done"],
+        ] {
+            git(&repo, args).unwrap();
+        }
+        let deleted = || async {
+            let none = Procs::default();
+            let sc = scan("o/r", &repo, None, "h", &repo, None, &none).await;
+            let sc = sc.unwrap();
+            let names: Vec<String> = sc.delete.into_iter().map(|(b, ..)| b).collect();
+            (names, sc.notes.join("; "))
+        };
+        assert_eq!(deleted().await.0, ["done"]);
+        std::fs::rename(&origin, dir.path().join("away.git")).unwrap();
+        let (names, notes) = deleted().await;
+        assert!(names.is_empty(), "{names:?}");
+        assert!(notes.contains("until a fetch answers"), "{notes}");
     }
 
     /// Every time the idle rule reads in `tree`, ten days old.
