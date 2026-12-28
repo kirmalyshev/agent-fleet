@@ -177,3 +177,34 @@ fn an_undo_keeps_what_was_written_since() {
     assert_eq!(now["coordinator.md.before-undo"], "my new file\n");
     assert_eq!(now[RULES], rules);
 }
+
+/// Both files are read by other versions of the program: a field this one does not know is no
+/// fault, and a file it cannot read changes nothing.
+#[test]
+fn a_newer_field_is_read_over_and_an_unreadable_file_stops_with_nothing_changed() {
+    for (file, field) in [
+        ("rules-taken.json", "\"phase\""),
+        ("shipped-left-out.json", "\"passage\""),
+    ] {
+        let dir = dir_with(EDITED);
+        let dir = dir.path();
+        go(dir, true).unwrap();
+        let whole = files(dir)[file].clone();
+        for bad in ["{", "{\"phase\": \"a later one\", \"copies\": {}}"] {
+            std::fs::write(dir.join(file), bad).unwrap();
+            let before = files(dir);
+            let undone = undo_of(&texts(), dir).unwrap_err();
+            assert!(format!("{undone:#}").contains(file), "{undone:#}");
+            std::fs::write(dir.join("coordinator.md"), EDITED).unwrap();
+            let took = take_of(&texts(), dir, "2", None, &mut |_| Ok(())).unwrap_err();
+            assert!(format!("{took:#}").contains(file), "{took:#}");
+            assert_eq!(files(dir)["coordinator.md"], EDITED);
+            std::fs::write(dir.join("coordinator.md"), NOW).unwrap();
+            assert_eq!(files(dir), before, "{file}");
+        }
+        let newer = whole.replacen(field, &format!("\"newer\": 1, {field}"), 1);
+        std::fs::write(dir.join(file), newer).unwrap();
+        assert!(undo_of(&texts(), dir).unwrap().is_some(), "{file}");
+        assert_eq!(files(dir)["coordinator.md"], EDITED);
+    }
+}

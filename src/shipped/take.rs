@@ -439,9 +439,19 @@ fn undo_of(texts: &[Text], dir: &Path) -> Result<Option<Undone>> {
 /// run again after it failed half way.
 fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
     let mut out = Undone::default();
+    // All is read before the first write: what cannot be read stops it with nothing changed.
+    let mut left = match record.left.is_empty() {
+        true => None,
+        false => Some(left_outs(dir)?),
+    };
+    let rules = read(&dir.join(RULES))?;
+    let mut olds = Vec::new();
     for (name, kept) in &record.copies {
         let old = read(&dir.join(kept))?
             .with_context(|| format!("{} is gone: nothing was undone", dir.join(kept).display()))?;
+        olds.push((name, old));
+    }
+    for (name, old) in olds {
         let path = dir.join(name);
         let now = read(&path)?;
         if now.as_ref() == Some(&old) {
@@ -456,7 +466,7 @@ fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
         out.back.push(name.clone());
     }
     let path = dir.join(RULES);
-    if let Some(now) = read(&path)?.filter(|_| !record.added.is_empty()) {
+    if let Some(now) = rules.filter(|_| !record.added.is_empty()) {
         match now.split_once(&format!("\n{}", record.added)) {
             Some((before, after)) => {
                 write(&path, &format!("{}\n{after}", before.trim_end()))?;
@@ -465,14 +475,13 @@ fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
             None => out.rules_stay = record.phase == Phase::Taken,
         }
     }
-    if !record.left.is_empty() {
-        let mut all = left_outs(dir)?;
+    if let Some(all) = &mut left {
         for (name, gone) in &record.left {
             if let Some(of) = all.get_mut(name) {
                 of.retain(|m| !gone.contains(&m.passage));
             }
         }
-        write(&left_out_path(dir), &serde_json::to_string_pretty(&all)?)?;
+        write(&left_out_path(dir), &serde_json::to_string_pretty(all)?)?;
     }
     std::fs::remove_file(record_path(dir)).context("delete rules-taken.json")?;
     Ok(out)
