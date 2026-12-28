@@ -102,6 +102,27 @@ for (const options of WIDTHS) {
   });
 }
 
+test('links: one row for each role, only web addresses, and "Add a link" only where the hub writes', () => {
+  const link = (url: string, title?: string, role?: 'source' | 'related') => ({url, title, role});
+  page = {...goalPage(), links: [link('https://example.com/87', 'GitHub #87'), link('https://example.com/214', 'Linear SHOP-214', 'source'), link('http://example.com/bare'), link('javascript:alert(1)', 'Never')]};
+  return open(`#goals/${CHECKOUT}`, COMPUTER, async tab => {
+    await tab.getByRole('heading', {name: 'Links 3'}).waitFor();
+    const rows = await tab.locator('li', {has: tab.getByRole('link', {name: /GitHub|SHOP|bare/})}).allInnerTexts();
+    assert.deepEqual(rows.map(r => r.split(/\s/)[0]), ['Source', 'Related']);
+    assert.equal(await tab.getByText('Never').count(), 0);
+    assert.equal(await tab.locator('a[href^="javascript"]').count(), 0);
+    assert.equal(await tab.getByRole('button', {name: 'Add a link'}).count(), 0);
+  });
+});
+
+test('links: "Add a link" shows where the hub says that it writes them', () => {
+  page = {...goalPage(), canLink: true};
+  return open(`#goals/${CHECKOUT}`, COMPUTER, async tab => {
+    await tab.getByRole('button', {name: 'Add a link'}).waitFor();
+    await tab.getByRole('heading', {name: 'Links 0'}).waitFor();
+  });
+});
+
 test('a long group shows five, and the rest on a press', () => {
   const [first] = goalPage().tasks;
   page = {...goalPage(), tasks: Array.from({length: 40}, (_, i) => ({...first, id: `task:${i}`, kind: 'todo', title: `Measure step ${i + 1} of an order`}))};

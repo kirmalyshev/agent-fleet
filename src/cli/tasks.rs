@@ -1183,6 +1183,24 @@ where
                 let card = addressee.is_none() && new_fact.is_none();
                 look_back(ctx, now, s, &ctx.task_id(task), question, card).await?;
             }
+            let merge_card = rule
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("merge approval"));
+            if addressee.is_none()
+                && merge_card
+                && let Some((repo, pr)) = reference
+                    .as_deref()
+                    .and_then(|r| crate::state::pr_of(r, ""))
+            {
+                let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                if let Ok(machine) = crate::merge::machine_config(dir.as_deref(), &repo)
+                    && let Some(why) =
+                        crate::merge::no_card_here(&crate::forge::program(), &repo, pr, &machine)
+                            .await
+                {
+                    bail!("{why}");
+                }
+            }
             let context = match check(question.clone(), context.clone(), options.clone()).await? {
                 Some(note) => match context {
                     Some(c) if !c.trim().is_empty() => Some(format!("{c}\n\n{note}")),

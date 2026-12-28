@@ -210,18 +210,18 @@ fn renew_of(texts: &[Text], dir: &Path) -> Vec<String> {
     out
 }
 
-/// What `agent-fleet rules` says of the copy of each text in `dir`: its name, whether it was
-/// edited, and how many passages of the program's text an edited one lacks.
-pub fn copies(dir: &Path) -> Vec<(&'static str, bool, usize)> {
+/// What `agent-fleet rules` says of the copy of each text in `dir`: its name, whether there is
+/// one and it was edited (`None`: no copy), and how many passages of the program's text an
+/// edited one lacks.
+pub fn copies(dir: &Path) -> Vec<(&'static str, Option<bool>, usize)> {
     let stale = stale(dir);
     TEXTS
         .iter()
         .map(|text| {
             let found = stale.iter().find(|s| s.name == text.name);
             let copy = std::fs::read_to_string(dir.join(text.name)).ok();
-            let edited = copy.is_some_and(|c| {
-                c != text.now && !text.history.lines().any(|l| l == hash(c.as_bytes()))
-            });
+            let edited = copy
+                .map(|c| c != text.now && !text.history.lines().any(|l| l == hash(c.as_bytes())));
             let lacks = match found.map(|s| &s.behind) {
                 Some(Behind::Lacks(n)) => *n,
                 _ => 0,
@@ -464,8 +464,10 @@ mod tests {
         let kept = std::fs::read_to_string(dir.path().join("coordinator.md")).unwrap();
         assert_eq!(kept, "mine");
         let lines = copies(dir.path());
-        assert_eq!((lines[0].0, lines[0].1), ("brief.md", false));
-        assert!(lines[1].1 && lines[1].2 > 0, "{lines:?}");
+        assert_eq!((lines[0].0, lines[0].1), ("brief.md", Some(false)));
+        assert!(lines[1].1 == Some(true) && lines[1].2 > 0, "{lines:?}");
+        std::fs::remove_file(dir.path().join("brief.md")).unwrap();
+        assert_eq!(copies(dir.path())[0].1, None);
     }
 
     #[test]
