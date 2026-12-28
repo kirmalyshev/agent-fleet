@@ -189,6 +189,9 @@ struct Found {
     chat: bool,
     services: bool,
     rules: bool,
+    /// The coordinator.md that tells its agent to say `--estimate`, which 0.1.10 refuses, and
+    /// whether the person edited it.
+    coordinator: Option<(PathBuf, bool)>,
     /// A connected repository's own fleet.toml with such a key, or one that cannot be read:
     /// this command changes none of them.
     repos: Vec<(String, Theirs)>,
@@ -358,10 +361,39 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
     if !out.starts_with(&f.file.display().to_string()) {
         out = format!("{FIRST}\n{out}");
     }
-    if (needed || f.chat || f.services) && !applied {
+    // Only the older program can write its own text: a host of this one would write it again.
+    if let Some((file, edited)) = &f.coordinator {
+        out += &format!("After {OLDER} is installed:\n");
+        let file = file.display();
+        match edited {
+            true => {
+                out += &format!(
+                    "  {file} is your own: look whether it names --estimate, which {OLDER} \
+                     refuses.\n"
+                );
+            }
+            false => {
+                out += &format!(
+                    "  {file} tells the coordinator to say --estimate, which {OLDER} refuses. \
+                     Run: mv '{file}' '{file}.newer'\n  Run: agent-fleet init\n     it writes \
+                     {OLDER}'s own text and keeps the other files\n"
+                );
+            }
+        }
+    }
+    if (needed || f.chat || f.services || f.coordinator.is_some()) && !applied {
         out += "Nothing is changed.\n";
     }
     crate::cli::remote_board::in_fleet(&out, instance)
+}
+
+/// The coordinator.md of `dir`, where it names `--estimate`, and whether it is the person's.
+fn coordinator(dir: &Path) -> Option<(PathBuf, bool)> {
+    let file = dir.join("coordinator.md");
+    let text = std::fs::read_to_string(&file).ok()?;
+    let edited = (crate::shipped::copies(dir).into_iter())
+        .any(|(name, edited, _)| name == "coordinator.md" && edited != Some(false));
+    text.contains("--estimate").then_some((file, edited))
 }
 
 /// Whether a `rules --take` of this machine is not undone: `file` lists one, or cannot be read.
@@ -392,7 +424,9 @@ fn look(ctx: &Ctx, dir: &Path) -> Result<(Found, String, String)> {
         .into_values()
         .flat_map(|checkout| repo_files(&checkout))
         .collect();
+    let coordinator = coordinator(dir);
     let found = Found {
+        coordinator,
         choices: merge_choices(&src),
         gone,
         chat,
@@ -466,7 +500,8 @@ pub(crate) async fn prepare_downgrade(ctx: &Ctx, apply: bool) -> Result<()> {
     println!("The way back: cp '{}' '{file}'", kept.display());
     println!("Every other line and comment is as it was.");
     let left = report(&found, true, &ctx.cli.instance);
-    if found.chat || found.services || found.rules || !found.repos.is_empty() {
+    let also = found.chat || found.services || found.rules || found.coordinator.is_some();
+    if also || !found.repos.is_empty() {
         print!("{left}");
     }
     Ok(())
@@ -571,6 +606,7 @@ kind = "claude"
             chat: true,
             services: true,
             rules: true,
+            coordinator: Some(("/c/coordinator.md".into(), false)),
             repos: vec![
                 (
                     "/r/fleet.toml".into(),
@@ -591,13 +627,15 @@ kind = "claude"
         assert!(at("further than 0.1.10") < at("move --to herdr"));
         assert!(at("move --to herdr") < at("--no-service"));
         at(COSTS);
+        assert!(at("further than 0.1.10") < at("After 0.1.10 is installed"));
+        assert!(at("mv '/c/coordinator.md'") < at("Run: agent-fleet init"));
         at("/r/fleet.toml: take out [merge] mode\n");
         at("/s/fleet.toml: cannot be read");
         at("/t/fleet.toml: no `brief`, so 0.1.10 refuses it\n");
         at("/t/fleet.toml: no profiles and rules of its own");
         assert!(said.ends_with("Nothing is changed.\n"));
         let other = report(&all, false, "dev");
-        for command in ["rules", "prepare-downgrade", "coordinator", "setup"] {
+        for command in ["rules", "prepare-downgrade", "coordinator", "setup", "init"] {
             assert!(
                 other.contains(&format!("agent-fleet --instance dev {command}")),
                 "{command}: {other}"
@@ -626,6 +664,21 @@ kind = "claude"
             (false, Some("rules"))
         );
         assert_eq!(lacks(""), (true, both));
+    }
+
+    #[test]
+    fn a_coordinator_text_is_named_where_it_says_estimate_and_moved_only_if_unedited() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("coordinator.md");
+        assert_eq!(coordinator(dir.path()), None);
+        for (text, found) in [
+            (crate::setup::COORDINATOR, Some(false)),
+            ("mine: say --estimate", Some(true)),
+            ("mine", None),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(coordinator(dir.path()).map(|c| c.1), found);
+        }
     }
 
     #[test]
