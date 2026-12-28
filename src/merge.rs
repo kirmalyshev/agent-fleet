@@ -28,6 +28,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod mode;
 mod old_runs;
 mod rebuild;
 pub(crate) mod rules;
@@ -2228,6 +2229,8 @@ pub(crate) async fn run_detaching(
         mut proven,
         ..
     } = admit(a, &pr, say).await?;
+    // Before the gate, so that a merge nobody may make costs none.
+    mode::hold(a, &cfg.merge, a.hub, &pr.base, &head, &mut proven, say).await?;
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -2314,6 +2317,20 @@ pub(crate) async fn run_detaching(
         .await
         .and_then(|state| brake(a, state.as_ref()))
         .map_err(|e| with_retry(e, a, pushed, &head))?;
+    // The mode as the base branch has it now (#2823), and the yes as the hub has it now.
+    let latest = mode::again(a, &pr.base, &cfg.merge).await?;
+    let latest_state = last_state(a).await?;
+    mode::hold(
+        a,
+        &latest,
+        latest_state.as_ref(),
+        &pr.base,
+        &head,
+        &mut proven,
+        say,
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
     // Only the approved head: a push since then fails it.
     let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
     // One that failed or gave no answer may still have merged it: only the forge showing that
@@ -5080,6 +5097,66 @@ prefix = \"s-\"
             .await;
         assert!(r.is_err());
         assert!(!f.calls().contains("pr merge"));
+    }
+
+    /// #2823: the mode of the base adds the operator's yes, and `never` merges nothing.
+    #[tokio::test]
+    async fn the_merge_mode_asks_for_the_operators_yes() {
+        let under = |mode: &str| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[merge]\nmode = \"{mode}\"\n"));
+            f
+        };
+        let answered = |head: &str, approve: bool| {
+            let mut state = verdict_state(H);
+            let question = format!("Merge o/r#7 at {head}?");
+            let events = [
+                serde_json::json!({"id": "a1", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                    "type": "ask.raised", "data": {"question": question, "reference": "o/r#7"}}),
+                serde_json::json!({"id": "a2", "re": "a1",
+                    "actor": {"kind": "human", "id": "human:op"}, "type": "ask.answered",
+                    "data": {"answer": "yes", "approve": approve, "approves": question,
+                             "msg": "m1"}}),
+            ];
+            for mut e in events {
+                e["v"] = 1.into();
+                e["ts"] = "2026-12-01T00:00:00Z".into();
+                e["project"] = "p".into();
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            state
+        };
+        for (mode, says) in [
+            ("never", "does not merge"),
+            ("ask", "needs the operator's yes"),
+            ("someday", "needs the operator's yes"),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run(H, None).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{mode}: {e}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
+        for (mode, state) in [
+            ("leads", verdict_state(H)),
+            ("visible", verdict_state(H)),
+            ("ask", answered(H, true)),
+        ] {
+            let f = under(mode);
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_ok(), "{mode}: {:?} {said:?}", r.err());
+        }
+        for (mode, state) in [
+            ("ask", answered(H, false)),
+            ("visible", answered(H, false)),
+            ("ask", answered(&"9".repeat(40), true)),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_err(), "{mode}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
     }
 
     #[tokio::test]

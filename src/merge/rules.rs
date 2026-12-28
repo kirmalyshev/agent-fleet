@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::doctor::{Finding, finding};
+use crate::fleet_config::MergeMode;
 use crate::fleet_config::layers::{self, Difference, Source};
 
 /// What `repo`, checked out at `checkout`, reads differently per key than it did whole, with the
@@ -27,13 +28,7 @@ pub fn report(
         let (_, differ, alone) = crate::fleet_config::parse_over(&src, Some(machine), checkout)?;
         (found, why) = (differ, alone);
     }
-    let git = |args: &[&str]| crate::worktree::git(checkout, args);
-    let on_base = match git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
-        Some(base) => git(&["show", &format!("{base}:.agent-fleet/fleet.toml")]),
-        None => here,
-    };
-    let theirs = on_base
-        .filter(whole)
+    let theirs = on_base(checkout)
         .map(|src| super::merge_table(&src))
         .transpose()?;
     let under = super::machine_config(Some(machine), repo)?.under;
@@ -97,7 +92,51 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
                 }),
         );
     }
+    out.extend(mode_findings(checkouts, machine));
     out
+}
+
+/// `merge-mode`: a `[merge] mode` this program does not know, and the repositories with none.
+fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut unset = Vec::new();
+    for (repo, dir) in checkouts {
+        let Ok(under) = super::machine_config(Some(machine), repo) else {
+            continue;
+        };
+        let theirs = on_base(dir).and_then(|src| super::of_base(&src, &under).ok());
+        match theirs.unwrap_or(under).mode {
+            None => unset.push(repo.as_str()),
+            Some(word) if !MergeMode::known(&word) => out.push(finding(
+                "merge-mode",
+                repo,
+                format!("[merge] mode {word:?} is not known here: it is read as \"ask\""),
+            )),
+            Some(_) => {}
+        }
+    }
+    if !unset.is_empty() {
+        out.push(finding(
+            "merge-mode",
+            "merges",
+            format!(
+                "no [merge] mode for {}: only the agents' texts say who says yes to a merge",
+                unset.join(", ")
+            ),
+        ));
+    }
+    out
+}
+
+/// The repository's whole fleet.toml as the default branch has it; the checkout's, where there
+/// is no `origin/HEAD`.
+fn on_base(checkout: &Path) -> Option<String> {
+    let git = |args: &[&str]| crate::worktree::git(checkout, args);
+    let found = match git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
+        Some(base) => git(&["show", &format!("{base}:.agent-fleet/fleet.toml")]),
+        None => std::fs::read_to_string(checkout.join(".agent-fleet/fleet.toml")).ok(),
+    };
+    found.filter(|src| !crate::fleet_config::is_addition(src))
 }
 
 #[cfg(test)]
@@ -144,11 +183,15 @@ mod tests {
         )
         .unwrap();
         let repos = BTreeMap::from([("o/r".to_string(), co.clone())]);
-        let named = held_rule_findings(&repos, &machine);
+        let rules = |repos| {
+            let all = held_rule_findings(repos, &machine).into_iter();
+            all.filter(|f| f.kind == "fleet-rules").collect::<Vec<_>>()
+        };
+        let named = rules(&repos);
         assert_eq!(named.len(), 1, "{named:?}");
         assert!(format!("{named:?}").contains("no such script"), "{named:?}");
         std::fs::write(co.join("wide.sh"), "").unwrap();
-        assert!(held_rule_findings(&repos, &machine).is_empty());
+        assert!(rules(&repos).is_empty());
     }
 
     #[test]

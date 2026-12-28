@@ -8,7 +8,7 @@ the others ask it and do not write it again. The file list is the
 |---|---|---|
 | Agents | who is up, in which life, under which name and lead; whom the board names by themselves | `State::life`, `State::current`, `State::chain`; `State::board_seats`, `State::folded_under` |
 | Worktrees | who owns a tree, when it may go (only on positive proof) | `tree::owners`, `tree::tree_of`, `tree::may_retire`; for one tree on this machine `worktree::tree_at` |
-| Review and merge | a PR's READY, review, verdict and merge | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile`; a batch merge's moves `batch::Batch::apply` |
+| Review and merge | a PR's READY, review, verdict and merge; who says yes to it (`MergeMode`, `merge/mode.rs`) | `pr_lifecycle::next`, `State::open_pr`; who wrote it `pr_lifecycle::author`; its worker's repository and profile `review::worker_repo`, `worker_profile`; a batch merge's moves `batch::Batch::apply` |
 | Tasks and asks | work and its owner, questions | `state/tasks.rs`, `state/asks.rs` |
 | Spawns and handoffs | a request and its one answer, the trees it names; a profile held back because its agents never start | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next`; `State::profile_held`, `stall::next_breaker` |
 | Goals | what the fleet works towards: a goal's phase, lead, words and versions, the change asked for, its tasks' numbers, what waits for the person, its marks and links, the order of the projects, and the project lead's check of a proposed goal. Other contexts tell it what happened through `State::goals_hear` | `state/goals.rs`: who may change the words `words_rule`; numbers and marks `state/goals/marks.rs` |

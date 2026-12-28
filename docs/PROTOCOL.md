@@ -1809,6 +1809,33 @@ It picks who goes next and stops nothing that runs.
 - `agent-fleet priority` (`--json`) prints the order's tasks and the spawns that wait in it. It
   changes nothing: `goal order` and `task order` do.
 
+## Who says yes to a merge
+
+`[merge] mode` in `fleet.toml`, per key like the rest of `[merge]`, read from the PR's base
+branch. It adds to the proofs a merge needs (checks, the gate, `READY`, no `HOLD`) and takes
+none away. Read now, written by nothing yet: an older binary refuses a `[merge]` with it.
+
+| `mode` | What `agent-fleet merge` asks on top of the proofs |
+|---|---|
+| `ask` | the operator's yes for this PR at this head |
+| `visible` | a yes only where a lead raised a card: an unanswered or refused one stops the merge. Whether a change is one a user sees is the lead's to judge; no program can |
+| `leads` | nothing |
+| `never` | it refuses: a person merges |
+| absent | nothing, as before the key |
+
+- A word not listed is read as `ask`, and `doctor` names it (`merge-mode`), as it names the
+  repositories with no mode.
+- The machine's `[merge.repos."owner/repo"]` counts first. A repository's own file may make the
+  machine-wide `mode` stricter (`never`, `ask`, `visible`, `leads`, the strictest first), never
+  looser.
+- A PR whose head would loosen the mode of its base, or drop it, needs the operator's yes.
+- The yes is an approved (`approve`) answer of the operator, not of an agent, to an ask with
+  `--ref owner/repo#n` whose question names the full 40-hex head. It holds over clean merges of
+  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The
+  hub keeps an answer a day after the asker read it: later the merge asks again.
+- The mode is looked at before the gate and again right before the merge. A batch holds each PR
+  the same way.
+
 ## Metrics
 
 The log is the record, so most numbers are read off it; the hub stamps each event's arrival
