@@ -223,16 +223,27 @@ mod tests {
     /// A checkout with an origin whose default branch has `theirs`, and a working tree that says
     /// something else.
     fn read_with(yours: &str, theirs: &str) -> Rules {
+        read_of(yours, Some(theirs))
+    }
+
+    /// [`read_with`]; no `theirs`: the repository has no fleet.toml at all.
+    fn read_of(yours: &str, theirs: Option<&str>) -> Rules {
         let dir = tempfile::tempdir().unwrap();
         let (origin, checkout) = (dir.path().join("origin"), dir.path().join("co"));
         std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
         git(&origin, &["init", "-q", "-b", "main"]);
-        std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let file = origin.join(".agent-fleet/fleet.toml");
+        match theirs {
+            Some(said) => std::fs::write(file, said).unwrap(),
+            None => std::fs::write(origin.join("readme"), "shop").unwrap(),
+        }
         git(&origin, &["add", "-A"]);
         git(&origin, &["commit", "-q", "-m", "rules"]);
         git(dir.path(), &["clone", "-q", "origin", "co"]);
         let working = "[merge]\nmode = \"never\"";
-        std::fs::write(checkout.join(".agent-fleet/fleet.toml"), working).unwrap();
+        if theirs.is_some() {
+            std::fs::write(checkout.join(".agent-fleet/fleet.toml"), working).unwrap();
+        }
         let yours = format!("{yours}\n[repos]\n\"o/shop\" = {:?}\n", checkout);
         std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
         let (slug, co) = connected(dir.path(), "shop").unwrap();
@@ -275,6 +286,12 @@ mod tests {
             &format!("{profiles}[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n"),
             "",
         );
+        // A repository with no file of its own reads the machine's `[classes]` too.
+        let bare = read_of(
+            &format!("{profiles}[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n"),
+            None,
+        );
+        assert_eq!(bare.models, got.models);
         let said: Vec<_> = got
             .models
             .iter()
