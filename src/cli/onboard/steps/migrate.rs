@@ -18,8 +18,8 @@ use super::super::stop::Halt;
 use super::super::units::{self, Unit};
 use super::{
     Answers, Ctx, HUB_PORT, HUB_WAIT, Panes, REPORT_WAIT, ask, child_named, command_line, exe_name,
-    good, hub_says, lasting, local, multiplexer, named, note, own_unit, reported, say,
-    services_possible, session_of, state, tmux_unit, until,
+    good, hub_says, lasting, local, multiplexer, named, note, own_unit, pending, reported, say,
+    say_limits, services_possible, session_of, state, tmux_unit, until,
 };
 use crate::batch::BatchPhase;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -412,6 +412,7 @@ impl<'a> Move<'a> {
         }
         self.enter(At::Services)?;
         say(good("the hub and the host are services"));
+        say_limits(self.ctx);
         println!(
             "{}",
             named(&format!(
@@ -547,7 +548,7 @@ impl<'a> Move<'a> {
             open = open_work(&state(self.ctx).await?, &host);
             if !open.is_empty() && !said {
                 said = true;
-                say(note(format!(
+                say(pending(format!(
                     "waiting for what is on its way: {}",
                     open.join(", ")
                 )));
@@ -708,6 +709,7 @@ impl<'a> Move<'a> {
             units::unlinger(&data, &instance, say)?;
         }
         self.enter(At::Panes)?;
+        say_limits(self.ctx);
         if why == Back::Asked && units::lingers() != Some(false) {
             match units::holds_lingering(&instance) {
                 Some(line) => say(note(line)),

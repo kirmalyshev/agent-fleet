@@ -24,7 +24,8 @@ use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
-    ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service, session, skill,
+    ASK_LIMIT, Found, Line, board, fix, fyi, good, local, named, note, pending, service, session,
+    skill,
 };
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
@@ -971,7 +972,7 @@ fn model_of(args: &[String]) -> Option<&str> {
 /// What the coordinator runs on, and the line that changes it: it works all day, on a model that
 /// may cost more than the person expects.
 fn say_model(dir: &Path, on: &str) {
-    say(note(format!(
+    say(fyi(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
          {}/fleet.toml: it counts from the coordinator's next start",
         dir.display()
@@ -986,11 +987,27 @@ struct Choice {
     no_forge: bool,
 }
 
+/// Takes `--agreed <yes>` out of the words of a command, in either spelling.
+fn drop_yes(args: &mut Vec<String>, yes: Agreed) {
+    let (word, joined) = (yes.word(), format!("--agreed={}", yes.word()));
+    args.retain(|a| *a != joined);
+    while let Some(i) = args
+        .windows(2)
+        .position(|w| w[0] == "--agreed" && w[1] == word)
+    {
+        args.drain(i..=i + 1);
+    }
+}
+
 /// This call, to be run again from anywhere, with every choice it was given.
-fn same_command(instance: &str) -> String {
-    let args = std::env::args_os()
+fn same_command(instance: &str, data: &Path) -> String {
+    let mut args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // A yes this fleet has written down is not asked of the person again.
+    if run::said_yes(data, Agreed::WorkWithoutAsking).unwrap_or(false) {
+        drop_yes(&mut args, Agreed::WorkWithoutAsking);
+    }
     in_this_folder(&with_instance(args, instance))
 }
 
@@ -1013,7 +1030,13 @@ fn in_this_folder(args: &[String]) -> String {
 
 /// Claude's trust in the folders, which only the person can give (#2151): asked for before
 /// anything starts, all folders at once. The fleet writes none.
-fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Result<()> {
+fn trust_first(
+    dir: &Path,
+    data: &Path,
+    choice: &Choice,
+    instance: &str,
+    person: bool,
+) -> Result<()> {
     if !claude_setup(choice.program) {
         return Ok(());
     }
@@ -1041,7 +1064,7 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
         return Err(Halt::before_anything(
             "setup has started nothing yet",
             next.join("\n"),
-            same_command(instance),
+            same_command(instance, data),
         ));
     }
     let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
@@ -1063,7 +1086,7 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
     Err(Halt::before_anything(
         "setup has started nothing yet",
         next.join("\n"),
-        same_command(instance),
+        same_command(instance, data),
     ))
 }
 
@@ -1414,7 +1437,7 @@ fn again(ctx: &Ctx) -> Result<last_words::Again> {
     let outright = std::env::var_os("AGENT_FLEET_HUB").is_some()
         || args.iter().any(|a| a == "--hub" || a.starts_with("--hub="));
     Ok(last_words::Again {
-        same: same_command(instance),
+        same: same_command(instance, &ctx.paths.dir),
         args: with_instance(args, instance),
         words: in_this_folder,
         port_stays: outright || host_runs(&ctx.paths.dir)?,
@@ -1691,7 +1714,7 @@ async fn proved_gone(ctx: &Ctx) -> Result<bool> {
     if !ours {
         return Ok(false);
     }
-    say(note(format!(
+    say(pending(format!(
         "looking for {} s that no host of this computer takes its lock",
         GONE_OVER.as_secs()
     )));
@@ -1712,7 +1735,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
         && let Some(seen) = last
         && !proved_gone(ctx).await?
     {
-        say(note(format!(
+        say(pending(format!(
             "the hub heard this computer's host a moment ago, and whether it still runs is not \
              known: waiting up to {} s for its next report before starting one",
             report_gap().as_secs()
@@ -1974,7 +1997,7 @@ async fn coordinator(
     if let Some(id) = up().await
         && gone_from_here(ctx, Some(&panes.mux), &panes.made, &id).await
     {
-        say(note(format!(
+        say(pending(format!(
             "the list still names {id}, which no longer runs: waiting up to {} s for the host \
              to take it off",
             REPORT_WAIT.as_secs()
@@ -2087,7 +2110,7 @@ async fn coordinator(
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
                 let was = state(ctx).await.is_none_or(|s| s.agents.contains_key(&id));
-                say(note(format!(
+                say(pending(format!(
                     "waiting for this computer's host to start the coordinator, up to {} minutes",
                     SPAWN_WAIT.as_secs() / 60
                 )));
@@ -2135,7 +2158,7 @@ async fn coordinator(
                 }
                 let queued = queued_coordinator(ctx, slug).await;
                 if let Some(reason) = &queued {
-                    say(note(format!(
+                    say(pending(format!(
                         "the coordinator is not started yet: {reason}. It waits in the queue"
                     )));
                 }
@@ -2179,12 +2202,12 @@ async fn coordinator(
         _ => role_wait(),
     };
     if queued && up().await.is_none() {
-        say(note(format!(
+        say(pending(format!(
             "waiting up to {} s in case it can start",
             wait.as_secs()
         )));
     } else if !wait.is_zero() && up().await.is_none() {
-        say(note(for_its_role(wait, &open, place)));
+        say(pending(for_its_role(wait, &open, place)));
     }
     // While it is queued, the wait is for its turn. One that leaves the queue with a start has
     // that start still ahead, and a pane that may ask a person: it gets a wait of its own, once.
@@ -2200,7 +2223,7 @@ async fn coordinator(
             } else {
                 left_queue_wait()
             };
-            say(note(format!(
+            say(pending(format!(
                 "the coordinator left the queue: {}",
                 for_its_role(wait, &open, place)
             )));
@@ -2311,6 +2334,19 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// Says once in a run that agents here get no memory or process limit, where they get none: among
+/// the marked lines, so each way through a run says it before its sentences.
+pub(super) fn say_limits(ctx: &Ctx) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let config = fleet_config::machine_dir(&ctx.cli.instance);
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        say(fyi(line));
+    }
+}
+
 async fn steps(
     ctx: &Ctx,
     dir: &Path,
@@ -2371,6 +2407,7 @@ async fn steps(
     }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
         migrate::run(ctx, dir, kind, &answers, person).await?;
+        say_limits(ctx);
         let coordinator = coordinator_program(ctx).await;
         chat::say_later(&ctx.paths.dir, kind, coordinator.as_deref(), false);
         if answers.test {
@@ -2432,7 +2469,7 @@ async fn steps(
         .and_then(|p| p.program)
         .is_some_and(|p| p.alive());
     if !coordinated && !in_pane {
-        trust_first(dir, &choice, &ctx.cli.instance, person)?;
+        trust_first(dir, &ctx.paths.dir, &choice, &ctx.cli.instance, person)?;
     }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
@@ -2497,6 +2534,16 @@ async fn steps(
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
         None => None,
     };
+    let wanted = proof::Wanted {
+        agreed: answers.agreed.contains(&Agreed::TestTask),
+        asked: answers.test,
+        again: answers.again,
+    };
+    let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
+    say_limits(ctx);
+    if chat::seated(&ctx.paths.dir) {
+        println!("{}", chat::SEATED);
+    }
     show_board(ctx, &url, person).await?;
     println!();
     let signed_out: Vec<&str> = agents
@@ -2519,7 +2566,7 @@ async fn steps(
         dir.display()
     );
     if chat::seated(&ctx.paths.dir) {
-        println!("{}\n\n{}", chat::SEATED, named(chat::IN_CHAT));
+        println!("{}", named(chat::IN_CHAT));
     } else {
         println!("{}", named(after_restart(at_boot, kind)));
     }
@@ -2528,7 +2575,7 @@ async fn steps(
     chat::say_later(&ctx.paths.dir, kind, Some(coordinator), not_moved);
     println!(
         "{}",
-        named("`agent-fleet setup --remove` takes away what setup started.")
+        named("To take away what setup started, run `agent-fleet setup --remove`.")
     );
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
@@ -2538,12 +2585,9 @@ async fn steps(
     let checkout = repos
         .get(&slug)
         .context("the repository is not connected")?;
-    let wanted = proof::Wanted {
-        agreed: answers.agreed.contains(&Agreed::TestTask),
-        asked: answers.test,
-        again: answers.again,
-    };
-    proof::run(ctx, journal, &slug, checkout, wanted).await?;
+    if !tested {
+        proof::run(ctx, journal, &slug, checkout, wanted).await?;
+    }
     Ok(())
 }
 
@@ -2802,6 +2846,19 @@ async fn label_of(mux: &Mux, pane: &MadePane) -> Option<String> {
     found["label"].as_str().map(str::to_string)
 }
 
+/// The last words of `--remove`: what stays, and where Homebrew installed the program, how it goes.
+fn kept(settings: &Path, data: &Path, brew: bool) -> String {
+    let mut out = format!(
+        "\nKept: the settings in {}, the log and token in {}, and every worktree.",
+        settings.display(),
+        data.display()
+    );
+    if brew {
+        out.push_str("\nTo take the program off this computer too: brew uninstall agent-fleet");
+    }
+    out
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     seat_lets_remove(&ctx.paths.dir)?;
@@ -2810,11 +2867,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let host = made.pane(Role::Host).and_then(|p| p.program);
     let host_ran = host.is_some_and(Proven::alive);
     let stays = || {
-        println!(
-            "\nKept: the settings in {}, the log and token in {}, and every worktree.",
-            dir.display(),
-            ctx.paths.dir.display()
-        );
+        let brew = crate::cmdline::homebrew().is_some();
+        println!("{}", kept(dir, &ctx.paths.dir, brew));
     };
     if made.panes.is_empty() && made.server.is_none() {
         take_skill_away(&ctx)?;
@@ -2933,7 +2987,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
                     let slow = || {
-                        say(note(format!(
+                        say(pending(format!(
                             "the {name} takes a while to end: waiting up to a minute"
                         )));
                     };
@@ -2985,7 +3039,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             say(good("stopped the herdr server"));
             made.server = None;
         } else {
-            say(note(format!(
+            say(fyi(format!(
                 "left the herdr server (pid {}): it holds other workspaces; `{} server stop` \
                  ends it",
                 server.pid,
@@ -3041,6 +3095,28 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_yes_is_taken_out_of_a_command_and_every_other_choice_stays() {
+        let mut args: Vec<String> = [
+            "agent-fleet",
+            "setup",
+            "--agreed",
+            "work-without-asking",
+            "--agreed",
+            "services",
+            "--agreed=work-without-asking",
+            "--program",
+            "claude",
+        ]
+        .map(String::from)
+        .into();
+        drop_yes(&mut args, Agreed::WorkWithoutAsking);
+        assert_eq!(
+            args.join(" "),
+            "agent-fleet setup --agreed services --program claude"
+        );
+    }
+
     /// A choice of `setup` that the next command would lose is one the person's agent does not
     /// know it made (#2227).
     #[test]
@@ -3095,6 +3171,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_removal_of_a_homebrew_install_ends_with_how_the_program_goes() {
+        let last = |brew| kept(Path::new("/s"), Path::new("/d"), brew);
+        assert!(
+            last(true).ends_with(
+                "\nTo take the program off this computer too: brew uninstall agent-fleet"
+            )
+        );
+        assert!(last(false).ends_with("and every worktree."));
+    }
 
     #[test]
     fn a_full_disk_is_said_and_one_with_room_is_not() {

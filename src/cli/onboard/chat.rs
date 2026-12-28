@@ -212,8 +212,8 @@ Keep T3 Code open: while it is closed, the coordinator hears nothing.
 After a restart of this computer, open T3 Code and run `agent-fleet setup`.";
 
 /// What a `setup` says where the coordinator is in herdr and may be moved.
-pub(super) const MOVE_LATER: &str = "the coordinator is in herdr. For a chat in T3 Code:\n  \
-                                     agent-fleet coordinator move --to t3code";
+pub(super) const MOVE_LATER: &str = "The coordinator is in herdr. For a chat in T3 Code, run \
+                                     `agent-fleet coordinator move --to t3code`.";
 
 pub(super) const SEATED: &str = "  ✓ your coordinator is the chat \"coordinator\" in T3 Code";
 
