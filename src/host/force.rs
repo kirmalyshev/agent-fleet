@@ -36,9 +36,12 @@ fn typed_refusal(
     if written(&cursor).is_none_or(|at| at < asked) {
         return Some("no turn of it since it read the ask was read for a person's words");
     }
-    written(&crate::signal::heard_file(&cursor))
-        .is_some_and(|at| now - at < PERSON)
-        .then_some("a person spoke to it within the hour")
+    if written(&crate::signal::heard_file(&cursor)).is_some_and(|at| now - at < PERSON) {
+        return Some("a person spoke to it within the hour");
+    }
+    written(&crate::signal::still_file(data, id))
+        .is_none_or(|at| at < asked)
+        .then_some("its last turn did not end with nothing running in the background")
 }
 
 /// The mark that a handoff request is a forced one, by the request's id. A file, so that a
@@ -244,6 +247,8 @@ mod tests {
         std::fs::create_dir_all(data.join("said")).unwrap();
         let cursor = data.join("said").join(crate::signal::file_part(id));
         std::fs::write(&cursor, "").unwrap();
+        assert!(refusal("claude").is_some_and(|w| w.contains("in the background")));
+        std::fs::write(crate::signal::still_file(data, id), "").unwrap();
         assert_eq!(refusal("claude"), None);
         std::fs::write(crate::signal::heard_file(&cursor), "").unwrap();
         assert!(refusal("claude").is_some_and(|w| w.contains("a person spoke")));
@@ -273,6 +278,8 @@ mod tests {
         screen: Option<&'static str>,
         unreadable: bool,
         job: bool,
+        /// Its last turn left something running in the background.
+        subagent: bool,
     }
 
     async fn put(host: &Host, mut e: Event, minutes_ago: i64) -> String {
@@ -412,6 +419,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("said")).unwrap();
         let cursor = dir.join("said").join(crate::signal::file_part(LEAD));
         std::fs::write(&cursor, "").unwrap();
+        if !case.subagent {
+            std::fs::write(crate::signal::still_file(dir, LEAD), "").unwrap();
+        }
         if case.typed {
             std::fs::write(crate::signal::heard_file(&cursor), "").unwrap();
         }
@@ -493,6 +503,14 @@ mod tests {
                 "background shell",
             ),
             ("job", Case { job: true, ..c() }, "background job"),
+            (
+                "subagent",
+                Case {
+                    subagent: true,
+                    ..c()
+                },
+                "in the background",
+            ),
             (
                 "no screen",
                 Case {

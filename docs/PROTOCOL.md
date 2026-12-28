@@ -4672,8 +4672,10 @@ compactions and all of this holds:
 2. it has been idle or done since, for 15 minutes or more;
 3. no person's words reached it within the hour, by a tell or typed in its pane;
 4. it has no answer, and no person's tell, that it has not read;
-5. its prompt line holds no unsent draft, its screen shows no background shell, and no job it
-   detached runs.
+5. its prompt line holds no unsent draft, its screen shows no background shell, no job it
+   detached runs, and its last turn ended with nothing in flight (`background_tasks` of the
+   program's `Stop` hook input, empty: it lists subagents and shells; a program that does not
+   say is never handed over).
 
 What cannot be read refuses: a program that cannot tell a person's words from others (only one
 with that read is ever handed over), a pane whose screen cannot be read, no turn of the lead read
