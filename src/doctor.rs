@@ -422,14 +422,15 @@ pub fn unknown_kind_findings(
     out
 }
 
-/// What `[classes]` of each connected repository's configuration does not say well: a profile
-/// there is none of, a class a role needs with none, and a rule with no profile of the class its
-/// agents take (#2823).
+/// What `[classes]` does not say well for a connected repository: a profile there is none of, and
+/// a class a role needs with none (#2823). A rule with no profile of a class is no fault: it pins
+/// a program or an account. `[classes]` is the machine's, so its fault is said once, with no
+/// repository named but where the repository's own `[roles]` asks for the class.
 pub fn class_findings(
     checkouts: &BTreeMap<String, std::path::PathBuf>,
     machine: Option<&std::path::Path>,
 ) -> Vec<Finding> {
-    use crate::fleet_config::{Role, word};
+    use crate::fleet_config::{SetIn, word};
     let mut said = BTreeSet::new();
     for (repo, checkout) in checkouts {
         let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
@@ -442,35 +443,22 @@ pub fn class_findings(
             for n in names.iter().filter(|n| !cfg.profiles.contains_key(*n)) {
                 said.insert((
                     format!("classes {}", word(class)),
-                    format!("{repo}: there is no profile {n:?}"),
+                    format!("there is no profile {n:?}"),
                 ));
             }
         }
         for m in cfg.models().iter().filter(|m| m.profiles.is_empty()) {
+            let by = match m.set_in {
+                SetIn::Repository => format!(" by [roles] of {repo}"),
+                SetIn::Machine | SetIn::BuiltIn => String::new(),
+            };
             said.insert((
                 format!("classes {}", word(m.class)),
                 format!(
-                    "{repo}: no profile has this class, which the {} takes",
+                    "no profile has this class, which the {} takes{by}",
                     word(m.role)
                 ),
             ));
-        }
-        for (n, rule) in cfg.rules_for(repo).enumerate() {
-            let level = rule.level.unwrap_or(crate::event::Level::Implementer);
-            let class = Role::of(level, false).class(None, &cfg.roles);
-            let of_class = cfg.of_class(class);
-            // The plain default rule gives the class's list where its own has none.
-            let holds = !rule.is_default() || rule.repos.is_some();
-            if holds && !rule.profile.iter().any(|p| of_class.contains(p)) {
-                said.insert((
-                    format!("rules {}", n + 1),
-                    format!(
-                        "{repo}: [{}] has no profile of class {}, so its list holds for every class",
-                        rule.profile.join(", "),
-                        word(class)
-                    ),
-                ));
-            }
         }
     }
     said.into_iter()
@@ -8456,5 +8444,44 @@ profile = "devin"
         let said = coordinator_seat_findings(dir.path(), false);
         assert_eq!(said.len(), 1);
         assert!(coordinator_seat_findings(dir.path(), true).is_empty());
+    }
+
+    /// #2823: the machine's fault is said once, a rule that pins a program not at all.
+    #[test]
+    fn a_fault_of_classes_is_said_once_and_a_pinned_rule_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("m");
+        std::fs::create_dir(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "[classes]\nstrong = [\"p\", \"gone\"]\nmedium = [\"p\"]\n",
+        )
+        .unwrap();
+        let repo = |name: &str, extra: &str| {
+            let co = dir.path().join(name);
+            std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                co.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[profiles.q]\nkind = \"codex\"\n\
+                     [[rules]]\nmatch = [\"own\"]\nprofile = \"q\"\n[[rules]]\nprofile = \"p\"\n{extra}"
+                ),
+            )
+            .unwrap();
+            (format!("o/{name}"), co)
+        };
+        let checkouts =
+            BTreeMap::from([repo("a", ""), repo("b", "[roles]\ngoal-lead = \"cheap\"\n")]);
+        let got: Vec<String> = class_findings(&checkouts, Some(&machine))
+            .into_iter()
+            .map(|f| format!("{}: {}", f.subject, f.detail))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "classes cheap: no profile has this class, which the goal-lead takes by [roles] of o/b",
+                "classes strong: there is no profile \"gone\"",
+            ]
+        );
     }
 }
