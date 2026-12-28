@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
     Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, head_matches, last_state,
-    post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
+    mode, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
 use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
@@ -407,6 +407,7 @@ pub(super) async fn run(
     }
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
+    mode::hold(a, &cfg.merge, a.hub, &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &co, &tip, &merge, say).await?;
     let builds = server.builds(&built).await?;
@@ -436,6 +437,17 @@ pub(super) async fn run(
     let fresh = last_state(a).await?;
     brake(a, fresh.as_ref())?;
     let approved_sha = approved(a, fresh.as_ref(), &base, &head, &mut proven, say).await?;
+    // `cfg` is the base's at the tip just proven unmoved; the yes is as the hub has it now.
+    mode::hold(
+        a,
+        &cfg.merge,
+        fresh.as_ref(),
+        &base,
+        &head,
+        &mut proven,
+        say,
+    )
+    .await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     let builds = server.builds(&built).await?;
     judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;

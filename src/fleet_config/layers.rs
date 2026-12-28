@@ -353,6 +353,32 @@ pub(crate) fn merge_layers(
             }
         }
     }
+    // A repository's own file makes the mode of all the machine's projects stricter, never
+    // looser (#2823). The machine's section for the repository still counts first.
+    let strictness = |t: &Table| {
+        let word = t.get("mode").and_then(Value::as_str);
+        word.map(super::MergeMode::of)
+    };
+    let from_repo = !section.is_some_and(|s| s.contains_key("mode"));
+    if let Some(theirs) = repo.and_then(strictness)
+        && let Some(ours) = strictness(wide)
+        && from_repo
+        && theirs < ours
+        && let Some(value) = wide.get("mode")
+    {
+        found.retain(|d| d.key != "merge.mode");
+        found.push(Difference {
+            key: "merge.mode".into(),
+            before: Some(value.to_string()),
+            after: repo
+                .and_then(|r| r.get("mode"))
+                .map_or_else(String::new, ToString::to_string),
+            from: Source::Repository,
+            held: Some("it merges with less of a yes"),
+            note: None,
+        });
+        out.insert("mode".into(), value.clone());
+    }
     (out, found)
 }
 
@@ -532,5 +558,27 @@ mod tests {
         let (got, found) = over_machine(&Table::new(), &machine, Path::new("/m"), false);
         assert!(found.is_empty(), "{found:?}");
         assert!(!got.contains_key("retire"), "{got:?}");
+    }
+
+    /// A repository makes the machine-wide mode stricter, never looser; the machine's section
+    /// for the repository counts first (#2823).
+    #[test]
+    fn a_repositorys_file_only_strengthens_the_merge_mode() {
+        let t = |mode: &str| Table::from_iter([("mode".to_string(), Value::String(mode.into()))]);
+        let got = |section: Option<&Table>, repo: &Table, wide: &Table| {
+            let (keys, found) = merge_layers(section, Some(repo), wide);
+            let mode = keys["mode"].as_str().unwrap().to_string();
+            (mode, found.iter().any(|d| d.held.is_some()))
+        };
+        assert_eq!(got(None, &t("leads"), &t("ask")), ("ask".into(), true));
+        assert_eq!(got(None, &t("never"), &t("ask")), ("never".into(), false));
+        assert_eq!(
+            got(None, &t("leads"), &Table::new()),
+            ("leads".into(), false)
+        );
+        assert_eq!(
+            got(Some(&t("leads")), &t("never"), &t("ask")),
+            ("leads".into(), false)
+        );
     }
 }
