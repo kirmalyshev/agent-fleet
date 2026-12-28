@@ -188,6 +188,9 @@ Tell the person all three in plain words. Do the next step, keeping the rules ab
 same command again: what is done stays. The same fix failing twice: stop, and tell the person what
 failed, what did work and what you tried.
 
+A stop before setup started anything says so in its first line. The command to run again then stands
+under **What needs you**, and there is no **What to do next**.
+
 Claude Code and a folder it was not told to trust: setup says so before it starts anything. The
 person does what it names, in a terminal of their own. Then run the command it prints, which keeps
 your choices.

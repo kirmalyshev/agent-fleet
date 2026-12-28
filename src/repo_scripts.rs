@@ -112,6 +112,13 @@ fn missing_program(script: &Path, path: Option<std::ffi::OsString>) -> Option<St
     (!found).then(|| program.to_string())
 }
 
+/// Where a repository's own scripts are explained.
+pub const SCRIPTS_GUIDE: &str =
+    "https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts";
+
+/// The word for a script that is there and cannot be used.
+pub const BROKEN: &str = "scripts: broken";
+
 /// What `repo ls` and `dev ls` say of a repository with neither `retire` nor `clean` (#1891).
 pub const NO_CLEANUP: &str = "no cleanup of its own: only the folder goes \
      (https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-repositorys-own-scripts)";
@@ -124,7 +131,7 @@ pub fn word(found: &[(Script, Found)]) -> &'static str {
             .any(|(k, f)| *k == s && matches!(f, Found::Works | Found::Replaced(_)))
     };
     if found.iter().any(|(_, f)| matches!(f, Found::Unusable(_))) {
-        "scripts: broken"
+        BROKEN
     } else if !there(Script::Retire) && !there(Script::Clean) {
         NO_CLEANUP
     } else if Script::ALL.into_iter().all(there) {
