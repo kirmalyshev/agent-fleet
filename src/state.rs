@@ -2739,13 +2739,7 @@ impl State {
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {
                         if let Some(re) = &e.re {
-                            self.move_reminder(
-                                re,
-                                &ReminderMove::Rang {
-                                    tell: &e.id,
-                                    at: ts,
-                                },
-                            );
+                            self.ask_rang(re, &d.to, &e.id, ts);
                         }
                         if let Some(w) = self
                             .waiting
