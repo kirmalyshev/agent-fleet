@@ -350,6 +350,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {n}");
     }
     // #2823: where a role has its model, another one is taken with a reason.
+    if cfg.classes.is_empty() && role.is_some() {
+        eprintln!("agent-fleet: fleet.toml has no [classes], so --role changes nothing");
+    }
     // What the program runs again by itself needs none.
     if reason.is_none() && queued.is_none() {
         if estimate.is_some() {
@@ -707,11 +710,19 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     )
     .task(&task);
     let agent_id = agent.clone();
-    let (recorded_class, recorded_estimate) =
-        spawn::recorded(d.class, *estimate, crate::writers::WRITERS_ON);
+    let reader = reviews
+        .is_some()
+        .then_some(crate::fleet_config::Role::Reader);
+    let (recorded_class, recorded_estimate, recorded_role) = spawn::recorded(
+        d.class,
+        *estimate,
+        role.or(reader),
+        crate::writers::WRITERS_ON,
+    );
     let req = SpawnRequested {
         class: recorded_class,
         estimate: recorded_estimate,
+        role: recorded_role,
         name,
         agent,
         host: d.host.clone(),

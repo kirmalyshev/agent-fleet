@@ -1708,6 +1708,23 @@ digest_sec = 0
         assert_eq!(rules.iter().filter(|(m, _)| m.is_empty()).count(), 1);
     }
 
+    /// #2823: the classes of a new file name only profiles it has, and nothing while off.
+    #[test]
+    fn the_classes_of_a_new_fleet_toml_load_with_it() {
+        for found in [&[][..], &["claude"], &["claude", "devin", "codex"]] {
+            assert_eq!(classes_toml(found, false), "");
+            let text = fleet_toml(found) + &classes_toml(found, true);
+            let cfg = parsed(&text);
+            assert_eq!(cfg.classes.len(), 3, "{found:?}");
+            for names in cfg.classes.values() {
+                for n in names {
+                    assert!(cfg.profiles.contains_key(n), "{found:?} {n}");
+                }
+            }
+        }
+        assert_eq!(classes_toml(&["codex"], true), "");
+    }
+
     #[test]
     fn init_writes_a_valid_fleet_toml_for_every_set_of_programs_on_path() {
         let kinds = crate::program::offered();

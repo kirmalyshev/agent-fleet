@@ -457,6 +457,7 @@ pub(crate) mod tests {
             SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name,
                 agent: agent.into(),
                 host: host.into(),

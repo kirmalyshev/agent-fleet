@@ -440,8 +440,10 @@ pub fn handoff_request(
     };
     let agent = id_of(&name);
     Ok(SpawnRequested {
-        class: None,
-        estimate: None,
+        // The successor does the same work in the same role (#2823).
+        class: old.class.clone(),
+        estimate: old.estimate.clone(),
+        role: old.role.clone(),
         expect: old.expect,
         name: name.clone(),
         agent,

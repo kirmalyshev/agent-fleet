@@ -76,11 +76,13 @@ pub struct Decision {
 pub fn recorded(
     class: Option<Class>,
     estimate: Option<Estimate>,
+    role: Option<Role>,
     on: bool,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<String>) {
     (
         class.filter(|_| on).map(word),
         estimate.filter(|_| on).map(word),
+        role.filter(|_| on).map(word),
     )
 }
 
@@ -537,6 +539,12 @@ pub fn decide(
             ));
         }
     }
+    // Without `[classes]` the estimate chooses nothing, and is kept beside its reason.
+    if cfg.classes.is_empty()
+        && let Some(e) = o.estimate
+    {
+        why.push(format!("estimate {}", word(e)));
+    }
     if let Some(reason) = o.reason {
         why.push(format!("reason: {reason}"));
     }
@@ -708,11 +716,14 @@ mod tests {
     #[test]
     fn nothing_of_a_role_is_recorded_until_the_writers_are_on() {
         let (c, e) = (Some(Class::Strong), Some(Estimate::Hard));
-        assert_eq!(recorded(c, e, false), (None, None));
-        assert_eq!(
-            recorded(c, e, true),
-            (Some("strong".into()), Some("hard".into()))
+        let r = Some(Role::Reader);
+        assert_eq!(recorded(c, e, r, false), (None, None, None));
+        let all = (
+            Some("strong".into()),
+            Some("hard".into()),
+            Some("reader".into()),
         );
+        assert_eq!(recorded(c, e, r, true), all);
     }
 
     /// A rule listing two classes, a single account's rule, and no `[classes]` at all.
@@ -748,6 +759,13 @@ mod tests {
         let today = pick(&plain, &s, "x", Some(Estimate::Hard), None).unwrap();
         assert_eq!(today.profile, "big");
         assert!(!today.why.contains("class"), "{}", today.why);
+        let o = Overrides {
+            estimate: Some(Estimate::Hard),
+            reason: Some("on the fold"),
+            ..Default::default()
+        };
+        let why = decide(&plain, &issue("x", &[]), &o, &s, "h").unwrap().why;
+        assert!(why.contains("estimate hard; reason: on the fold"), "{why}");
         let ordinary = pick(&classed, &s, "x", None, None).unwrap();
         assert_eq!(ordinary.profile, "mid");
         assert!(ordinary.why.contains("class medium"), "{}", ordinary.why);
@@ -1448,6 +1466,7 @@ host = ["rule-a", "rule-b"]
         let req = SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "p".into(),
             agent: "agent:h/s/p".into(),
@@ -1544,6 +1563,7 @@ profile = "work"
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: id.into(),
                 agent: id.into(),
@@ -1743,6 +1763,7 @@ profile = ["devin", "codex", "agy"]
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: name.into(),
                 agent: id,
