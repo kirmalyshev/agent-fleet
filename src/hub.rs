@@ -1666,21 +1666,37 @@ impl Hub {
             )
         });
         // The implementer's lead hears what the operator told it.
-        let lead_msg = self
+        let told_lead = self
             .is_implementer(&open.by)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
-            .filter(|lead| finder.as_ref() != Some(lead))
-            .map(|lead| {
-                tell(
-                    &lead,
-                    "FYI",
-                    format!(
-                        "the operator answered {}'s ask \"{}\": {answer}",
-                        open.by, open.question
-                    ),
-                )
-            });
+            .filter(|lead| finder.as_ref() != Some(lead));
+        let lead_msg = told_lead.as_ref().map(|lead| {
+            tell(
+                lead,
+                "FYI",
+                format!(
+                    "the operator answered {}'s ask \"{}\": {answer}",
+                    open.by, open.question
+                ),
+            )
+        });
+        // A question that waits on an agent is closed for it too: without this it would not
+        // hear (#2823). Once: not where one of the tells above already goes to it.
+        let waits_on = self
+            .state
+            .answerer(open)
+            .filter(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
+        let waits_msg = waits_on.map(|agent| {
+            tell(
+                &agent,
+                "FYI",
+                format!(
+                    "the operator answered {}'s ask \"{}\": {answer}. It is closed for you",
+                    open.by, open.question
+                ),
+            )
+        });
         let mut answered = board_event(
             open,
             now,
@@ -1696,7 +1712,7 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, waits_msg, Some(answered)]
             .into_iter()
             .flatten()
             .collect();
@@ -9523,6 +9539,35 @@ console.log("ok");
 
     /// #2192: the chat that handed a task in closes a question of it with the person's words; the
     /// list of what it may close, one field at a time.
+    /// #2823: the person's answer to one lead's question to another reaches both.
+    #[test]
+    fn an_answer_between_the_leads_tells_the_one_it_waited_on() {
+        let mut h = hub();
+        let (root, asker, other) = ("agent:h/s/root", "agent:h/s/a", "agent:h/s/b");
+        for (who, level) in [
+            (root, Level::RootCoordinator),
+            (asker, Level::DomainLead),
+            (other, Level::DomainLead),
+        ] {
+            let role = declares(who, level, None);
+            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+            presence(&mut h, who, Some(AgentState::Idle));
+        }
+        let q = serde_json::json!({ "question": "keep it?", "addressee": other });
+        let body = Known::AskRaised(serde_json::from_value(q).unwrap());
+        let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
+        let ask = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        h.answer(&ask, "keep it", false, None).unwrap();
+        let told = |to: &str| {
+            let mail = h.state.mail.values();
+            mail.filter(|m| m.msg.to == to && m.msg.reference == ask)
+                .map(|m| (m.msg.kind.clone(), m.msg.from.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told(asker), [("ANSWER".into(), event::BOARD_ACTOR.into())]);
+        assert_eq!(told(other), [("FYI".into(), event::BOARD_ACTOR.into())]);
+    }
+
     #[test]
     fn a_chat_closes_only_an_allowed_question_of_its_own_task() {
         let mut h = hub();

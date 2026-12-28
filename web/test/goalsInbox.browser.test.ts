@@ -104,7 +104,7 @@ test('the Inbox counts no question where only a goal waits', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};
     board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
-    await tab.getByText('1 thing on goals waits for you.').waitFor();
+    await tab.getByText('2 goals and 1 thing on goals wait for you.', {exact: false}).waitFor();
     // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
     await tab.getByRole('button', {name: /Start new/}).click();
     await tab.getByRole('dialog').waitFor();

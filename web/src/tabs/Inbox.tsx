@@ -521,7 +521,8 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       sent={answer.answer}
       heading={heading}
       dot="success"
-      status={`${lateLine(mine) ?? `${answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}`}
+      // A question between agents: the one it waited on hears it too.
+      status={`${lateLine(mine) ?? `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );

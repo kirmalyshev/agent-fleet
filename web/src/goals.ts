@@ -30,7 +30,7 @@ export type GoalsBoard = {
   /** "Goals that wait for you". Questions are not here: they are the Inbox's cards. */
   waiting: InboxWait[];
   /** "New goals, written by a lead". */
-  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
+  fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string; /** The project lead's check of these words. */ checked?: {by: string; words?: string}}[];
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
   /** "What you told your leads": the ones the person has not seen, newest first. */
@@ -164,8 +164,15 @@ export type GoalPage = {
   tasks: GoalTask[];
   /** The goal's own links, the first added first; absent when it has none. */
   links?: {url: string; title?: string; role?: 'source' | 'related'}[];
-  /** The hub writes links: "Add a link" shows. */
-  canLink?: boolean;
+  /** Its way, one step each; absent or empty where there is none to draw. */
+  steps?: {is: 'proposed' | 'checked' | 'yes' | 'open' | 'close'; mark: 'done' | 'now' | 'later'; by?: string; at?: string}[];
+  projectLead?: Lead;
+  /** Open questions of the goal's tasks that an agent answers. */
+  between?: {id: string; question: string; by: string; to: string; since: string}[];
+  /** The ones an agent answered, the newest first. */
+  decided?: {id: string; words: string; by: string; at: string; why?: string}[];
+  /** The hub writes something new of #2823: "Add a link" and "This was mine to decide" show. */
+  writes?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
    *  while the hub still reads its decision book. */
   decisions?: Decision[];

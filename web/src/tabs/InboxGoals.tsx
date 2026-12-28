@@ -60,6 +60,8 @@ function Fresh({goal, token, now}: {goal: GoalsBoard['fresh'][number]; token: st
   );
 }
 
+const theName = (name: string) => (name === 'coordinator' ? 'the coordinator' : name);
+
 /** A goal that waits for the person's yes, as a card among the questions. */
 function NewGoal({goal, goals, token, now}: {goal: GoalsBoard['fresh'][number]; goals: GoalsBoard; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
@@ -77,7 +79,7 @@ function NewGoal({goal, goals, token, now}: {goal: GoalsBoard['fresh'][number]; 
           <Token size="sm" color="orange" label="New goal" />
         </HStack>
         {goal.known && <Words><b>Reached when: </b>{goal.known}</Words>}
-        <Dim>{`Written by ${by === 'coordinator' ? 'the coordinator' : by}.`}</Dim>
+        <Dim>{`Written by ${theName(by)}.${goal.checked ? ` Checked by ${theName(short(goal.checked.by))}${goal.checked.words ? `: ${goal.checked.words}` : '.'}` : ''}`}</Dim>
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Accept key={goal.version} goal={wording} token={token} label="Yes, start" />
           <Button size={size} variant="secondary" label="Reword" onClick={() => setReword(true)} />

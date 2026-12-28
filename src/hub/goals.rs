@@ -17,7 +17,7 @@ use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
-    Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
+    Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
 };
 
 pub(super) mod decisions;
@@ -203,6 +203,16 @@ struct Fresh {
     version: u32,
     by: String,
     at: DateTime<Utc>,
+    /// The project lead's check of these words (#2823).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked: Option<FreshCheck>,
+}
+
+#[derive(Serialize)]
+struct FreshCheck {
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
 }
 
 /// What one pass over the tasks and the questions gives every goal.
@@ -427,6 +437,14 @@ pub(super) fn board(
                 version: g.words.version,
                 by: who(&g.words.by),
                 at: g.words.at,
+                checked: g
+                    .versions
+                    .last()
+                    .and_then(|v| v.checked.as_ref())
+                    .map(|c| FreshCheck {
+                        by: who(&c.by),
+                        words: c.words.clone(),
+                    }),
             });
         }
     }
@@ -608,9 +626,17 @@ pub(super) struct GoalPage {
     /// The goal's own links (#2823), web addresses only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     links: Vec<crate::state::Link>,
-    /// Whether the page offers "Add a link": [`crate::writers::WRITERS_ON`].
-    #[serde(rename = "canLink", skip_serializing_if = "std::ops::Not::not")]
-    can_link: bool,
+    /// Where the goal stands on its way; none for a dropped one.
+    steps: Vec<Step>,
+    #[serde(rename = "projectLead", skip_serializing_if = "Option::is_none")]
+    project_lead: Option<Lead>,
+    /// Open questions of the goal's tasks that an agent answers, the oldest first.
+    between: Vec<LeadAsk>,
+    /// The ones an agent answered, the newest first.
+    decided: Vec<LeadDecided>,
+    /// Whether the page offers what writes something new: [`crate::writers::WRITERS_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    writes: bool,
     /// Both absent while the decision book is being read.
     #[serde(skip_serializing_if = "Option::is_none")]
     decisions: Option<Vec<decisions::Decision>>,
@@ -619,6 +645,118 @@ pub(super) struct GoalPage {
     /// As [`GoalsBoard::decisions_failed`].
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
+}
+
+/// One step of a goal's way. `mark`: done, now or later.
+#[derive(Serialize)]
+struct Step {
+    is: &'static str,
+    mark: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct LeadAsk {
+    id: String,
+    question: String,
+    by: String,
+    /// The agent it waits on now.
+    to: String,
+    since: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct LeadDecided {
+    id: String,
+    words: String,
+    by: String,
+    at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+}
+
+/// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
+/// open, their yes to close. A goal keeps no time of a yes, so those steps have none.
+fn steps(state: &State, g: &Goal) -> Vec<Step> {
+    let step = |is, mark| Step {
+        is,
+        mark,
+        by: None,
+        at: None,
+    };
+    let (open, close) = match g.phase() {
+        GoalPhase::Proposed => ("later", "later"),
+        GoalPhase::Open => ("now", "later"),
+        GoalPhase::Closing(_) => ("done", "now"),
+        GoalPhase::Reached { .. } => ("done", "done"),
+        GoalPhase::Dropped { .. } => return Vec::new(),
+    };
+    let proposed = *g.phase() == GoalPhase::Proposed;
+    let checked = g.versions.last().and_then(|v| v.checked.as_ref());
+    let mut out = vec![Step {
+        by: g.versions.first().map(|v| who(&v.by)),
+        at: g.versions.first().map(|v| v.at),
+        ..step("proposed", "done")
+    }];
+    let checking = proposed && checked.is_none() && state.project_leads.contains_key(&g.project);
+    if let Some(c) = checked {
+        out.push(Step {
+            by: Some(who(&c.by)),
+            at: Some(c.at),
+            ..step("checked", "done")
+        });
+    } else if checking {
+        out.push(step("checked", "now"));
+    }
+    let yes = match (g.words.persons, proposed && !checking) {
+        (true, _) => "done",
+        (false, true) => "now",
+        (false, false) => "later",
+    };
+    out.extend([step("yes", yes), step("open", open), step("close", close)]);
+    out
+}
+
+/// The questions of `id`'s tasks between agents: the open ones and the answered ones.
+fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
+    let (mut open, mut decided) = (Vec::new(), Vec::new());
+    let under = |ask: &crate::state::Ask| {
+        let task = ask.task.as_ref().and_then(|t| state.tasks.get(t));
+        task.is_some_and(|t| state.goal_of(t) == Some(id))
+    };
+    for (ask_id, a) in &state.asks {
+        match a {
+            AskState::Open(ask) if under(ask) => {
+                if let Some(to) = state.answerer(ask) {
+                    open.push(LeadAsk {
+                        id: ask_id.clone(),
+                        question: ask.question.clone(),
+                        by: ask.by.clone(),
+                        to,
+                        since: ask.since,
+                    });
+                }
+            }
+            AskState::Answered(x) if under(&x.ask) => {
+                if let Some(by) = &x.by {
+                    decided.push(LeadDecided {
+                        id: ask_id.clone(),
+                        words: x.answer.clone(),
+                        by: by.clone(),
+                        at: x.at,
+                        why: x.why.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    open.sort_by_key(|a| a.since);
+    decided.sort_by_key(|d| std::cmp::Reverse(d.at));
+    (open, decided)
 }
 
 #[derive(Serialize)]
@@ -966,6 +1104,16 @@ pub(super) fn page(
             agent_gone: implementer.is_some_and(|a| state.agent_gone(a, now).is_some()),
         }
     });
+    let (between, decided_by_leads) = leads_asks(state, id);
+    let project_lead = state.project_leads.get(&g.project).map(|l| {
+        let agent = state.current(l);
+        let gone = state.agent_gone(agent, now);
+        Lead {
+            agent: agent.into(),
+            gone: gone.is_some(),
+            gone_since: gone.flatten(),
+        }
+    });
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
@@ -1020,7 +1168,11 @@ pub(super) fn page(
         others: others.collect(),
         tasks,
         links: g.links.clone(),
-        can_link: crate::writers::WRITERS_ON,
+        steps: steps(state, g),
+        project_lead,
+        between,
+        decided: decided_by_leads,
+        writes: crate::writers::WRITERS_ON,
         decisions_all: decided.as_ref().map(|d| d.1),
         decisions: decided.map(|d| d.0),
     })

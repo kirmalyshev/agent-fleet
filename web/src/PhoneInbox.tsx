@@ -141,7 +141,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
     ));
   const goals = board.goals?.proposed ?? [];
   const goalRows = goals.map(goal => (
-    <Row key={goal.id} to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`Written by ${short(goal.by)} · ${spelled(goal.at, Date.now() + skew)}`} />
+    <Row key={goal.id} to={goalAddress(goal.id)} mark="asking" state="needs you" label={`New goal: ${goal.text}`} description={`${goal.checked ? `Checked by ${short(goal.checked.by)}` : `Written by ${short(goal.by)}`} · ${spelled(goal.at, Date.now() + skew)}`} />
   ));
   const groups: [string, Item[], Mark?][] = [
     ['Needs you', open(now), 'asking'],

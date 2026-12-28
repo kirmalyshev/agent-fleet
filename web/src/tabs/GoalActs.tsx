@@ -198,7 +198,7 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
 }
 
 /** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
-export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; projects: string[]; token: string; onReword: () => void}) {
+export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
   const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | null>(null);
   const others = projects.filter(name => name !== goal.project);
@@ -211,7 +211,6 @@ export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; p
         button={{label: 'Change', variant: 'secondary', size: isMobile ? 'md' : 'sm'}}
         alignment="end"
         items={[
-          {label: 'Reword', onClick: onReword},
           ...(others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
           {label: 'Close it myself', onClick: () => setOpen('reached')},
           {label: 'Give it up', onClick: () => setOpen('dropped')},

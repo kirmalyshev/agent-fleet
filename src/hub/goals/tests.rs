@@ -131,12 +131,13 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
             url: url.into(),
             title: None,
             removed: false,
+            role: Default::default(),
         });
         l.say(LEAD, linked, None);
     }
     let page = l.page("goal:a");
     assert_eq!(page["links"], json!([{"url": "https://example.com/1"}]));
-    assert!(page.get("canLink").is_none());
+    assert!(page.get("writes").is_none());
 }
 
 #[test]
