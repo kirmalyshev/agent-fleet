@@ -213,14 +213,14 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.reopened` | goal — the person opens an ended goal again | re = the `goal.closed` it undoes | human |
 |  | `goal.ordered` | goal, before? — the goal stands before that one, or with none last of the placed goals ([Goals](#goals)). By the coordinator or the person; the hub refuses (409) anyone else and a move the order cannot take |  | agent, human |
 |  | `goal.checked` | goal — the project lead named for the goal's project finds it reached; kept on the proposal to close until it goes, and the person still confirms. Read; no writer yet (#2823). | re = the `goal.close_proposed` | agent |
-|  | `goal.linked` | goal, url (at most 500), title?, removed? — a link added (the same url again takes the new title), or taken away; at most 20 are kept. Read; no writer yet (#2823). |  | agent, human |
+|  | `goal.linked` | goal, url (`http://` or `https://`, at most 500), title? (at most 100), removed? — a link added (the same url again takes the new title), or taken away; at most 20 are kept. Read; no writer yet (#2823). |  | agent, human |
 |  | `task.linked` | url, title?, removed? — the same for the envelope's task. Read; no writer yet (#2823). | task | agent, human |
 |  | `project.ordered` | project, before? — the project stands before that one, or with none last of the placed; by the coordinator or the person, and an agent moves nothing past one the person placed. Read; no writer yet (#2823). |  | agent, human |
-|  | `lead.project` | project, lead? (none: nobody) — who leads the project above its goals' leads, kept in `State.project_leads`. Folds only from the coordinator or the person. Read; no writer yet (#2823). |  | agent, human |
-| proposals | `proposal.made` | proposal (its name), project, text, gain?, cost? — work an agent proposes; a second one of the same name changes nothing. Read; no writer yet (#2823). |  | agent |
-|  | `proposal.accepted` | proposal, goal?, task? (what it became) — only of one that is `made`. Read; no writer yet (#2823). |  | agent, human |
-|  | `proposal.declined` | proposal, why? — only of one that is `made`. Read; no writer yet (#2823). |  | agent, human |
-|  | `proposal.ended` | proposal, outcome (what came of it) — only of an accepted one. Read; no writer yet (#2823). |  | agent |
+|  | `lead.project` | project (at most 100), lead? (at most 200; none: nobody) — who leads the project above its goals' leads, kept in `State.project_leads`. Folds only from the coordinator or the person. Read; no writer yet (#2823). |  | agent, human |
+| proposals | `proposal.made` | proposal (its name, at most 100), project, text, gain?, cost? — work an agent proposes; a second one of the same name changes nothing. Read; no writer yet (#2823). |  | agent |
+|  | `proposal.accepted` | proposal, goal?, task? (what it became; each at most 200) — only of one that is `made`, and only from the person, the coordinator or an agent with a lead's role. Read; no writer yet (#2823). |  | agent, human |
+|  | `proposal.declined` | proposal, why? — only of one that is `made`, from the same as `proposal.accepted`. Read; no writer yet (#2823). |  | agent, human |
+|  | `proposal.ended` | proposal, outcome (what came of it, at most 500) — only of an accepted one, from the same as `proposal.accepted`. Read; no writer yet (#2823). |  | agent |
 |  | `task.ordered` | before? — the same for the envelope's task, among the open tasks of its goal | task | agent, human |
 |  | `task.goal` | goal? — the task hangs on that goal, or with none on no goal (`task add --no-goal`, `task off-goal`). By the task's owner, the agent that made it, a lead above either, the coordinator or the person | task | agent, human |
 |  | `task.looked` | goal, version, outcome (`kept` `changed` `dropped`) — what the goal's lead says of the task after a change to the words; `dropped` takes it off the goal and cancels nothing | task | agent |

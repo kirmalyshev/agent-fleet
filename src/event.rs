@@ -536,7 +536,8 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
             .or_else(|| words("left", &d.left)),
         Known::GoalReturned(d) => words("words", &d.words),
         Known::GoalClosed(d) => words("why", &d.why),
-        Known::ProjectLead(d) => long("project", &d.project, MAX_GOAL_NAME),
+        Known::ProjectLead(d) => long("project", &d.project, MAX_GOAL_NAME)
+            .or_else(|| long("lead", d.lead.as_deref()?, MAX_NAMED_ID)),
         Known::ProjectOrdered(d) => long("project", &d.project, MAX_GOAL_NAME)
             .or_else(|| long("before", d.before.as_deref()?, MAX_GOAL_NAME)),
         Known::GoalLinked(d) => long("url", &d.url, MAX_LINK)
@@ -548,8 +549,14 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
             .or_else(|| long("text", &d.text, MAX_GOAL_WORDS))
             .or_else(|| words("gain", &d.gain))
             .or_else(|| words("cost", &d.cost)),
-        Known::ProposalDeclined(d) => words("why", &d.why),
-        Known::ProposalEnded(d) => long("outcome", &d.outcome, MAX_GOAL_WORDS),
+        Known::ProposalAccepted(d) => long("proposal", &d.proposal, MAX_GOAL_NAME)
+            .or_else(|| long("goal", d.goal.as_deref()?, MAX_NAMED_ID))
+            .or_else(|| long("task", d.task.as_deref()?, MAX_NAMED_ID)),
+        Known::ProposalDeclined(d) => {
+            long("proposal", &d.proposal, MAX_GOAL_NAME).or_else(|| words("why", &d.why))
+        }
+        Known::ProposalEnded(d) => long("proposal", &d.proposal, MAX_GOAL_NAME)
+            .or_else(|| long("outcome", &d.outcome, MAX_GOAL_WORDS)),
         Known::DecisionNoted(d) => long("words", &d.words, MAX_GOAL_WORDS)
             .or_else(|| words("question", &d.question))
             .or_else(|| long("said", &d.said, MAX_GOAL_NAME)),
@@ -559,6 +566,8 @@ pub fn over_goal_limit(k: &Known) -> Option<(&'static str, usize)> {
 
 /// A link's address, in characters.
 pub const MAX_LINK: usize = 500;
+/// An agent's, a goal's or a task's id where a proposal or a project names one.
+pub const MAX_NAMED_ID: usize = 200;
 
 /// Who leads a project above the leads of its goals (#2823). No `lead`: nobody is named. Read
 /// now, written once every host reads it.

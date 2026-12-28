@@ -1604,18 +1604,23 @@ fn links_and_the_order_of_projects_are_read() {
             removed,
         })
     };
-    l.by(LEAD, link("u1", Some("one"), false));
-    l.by(LEAD, link("u2", None, false));
-    l.by(LEAD, link("u1", None, false));
-    l.by(LEAD, link("u2", None, true));
+    const U1: &str = "https://example.org/1";
+    const U2: &str = "http://example.org/2";
+    l.by(LEAD, link(U1, Some("one"), false));
+    l.by(LEAD, link(U2, None, false));
+    l.by(LEAD, link(U1, None, false));
+    l.by(LEAD, link(U2, None, true));
+    for not_web in ["javascript:alert(1)", "", "https://", "data:text/html,x"] {
+        l.refused(LEAD, link(not_web, None, false), None, None);
+    }
     let one = vec![Link {
-        url: "u1".into(),
+        url: U1.into(),
         title: Some("one".into()),
     }];
     assert_eq!(l.goal().links, one);
     l.task(T, ROOT);
     let body = Known::TaskLinked(TaskLinked {
-        url: "u1".into(),
+        url: U1.into(),
         title: Some("one".into()),
         removed: false,
     });

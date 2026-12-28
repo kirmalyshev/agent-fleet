@@ -97,6 +97,11 @@ impl State {
         }
         let by = e.actor.id.as_str();
         let at = e.ts;
+        // What becomes of a proposal is said by the person, the root or a lead.
+        let may = self.goal_by(&e.actor, None);
+        if !matches!(k, Known::ProposalMade(_)) && !(may.person || may.root || may.any_lead) {
+            return;
+        }
         let (name, step) = match k {
             Known::ProposalMade(d) => {
                 self.proposals
@@ -149,6 +154,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::*;
 
     fn at() -> DateTime<Utc> {
         "2026-01-05T10:00:00Z".parse().unwrap()
@@ -206,50 +212,70 @@ mod tests {
         }
     }
 
+    const LEAD: &str = "agent:h/s/lead";
+    const WORKER: &str = "agent:h/s/worker";
+
+    fn say(s: &mut State, actor: &str, body: Known) {
+        let kind = match actor.split(':').next() {
+            Some("human") => ActorKind::Human,
+            _ => ActorKind::Agent,
+        };
+        let id = actor.to_string();
+        s.apply(&Envelope::new(Actor { kind, id }, "p", body).into_event());
+    }
+
+    /// A lead, an implementer, and one proposal the implementer made.
+    fn made() -> State {
+        let mut s = State::default();
+        for (agent, level) in [(LEAD, Level::DomainLead), (WORKER, Level::Implementer)] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: None,
+                domain: None,
+            });
+            say(&mut s, LEAD, role);
+        }
+        let body = Known::ProposalMade(ProposalMade {
+            proposal: "one".into(),
+            project: "p".into(),
+            text: "cache the build".into(),
+            gain: Some("ten minutes".into()),
+            cost: None,
+        });
+        say(&mut s, WORKER, body);
+        s
+    }
+
+    fn accepted() -> Known {
+        Known::ProposalAccepted(ProposalAccepted {
+            proposal: "one".into(),
+            goal: None,
+            task: Some("task:p/1".into()),
+        })
+    }
+
+    fn declined() -> Known {
+        Known::ProposalDeclined(ProposalDeclined {
+            proposal: "one".into(),
+            why: None,
+        })
+    }
+
+    fn ended() -> Known {
+        Known::ProposalEnded(ProposalEnded {
+            proposal: "one".into(),
+            outcome: "eight minutes".into(),
+        })
+    }
+
     /// #2823: the four events fold into one proposal, which the snapshot keeps.
     #[test]
     fn a_proposal_is_made_accepted_and_ended() {
-        use crate::event::*;
-        let mut s = State::default();
-        let say = |s: &mut State, body: Known| {
-            let actor = Actor {
-                kind: ActorKind::Agent,
-                id: "agent:h/s/a".into(),
-            };
-            s.apply(&Envelope::new(actor, "p", body).into_event());
-        };
-        say(
-            &mut s,
-            Known::ProposalMade(ProposalMade {
-                proposal: "one".into(),
-                project: "p".into(),
-                text: "cache the build".into(),
-                gain: Some("ten minutes".into()),
-                cost: None,
-            }),
-        );
-        say(
-            &mut s,
-            Known::ProposalAccepted(ProposalAccepted {
-                proposal: "one".into(),
-                goal: None,
-                task: Some("task:p/1".into()),
-            }),
-        );
-        say(
-            &mut s,
-            Known::ProposalDeclined(ProposalDeclined {
-                proposal: "one".into(),
-                why: None,
-            }),
-        );
-        say(
-            &mut s,
-            Known::ProposalEnded(ProposalEnded {
-                proposal: "one".into(),
-                outcome: "eight minutes".into(),
-            }),
-        );
+        let mut s = made();
+        say(&mut s, LEAD, accepted());
+        say(&mut s, LEAD, declined());
+        say(&mut s, LEAD, ended());
         assert!(matches!(
             &s.proposals["one"].state,
             WorkProposalState::Ended { task: Some(t), .. } if t == "task:p/1"
@@ -257,5 +283,26 @@ mod tests {
         let v = serde_json::to_value(&s).unwrap();
         let back: State = serde_json::from_value(v).unwrap();
         assert_eq!(back.proposals, s.proposals);
+    }
+
+    /// #2823: an implementer never decides on a proposal, its own least of all.
+    #[test]
+    fn only_the_person_or_a_lead_decides_on_a_proposal() {
+        for body in [accepted(), declined()] {
+            let mut s = made();
+            say(&mut s, WORKER, body.clone());
+            say(&mut s, "agent:h/s/unknown", body.clone());
+            assert_eq!(s.proposals["one"].state, WorkProposalState::Made);
+            for actor in [LEAD, crate::event::BOARD_ACTOR] {
+                let mut s = made();
+                say(&mut s, actor, body.clone());
+                assert_ne!(s.proposals["one"].state, WorkProposalState::Made, "{actor}");
+            }
+        }
+        let mut s = made();
+        say(&mut s, LEAD, accepted());
+        let before = s.proposals.clone();
+        say(&mut s, WORKER, ended());
+        assert_eq!(s.proposals, before);
     }
 }

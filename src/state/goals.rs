@@ -65,11 +65,21 @@ pub struct Link {
     pub title: Option<String>,
 }
 
+/// Only a web address: the board shows it as a link.
+fn web_address(url: &str) -> bool {
+    ["http://", "https://"]
+        .iter()
+        .any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
+}
+
 /// Adds `url`, takes its new title, or with `removed` takes it away. One past `MAX_LINKS` is
 /// not taken.
 pub(super) fn set_link(links: &mut Vec<Link>, url: &str, title: Option<&str>, removed: bool) {
     if removed {
         links.retain(|l| l.url != url);
+        return;
+    }
+    if !web_address(url) {
         return;
     }
     let title = title.map(str::to_string);
@@ -813,7 +823,7 @@ impl State {
     }
 
     /// How `actor` stands to `goal` (none: a goal that is not made yet).
-    fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
+    pub(super) fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
         let agent = actor.kind == ActorKind::Agent;
         let id = actor.id.as_str();
         By {
