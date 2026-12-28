@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    Decide, Here, PathArgs, clones, done, merged_head, run_here, run_unrecorded_rechecked, sweep,
-    unrecorded,
+    Decide, Here, PathArgs, Rechecked, clones, done, merged_head, run_here,
+    run_unrecorded_rechecked, sweep, unrecorded,
 };
 use crate::event::{Envelope, RetireOutcome, RetireResult};
 
@@ -271,18 +271,35 @@ fn void(state: &crate::state::State, id: &str) -> Option<String> {
     }
 }
 
+/// [`before_close`] as the question a retire asks.
+struct BeforeClose<'a> {
+    host: &'a crate::host::Host,
+    id: &'a str,
+}
+
+impl crate::retire::Asks for BeforeClose<'_> {
+    fn ask(&self) -> Rechecked<'_> {
+        Box::pin(before_close(self.host, self.id))
+    }
+}
+
 /// The host's last question before a pane closes: `void`, and for a retire an idle rule asked,
 /// whether an open PR keeps the agent (#1444). The review rule's reviewer ends with its PR open.
-fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
+async fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
     let view = match host.view() {
         Ok(v) => v,
         Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
     };
     let open = host.open_heads.lock().unwrap().clone();
-    if let Some(why) = kept_by_pr(&view.state, id, open.as_ref()) {
-        return Some(why);
+    // It asks remotes and `gh`: off the thread that also serves every other loop (#2830).
+    let (asked, of) = (view.clone(), id.to_string());
+    let kept = tokio::task::spawn_blocking(move || kept_by_pr(&asked.state, &of, open.as_ref()));
+    match kept.await {
+        Ok(None) => {}
+        Ok(why) => return why,
+        Err(e) => return Some(format!("the PR lookup ended: {e}")),
     }
-    // The lookup can take 15 s: what arrived meanwhile is read after it.
+    // The lookup can take 80 s: what arrived meanwhile is read after it.
     match host.view() {
         Ok(v) => void(&v.state, id),
         Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
@@ -631,7 +648,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
-                        let recheck = || before_close(host, &id);
+                        let recheck = BeforeClose { host, id: &id };
                         let names = |a: &str| scratch_names(host, a);
                         let args = PathArgs {
                             state,
@@ -693,7 +710,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .decide
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
-                let recheck = || before_close(host, &id);
+                let recheck = BeforeClose { host, id: &id };
                 let names = |a: &str| scratch_names(host, a);
                 let here = Here {
                     recheck: Some(&recheck),
@@ -1384,7 +1401,7 @@ mod tests {
         .unwrap();
         let id = wrote(&store, crate::event::Known::RetireRequested(ask), 1);
         assert_eq!(
-            before_close(&host, &id),
+            before_close(&host, &id).await,
             None,
             "nothing stands against it yet"
         );
@@ -1398,8 +1415,37 @@ mod tests {
             wrote(&store.lock().unwrap(), working, 0);
             Ok(Vec::new())
         });
-        let why = before_close(&host, &id).expect("refused");
+        let why = before_close(&host, &id).await.expect("refused");
         assert!(why.contains("new work"), "{why}");
+    }
+
+    /// #2830: the last question before a close asks off the runtime's thread, so that the
+    /// other loops run while it waits. Here one thread runs both.
+    #[tokio::test]
+    async fn the_pr_lookup_before_a_close_leaves_the_thread_to_others() {
+        let f = fx();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+            "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
+        }))
+        .unwrap();
+        let id = wrote(&store, crate::event::Known::RetireRequested(ask), 1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        *host.open_heads.lock().unwrap() = std::sync::Arc::new(move |_: &str| {
+            let waited = std::time::Duration::from_secs(20);
+            held.lock().unwrap().recv_timeout(waited)?;
+            Ok(Vec::new())
+        });
+        tokio::spawn(async move { release.send(()) });
+        let why = before_close(&host, &id).await;
+        assert!(
+            !why.as_deref().is_some_and(|w| w.contains("cannot be read")),
+            "{why:?}"
+        );
     }
 
     /// #903: the task.ended rule voids its own ask on work since it was written, and on a

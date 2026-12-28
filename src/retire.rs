@@ -183,7 +183,6 @@ fn pushed_clean(inner: &Path, reviewer: bool) -> bool {
 /// Whether one of `inner`'s remotes advertises its HEAD commit under some ref (`git ls-remote`).
 /// No prompt waits: no terminal credential ask, and ssh in batch mode with a connect timeout
 /// unless the operator set an ssh command. A remote that cannot be asked is logged, and is no.
-// ponytail: no overall timeout; a remote that stalls mid-transfer holds the retire until git gives up.
 fn head_advertised(inner: &Path) -> bool {
     git(inner, &["rev-parse", "HEAD"]).and_then(|h| own_remotes_list(inner, h.trim())) == Some(true)
 }
@@ -3624,7 +3623,24 @@ pub struct Here<'a> {
 /// `State::scratch_names` of an agent, read again.
 pub type Names<'a> = &'a (dyn Fn(&str) -> std::result::Result<Vec<String>, String> + Send + Sync);
 
-pub type Recheck<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
+pub type Recheck<'a> = &'a (dyn Asks + 'a);
+
+/// The answer of a [`Recheck`]: why the pane must not close, if anything.
+pub type Rechecked<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
+
+/// The last question before a pane closes. A plain closure answers at once; one that has to
+/// wait (`retire::serve`) waits off the runtime's thread.
+pub trait Asks: Send + Sync {
+    fn ask(&self) -> Rechecked<'_>;
+}
+
+impl<F: Fn() -> Option<String> + Send + Sync> Asks for F {
+    fn ask(&self) -> Rechecked<'_> {
+        let answer = self();
+        Box::pin(async move { answer })
+    }
+}
 
 /// The up agents on `host` in `wt` whose latest spawn a successful handoff replaced (#652):
 /// writers the replacement's close could not reach. The tree is their replacement's, so its
@@ -3769,9 +3785,10 @@ async fn close_leftover(
     Ok("pane closed".into())
 }
 
-fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
-    recheck
-        .and_then(|f| f())
+async fn refused_by(recheck: Option<Recheck<'_>>) -> Option<Done> {
+    recheck?
+        .ask()
+        .await
         .map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
 }
 
@@ -4041,7 +4058,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                     ));
                 }
             }
-            if let Some(d) = refused_by(h.recheck) {
+            if let Some(d) = refused_by(h.recheck).await {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
@@ -4376,7 +4393,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 }
             };
             // Last thing before the panes: the locks and the assessment take minutes.
-            if let Some(d) = refused_by(h.recheck) {
+            if let Some(d) = refused_by(h.recheck).await {
                 return Ok(d);
             }
             // Held before any pane closes: a close takes a scratch nothing holds (#1482).
@@ -4480,7 +4497,7 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
         h.sock.as_ref(),
     )
     .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
-    if let Some(d) = refused_by(h.recheck) {
+    if let Some(d) = refused_by(h.recheck).await {
         return Ok(d);
     }
     for (id, pane) in &superseded {
@@ -5063,7 +5080,7 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
     }
     let step = pane_step(up, l.pane, l.sock)
         .map_err(|e| anyhow::anyhow!("{short}: {e}; nothing closed"))?;
-    if let Some(d) = refused_by(l.recheck) {
+    if let Some(d) = refused_by(l.recheck).await {
         return Ok(d);
     }
     let mut closed = "no pane to close".to_string();
@@ -5223,7 +5240,7 @@ async fn try_path(
         // The tree went since `unrecorded` read its marker: the agent's pane is still up.
         let mut notes = Vec::new();
         if let Some((u, sock)) = up {
-            if let Some(d) = refused_by(recheck) {
+            if let Some(d) = refused_by(recheck).await {
                 return Ok(d);
             }
             close_unrecorded(u, sock, h.wt).await?;
@@ -5544,7 +5561,7 @@ async fn try_path(
         {
             anyhow::bail!(why);
         }
-        if let Some(d) = refused_by(recheck) {
+        if let Some(d) = refused_by(recheck).await {
             return Ok(d);
         }
         for (id, pane) in &superseded {
@@ -5584,7 +5601,7 @@ async fn try_path(
             let (_a, b) = locks(&repo, Path::new(&wt), WAIT).await?;
             match assess(&plan, &wt, h.decide) {
                 Ready::Gone => {
-                    if let Some(d) = refused_by(recheck) {
+                    if let Some(d) = refused_by(recheck).await {
                         return Ok(d);
                     }
                     close_unrecorded(u, sock, &wt).await?;
@@ -5609,7 +5626,7 @@ async fn try_path(
                         Ok(bare) => bare,
                         Err(why) => return Ok(done(RetireOutcome::Refused, why)),
                     };
-                    if let Some(d) = refused_by(recheck) {
+                    if let Some(d) = refused_by(recheck).await {
                         return Ok(d);
                     }
                     if let Err(e) = hold_scratch(names, h.state, &u.agent, &wt) {
