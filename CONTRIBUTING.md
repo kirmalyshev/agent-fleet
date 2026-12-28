@@ -241,6 +241,7 @@ installers goes there.
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
 | `src/watch.rs` | The watch tick: classifies agent-started processes as working, waiting, idle, hung or orphan. |
+| `src/writers.rs` | `WRITERS_ON`, the one switch over what would write something new of #2823 (links, rules, a merge mode): off until every hub and host reads it. The board learns it from the hub. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
