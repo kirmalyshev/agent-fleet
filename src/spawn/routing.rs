@@ -8,6 +8,7 @@ use super::quota_kind;
 use crate::brief::Issue;
 use crate::cmdline::has_word;
 use crate::event::*;
+use crate::fleet_config::{Estimate, Role, word};
 use crate::fleet_config::{FleetConfig, SPAWN_DISK};
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
@@ -74,6 +75,12 @@ pub struct Overrides<'a> {
     pub profile: Option<&'a str>,
     pub host: Option<&'a str>,
     pub level: Option<Level>,
+    pub role: Option<Role>,
+    pub estimate: Option<Estimate>,
+    /// Why this estimate or this profile.
+    pub reason: Option<&'a str>,
+    /// The spawn reads a pull request (`--reviews`).
+    pub reviews: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -383,7 +390,8 @@ pub fn decide(
     local_host: &str,
 ) -> Result<Decision> {
     let mut why = Vec::new();
-    let (mut profile, rule_host, rule_level, listed) = match o.profile {
+    let mut rule_named = "the default rule".to_string();
+    let (mut profile, rule_host, rule_level, mut listed) = match o.profile {
         Some(p) => {
             if !cfg.profiles.contains_key(p) {
                 bail!("no profile {p:?} in fleet.toml");
@@ -398,7 +406,10 @@ pub fn decide(
                 .find(|(r, kw)| r.is_default() || kw.is_some())
                 .context("fleet.toml: no rule applies")?;
             let mut step = match &kw {
-                Some(k) => format!("matched {k:?}"),
+                Some(k) => {
+                    rule_named = format!("the rule that matched {k:?}");
+                    format!("matched {k:?}")
+                }
                 None => "default rule".into(),
             };
             if rule.repos.is_some() {
@@ -454,6 +465,42 @@ pub fn decide(
         }
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
+    // A model by role (#2823): with `[classes]`, the rule's list is cut to the profiles of the
+    // role's class, and no fallback leaves that. A rule may keep a repository on one account, so
+    // one with no profile of the class holds as it is; a reader is refused there.
+    let mut classed = None;
+    if o.profile.is_none() && !cfg.classes.is_empty() {
+        let role = o.role.unwrap_or_else(|| Role::of(level, o.reviews));
+        let class = role.class(o.estimate, &cfg.roles);
+        let mut step = format!("role {}", word(role));
+        if let Some(e) = o.estimate.filter(|_| role == Role::Implementer) {
+            step.push_str(&format!(", estimate {}", word(e)));
+        }
+        why.push(format!("{step}: class {}", word(class)));
+        let of_class = cfg.of_class(class);
+        let kept: Vec<String> = (listed.iter())
+            .filter(|p| of_class.contains(p))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            profile = kept[0].clone();
+            listed = kept;
+            classed = Some(class);
+        } else if role == Role::Reader {
+            bail!(
+                "a reader takes a profile of class {}, and {rule_named} of fleet.toml has none ([classes])",
+                word(class)
+            );
+        } else {
+            why.push(format!(
+                "{rule_named} has no profile of class {}: its list holds",
+                word(class)
+            ));
+        }
+    }
+    if let Some(reason) = o.reason {
+        why.push(format!("reason: {reason}"));
+    }
     // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
     // it. The host's reviewers never come through here, and `spawn --reviews` sets no `max_waiting`;
     // leads are not implementers.
@@ -534,6 +581,13 @@ pub fn decide(
                 why.join("; ")
             );
         }
+        if let Some(class) = classed {
+            bail!(
+                "no profile of class {} can take it now, it waits ({})",
+                word(class),
+                why.join("; ")
+            );
+        }
         // The first listed profile with a fallback names the chain's tail (#1135).
         match listed
             .iter()
@@ -561,6 +615,13 @@ pub fn decide(
         ));
         if o.profile.is_some() {
             bail!("--profile {profile} cannot start: {}", why.join("; "));
+        }
+        if let Some(class) = classed {
+            bail!(
+                "no profile of class {} can take it now, it waits ({})",
+                word(class),
+                why.join("; ")
+            );
         }
         match &p.fallback {
             Some(f) => profile = f.clone(),
@@ -605,6 +666,60 @@ mod tests {
     #[test]
     fn the_pr_form_of_a_forge_that_numbers_apart_is_no_spawn_target() {
         assert!(parse_target("team/app#pr2").is_err());
+    }
+
+    /// A rule listing two classes, a single account's rule, and no `[classes]` at all.
+    #[test]
+    fn a_role_takes_its_class_inside_the_rules_list() {
+        let base = "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\nfallback = \"mid\"\n\
+            [profiles.mid]\nkind = \"claude\"\n[profiles.small]\nkind = \"claude\"\n\
+            [[rules]]\nmatch = [\"own\"]\nprofile = [\"small\"]\n\
+            [[rules]]\nprofile = [\"big\", \"mid\"]\n";
+        let classed = cfg(&format!(
+            "{base}[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\ncheap = [\"small\"]\n"
+        ))
+        .unwrap();
+        let pick = |c: &FleetConfig, s: &State, title: &str, estimate, role| {
+            let o = Overrides {
+                estimate,
+                role,
+                ..Default::default()
+            };
+            decide(c, &issue(title, &[]), &o, s, "h")
+        };
+        let held = |s: &mut State, p: &str| {
+            s.breakers.insert(
+                format!("h:{p}"),
+                crate::stall::Breaker::Open {
+                    opened: Utc::now(),
+                    since: Utc::now(),
+                },
+            );
+        };
+        let mut s = State::default();
+        let plain = cfg(base).unwrap();
+        let today = pick(&plain, &s, "x", Some(Estimate::Hard), None).unwrap();
+        assert_eq!(today.profile, "big");
+        assert!(!today.why.contains("class"), "{}", today.why);
+        let ordinary = pick(&classed, &s, "x", None, None).unwrap();
+        assert_eq!(ordinary.profile, "mid");
+        assert!(ordinary.why.contains("class medium"), "{}", ordinary.why);
+        let hard = pick(&classed, &s, "x", Some(Estimate::Hard), None).unwrap();
+        assert_eq!(hard.profile, "big");
+
+        // The rule's list holds where it has none of the class; a reader is refused.
+        let own = pick(&classed, &s, "own", None, None).unwrap();
+        assert_eq!(own.profile, "small");
+        assert!(own.why.contains("its list holds"), "{}", own.why);
+        let e = pick(&classed, &s, "own", None, Some(Role::Reader)).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("class strong") && e.contains("\"own\""), "{e}");
+
+        // `big` falls back to `mid` today, and never out of its class.
+        held(&mut s, "big");
+        assert_eq!(pick(&plain, &s, "x", None, None).unwrap().profile, "mid");
+        let e = pick(&classed, &s, "x", Some(Estimate::Hard), None).unwrap_err();
+        assert!(format!("{e:#}").contains("it waits"), "{e:#}");
     }
 
     /// #1881: a profile whose agents never start is routed round, like one out of quota.

@@ -943,6 +943,15 @@ fn pick(
             skipped.push(format!("{rv} skipped: it is the author's profile"));
             continue;
         }
+        // A reader never goes down a class (#2823): the candidates after the first keep its.
+        let first = rvs.iter().find(|r| **r != w.profile);
+        if first.is_some_and(|f| !cfg.same_class(f, rv)) {
+            skipped.push(format!(
+                "{rv} skipped: of another class than the first candidate"
+            ));
+            keys.push(format!("{rv} other class"));
+            continue;
+        }
         let prof = &cfg.profiles[rv];
         let cap = prof.cap.filter(|c| {
             crate::spawn::profile_load(s, rv, &w.repo).max(crate::spawn::profile_load(s, rv, slug))

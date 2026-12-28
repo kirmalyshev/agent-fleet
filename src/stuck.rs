@@ -1296,6 +1296,8 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
     if crate::fleet_config::quota_kind(target) == crate::fleet_config::quota_kind(prof)
+        // Nor out of the class of its role (#2823).
+        || !cfg.same_class(&sp.request.profile, to)
         || crate::handoff::pinned_away(&cfg, &sp.request.profile, to, &host.cfg.host).is_some()
         || crate::spawn::quota_block_reason(
             s,

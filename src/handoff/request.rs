@@ -203,7 +203,11 @@ pub(crate) fn name_pending_tell(
 /// domain lead (the `ROTATE` it gets names none it must), its own again.
 pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) -> Option<String> {
     to.map(str::to_string)
-        .or_else(|| cfg.profiles.get(own).and_then(|p| p.fallback.clone()))
+        .or_else(|| {
+            // A fallback keeps the class of the role (#2823).
+            let next = cfg.profiles.get(own).and_then(|p| p.fallback.clone());
+            next.filter(|f| cfg.same_class(own, f))
+        })
         .or_else(|| lead.then(|| own.to_string()))
 }
 

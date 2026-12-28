@@ -329,6 +329,19 @@ prefix = "o-"
 # `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
 # seat (`cap`) and quota; list order breaks ties.
 
+# A model by role. `[classes]` names the profiles of each class; only the machine's file is read
+# for it. With it, a rule's list is cut to the class of the role: coordinator, project-lead,
+# reader, analysis = strong; goal-lead = medium; implementer by `spawn --estimate` (small = cheap,
+# ordinary = medium, hard = strong), none = medium. No fallback leaves the class. `[roles]`, also
+# in a repository's file, gives a role another class (a reader's only a higher one).
+# Every machine runs a build that knows these: an older one refuses the whole file.
+# [classes]
+# strong = ["opus"]
+# medium = ["sonnet"]
+# cheap = ["haiku"]
+# [roles]
+# goal-lead = "strong"
+
 [[rules]]
 # a label pins the program: the asker wants agy itself, not the chain's substitute
 match = ["label:agy"]
