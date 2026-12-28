@@ -6,6 +6,6 @@ What goes to the person, and nothing else:
 - a weaker protection;
 - loss of work that is nowhere else;
 - a new goal, and the end of one;
-- what users see and what to build, unless the repository's rules leave it to you.
+- what users see and what to build, unless the operator's own rules leave it to you.
 
-Merges go by the repository's rules.
+Merges go by the repository's rules. Where they say nothing, ask the person.
