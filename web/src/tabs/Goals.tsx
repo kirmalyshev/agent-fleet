@@ -550,16 +550,15 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
 const ROLES = [['source', 'Source', 'blue'], ['related', 'Related', 'default']] as const;
 
 /** A row for each role that has links. Only a web address is a link, whatever the fold took. */
-function Links({links, writes}: {links: GoalPage['links']; writes?: boolean}) {
+function Links({links}: {links: GoalPage['links']}) {
   const {isMobile} = useAppShellMobile();
   const shown = links?.filter(l => webUrl(l.url)) ?? [];
-  if (!shown.length && !writes) return null;
+  if (!shown.length) return null;
   const rows = ROLES.map(([role, label, color]) => ({role, label, color, of: shown.filter(l => (l.role ?? 'related') === role)})).filter(r => r.of.length);
   return (
     <Section
-      title={`Links ${shown.length}`}
-      // TODO(second pull request): the press, once its window is drawn.
-      end={writes && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Add a link" />}>
+      // "Add a link" is drawn beside the heading; its window is not, so it is not offered.
+      title={`Links ${shown.length}`}>
       {rows.length > 0 && (
         <Card padding={0}>
           <List hasDividers density="balanced">
@@ -761,7 +760,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
             <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} board={board} />
             {goal.projectLead && <ProjectLead lead={goal.projectLead} project={goal.project} paneOf={paneOf} now={now} />}
           </Section>
-          <Links links={goal.links} writes={goal.writes} />
+          <Links links={goal.links} />
         </VStack>
       </div>
       <Facts goal={goal} now={now} />

@@ -62,15 +62,19 @@ export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
 export function Failed({press, again = true}: {press: Press; again?: boolean}) {
-  const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
+  return <NotSaved error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={again ? press.retry : undefined} />;
+}
+
+export function NotSaved({error, words, onRetry}: {error: string; words?: string; onRetry?: () => void}) {
+  const {isMobile} = useAppShellMobile();
   return (
     <Banner
       status="error"
       title={`Not saved: ${error}`}
-      description={newest && `The words now, version ${newest.version}: “${newest.text}”`}
-      endContent={again ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={press.retry} /> : undefined}
+      description={words}
+      endContent={onRetry ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
     />
   );
 }

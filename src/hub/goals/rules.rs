@@ -1,12 +1,15 @@
 //! The board's Rules screen of one repository (#2823): who says yes to its merges and who
 //! decides what. It reads what `agent-fleet repo rules` reads, from the repository's checkout on
-//! this machine and the machine's own settings, and writes nothing.
+//! this machine and the machine's own settings. Its one write is the person's answer to a
+//! repository that asks for a softer mode: the machine's `[merge.repos."owner/repo"] mode`,
+//! never a file of a repository.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow, bail};
 use axum::Extension;
+use axum::Json;
 use axum::extract::{Query, State as AxState};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -106,7 +109,11 @@ fn models(machine: &Path, checkout: &Path) -> Vec<Start> {
 
 /// Readings of the last [`KEPT`], by project.
 #[derive(Default)]
-pub(crate) struct Readings(std::collections::HashMap<String, (Instant, Rules)>);
+pub(crate) struct Readings {
+    by_project: std::collections::HashMap<String, (Instant, Rules)>,
+    /// Writes so far: a reading begun before one is not kept.
+    written: u64,
+}
 
 fn word(m: MergeMode) -> &'static str {
     match m {
@@ -167,6 +174,168 @@ pub(crate) struct RulesQuery {
     project: String,
 }
 
+/// `src` with `mode` in `[merge.repos."<slug>"]`, every other line kept. The result is read
+/// again and must say exactly that, or nothing is changed.
+fn with_mode(src: &str, slug: &str, mode: &str) -> Result<String> {
+    let by_hand = "cannot set the repository's [merge.repos] mode in place; write it by hand";
+    let mut want: toml::Table = src.parse()?;
+    let table = |t: &mut toml::Table, key: &str| -> Result<toml::Table> {
+        match t.remove(key) {
+            None => Ok(toml::Table::new()),
+            Some(toml::Value::Table(t)) => Ok(t),
+            Some(_) => bail!(by_hand),
+        }
+    };
+    let mut merge = table(&mut want, "merge")?;
+    let mut repos = table(&mut merge, "repos")?;
+    let listed = repos.keys().find(|k| k.eq_ignore_ascii_case(slug)).cloned();
+    let key = listed.unwrap_or_else(|| slug.to_string());
+    let mut section = table(&mut repos, &key)?;
+    section.insert("mode".into(), mode.into());
+    repos.insert(key.clone(), section.into());
+    merge.insert("repos".into(), repos.into());
+    want.insert("merge".into(), merge.into());
+
+    let entry = format!("mode = {}", toml::Value::String(mode.into()));
+    let is_ours = |line: &String| {
+        let line = line.trim();
+        let parsed = line
+            .starts_with('[')
+            .then(|| line.parse::<toml::Table>().ok());
+        parsed.flatten().is_some_and(|t| {
+            let repos = t.get("merge").and_then(|m| m.get("repos"));
+            repos.and_then(|r| r.get(&key)).is_some()
+        })
+    };
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    match lines.iter().position(is_ours) {
+        Some(h) => {
+            let end = (h + 1..lines.len())
+                .find(|&i| crate::setup::is_header(&lines[i], None))
+                .unwrap_or(lines.len());
+            let old =
+                (h + 1..end).find(|&i| crate::setup::key_of(&lines[i]).as_deref() == Some("mode"));
+            match old {
+                Some(i) => lines[i] = entry,
+                None => lines.insert(h + 1, entry),
+            }
+        }
+        None => {
+            let name = toml::Value::String(key.clone());
+            lines.extend([String::new(), format!("[merge.repos.{name}]"), entry]);
+        }
+    }
+    let out = lines.join("\n") + "\n";
+    if out.parse::<toml::Table>().ok().as_ref() != Some(&want) {
+        bail!(by_hand);
+    }
+    Ok(out)
+}
+
+/// The other computers of this hub, each with the repositories it last reported: one that is
+/// away still counts.
+type Others = Vec<(String, Vec<String>)>;
+
+/// Why the press would change nothing that a merge of `slug` reads: the merges run on another
+/// computer than the one whose file this writes. `host` is `[merge] host` as it counts there,
+/// with `here` for whether a name is the hub's own computer.
+fn runs_elsewhere(
+    slug: &str,
+    host: Option<&str>,
+    here: impl Fn(&str) -> bool,
+    others: &Others,
+) -> Option<String> {
+    let there: Vec<&str> = match host {
+        Some(h) if here(h) => Vec::new(),
+        Some(h) => vec![h],
+        None => (others.iter())
+            .filter(|(_, repos)| repos.iter().any(|r| r.eq_ignore_ascii_case(slug)))
+            .map(|(name, _)| name.as_str())
+            .collect(),
+    };
+    (!there.is_empty()).then(|| {
+        format!(
+            "merges of {slug} run on {}: this setting belongs in the fleet.toml there",
+            there.join(", ")
+        )
+    })
+}
+
+/// "Allow it" (`mode` is what the repository asks for) or "Keep mine" (`mode` is what holds).
+/// `on` is [`crate::writers::WRITERS_ON`]. A press for what the screen no longer asks is refused,
+/// and one already written is done.
+fn allow(
+    machine: &Path,
+    project: &str,
+    mode: &str,
+    on: bool,
+    here: impl Fn(&str) -> bool,
+    others: &Others,
+) -> Result<()> {
+    if !on {
+        bail!("this release does not write merge rules yet");
+    }
+    let (slug, checkout) = connected(machine, project)
+        .ok_or_else(|| anyhow!("no repository of {project} is connected on the hub"))?;
+    let host = crate::merge::rules::modes(&slug, &checkout, machine)?.host;
+    if let Some(why) = runs_elsewhere(&slug, host.as_deref(), here, others) {
+        bail!(why);
+    }
+    let now = read(machine, project, &slug, &checkout)?;
+    let offered = [now.asked, now.mode.as_ref().map(|m| m.word)];
+    if now.asked.is_none() || !offered.contains(&Some(mode)) {
+        let modes = crate::merge::rules::modes(&slug, &checkout, machine)?;
+        if modes.own && modes.yours.as_deref() == Some(mode) {
+            return Ok(());
+        }
+        bail!("what {slug} asks for is not what this page showed; look again");
+    }
+    crate::setup::edit_machine(machine, |src| with_mode(src, &slug, mode))
+        .context("the machine's settings were not changed")
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Allowed {
+    project: String,
+    mode: String,
+}
+
+/// `POST /board/goals/rules`: the person's press on the yellow box.
+pub(crate) async fn post_rules(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Json(b): Json<Allowed>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let (machine, local, others) = {
+        let hub = hub.lock().unwrap();
+        let others: Others = (hub.state.hosts.iter())
+            .filter(|(name, _)| !crate::hub::panes::is_here(&hub.local, name))
+            .map(|(name, h)| (name.clone(), h.repos.clone()))
+            .collect();
+        (hub.machine_dir.clone(), hub.local.clone(), others)
+    };
+    let on = crate::writers::WRITERS_ON;
+    let done = tokio::task::spawn_blocking(move || {
+        let dir = machine.context("the hub has no settings folder")?;
+        let here = |name: &str| crate::hub::panes::is_here(&local, name);
+        allow(&dir, &b.project, &b.mode, on, here, &others).map(|()| b.project)
+    })
+    .await;
+    match done {
+        Ok(Ok(project)) => {
+            let mut hub = hub.lock().unwrap();
+            hub.rules_read.by_project.remove(&project);
+            hub.rules_read.written += 1;
+            Json(serde_json::json!({})).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::CONFLICT, &format!("{e:#}")),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// `GET /board/goals/rules?project=`: git is run off the hub's lock, and one reading serves a
 /// minute.
 pub(crate) async fn get_rules(
@@ -177,14 +346,14 @@ pub(crate) async fn get_rules(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    let machine = {
+    let (machine, written) = {
         let hub = hub.lock().unwrap();
-        if let Some((at, rules)) = hub.rules_read.0.get(&q.project)
+        if let Some((at, rules)) = hub.rules_read.by_project.get(&q.project)
             && at.elapsed() < KEPT
         {
             return axum::Json(rules.clone()).into_response();
         }
-        hub.machine_dir.clone()
+        (hub.machine_dir.clone(), hub.rules_read.written)
     };
     let project = q.project.clone();
     let read = tokio::task::spawn_blocking(move || {
@@ -196,8 +365,10 @@ pub(crate) async fn get_rules(
     match read {
         Ok(Some(Ok(rules))) => {
             let mut hub = hub.lock().unwrap();
-            let kept = (Instant::now(), rules.clone());
-            hub.rules_read.0.insert(q.project, kept);
+            if hub.rules_read.written == written {
+                let kept = (Instant::now(), rules.clone());
+                hub.rules_read.by_project.insert(q.project, kept);
+            }
             axum::Json(rules).into_response()
         }
         Ok(None) => error(
@@ -317,5 +488,72 @@ mod tests {
                     [[rules]]\nprofile = \"blank\"\n[classes]\nstrong = [\"blank\"]\n";
         let got = read_with(toml, "");
         assert_eq!(got.models[0].model, "blank", "{:?}", got.models.len());
+    }
+
+    #[test]
+    fn allow_it_writes_the_one_key_of_the_machines_section_and_keeps_every_line() {
+        let src = "# mine\n[merge]\nmode = \"visible\" # fleet\n";
+        let added = with_mode(src, "o/shop", "leads").unwrap();
+        assert_eq!(
+            added,
+            format!("{src}\n[merge.repos.\"o/shop\"]\nmode = \"leads\"\n")
+        );
+        let held = "[merge.repos.'O/Shop'] # ours\ngate = \"make\"\n\n[repos]\n";
+        assert_eq!(
+            with_mode(held, "o/shop", "ask").unwrap(),
+            "[merge.repos.'O/Shop'] # ours\nmode = \"ask\"\ngate = \"make\"\n\n[repos]\n"
+        );
+        let again = with_mode(&added, "o/shop", "ask").unwrap();
+        assert_eq!(again, added.replace("\"leads\"", "\"ask\""));
+        assert!(with_mode("[merge]\nrepos = { \"o/shop\" = {} }\n", "o/shop", "ask").is_err());
+    }
+
+    #[test]
+    fn a_press_on_the_yellow_box_is_taken_once_and_only_while_the_switch_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, co) = (dir.path().join("origin"), dir.path().join("co"));
+        std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        let theirs = "[merge]\nmode = \"leads\"\n";
+        std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "rules"]);
+        git(dir.path(), &["clone", "-q", "origin", "co"]);
+        let file = dir.path().join("fleet.toml");
+        let mine = format!("[merge]\nmode = \"visible\"\n[repos]\n\"o/shop\" = {co:?}\n");
+        for (mode, held) in [("leads", "leads"), ("visible", "visible")] {
+            std::fs::write(&file, &mine).unwrap();
+            let alone = Others::new();
+            let here = |h: &str| h == "me";
+            let press = |on| allow(dir.path(), "shop", mode, on, here, &alone);
+            assert!(press(false).is_err(), "switch off");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+            let never = allow(dir.path(), "shop", "never", true, here, &alone);
+            assert!(never.is_err(), "not offered");
+            let other = vec![("box".to_string(), vec!["O/Shop".to_string()])];
+            let why = allow(dir.path(), "shop", mode, true, here, &other).unwrap_err();
+            assert!(why.to_string().contains("run on box"), "{why}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+            press(true).unwrap();
+            press(true).unwrap();
+            let got = read(dir.path(), "shop", "o/shop", &co).unwrap();
+            assert_eq!((got.asked, got.mode.unwrap().word), (None, held));
+        }
+    }
+
+    #[test]
+    fn a_press_is_taken_only_where_the_hubs_own_computer_runs_the_merges() {
+        let here = |h: &str| h == "me";
+        let works = |name: &str, repo: &str| (name.to_string(), vec![repo.to_string()]);
+        let others = vec![works("box", "o/shop"), works("mac", "o/other")];
+        let said = |host, others: &Others| runs_elsewhere("o/shop", host, here, others);
+        assert_eq!(said(Some("me"), &others), None);
+        assert!(
+            said(Some("big"), &Others::new())
+                .unwrap()
+                .contains("run on big")
+        );
+        assert!(said(None, &others).unwrap().contains("run on box:"));
+        assert_eq!(said(None, &vec![works("mac", "o/other")]), None);
     }
 }

@@ -81,6 +81,12 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
   return mine.data as T | null;
 }
 
+/** `path` is asked again at the next tick: a press has just changed what it says. */
+export function askSoon(path: string, token: string) {
+  const entry = kept.get(`${token} ${path}`);
+  if (entry) entry.at = 0;
+}
+
 /** Whether `path` has answered or failed once: `useAsked` gives null before, and for a failure. */
 export const isSettled = (path: string, token: string): boolean => kept.get(`${token} ${path}`)?.isSettled ?? false;
 

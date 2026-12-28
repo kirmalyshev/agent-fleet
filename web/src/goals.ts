@@ -322,3 +322,21 @@ export type Rules = {
   models?: {role: string; model: string}[];
   writes: boolean;
 };
+
+/** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */
+export async function postRule(token: string, project: string, mode: string): Promise<string | null> {
+  let reply: Response;
+  try {
+    reply = await fetch('/board/goals/rules', {
+      method: 'POST',
+      headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      body: JSON.stringify({project, mode}),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    return 'The hub did not answer.';
+  }
+  if (reply.ok) return null;
+  const said = (await reply.json().catch(() => null)) as {error?: string} | null;
+  return said?.error ?? `The hub did not save it (${reply.status}).`;
+}

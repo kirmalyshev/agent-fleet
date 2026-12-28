@@ -2930,7 +2930,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
-        .route("/board/goals/rules", get(goals::rules::get_rules))
+        .route(
+            "/board/goals/rules",
+            get(goals::rules::get_rules).post(goals::rules::post_rules),
+        )
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))

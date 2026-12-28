@@ -12,8 +12,9 @@ import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {GOAL_PATHS, type Rules} from '../goals.ts';
-import {askError, isSettled, useAsked} from '../useAsked.ts';
+import {GOAL_PATHS, postRule, type Rules} from '../goals.ts';
+import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
+import {NotSaved} from './GoalActs.tsx';
 import {Crumb} from './goalParts.tsx';
 
 const CHOICES = [
@@ -24,15 +25,11 @@ const CHOICES = [
 ] as const;
 
 function Models({rules}: {rules: Rules}) {
-  const {isMobile} = useAppShellMobile();
   if (!rules.models) return null;
   return (
     <VStack gap={2}>
-      <HStack gap={2} hAlign="between" vAlign="center">
-        <Heading level={2}>Models</Heading>
-        {/* TODO(second PR): the writer. */}
-        {rules.writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" />}
-      </HStack>
+      {/* "Change" is drawn here and on the rows below; its window is not, so neither is offered. */}
+      <Heading level={2}>Models</Heading>
       <Card padding={0}>
         {rules.models.map((m, i) => (
           <Fragment key={m.role}>
@@ -76,8 +73,18 @@ function When({rules}: {rules: Rules}) {
 }
 
 /** The repository's own file asks for a looser rule than yours. */
-function Asked({rules}: {rules: Rules}) {
+function Asked({rules, token}: {rules: Rules; token: string}) {
   const {isMobile} = useAppShellMobile();
+  // `sending` until the hub answers, then `done`: the box goes with the next reading.
+  const [press, setPress] = useState<{at: 'idle' | 'sending' | 'done'} | {at: 'failed'; mode: string; error: string}>({at: 'idle'});
+  const isOff = press.at === 'sending' || press.at === 'done';
+  const send = async (mode: string) => {
+    setPress({at: 'sending'});
+    const error = await postRule(token, rules.project, mode);
+    if (error !== null) return setPress({at: 'failed', mode, error});
+    askSoon(GOAL_PATHS.rules(rules.project), token);
+    setPress({at: 'done'});
+  };
   const wanted = CHOICES.find(([word]) => word === rules.asked)?.[1];
   if (!wanted) return null;
   const size = isMobile ? ('lg' as const) : ('sm' as const);
@@ -88,13 +95,13 @@ function Asked({rules}: {rules: Rules}) {
           <Text weight="semibold">{`The repository asks for “${wanted}”.`}</Text>
           {` That is softer than your setting, so ${rules.writes ? 'it is off until you say yes' : 'yours holds'}.`}
         </Text>
-        {/* TODO(second PR): the writer. */}
         {rules.writes && (
           <HStack gap={2} wrap="wrap">
-            <Button size={size} variant="primary" label="Allow it" />
-            <Button size={size} variant="secondary" label="Keep mine" />
+            <Button size={size} variant="primary" label="Allow it" isDisabled={isOff} onClick={() => void send(rules.asked!)} />
+            <Button size={size} variant="secondary" label="Keep mine" isDisabled={isOff} onClick={() => void send(rules.mode!.word)} />
           </HStack>
         )}
+        {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => void send(press.mode)} />}
       </VStack>
     </Card>
   );
@@ -103,8 +110,7 @@ function Asked({rules}: {rules: Rules}) {
 function Who({rules}: {rules: Rules}) {
   const {isMobile} = useAppShellMobile();
   const lines: Line[] = rules.rows.map(r => ({...r, id: r.decision}));
-  const act = (r: Line) =>
-    r.source === 'Built in' ? <Text type="supporting" color="secondary">cannot be changed</Text> : rules.writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" />;
+  const act = (r: Line) => r.source === 'Built in' && <Text type="supporting" color="secondary">cannot be changed</Text>;
   const columns: TableColumn<Line>[] = [
     {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => <Text wordBreak="break-word">{r.decision}</Text>},
     {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
@@ -163,7 +169,7 @@ export function RepoRules({project, token}: {project: string; token: string}) {
         isSettled(path, token) ? <EmptyState headingLevel={2} title="No rules to show" description={`${askError(path, token) ?? 'The hub did not give them'}. Asking again.`} /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
       ) : (
         <>
-          <Asked rules={rules} />
+          <Asked rules={rules} token={token} />
           {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
           {!isMobile && rules.models && hasWhen(rules) ? (
             <Grid columns={2} gap={4} align="start">
