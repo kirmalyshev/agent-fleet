@@ -482,13 +482,13 @@ pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
 }
 
 /// The one key of a `key = value` line, if it is one.
-fn key_of(line: &str) -> Option<String> {
+pub(crate) fn key_of(line: &str) -> Option<String> {
     let t: toml::Table = toml::from_str(line).ok()?;
     let mut keys = t.into_iter().map(|(k, _)| k);
     keys.next().filter(|_| keys.next().is_none())
 }
 
-fn is_header(line: &str, name: Option<&str>) -> bool {
+pub(crate) fn is_header(line: &str, name: Option<&str>) -> bool {
     let t = line.split('#').next().unwrap_or_default().trim();
     match name {
         Some(n) => t == format!("[{n}]"),
@@ -600,6 +600,16 @@ fn replace(p: &Path, body: &str) -> Result<()> {
     let tmp = p.with_extension("toml.tmp");
     std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, p).with_context(|| format!("replace {}", p.display()))
+}
+
+/// The machine's fleet.toml with `edit` over it, written only when that changes it.
+pub(crate) fn edit_machine(cfg_dir: &Path, edit: impl Fn(&str) -> Result<String>) -> Result<()> {
+    let (p, src) = read_machine(cfg_dir)?;
+    let new = edit(&src).with_context(|| p.display().to_string())?;
+    if new == src {
+        return Ok(());
+    }
+    replace(&p, &new)
 }
 
 /// Whether `checkout` has an `origin` of no forge the fleet knows and no `[forge."<slug>"]` says

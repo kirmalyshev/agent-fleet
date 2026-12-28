@@ -96,16 +96,24 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
     out
 }
 
+/// The word of the `[merge] mode` that `repo`'s merges are held to, as its default branch at
+/// `checkout` and the `machine`'s settings have it: `Some(None)` where none is set, `None` where
+/// that cannot be read.
+pub(crate) fn mode_of(repo: &str, checkout: &Path, machine: &Path) -> Option<Option<String>> {
+    let under = super::machine_config(Some(machine), repo).ok()?;
+    let theirs = on_base(checkout).and_then(|src| super::of_base(&src, &under).ok());
+    Some(theirs.unwrap_or(under).mode)
+}
+
 /// `merge-mode`: a `[merge] mode` this program does not know, and the repositories with none.
 fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
     let mut out = Vec::new();
     let mut unset = Vec::new();
     for (repo, dir) in checkouts {
-        let Ok(under) = super::machine_config(Some(machine), repo) else {
+        let Some(mode) = mode_of(repo, dir, machine) else {
             continue;
         };
-        let theirs = on_base(dir).and_then(|src| super::of_base(&src, &under).ok());
-        match theirs.unwrap_or(under).mode {
+        match mode {
             None => unset.push(repo.as_str()),
             Some(word) if !MergeMode::known(&word) => out.push(finding(
                 "merge-mode",
@@ -121,7 +129,8 @@ fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<F
             "merge-mode",
             "merges",
             format!(
-                "no [merge] mode for {}: only the agents' texts say who says yes to a merge",
+                "not set for {}, so only the agents' texts say who decides. To set it: \
+                 agent-fleet setup --merges ask (or visible, leads, never)",
                 unset.join(", ")
             ),
         ));
@@ -169,6 +178,27 @@ mod tests {
                 "base: before unset (built in), after \"origin/dev\", from the machine's fleet.toml",
                 "merge.host: before unset (built in), after \"box\", from the machine's section for the repository",
             ]
+        );
+    }
+
+    /// The finding names `setup --merges`, which is no flag yet. A word nobody knows is named
+    /// all the same.
+    #[test]
+    fn a_repository_with_no_mode_is_not_named_while_none_may_be_set() {
+        const { assert!(!crate::writers::WRITERS_ON) }
+        let dir = tempfile::tempdir().unwrap();
+        let checkouts = BTreeMap::from([("o/r".to_string(), dir.path().join("co"))]);
+        let said = |toml: &str| {
+            std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+            let found = held_rule_findings(&checkouts, dir.path());
+            found.into_iter().map(|f| f.detail).collect::<Vec<_>>()
+        };
+        let none = said("[merge]\n");
+        assert!(!none.iter().any(|d| d.contains("--merges")), "{none:?}");
+        let odd = said("[merge]\nmode = \"later\"\n");
+        assert!(
+            odd.iter().any(|d| d.contains("\"later\" is not known")),
+            "{odd:?}"
         );
     }
 

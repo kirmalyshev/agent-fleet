@@ -117,6 +117,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 ),
                 crate::forge::Forge::Elsewhere => {}
             }
+            if let Some(line) = crate::cli::onboard::merges_of_added(&dir, repo, &top) {
+                println!("{line}");
+            }
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
