@@ -652,6 +652,17 @@ fn a_program_the_coordinator_started_is_named_as_that() {
         .env("AGENT_FLEET_AGENT", name)
         .spawn()
         .unwrap();
+    // A spawn returns before the child's environment can be read: it reads empty for a moment,
+    // and a real session writes its record long after that.
+    let marked = || {
+        let env = crate::platform::environ(child.id()).unwrap_or_default();
+        env.windows(name.len()).any(|w| w == name.as_bytes())
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !marked() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(marked(), "the child's environment never showed its mark");
     f.session(child.id(), PERSON, "interactive", "idle");
     let mut held = f.held(1000);
     held.marks.insert("AGENT_FLEET_AGENT".into(), name.into());

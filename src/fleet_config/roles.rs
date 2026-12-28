@@ -61,7 +61,6 @@ pub struct Model {
 
 impl FleetConfig {
     /// Every role's model, an implementer's as without an estimate.
-    #[allow(dead_code)] // the board's `Models` section reads it (#2823, part 14)
     pub fn models(&self) -> Vec<Model> {
         Role::value_variants()
             .iter()

@@ -1249,7 +1249,7 @@ pub(crate) enum Cmd {
         concurrency: usize,
     },
     /// The one order the queues go by: the open tasks of goals, the first first, and what
-    /// waits now. Changed with `goal order` and `task order`.
+    /// waits now. Changed with `goal before` and `task before`.
     Priority {
         #[arg(long)]
         json: bool,

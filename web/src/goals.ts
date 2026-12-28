@@ -318,5 +318,7 @@ export type Rules = {
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
   rows: {decision: string; who: string; source: 'Built in' | 'Default'}[];
+  /** Absent without `[classes]` on the hub's machine. */
+  models?: {role: string; model: string}[];
   writes: boolean;
 };

@@ -1,11 +1,14 @@
 // The rules of a project's repository (#2823): who says yes to its merges, and who decides what.
-import {useEffect, useRef, useState} from 'react';
+import {Fragment, useEffect, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
+import {Divider} from '@astryxdesign/core/Divider';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Grid} from '@astryxdesign/core/Grid';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
+import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
@@ -20,24 +23,55 @@ const CHOICES = [
   ['never', 'The fleet does not merge', 'People merge'],
 ] as const;
 
+function Models({rules}: {rules: Rules}) {
+  const {isMobile} = useAppShellMobile();
+  if (!rules.models) return null;
+  return (
+    <VStack gap={2}>
+      <HStack gap={2} hAlign="between" vAlign="center">
+        <Heading level={2}>Models</Heading>
+        {/* TODO(second PR): the writer. */}
+        {rules.writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" />}
+      </HStack>
+      <Card padding={0}>
+        {rules.models.map((m, i) => (
+          <Fragment key={m.role}>
+            {i > 0 && <Divider />}
+            <Section variant="transparent" padding={3}>
+              <HStack gap={2} hAlign="between" wrap="wrap">
+                <Text>{m.role}</Text>
+                <Text weight="semibold">{m.model}</Text>
+              </HStack>
+            </Section>
+          </Fragment>
+        ))}
+      </Card>
+    </VStack>
+  );
+}
+
 type Line = Rules['rows'][number] & {id: string};
+
+const hasWhen = ({writes, mode}: Rules) => writes || !!mode;
 
 /** `writes` is the switch: off, the screen says what holds and offers no press. */
 function When({rules}: {rules: Rules}) {
   const {writes, mode} = rules;
   const [chosen, setChosen] = useState<string>();
-  if (!writes && !mode) return null;
+  if (!hasWhen(rules)) return null;
   const value = chosen ?? mode?.word ?? '';
   return (
-    <Card padding={4}>
-      <VStack gap={2}>
-        <Heading level={2}>When a pull request is ready</Heading>
-        <RadioList label="When a pull request is ready" isLabelHidden value={value} onChange={setChosen} isDisabled={!writes}>
-          {CHOICES.map(([word, label, description]) => <RadioListItem key={word} value={word} label={label} description={description} />)}
-        </RadioList>
-        {!writes && mode && <Text type="supporting" color="secondary">{`Set in: ${mode.from === 'repository' ? 'Repository' : 'Your settings'}`}</Text>}
-      </VStack>
-    </Card>
+    <VStack gap={2}>
+      <Heading level={2}>When a pull request is ready</Heading>
+      <Card padding={4}>
+        <VStack gap={2}>
+          <RadioList label="When a pull request is ready" isLabelHidden value={value} onChange={setChosen} isDisabled={!writes}>
+            {CHOICES.map(([word, label, description]) => <RadioListItem key={word} value={word} label={label} description={description} />)}
+          </RadioList>
+          {!writes && mode && <Text type="supporting" color="secondary">{`Set in: ${mode.from === 'repository' ? 'Repository' : 'Your settings'}`}</Text>}
+        </VStack>
+      </Card>
+    </VStack>
   );
 }
 
@@ -130,8 +164,20 @@ export function RepoRules({project, token}: {project: string; token: string}) {
       ) : (
         <>
           <Asked rules={rules} />
-          <When rules={rules} />
+          {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
+          {!isMobile && rules.models && hasWhen(rules) ? (
+            <Grid columns={2} gap={4} align="start">
+              <When rules={rules} />
+              <Models rules={rules} />
+            </Grid>
+          ) : (
+            <>
+              <When rules={rules} />
+              {!isMobile && <Models rules={rules} />}
+            </>
+          )}
           <Who rules={rules} />
+          {isMobile && <Models rules={rules} />}
           {/* TODO(second PR): the writer. */}
           {rules.writes && (
             <VStack gap={1}>
