@@ -2160,7 +2160,8 @@ A goal's page shows its way (proposed, your yes, open, closed), the questions it
 among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
 machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
 mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
-asks for a softer rule than yours. The page only shows; it changes nothing.
+asks for a softer rule than yours. The page only shows; it changes nothing. Rules also lists which
+model each role starts on, once [`[classes]`](#a-model-by-the-size-of-the-work) is set.
 
 A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
