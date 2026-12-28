@@ -2178,7 +2178,7 @@ session: a restart does not re-report (a re-up of the same pane and program keep
 the new session), an unwritten push retries on the next pass, same-short-name agents on different
 hosts never suppress each other, and a late push, escalation, classification, or delivery from an
 older session or episode is refused. Working (except a deaf non-queuing pane's ring blip while its
-unread tell stands), another state change, or `agent.stuck` clear resets the ladder to `none` with
+unread tell stands), another state change (none between `idle` and `done`, #2858), or `agent.stuck` clear resets the ladder to `none` with
 a floor timestamp (so a late `agent.stuck` from before the reset cannot resurrect it); a new
 incarnation or `agent.down` drops the row. Each finding's detail says who was told, or that nobody
 was.
@@ -2342,7 +2342,7 @@ as `false`. An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — nothing to do; the cleanup takes it once its task is closed` (where
   the cleanup is off, or would not take it: the command that asks the person's yes), or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
-comes again only after the agent works or changes state. While the agent is parked on a rate
+comes again only after the agent works or changes state (`idle` and `done` are one, #2858). While the agent is parked on a rate
 limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
 `STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
 limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop; none
