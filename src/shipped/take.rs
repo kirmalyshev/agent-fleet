@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{LeftOut, Part, TEXTS, Text, hash, lacking_parts, left_out_path, left_outs, parts};
+use super::{
+    LeftOut, Part, TEXTS, Text, hash, lacking_parts, left_out_path, left_outs, parts,
+    replace as write,
+};
 use crate::roles::{RULES, RULES_START};
 
 /// A part of a copy or of the program's text, as it stands there, and the heading it is under.
@@ -28,9 +31,12 @@ pub struct Split {
     /// Parts of the copy that were shipped once: headings are not counted.
     pub programs: usize,
     pub theirs: Vec<Passage>,
-    /// Parts of the program's text that are neither in the copy nor marked as left out.
-    pub lacks: Vec<Passage>,
-    /// Their hashes, headings too: what `--leave-out` marks.
+    /// Parts of the program's text that are neither in the copy nor marked as left out, and
+    /// that came no later than the newest part of the copy: its person took them out.
+    pub gone: Vec<Passage>,
+    /// Those that came later: the copy never had them.
+    pub newer: Vec<Passage>,
+    /// The hashes of `gone`, headings too: what `--leave-out` marks.
     missing: Vec<String>,
 }
 
@@ -44,9 +50,9 @@ impl Passage {
 }
 
 impl Split {
-    /// How many of the parts it lacks may be left out for good.
+    /// How many of the parts taken out of it may be left out for good.
     pub fn leavable(&self) -> usize {
-        self.lacks.iter().filter(|p| !p.protects()).count()
+        self.gone.iter().filter(|p| !p.protects()).count()
     }
 }
 
@@ -111,8 +117,10 @@ fn passages(text: &str, which: impl Fn(&Part, Option<&str>) -> bool) -> Vec<Pass
 }
 
 fn split(text: &Text, copy: &str, left: &BTreeSet<String>) -> Split {
-    let shipped: BTreeSet<&str> = text.passages.lines().collect();
-    let known = |p: &Part| shipped.contains(hash(p.words.as_bytes()).as_str());
+    let first = text.first_versions();
+    let version = |p: &Part| first.get(&hash(p.words.as_bytes())).copied();
+    let known = |p: &Part| version(p).is_some();
+    let copys = parts(copy).iter().filter_map(version).max().unwrap_or(0);
     let theirs = passages(copy, |p, _| !known(p));
     let programs = parts(copy)
         .iter()
@@ -123,23 +131,82 @@ fn split(text: &Text, copy: &str, left: &BTreeSet<String>) -> Split {
         .map(|p| hash(p.words.as_bytes()))
         .collect();
     let stays_out = |h: &String, under: Option<&str>| left.contains(h) && !protects(under);
-    let new = |p: &Part, under: Option<&str>| {
+    let lacks = |p: &Part, under: Option<&str>| {
         let h = hash(p.words.as_bytes());
         missing.contains(&h) && !stays_out(&h, under)
     };
-    let mut lacks = passages(text.now, |p, under| new(p, under));
-    lacks.retain(|p| p.under.is_some() || !p.text.starts_with('#'));
+    // One in no list is a fault of the list: it comes back, as what is new does.
+    let had = |p: &Part| version(p).is_some_and(|v| v <= copys);
+    let gone = |p: &Part, under: Option<&str>| lacks(p, under) && had(p);
     Split {
         name: text.name,
         programs,
         theirs,
-        lacks,
+        gone: no_bare_headings(passages(text.now, gone)),
+        newer: no_bare_headings(passages(text.now, |p, under| lacks(p, under) && !had(p))),
         missing: under_headings(text.now)
             .iter()
-            .filter(|(p, h)| new(p, h.as_deref()) && !protects(h.as_deref()))
+            .filter(|(p, h)| gone(p, h.as_deref()) && !protects(h.as_deref()))
             .map(|(p, _)| hash(p.words.as_bytes()))
             .collect(),
     }
+}
+
+fn no_bare_headings(mut parts: Vec<Passage>) -> Vec<Passage> {
+    parts.retain(|p| p.under.is_some() || !p.text.starts_with('#'));
+    parts
+}
+
+/// The parts of one text that its person left out for good.
+#[derive(Debug, Default)]
+pub struct LeftOutParts {
+    /// The days on which they said so.
+    pub on: Vec<String>,
+    /// Those no agent gets.
+    pub out: Vec<Passage>,
+    /// Those that are in force all the same: they stand in the copy, which was edited since.
+    pub again: Vec<Passage>,
+}
+
+/// What of the text `name` was left out for good in `dir`.
+pub fn left_out_parts(dir: &Path, name: &str) -> Result<LeftOutParts> {
+    left_out_parts_of(&TEXTS, dir, name)
+}
+
+fn left_out_parts_of(texts: &[Text], dir: &Path, name: &str) -> Result<LeftOutParts> {
+    let Some(text) = texts.iter().find(|t| t.name == name) else {
+        return Ok(LeftOutParts::default());
+    };
+    let copy = read(&dir.join(name))?.filter(|copy| !is_programs(text, copy));
+    let marks = marked(dir, name)?;
+    // Of an edited copy, what is in it is in force; of the program's text nothing marked is.
+    let lacking: Option<BTreeSet<String>> = copy.map(|copy| {
+        let lacking = lacking_parts(text.now, &copy);
+        lacking.iter().map(|p| hash(p.words.as_bytes())).collect()
+    });
+    let of = |again: bool| {
+        no_bare_headings(passages(text.now, |p, under| {
+            let h = hash(p.words.as_bytes());
+            let in_copy = lacking.as_ref().is_some_and(|l| !l.contains(&h));
+            marks.contains(&h) && !protects(under) && in_copy == again
+        }))
+    };
+    let now: BTreeSet<String> = parts(text.now)
+        .iter()
+        .map(|p| hash(p.words.as_bytes()))
+        .collect();
+    let on: BTreeSet<String> = left_outs(dir)?
+        .remove(name)
+        .into_iter()
+        .flatten()
+        .filter(|m| now.contains(&m.passage))
+        .map(|m| m.at.split(' ').next().unwrap_or_default().to_string())
+        .collect();
+    Ok(LeftOutParts {
+        on: on.into_iter().collect(),
+        out: of(false),
+        again: of(true),
+    })
 }
 
 fn is_programs(text: &Text, copy: &str) -> bool {
@@ -173,10 +240,18 @@ fn splits_of(texts: &[Text], dir: &Path) -> Result<Vec<Split>> {
 /// `text`, read from the copy at `path`, without the passages its person left out for good. An
 /// edited copy is in force as it stands.
 pub fn in_force(path: &Path, text: String) -> String {
+    in_force_of(&TEXTS, path, text)
+}
+
+fn in_force_of(texts: &[Text], path: &Path, text: String) -> String {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return text;
     };
-    match TEXTS.iter().find(|t| name == t.name && t.now == text) {
+    // One of an older version too: an updated program reads it before the host renews it.
+    match texts
+        .iter()
+        .find(|t| name == t.name && is_programs(t, &text))
+    {
         // A list that cannot be read leaves nothing out.
         Some(t) => without(&text, &marked(dir, t.name).unwrap_or_default()),
         None => text,
@@ -204,8 +279,14 @@ enum Phase {
     Taken,
 }
 
-/// What the last `--take` did, for `--undo`; in `rules-taken.json` beside the files.
-#[derive(Debug, Serialize, Deserialize)]
+/// Every `--take` that was not undone, the newest last; `rules-taken.json` beside the files.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Takes {
+    takes: Vec<Record>,
+}
+
+/// What one `--take` did, for `--undo`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     phase: Phase,
     /// Each copy it replaced, and the name its old text is kept under.
@@ -222,16 +303,19 @@ fn record_path(dir: &Path) -> PathBuf {
     dir.join("rules-taken.json")
 }
 
-fn record(dir: &Path) -> Result<Option<Record>> {
+fn takes(dir: &Path) -> Result<Vec<Record>> {
     let path = record_path(dir);
-    read(&path)?
-        .map(|t| serde_json::from_str(&t).with_context(|| format!("read {}", path.display())))
-        .transpose()
+    let Some(text) = read(&path)? else {
+        return Ok(Vec::new());
+    };
+    let all: Takes =
+        serde_json::from_str(&text).with_context(|| format!("read {}", path.display()))?;
+    Ok(all.takes)
 }
 
 /// Whether a `--take` ended half way: the next `--take` or `--undo` takes it back first.
 pub fn unfinished(dir: &Path) -> bool {
-    matches!(record(dir), Ok(Some(r)) if r.phase == Phase::Taking)
+    takes(dir).is_ok_and(|all| all.last().is_some_and(|r| r.phase == Phase::Taking))
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -242,17 +326,14 @@ fn read(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Through a file beside it and a rename: a reader finds the old text or the new one.
-fn write(path: &Path, text: &str) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".taking");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))
-}
-
-fn write_record(dir: &Path, record: &Record) -> Result<()> {
-    write(&record_path(dir), &serde_json::to_string_pretty(record)?)
+fn write_takes(dir: &Path, takes: &[Record]) -> Result<()> {
+    if takes.is_empty() {
+        return std::fs::remove_file(record_path(dir)).context("delete rules-taken.json");
+    }
+    let all = Takes {
+        takes: takes.to_vec(),
+    };
+    write(&record_path(dir), &serde_json::to_string_pretty(&all)?)
 }
 
 /// Keeps `text` beside `name` under a name no other text has, and answers that name.
@@ -330,8 +411,9 @@ fn take_of(
     step: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Option<Took>> {
     let _held = crate::lock::lock_blocking(&dir.join("rules-taken.lock"))?;
-    if let Some(half) = record(dir)?.filter(|r| r.phase == Phase::Taking) {
-        restore(texts, dir, &half)?;
+    let mut all = takes(dir)?;
+    if all.last().is_some_and(|r| r.phase == Phase::Taking) {
+        restore(texts, dir, &mut all)?;
     }
     let splits = splits_of(texts, dir)?;
     if splits.is_empty() {
@@ -354,7 +436,9 @@ fn take_of(
             plan.left.insert(split.name.into(), split.missing.clone());
         }
     }
-    write_record(dir, &plan)?;
+    all.push(plan.clone());
+    write_takes(dir, &all)?;
+    let mut done = all.clone();
     let mut write_all = || -> Result<()> {
         // First, so that a part is for a moment in two files and never in none.
         if !plan.added.is_empty() {
@@ -383,18 +467,13 @@ fn take_of(
             write(&dir.join(text.name), text.now)?;
         }
         step("record")?;
-        write_record(
-            dir,
-            &Record {
-                phase: Phase::Taken,
-                copies: plan.copies.clone(),
-                added: plan.added.clone(),
-                left: plan.left.clone(),
-            },
-        )
+        if let Some(this) = done.last_mut() {
+            this.phase = Phase::Taken;
+        }
+        write_takes(dir, &done)
     };
     if let Err(e) = write_all() {
-        return Err(match restore(texts, dir, &plan) {
+        return Err(match restore(texts, dir, &mut all) {
             Ok(_) => e.context("nothing was taken: your files are as they were"),
             Err(back) => e.context(format!(
                 "not all was taken back ({back:#}): run `agent-fleet rules --undo`"
@@ -423,22 +502,51 @@ pub struct Undone {
     pub rules_stay: bool,
     /// A copy that was edited after the `--take`, and the name that text is kept under.
     pub edited: Vec<(String, String)>,
+    /// How many takes before it still stand.
+    pub earlier: usize,
 }
 
-/// Brings back what the last `--take` replaced; `None` where there is none.
-pub fn undo(dir: &Path) -> Result<Option<Undone>> {
-    undo_of(&TEXTS, dir)
+/// Brings back what the newest `--take` replaced, or with `every` what each of them did, the
+/// newest first; empty where there is none.
+pub fn undo(dir: &Path, every: bool) -> Result<Vec<Undone>> {
+    undo_of(&TEXTS, dir, every)
 }
 
-fn undo_of(texts: &[Text], dir: &Path) -> Result<Option<Undone>> {
+fn undo_of(texts: &[Text], dir: &Path, every: bool) -> Result<Vec<Undone>> {
     let _held = crate::lock::lock_blocking(&dir.join("rules-taken.lock"))?;
-    record(dir)?.map(|r| restore(texts, dir, &r)).transpose()
+    let mut all = takes(dir)?;
+    let mut out = Vec::new();
+    let last = if every {
+        0
+    } else {
+        all.len().saturating_sub(1)
+    };
+    // Of all, before the first is undone: what is gone or cannot be read changes nothing.
+    for (name, kept) in all[last..].iter().flat_map(|r| &r.copies) {
+        old_copy(dir, name, kept)?;
+    }
+    while all.len() > last {
+        out.push(restore(texts, dir, &mut all)?);
+    }
+    Ok(out)
 }
 
-/// The old copies first: while both are there, a part is in two files and never in none. May be
+fn old_copy(dir: &Path, name: &str, kept: &str) -> Result<String> {
+    read(&dir.join(kept))?.with_context(|| {
+        format!(
+            "{}, the old {name}, is gone: nothing was undone",
+            dir.join(kept).display()
+        )
+    })
+}
+
+/// Undoes the newest of `takes`. The old copies first: while both are there, a part is in two files and never in none. May be
 /// run again after it failed half way.
-fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
+fn restore(texts: &[Text], dir: &Path, takes: &mut Vec<Record>) -> Result<Undone> {
     let mut out = Undone::default();
+    let Some(record) = takes.last() else {
+        return Ok(out);
+    };
     // All is read before the first write: what cannot be read stops it with nothing changed.
     let mut left = match record.left.is_empty() {
         true => None,
@@ -447,9 +555,7 @@ fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
     let rules = read(&dir.join(RULES))?;
     let mut olds = Vec::new();
     for (name, kept) in &record.copies {
-        let old = read(&dir.join(kept))?
-            .with_context(|| format!("{} is gone: nothing was undone", dir.join(kept).display()))?;
-        olds.push((name, old));
+        olds.push((name, old_copy(dir, name, kept)?));
     }
     for (name, old) in olds {
         let path = dir.join(name);
@@ -467,7 +573,7 @@ fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
     }
     let path = dir.join(RULES);
     if let Some(now) = rules.filter(|_| !record.added.is_empty()) {
-        match now.split_once(&format!("\n{}", record.added)) {
+        match now.rsplit_once(&format!("\n{}", record.added)) {
             Some((before, after)) => {
                 write(&path, &format!("{}\n{after}", before.trim_end()))?;
             }
@@ -483,7 +589,9 @@ fn restore(texts: &[Text], dir: &Path, record: &Record) -> Result<Undone> {
         }
         write(&left_out_path(dir), &serde_json::to_string_pretty(all)?)?;
     }
-    std::fs::remove_file(record_path(dir)).context("delete rules-taken.json")?;
+    takes.pop();
+    write_takes(dir, takes)?;
+    out.earlier = takes.len();
     Ok(out)
 }
 

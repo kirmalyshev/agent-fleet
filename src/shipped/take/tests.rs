@@ -6,20 +6,34 @@ const NOW: &str = "# Fleet\n\nNew words.\n\n## Merging\n\n- One.\n- Two.\n\n## D
 const EDITED: &str = "# Fleet\n\nOld words in\ntwo lines.\n\n## Merging\n\n- One, on a Monday.\n- Two.\n- Never on a Friday.\n\n```\n- a list\n\nin a fence\n```\n\n## Guards\n\nNever round a guard.\n";
 const OURS: &str = "# Ours\n\nBe kind.\n";
 
-fn texts() -> [Text; 1] {
+fn texts_of(versions: &[&str], now: &'static str) -> [Text; 1] {
     let lines = |of: Vec<String>| -> &'static str {
-        let all: BTreeSet<String> = of.into_iter().collect();
-        let all: String = all.iter().map(|l| format!("{l}\n")).collect();
+        let all: String = of.iter().map(|l| format!("{l}\n")).collect();
         Box::leak(all.into_boxed_str())
     };
-    let ever = [OLD, NOW].into_iter().flat_map(super::super::blocks);
+    let mut first = BTreeMap::new();
+    for (i, text) in versions.iter().enumerate() {
+        for block in super::super::blocks(text) {
+            first.entry(hash(block.as_bytes())).or_insert(i + 1);
+        }
+    }
     [Text {
         name: "coordinator.md",
-        now: NOW,
-        history: lines([OLD, NOW].map(|t| hash(t.as_bytes())).to_vec()),
-        passages: lines(ever.map(|b| hash(b.as_bytes())).collect()),
+        now,
+        history: lines(versions.iter().map(|t| hash(t.as_bytes())).collect()),
+        passages: lines(first.iter().map(|(h, at)| format!("{h} {at}")).collect()),
         after: "",
     }]
+}
+
+fn texts() -> [Text; 1] {
+    texts_of(&[OLD, NOW], NOW)
+}
+
+fn undo_one(dir: &Path) -> Undone {
+    let mut undone = undo_of(&texts(), dir, false).unwrap();
+    assert_eq!(undone.len(), 1);
+    undone.remove(0)
 }
 
 fn files(dir: &Path) -> BTreeMap<String, String> {
@@ -62,10 +76,9 @@ fn an_edited_copy_is_told_part_by_part() {
     let merging = Some("## Merging");
     assert!(split.theirs.iter().all(|p| p.under.as_deref() == merging));
     assert_eq!(split.programs, 3, "rewrapped words are the same words");
-    assert_eq!(
-        of(&split.lacks),
-        ["New words.", "- One.", "Look at the disk."]
-    );
+    // The copy is of the first version: what the second brought was never taken out of it.
+    assert_eq!(of(&split.gone), ["- One."]);
+    assert_eq!(of(&split.newer), ["New words.", "Look at the disk."]);
 }
 
 #[test]
@@ -98,14 +111,14 @@ fn a_take_moves_the_persons_parts_and_an_undo_brings_the_old_files_back() {
     // A second one finds nothing, and does not lose the way back.
     assert_eq!(go(dir, false), None);
     assert_eq!(files(dir), now);
-    let undone = undo_of(&texts(), dir).unwrap().unwrap();
+    let undone = undo_one(dir);
     assert_eq!(undone.back, ["coordinator.md"]);
     assert!(!undone.rules_stay && undone.edited.is_empty());
     let mut back = files(dir);
     let kept = back.remove("coordinator.md.before-1");
     assert_eq!(kept.as_deref(), Some(EDITED));
     assert_eq!(back, before);
-    assert_eq!(undo_of(&texts(), dir).unwrap(), None);
+    assert!(undo_of(&texts(), dir, false).unwrap().is_empty());
 }
 
 #[test]
@@ -139,9 +152,9 @@ fn a_take_that_died_is_taken_back_by_the_next_one() {
     let dir = dir.path();
     go(dir, false).unwrap();
     let whole = files(dir);
-    let mut half = record(dir).unwrap().unwrap();
-    half.phase = Phase::Taking;
-    write_record(dir, &half).unwrap();
+    let mut half = takes(dir).unwrap();
+    half[0].phase = Phase::Taking;
+    write_takes(dir, &half).unwrap();
     std::fs::write(dir.join("coordinator.md"), EDITED).unwrap();
     assert!(unfinished(dir));
     assert_eq!(go(dir, false).unwrap().parts, 3);
@@ -150,6 +163,7 @@ fn a_take_that_died_is_taken_back_by_the_next_one() {
 
 #[test]
 fn what_is_left_out_stays_out_and_what_protects_the_person_does_not() {
+    // "New words" came with the second version, so the copy is as new as that.
     let dir = dir_with("# Fleet\n\nNew words.\n\n## Merging\n\n- Two.\n");
     let dir = dir.path();
     let took = go(dir, true).unwrap();
@@ -159,7 +173,7 @@ fn what_is_left_out_stays_out_and_what_protects_the_person_does_not() {
     for (words, stays) in [("- One.", false), ("disk", false), ("Never round", true)] {
         assert_eq!(force.contains(words), stays, "{words}:\n{force}");
     }
-    undo_of(&texts(), dir).unwrap().unwrap();
+    undo_one(dir);
     assert!(marked(dir, "coordinator.md").unwrap().is_empty());
 }
 
@@ -171,7 +185,7 @@ fn an_undo_keeps_what_was_written_since() {
     std::fs::write(dir.join("coordinator.md"), "my new file\n").unwrap();
     let rules = files(dir)[RULES].replace("a Friday", "any Friday");
     std::fs::write(dir.join(RULES), &rules).unwrap();
-    assert!(undo_of(&texts(), dir).unwrap().unwrap().rules_stay);
+    assert!(undo_one(dir).rules_stay);
     let now = files(dir);
     assert_eq!(now["coordinator.md"], EDITED);
     assert_eq!(now["coordinator.md.before-undo"], "my new file\n");
@@ -188,12 +202,12 @@ fn a_newer_field_is_read_over_and_an_unreadable_file_stops_with_nothing_changed(
     ] {
         let dir = dir_with(EDITED);
         let dir = dir.path();
-        go(dir, true).unwrap();
+        assert_eq!(go(dir, true).unwrap().left_out, 1);
         let whole = files(dir)[file].clone();
-        for bad in ["{", "{\"phase\": \"a later one\", \"copies\": {}}"] {
+        for bad in ["{", "{\"takes\": [{\"phase\": \"a later one\"}]}"] {
             std::fs::write(dir.join(file), bad).unwrap();
             let before = files(dir);
-            let undone = undo_of(&texts(), dir).unwrap_err();
+            let undone = undo_of(&texts(), dir, false).unwrap_err();
             assert!(format!("{undone:#}").contains(file), "{undone:#}");
             std::fs::write(dir.join("coordinator.md"), EDITED).unwrap();
             let took = take_of(&texts(), dir, "2", None, &mut |_| Ok(())).unwrap_err();
@@ -204,7 +218,128 @@ fn a_newer_field_is_read_over_and_an_unreadable_file_stops_with_nothing_changed(
         }
         let newer = whole.replacen(field, &format!("\"newer\": 1, {field}"), 1);
         std::fs::write(dir.join(file), newer).unwrap();
-        assert!(undo_of(&texts(), dir).unwrap().is_some(), "{file}");
+        assert!(!undo_of(&texts(), dir, false).unwrap().is_empty(), "{file}");
         assert_eq!(files(dir)["coordinator.md"], EDITED);
     }
+}
+
+/// Two takes: each is undone by itself, and all of them by one command.
+#[test]
+fn each_take_is_kept_until_it_is_undone() {
+    let dir = dir_with(EDITED);
+    let dir = dir.path();
+    std::fs::write(dir.join(RULES), OURS).unwrap();
+    let second = NOW.replace(
+        "Look at the disk.",
+        "Look at the disk.\n\nAnd at the clock.",
+    );
+    let twice = || {
+        go(dir, false).unwrap();
+        std::fs::write(dir.join("coordinator.md"), &second).unwrap();
+        assert_eq!(go(dir, false).unwrap().parts, 1);
+        assert!(files(dir)[RULES].contains("a Friday") && files(dir)[RULES].contains("the clock"));
+    };
+    twice();
+    let undone = undo_one(dir);
+    assert_eq!((undone.back.len(), undone.earlier), (1, 1));
+    assert_eq!(files(dir)["coordinator.md"], second);
+    assert!(files(dir)[RULES].contains("a Friday") && !files(dir)[RULES].contains("the clock"));
+    let undone = undo_one(dir);
+    assert_eq!(undone.earlier, 0);
+    assert_eq!(files(dir)["coordinator.md"], EDITED);
+    assert_eq!(files(dir)[RULES], OURS);
+
+    twice();
+    let undone = undo_of(&texts(), dir, true).unwrap();
+    assert_eq!(undone.len(), 2);
+    let now = files(dir);
+    assert_eq!(
+        (&now["coordinator.md"], &now[RULES]),
+        (&EDITED.into(), &OURS.into())
+    );
+    // What was written between the two is in neither of those files, so its place is named.
+    let (_, kept) = &undone[1].edited[0];
+    assert_eq!(now[kept], second);
+
+    // One old file is gone: not even the newer take is undone.
+    twice();
+    let first = takes(dir).unwrap()[0].copies["coordinator.md"].clone();
+    std::fs::remove_file(dir.join(&first)).unwrap();
+    let before = files(dir);
+    let e = undo_of(&texts(), dir, true).unwrap_err();
+    assert!(e.to_string().contains(&first), "{e:#}");
+    assert_eq!(files(dir), before);
+}
+
+/// The person sees what stays out, and what an edit since put in force again.
+#[test]
+fn what_was_left_out_is_named_and_is_in_force_again_in_an_edited_copy() {
+    let dir = dir_with("# Fleet\n\nNew words.\n\n## Merging\n\n- Two.\n");
+    let dir = dir.path();
+    let said = || left_out_parts_of(&texts(), dir, "coordinator.md").unwrap();
+    assert!(said().out.is_empty() && said().on.is_empty());
+    go(dir, true).unwrap();
+    assert_eq!(of(&said().out), ["- One.", "Look at the disk."]);
+    assert_eq!(said().on, ["now"]);
+    assert!(said().again.is_empty());
+    // The whole text stands in the file: with a line more it is an edited copy, all in force.
+    std::fs::write(dir.join("coordinator.md"), format!("{NOW}\nMine.\n")).unwrap();
+    assert!(said().out.is_empty());
+    assert_eq!(of(&said().again), ["- One.", "Look at the disk."]);
+    go(dir, false).unwrap();
+    assert_eq!(said().out.len(), 2, "after a take they stay out again");
+}
+
+/// People keep these files in a repository of their own and link to them.
+#[test]
+fn a_file_that_is_a_link_stays_one_and_its_own_file_is_changed() {
+    let own = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let own_file = |name: &str| std::fs::read_to_string(own.path().join(name)).unwrap();
+    for (name, text) in [("coordinator.md", EDITED), (RULES, OURS)] {
+        std::fs::write(own.path().join(name), text).unwrap();
+        std::os::unix::fs::symlink(own.path().join(name), dir.join(name)).unwrap();
+    }
+    let links = || {
+        ["coordinator.md", RULES].iter().all(|name| {
+            std::fs::symlink_metadata(dir.join(name))
+                .unwrap()
+                .is_symlink()
+        })
+    };
+    go(dir, false).unwrap();
+    assert!(links());
+    assert_eq!(own_file("coordinator.md"), NOW);
+    assert!(own_file(RULES).starts_with(OURS) && own_file(RULES).contains("a Friday"));
+    undo_one(dir);
+    assert!(links());
+    assert_eq!(own_file("coordinator.md"), EDITED);
+    assert_eq!(own_file(RULES), OURS);
+
+    // A link to nothing: the parts would land beside the person's own file.
+    std::fs::remove_file(own.path().join(RULES)).unwrap();
+    let e = take_of(&texts(), dir, "1", None, &mut |_| Ok(())).unwrap_err();
+    assert!(format!("{e:#}").contains("nothing was taken"), "{e:#}");
+    assert!(links());
+    assert_eq!(own_file("coordinator.md"), EDITED);
+}
+
+/// After an update the old text is read until the host renews it.
+#[test]
+fn what_was_left_out_stays_out_of_an_older_text_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coordinator.md");
+    let passage = "Look at the disk.";
+    let mark = |text: &str| {
+        let mark = serde_json::json!({"coordinator.md": [{"passage": hash(text.as_bytes()),
+            "why": "w", "by": "b", "at": "now"}]});
+        std::fs::write(left_out_path(dir.path()), mark.to_string()).unwrap();
+    };
+    mark(passage);
+    let [text] = texts_of(&[NOW, OLD], OLD);
+    assert!(!in_force_of(&[text], &path, NOW.into()).contains(passage));
+    let [text] = texts();
+    let edited = format!("{NOW}\nMine.\n");
+    assert_eq!(in_force_of(&[text], &path, edited.clone()), edited);
 }

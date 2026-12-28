@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::hub::{FNV_START, fnv1a};
 
 mod take;
-pub use take::{By, Passage, Split, Took, Undone, in_force, splits, take, undo, unfinished};
+pub use take::{
+    By, LeftOutParts, Passage, Split, Took, Undone, in_force, left_out_parts, splits, take, undo,
+    unfinished,
+};
 
 /// The program's own texts, of which `init` writes the copies.
 pub(crate) const BRIEF: &str = include_str!("../docs/brief.example.md");
@@ -24,7 +27,8 @@ struct Text {
     now: &'static str,
     history: &'static str,
     /// The hash of each passage of all those versions, headings too: what an edited copy has
-    /// beside them is its person's (`scripts/shipped-passages.py`).
+    /// beside them is its person's (`scripts/shipped-passages.py`). After each stands the first
+    /// version that had it, as its line in `history`.
     passages: &'static str,
     /// What brings a new copy into use.
     after: &'static str,
@@ -69,6 +73,16 @@ pub struct Stale {
 
 fn hash(text: &[u8]) -> String {
     format!("{:016x}", fnv1a(FNV_START, text))
+}
+
+impl Text {
+    /// Each passage ever shipped, by its hash, and the first version that had it.
+    fn first_versions(&self) -> BTreeMap<String, usize> {
+        let lines = self.passages.lines().filter_map(|l| l.split_once(' '));
+        lines
+            .filter_map(|(passage, at)| Some((passage.to_string(), at.parse().ok()?)))
+            .collect()
+    }
 }
 
 /// One paragraph, heading or list item of a text.
@@ -244,6 +258,22 @@ pub fn leave_out(dir: &Path, name: &str, why: &str, by: &str, at: &str) -> Resul
     Ok(new)
 }
 
+/// Puts `text` in the place of the file at `path`, through a file beside it and a rename: a
+/// reader finds the old text or the new one. Of a link, the file it points to is replaced and
+/// the link stays: people keep these files in a repository of their own.
+fn replace(path: &Path, text: &str) -> Result<()> {
+    let at = match std::fs::symlink_metadata(path) {
+        Ok(there) if there.is_symlink() => std::fs::canonicalize(path)
+            .with_context(|| format!("{} is a link to a file that is not there", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+    let mut tmp = at.as_os_str().to_owned();
+    tmp.push(".new-text");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &at).with_context(|| format!("replace {}", at.display()))
+}
+
 /// Writes the present text over each copy in `dir` that is byte for byte a text once shipped,
 /// so that nothing of the person's is in it (#2823), and returns one line for each.
 pub fn renew(dir: &Path) -> Vec<String> {
@@ -259,16 +289,14 @@ fn renew_of(texts: &[Text], dir: &Path) -> Vec<String> {
         let Some(text) = texts.iter().find(|t| t.name == copy.name) else {
             continue;
         };
-        let tmp = copy.path.with_extension("renewing");
-        let written =
-            std::fs::write(&tmp, text.now).and_then(|()| std::fs::rename(&tmp, &copy.path));
+        let written = replace(&copy.path, text.now);
         out.push(match written {
             Ok(()) => format!(
                 "{} was never edited: renewed to this program's text; {}",
                 copy.path.display(),
                 copy.after
             ),
-            Err(e) => format!("{} was not renewed: {e}", copy.path.display()),
+            Err(e) => format!("{} was not renewed: {e:#}", copy.path.display()),
         });
     }
     out
@@ -425,9 +453,14 @@ mod tests {
     #[test]
     fn each_passage_of_a_shipped_text_is_listed() {
         for text in &TEXTS {
-            let mut all: BTreeSet<String> = text.passages.lines().map(String::from).collect();
+            let mut all = text.first_versions();
             let had = all.len();
-            all.extend(blocks(text.now).iter().map(|b| hash(b.as_bytes())));
+            // The history may get its line of today in this same run.
+            let now = hash(text.now.as_bytes());
+            let at = text.history.lines().take_while(|l| **l != now).count() + 1;
+            for block in blocks(text.now) {
+                all.entry(hash(block.as_bytes())).or_insert(at);
+            }
             if all.len() == had {
                 continue;
             }
@@ -441,7 +474,7 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR"),
                 text.name
             );
-            let lines: String = all.iter().map(|l| format!("{l}\n")).collect();
+            let lines: String = all.iter().map(|(l, at)| format!("{l} {at}\n")).collect();
             std::fs::write(file, lines).unwrap();
         }
     }
@@ -563,6 +596,25 @@ mod tests {
         assert_eq!(lines[1].1, Some(true));
         std::fs::remove_file(dir.path().join("brief.md")).unwrap();
         assert_eq!(copies(dir.path())[0].1, None);
+    }
+
+    #[test]
+    fn a_renewed_copy_that_is_a_link_stays_one() {
+        let history: &'static str = Box::leak(hash(b"old\n").into_boxed_str());
+        let texts = [Text {
+            name: "brief.md",
+            now: "new\n",
+            history,
+            passages: "",
+            after: "",
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let (own, link) = (dir.path().join("own.md"), dir.path().join("brief.md"));
+        std::fs::write(&own, "old\n").unwrap();
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert_eq!(renew_of(&texts, dir.path()).len(), 1);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "new\n");
     }
 
     #[test]

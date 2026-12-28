@@ -3,7 +3,7 @@
 
 `agent-fleet rules` tells by them which part of an edited copy is the program's (#2823). Made once,
 in a clone that still has every version, and committed: neither the program nor a test needs the
-branches. A version counts only when its bytes have a hash of docs/shipped/*.history. Later texts
+branches. Beside each hash stands the first version that had it, counted from 1 in the history. A version counts only when its bytes have a hash of docs/shipped/*.history. Later texts
 add their passages by `AGENT_FLEET_SHIPPED_APPEND=1 cargo test shipped`; no line is ever taken out.
 Usage: scripts/shipped-passages.py, in the clone's root.
 """
@@ -55,12 +55,16 @@ for name, path in TEXTS.items():
     for digest in wanted:
         if digest not in found:
             print(f"{name} {digest}: NOT FOUND, its passages count as the person's")
-    passages = {fnv1a(b.encode()) for body in found.values() for b in blocks(body.decode())}
+    passages = {}
+    for at, digest in enumerate(wanted, 1):
+        for b in blocks(found.get(digest, b"").decode()):
+            passages.setdefault(fnv1a(b.encode()), at)
     out = f"docs/shipped/{name}.passages"
     try:
-        passages |= set(open(out).read().split())
+        for line in open(out):
+            passages.setdefault(line.split()[0], int(line.split()[1]))
     except FileNotFoundError:
         pass
     with open(out, "w") as f:
-        f.writelines(f"{p}\n" for p in sorted(passages))
+        f.writelines(f"{p} {at}\n" for p, at in sorted(passages.items()))
     print(f"{out}: {len(passages)} passages of {len(found)} of {len(wanted)} versions")

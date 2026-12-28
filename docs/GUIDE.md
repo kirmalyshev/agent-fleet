@@ -147,7 +147,8 @@ coordinator hears of it once for each new text.
 agent-fleet rules                      # what of each copy is yours, and what it lacks; only looks
 agent-fleet rules --take               # your parts move to rules.md, the copies are the program's
 agent-fleet rules --take --leave-out   # the same, and what your copy lacks stays out for good
-agent-fleet rules --undo               # your old files are back
+agent-fleet rules --undo               # the files before the newest --take are back
+agent-fleet rules --undo --all         # those before the first one
 ```
 
 A part that was ever in a text of the program is the program's; every other one is yours and
@@ -158,12 +159,14 @@ yours counts: read them against `agent-fleet rules --show coordinator --new`. Ev
 the coordinator alone.
 
 Nothing is deleted: the old file is kept as `coordinator.md.before-<version>`. What stands under
-"Guards" and "Asking the human" cannot be left out. Agents started from then on have the new
+"Guards" and "Asking the human" cannot be left out, and neither can a part that is newer than your
+copy: you never took it out. `agent-fleet rules` lists what stays out, and since when. Edit such a
+copy again and it is in force as it stands, with those parts, until the next `--take`. Agents started from then on have the new
 rules, a lead after its next handover, the coordinator after `agent-fleet coordinator rotate`.
 Only a person or the coordinator runs `--take` and `--undo`.
 
-**Before you go back to an older version**, run `agent-fleet rules --undo` if you ran `--take`: an
-older program does not read `rules.md`, and your own rules would not count.
+**Before you go back to an older version**, run `agent-fleet rules --undo --all` if you ever ran
+`--take`: an older program does not read `rules.md`, and your own rules would not count.
 
 To keep an edited copy and hear no more of a passage it lacks on purpose:
 `agent-fleet doctor --left-out coordinator.md --why "…"` (or `brief.md`) lists each passage your

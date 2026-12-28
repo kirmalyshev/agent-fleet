@@ -2,6 +2,7 @@
 //! what the program's, the finished text of a role, and `--take`, `--leave-out` and `--undo`.
 //! `src/shipped/take.rs` does the work; here are its words.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +11,7 @@ use super::ctx::Ctx;
 use super::{Cmd, RoleName, remote_board};
 use crate::event::Level;
 use crate::roles::RULES;
-use crate::shipped::{self, By, Split, Took, Undone, in_fleet};
+use crate::shipped::{self, By, LeftOutParts, Passage, Split, Took, Undone, in_fleet};
 
 pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
     let Cmd::Rules {
@@ -20,6 +21,7 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
         take,
         leave_out,
         undo,
+        all,
     } = &ctx.cli.cmd
     else {
         unreachable!("only for `rules`")
@@ -28,13 +30,21 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<()> {
     let dir = crate::fleet_config::machine_dir(instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let said = if *take || *undo {
-        if remote_board::fleet_agent_here(ctx).await? {
+        let agent = remote_board::fleet_agent_here(ctx).await.with_context(|| {
+            format!(
+                "nothing was changed: this may be an agent's place, and only the hub can tell. If \
+                 the hub is down, start it (`{}`); else run this in a terminal outside the \
+                 fleet's panes",
+                in_fleet("agent-fleet setup", instance)
+            )
+        })?;
+        if agent {
             bail!(
                 "only a person or the coordinator changes the rules of this fleet's agents, ask them"
             );
         }
         if *undo {
-            undone(shipped::undo(&dir)?, instance)
+            undone(&shipped::undo(&dir, *all)?, instance)
         } else {
             let who = match ctx.me().await {
                 Ok(me) => me.id,
@@ -93,6 +103,9 @@ fn look(dir: &Path, instance: &str) -> Result<String> {
             (None, Some(_)) => "never edited: the program renews it by itself\n".to_string(),
         };
         out.push_str(&format!("  {name:<16} {said}"));
+        if edited.is_some() {
+            out.push_str(&left_out(&shipped::left_out_parts(dir, name)?, dir));
+        }
     }
     if !splits.is_empty() {
         // One empty line, also after a list that ended with one.
@@ -140,9 +153,74 @@ fn look(dir: &Path, instance: &str) -> Result<String> {
     Ok(out)
 }
 
+/// The parts of one list, numbered, each with the heading it stands under.
+fn list(parts: &[Passage]) -> String {
+    let mut out = String::from("\n");
+    for (i, part) in parts.iter().enumerate() {
+        let n = i + 1;
+        let mut lines = Vec::new();
+        if let Some(heading) = &part.under {
+            let name = heading.trim_start_matches('#').trim();
+            lines.push(match part.protects() {
+                true => format!("under \"{name}\", which protects you: it always comes back"),
+                false => format!("under \"{name}\""),
+            });
+        }
+        lines.extend(part.text.lines().map(String::from));
+        for (at, line) in lines.iter().enumerate() {
+            let number = if at == 0 {
+                n.to_string()
+            } else {
+                String::new()
+            };
+            out.push_str(format!("{number:>5}  {line}").trim_end());
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// Where the second and later lines on one copy begin.
+const GAP: &str = "                   ";
+
+/// What its person left out of one text for good, and what of that is in force all the same.
+fn left_out(parts: &LeftOutParts, dir: &Path) -> String {
+    let on = parts.on.join(", ");
+    let mut out = String::new();
+    if !parts.out.is_empty() {
+        let said = count(
+            parts.out.len(),
+            "1 part of the program's text stays out, as you said on",
+            "{} parts of the program's text stay out, as you said on",
+        );
+        out.push_str(&format!("{GAP}{said}\n{GAP}{on}:\n{}", list(&parts.out)));
+    }
+    if !parts.again.is_empty() {
+        let said = count(
+            parts.again.len(),
+            "1 part that you left out is in force again, as it stands\n@in your edited copy. \
+             After --take it stays out again:",
+            "{} parts that you left out are in force again, as they stand\n@in your edited \
+             copy. After --take they stay out again:",
+        );
+        out.push_str(&format!(
+            "{GAP}{}\n{}",
+            said.replace('@', GAP),
+            list(&parts.again)
+        ));
+    }
+    if !out.is_empty() {
+        out.push_str(&format!(
+            "{GAP}To have what you left out back, delete the list of it:\n{GAP}{}\n",
+            dir.join("shipped-left-out.json").display()
+        ));
+    }
+    out
+}
+
 /// One edited copy: what is the program's, what the person's, and what it lacks.
 fn edited_copy(split: &Split) -> String {
-    let gap = " ".repeat(19);
     let mut out = format!(
         "edited. {}\n",
         count(
@@ -151,52 +229,36 @@ fn edited_copy(split: &Split) -> String {
             "{} parts are the program's and are renewed."
         )
     );
-    let list = |out: &mut String, parts: &[shipped::Passage]| {
-        out.push('\n');
-        for (i, part) in parts.iter().enumerate() {
-            let n = i + 1;
-            let mut lines = Vec::new();
-            if let Some(heading) = &part.under {
-                let name = heading.trim_start_matches('#').trim();
-                lines.push(match part.protects() {
-                    true => format!("under \"{name}\", which protects you: it always comes back"),
-                    false => format!("under \"{name}\""),
-                });
-            }
-            lines.extend(part.text.lines().map(String::from));
-            for (at, line) in lines.iter().enumerate() {
-                let number = if at == 0 {
-                    n.to_string()
-                } else {
-                    String::new()
-                };
-                out.push_str(format!("{number:>5}  {line}").trim_end());
-                out.push('\n');
-            }
-        }
-        out.push('\n');
-    };
     if split.theirs.is_empty() {
-        out.push_str(&format!("{gap}No part of it is yours alone.\n"));
+        out.push_str(&format!("{GAP}No part of it is yours alone.\n"));
     } else {
         let said = count(
             split.theirs.len(),
             "1 part is yours and moves to rules.md, word for word:",
             "{} parts are yours and move to rules.md, word for word:",
         );
-        out.push_str(&format!("{gap}{said}\n"));
-        list(&mut out, &split.theirs);
+        out.push_str(&format!("{GAP}{said}\n"));
+        out.push_str(&list(&split.theirs));
     }
-    if !split.lacks.is_empty() {
+    if !split.gone.is_empty() {
         let said = count(
-            split.lacks.len(),
+            split.gone.len(),
             "1 part of the program's text is not in your copy. It comes\n@back, unless you say \
              that you left it out:",
-            "{} parts of the program's text are not in your copy. They come\n@back, unless you say \
-             that you left them out:",
+            "{} parts of the program's text are not in your copy. They come\n@back, unless you \
+             say that you left them out:",
         );
-        out.push_str(&format!("{gap}{}\n", said.replace('@', &gap)));
-        list(&mut out, &split.lacks);
+        out.push_str(&format!("{GAP}{}\n", said.replace('@', GAP)));
+        out.push_str(&list(&split.gone));
+    }
+    if !split.newer.is_empty() {
+        let said = count(
+            split.newer.len(),
+            "1 part is new since your copy. It comes in any case:",
+            "{} parts are new since your copy. They come in any case:",
+        );
+        out.push_str(&format!("{GAP}{said}\n"));
+        out.push_str(&list(&split.newer));
     }
     out
 }
@@ -236,32 +298,47 @@ fn took(took: Option<Took>, dir: &Path, instance: &str) -> String {
     }
     out.push_str(&from_when("the new rules", instance));
     out.push_str(&format!(
-        "To go back, also before you return to an older version: {}\n",
-        in_fleet("agent-fleet rules --undo", instance)
+        "To go back: {}\nBefore you return to an older version: {}\n",
+        in_fleet("agent-fleet rules --undo", instance),
+        in_fleet("agent-fleet rules --undo --all", instance)
     ));
     out
 }
 
-fn undone(undone: Option<Undone>, instance: &str) -> String {
-    let Some(undone) = undone else {
+/// What each undone take gave back, the newest first.
+fn undone(undone: &[Undone], instance: &str) -> String {
+    let Some(last) = undone.last() else {
         return "Nothing to undo: no --take was done here.\n".to_string();
     };
     let mut out = String::new();
-    for name in &undone.back {
+    // Of several, only the oldest file of each name is in use now.
+    let back: BTreeSet<&String> = undone.iter().flat_map(|u| &u.back).collect();
+    for name in back {
         out.push_str(&format!("  ✓ {name} is your old file again\n"));
     }
-    for (name, kept) in &undone.edited {
+    for (name, kept) in undone.iter().flat_map(|u| &u.edited) {
         out.push_str(&format!(
-            "  ✓ what you changed in {name} since is kept: {kept}\n"
+            "  ! what you wrote into {name} after that is not in it. It is kept: {kept}\n"
         ));
     }
-    if undone.rules_stay {
+    if undone.iter().any(|u| u.rules_stay) {
         out.push_str(
             "  ! your parts in rules.md were changed since, so they stay there too. Take out \
              what\n    is there twice.\n",
         );
     }
     out.push_str(&from_when("the old rules again", instance));
+    if last.earlier > 0 {
+        let said = count(
+            last.earlier,
+            "an earlier --take still stands",
+            "{} earlier --takes still stand",
+        );
+        out.push_str(&format!(
+            "  ! {said}. To undo it all, as before you return to an older\n    version: {}\n",
+            in_fleet("agent-fleet rules --undo --all", instance)
+        ));
+    }
     out
 }
 
@@ -374,11 +451,11 @@ mod tests {
             "{said}"
         );
         assert!(took(None, dir, "default").starts_with("Nothing to take"));
-        let said = undone(shipped::undo(dir).unwrap(), "default");
+        let said = undone(&shipped::undo(dir, false).unwrap(), "default");
         assert!(
             said.starts_with("  ✓ coordinator.md is your old file again\n"),
             "{said}"
         );
-        assert!(undone(None, "default").starts_with("Nothing to undo"));
+        assert!(undone(&[], "default").starts_with("Nothing to undo"));
     }
 }

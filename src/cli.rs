@@ -302,9 +302,12 @@ pub(crate) enum Cmd {
         /// Leave out for good the parts of the program's text that your copy does not have.
         #[arg(long, requires = "take")]
         leave_out: bool,
-        /// Bring back the files the last `--take` replaced.
+        /// Bring back the files the newest `--take` replaced.
         #[arg(long, conflicts_with_all = ["show", "take"])]
         undo: bool,
+        /// Undo every `--take`, not only the newest: before you return to an older version.
+        #[arg(long, requires = "undo")]
+        all: bool,
     },
     /// What the next release would be: the newest commit of `origin/main` whose checks all
     /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It

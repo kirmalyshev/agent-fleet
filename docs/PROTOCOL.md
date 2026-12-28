@@ -4824,11 +4824,13 @@ and `rules --show <role>` prints a role's finished text.
 
 `rules --take` (a person or the coordinator) splits an edited copy into paragraphs, headings and
 list items. One whose words are in `docs/shipped/<name>.passages`, the hash of each that was ever
-shipped, is the program's; every other one goes to `rules.md`, word for word under its heading.
-The order of the writes: the old file as `<name>.before-<version>`, `rules-taken.json` with phase
-`taking`, `rules.md`, `shipped-left-out.json` (only with `--leave-out`), the copies, phase
+shipped and the first version that had it, is the program's; every other one goes to `rules.md`,
+word for word under its heading. A copy is as new as the newest passage in it: a part it lacks
+that came no later was taken out by its person, and only such a part `--leave-out` leaves out.
+The order of the writes: the old file as `<name>.before-<version>`, this take as the last in
+`rules-taken.json` with phase `taking`, `rules.md`, `shipped-left-out.json` (only with `--leave-out`), the copies, phase
 `taken`. A write that fails takes the rest back at once; a run that died is taken back by the
-next `--take` or `--undo`. A passage marked as left out is left out of an unedited copy when it is
+next `--take` or `--undo`. `--undo` undoes the newest take, `--undo --all` each of them. A passage marked as left out is left out of an unedited copy when it is
 read, unless it stands under "Guards" or "Asking the human".
 
 ### fleet.toml per key
