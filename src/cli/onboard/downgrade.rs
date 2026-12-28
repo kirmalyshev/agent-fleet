@@ -280,10 +280,18 @@ const COSTS: &str = "These settings stop counting as soon as they are out, on th
 fn report(f: &Found, applied: bool, instance: &str) -> String {
     let mut steps: Vec<String> = Vec::new();
     if f.rules {
-        steps.push(
-            "Run: agent-fleet rules --undo --all\n   an older release does not read rules.md"
-                .into(),
+        let mut s = String::from(
+            "Run: agent-fleet rules --undo --all\n   an older release does not read rules.md",
         );
+        // The undo puts the person's own file back, so nothing is said of the one that stands.
+        if let Some((file, _)) = &f.coordinator {
+            s += &format!(
+                "\n   After the undo, run `agent-fleet prepare-downgrade` again: it then says \
+                 whether {} needs a step.",
+                file.display()
+            );
+        }
+        steps.push(s);
     }
     if !f.gone.is_empty() && !applied {
         let mut s = String::from("Run: agent-fleet prepare-downgrade --apply\n");
@@ -342,6 +350,15 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
             }
         }
     }
+    if let Some((file, true)) = &f.coordinator
+        && !f.rules
+    {
+        out += &format!(
+            "{} is your own and names --estimate, which {OLDER} refuses: take that passage out, \
+             and keep the rest.\n",
+            file.display()
+        );
+    }
     let needed = !out.is_empty();
     // 0.1.10 reads the seat file and the services record as this version writes them.
     if f.chat || f.services {
@@ -362,24 +379,15 @@ fn report(f: &Found, applied: bool, instance: &str) -> String {
         out = format!("{FIRST}\n{out}");
     }
     // Only the older program can write its own text: a host of this one would write it again.
-    if let Some((file, edited)) = &f.coordinator {
-        out += &format!("After {OLDER} is installed:\n");
+    if let Some((file, false)) = &f.coordinator
+        && !f.rules
+    {
         let file = file.display();
-        match edited {
-            true => {
-                out += &format!(
-                    "  {file} is your own: look whether it names --estimate, which {OLDER} \
-                     refuses.\n"
-                );
-            }
-            false => {
-                out += &format!(
-                    "  {file} tells the coordinator to say --estimate, which {OLDER} refuses. \
-                     Run: mv '{file}' '{file}.newer'\n  Run: agent-fleet init\n     it writes \
-                     {OLDER}'s own text and keeps the other files\n"
-                );
-            }
-        }
+        out += &format!(
+            "After {OLDER} is installed:\n  {file} tells the coordinator to say --estimate, \
+             which {OLDER} refuses. Run: mv '{file}' '{file}.newer'\n  Run: agent-fleet init\n     \
+             it writes {OLDER}'s own text and keeps the other files\n"
+        );
     }
     if (needed || f.chat || f.services || f.coordinator.is_some()) && !applied {
         out += "Nothing is changed.\n";
@@ -605,7 +613,7 @@ kind = "claude"
             choices: merge_choices(FILE),
             chat: true,
             services: true,
-            rules: true,
+            rules: false,
             coordinator: Some(("/c/coordinator.md".into(), false)),
             repos: vec![
                 (
@@ -621,8 +629,7 @@ kind = "claude"
         };
         let said = report(&all, false, "default");
         let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
-        assert!(at("does not install") < at("rules --undo --all"));
-        assert!(at("rules --undo --all") < at("prepare-downgrade --apply"));
+        assert!(at("does not install") < at("prepare-downgrade --apply"));
         assert!(at("goes too") < at("0.1.10 and older refuse"));
         assert!(at("further than 0.1.10") < at("move --to herdr"));
         assert!(at("move --to herdr") < at("--no-service"));
@@ -635,7 +642,7 @@ kind = "claude"
         at("/t/fleet.toml: no profiles and rules of its own");
         assert!(said.ends_with("Nothing is changed.\n"));
         let other = report(&all, false, "dev");
-        for command in ["rules", "prepare-downgrade", "coordinator", "setup", "init"] {
+        for command in ["prepare-downgrade", "coordinator", "setup", "init"] {
             assert!(
                 other.contains(&format!("agent-fleet --instance dev {command}")),
                 "{command}: {other}"
@@ -679,6 +686,40 @@ kind = "claude"
             std::fs::write(&file, text).unwrap();
             assert_eq!(coordinator(dir.path()).map(|c| c.1), found);
         }
+    }
+
+    #[test]
+    fn a_take_to_undo_or_an_edited_text_moves_nothing_and_needs_no_older_program() {
+        let found = |rules, edited| Found {
+            file: "/c/fleet.toml".into(),
+            rules,
+            coordinator: Some(("/c/coordinator.md".into(), edited)),
+            ..Found::default()
+        };
+        for edited in [false, true] {
+            let said = report(&found(true, edited), false, "dev");
+            let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
+            assert!(
+                at("rules --undo --all")
+                    < at(
+                        "After the undo, run `agent-fleet --instance dev prepare-downgrade` again"
+                    )
+            );
+            for not in ["mv '", " init", "is installed", "is your own"] {
+                assert!(!said.contains(not), "{not}: {said}");
+            }
+        }
+        assert!(
+            report(&found(true, false), false, "dev")
+                .contains("agent-fleet --instance dev rules --undo --all")
+        );
+        let said = report(&found(false, true), false, "default");
+        assert!(said.contains("is your own and names --estimate"), "{said}");
+        assert!(!said.contains("nothing 0.1.10 refuses"), "{said}");
+        assert!(
+            !said.contains("is installed") && !said.contains("mv '"),
+            "{said}"
+        );
     }
 
     #[test]
