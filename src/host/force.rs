@@ -566,7 +566,8 @@ mod tests {
         let paths = crate::client::Paths {
             dir: dir.path().to_path_buf(),
         };
-        let sent = Utc::now();
+        // A turn lies between the two: a file written now can read older than a clock read now.
+        let sent = Utc::now() - Duration::seconds(1);
         let ask = "01J0000000000000000000000A";
         let bell = format!("[fleet host→lead] ROTATE rotate:claude-1: t (ack {ask})");
         let transcript = dir.path().join("t.jsonl");
