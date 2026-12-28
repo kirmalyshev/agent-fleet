@@ -7521,9 +7521,25 @@ mod tests {
     /// not); an unknown kind promises nothing.
     #[test]
     fn every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red() {
-        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`.
+        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`,
+        // in every file of src/, so a new maker is read too (#2823).
         let mut kinds = std::collections::BTreeSet::new();
-        for src in [include_str!("doctor.rs"), include_str!("main.rs")] {
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut sources = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("tests.rs")
+                {
+                    let src = std::fs::read_to_string(path).unwrap();
+                    let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                    sources.push(code.to_string());
+                }
+            }
+        }
+        for src in &sources {
             for (at, _) in src.match_indices("finding(") {
                 let rest = src[at + "finding(".len()..].trim_start();
                 if let Some(r) = rest.strip_prefix('"') {

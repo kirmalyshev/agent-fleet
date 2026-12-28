@@ -75,6 +75,8 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
             found
                 .iter()
                 .filter(|d| d.held.is_some() || d.note.is_some())
+                // Nothing is decided by `[decide]` yet, so nothing of it is held to settle.
+                .filter(|d| !d.key.starts_with("decide."))
                 .map(|d| {
                     // What settles it: a value in the machine's section is read before the
                     // repository's, so writing into the repository's changes nothing there.
@@ -93,6 +95,7 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
         );
     }
     out.extend(mode_findings(checkouts, machine));
+    out.extend(decide_findings(checkouts, machine));
     out
 }
 
@@ -138,6 +141,24 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
         own,
         unread,
     })
+}
+
+/// `[decide]` is read and nothing acts on it yet (#2823): who sets it is told so.
+fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+    let sets = |src: String| {
+        src.parse::<toml::Table>()
+            .is_ok_and(|t| t.contains_key("decide"))
+    };
+    let said = "[decide] has no effect in this release: who decides what stays as it is today";
+    let wide = std::fs::read_to_string(machine.join("fleet.toml")).is_ok_and(sets);
+    let mut out: Vec<Finding> = (wide.then(|| finding("fleet-rules", "decide", said.into())))
+        .into_iter()
+        .collect();
+    let theirs = checkouts
+        .iter()
+        .filter(|(_, dir)| on_base(dir).is_some_and(sets));
+    out.extend(theirs.map(|(repo, _)| finding("fleet-rules", repo, said.into())));
+    out
 }
 
 /// `merge-mode`: a `[merge] mode` this program does not know, and the repositories with none.
@@ -186,7 +207,40 @@ fn on_base(checkout: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_decide_table_is_said_to_have_no_effect() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(super::decide_findings(&Default::default(), d.path()).is_empty());
+        std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = 7\n").unwrap();
+        let found = super::decide_findings(&Default::default(), d.path());
+        assert!(found[0].detail.contains("has no effect"), "{found:?}");
+    }
+
     use super::*;
+
+    #[test]
+    fn a_held_decide_key_is_said_once_as_without_effect() {
+        let (machine, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(
+            machine.path().join("fleet.toml"),
+            "[decide]\ndeploy = \"you\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(repo.path().join(".agent-fleet")).unwrap();
+        let theirs =
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[decide]\ndeploy = \"lead\"\n";
+        std::fs::write(repo.path().join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        let checkouts = BTreeMap::from([("o/r".to_string(), repo.path().to_path_buf())]);
+        let found = held_rule_findings(&checkouts, machine.path());
+        assert!(
+            found.iter().all(|f| !f.detail.contains("settle")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f.detail.contains("no effect")),
+            "{found:?}"
+        );
+    }
 
     #[test]
     fn the_report_names_what_a_repositorys_file_gains_and_what_it_is_kept_from() {

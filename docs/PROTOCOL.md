@@ -231,6 +231,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds), standing? (bool: it holds from now on, not one case only; read, no writer yet, #2584) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
 |  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
 |  | `decision.restored` | (no fields) — the person takes the strike back | re = the `decision.struck` | human |
+|  | `decision.claimed` | words? — the person says of an answer a lead gave that the decision was theirs (#2823). Read, and it changes nothing; no writer yet | re = the answer's event | human |
 | red | `red.dismissed` | repo (`owner/repo`), workflow (its name), run (the failed run), reason. Folds only from the coordinator or a lead of that repository, with a reason. Up to that run the tick says nothing of that workflow's red or red night; a newer failure is told once. It holds or frees no merge. `agent-fleet dismiss-red <owner/repo> <workflow> <run> --reason <words>` writes it, after GitHub says that run is a failed one of that workflow on the default branch, of a push or a schedule; the reason is one line of at most 300 characters |  | agent |
 
 **Due tasks and the journal** (#2656). A task's due time is what the newest `task.due` left on it. From that time on, while the task is open, the hub looks once a minute and writes one `msg.sent` from the actor `hub`, kind `STILL-WAITING`, `ref` = the task, no `re`, for each whole day of 24 hours past the due time: not calendar days. It goes to the task's owner, also one whose task only its own end released; else (given up with `task.unassigned`, retired, gone for an hour, a person, a pane outside the fleet tree) to the task's lead; else to the coordinator; with none of them up, to nobody yet. One that is away for a shorter time, or starting, is waited for. A blocked task is rung too, with what blocks it. The task keeps the newest day rung and who heard it, read from these tells, so nobody hears a day twice, also after a restart or with a clock that stepped back; after a time with no hub, only the day it is by then is rung. A new due time, or another recipient, is another ring. A task that ends is rung no more and keeps its due time: reopened, it is due as before and rings at once. The journal is read off the log, newest first, by day (UTC), author, task or goal; it is not in the state, and it rings and wakes nobody.
@@ -1825,6 +1826,13 @@ It picks who goes next and stops nothing that runs.
 A standing reviewer handed a new sha reads only the delta (`review.handoff`). A reviewer started
 cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
 `git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
+
+## Who decides what, in fleet.toml
+
+`[decide]` with `user_sees`, `deploy`, `test_server` and `code`, each `"you"` or `"lead"`: read in
+the machine's and a repository's file, per key, and without effect in this release (`doctor` says
+so). A repository's file cannot make `"lead"` of what the machine's says `"you"` of. An unknown
+word or key loads.
 
 ## What a repository adds to the check
 
