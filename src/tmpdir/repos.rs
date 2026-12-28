@@ -456,12 +456,19 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let (t, dir, _) = with_clone("box/r");
         let other = std::fs::metadata(t.path()).unwrap().uid() + 1;
+        // Entered but not listed: the look for `.git` answers there, so only the listing fails.
+        let unlisted = dir.join("ear");
+        std::fs::create_dir(&unlisted).unwrap();
         for owner in [None, Some(other)] {
+            set_mode(&unlisted, 0o300);
             set_mode(&dir.join("box"), 0);
             let seen = find_with(&dir, owner);
             let mode = std::fs::metadata(dir.join("box")).unwrap().mode() & 0o777;
             set_mode(&dir.join("box"), 0o700);
-            assert_eq!(seen.unread, [dir.join("box")], "{owner:?}");
+            set_mode(&unlisted, 0o700);
+            let mut unread = seen.unread;
+            unread.sort();
+            assert_eq!(unread, [dir.join("box"), unlisted.clone()], "{owner:?}");
             assert_eq!(mode, 0, "{owner:?}");
         }
     }

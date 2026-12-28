@@ -299,7 +299,8 @@ async fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
         Ok(why) => return why,
         Err(e) => return Some(format!("the PR lookup ended: {e}")),
     }
-    // The lookup can take 80 s: what arrived meanwhile is read after it.
+    // The lookup can take 115 s with one remote, 20 s more per further one, and `gh` may
+    // queue: what arrived meanwhile is read after it.
     match host.view() {
         Ok(v) => void(&v.state, id),
         Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
