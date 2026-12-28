@@ -869,7 +869,17 @@ mod tests {
             "decision.noted",
             "decision.struck",
             "decision.restored",
+            "decision.claimed",
             "said.kept",
+            "lead.project",
+            "goal.checked",
+            "goal.linked",
+            "project.ordered",
+            "task.linked",
+            "proposal.made",
+            "proposal.accepted",
+            "proposal.declined",
+            "proposal.ended",
         ];
         let source = include_str!("../event.rs");
         let body = &source[source.find("pub fn type_name(&self)").unwrap()..];

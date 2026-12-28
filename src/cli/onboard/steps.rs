@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::chat::{self, Offer};
+use super::closing;
 mod migrate;
 
 use super::last_words;
@@ -18,6 +19,7 @@ use super::made::{
     Made, MadePane, Now, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
 };
+use super::merge_mode;
 use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
@@ -52,6 +54,8 @@ pub(crate) struct Answers {
     pub session: Option<String>,
     pub port: Option<u16>,
     pub agreed: Vec<Agreed>,
+    /// Who says yes to a merge: a word of `merge_mode`.
+    pub merges: Option<String>,
     pub service: bool,
     /// Move the hub and the host back into panes.
     pub no_service: bool,
@@ -999,8 +1003,9 @@ fn drop_yes(args: &mut Vec<String>, yes: Agreed) {
     }
 }
 
-/// This call, to be run again from anywhere, with every choice it was given.
-fn same_command(instance: &str, data: &Path) -> String {
+/// This call, to be run again from anywhere, with every choice it was given. `merges`: the one
+/// a person made at the question, which no file has yet.
+fn same_command(instance: &str, data: &Path, merges: Option<&str>) -> String {
     let mut args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -1008,7 +1013,15 @@ fn same_command(instance: &str, data: &Path) -> String {
     if run::said_yes(data, Agreed::WorkWithoutAsking).unwrap_or(false) {
         drop_yes(&mut args, Agreed::WorkWithoutAsking);
     }
+    with_merges(&mut args, merges);
     in_this_folder(&with_instance(args, instance))
+}
+
+fn with_merges(args: &mut Vec<String>, chosen: Option<&str>) {
+    let given = |a: &String| a == "--merges" || a.starts_with("--merges=");
+    if let Some(word) = chosen.filter(|_| !args.iter().any(given)) {
+        args.extend(["--merges".into(), word.into()]);
+    }
 }
 
 fn with_instance(mut args: Vec<String>, instance: &str) -> Vec<String> {
@@ -1035,6 +1048,7 @@ fn trust_first(
     data: &Path,
     choice: &Choice,
     instance: &str,
+    merges: Option<&str>,
     person: bool,
 ) -> Result<()> {
     if !claude_setup(choice.program) {
@@ -1064,7 +1078,7 @@ fn trust_first(
         return Err(Halt::before_anything(
             "setup has started nothing yet",
             next.join("\n"),
-            same_command(instance, data),
+            same_command(instance, data, merges),
         ));
     }
     let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
@@ -1086,7 +1100,7 @@ fn trust_first(
     Err(Halt::before_anything(
         "setup has started nothing yet",
         next.join("\n"),
-        same_command(instance, data),
+        same_command(instance, data, merges),
     ))
 }
 
@@ -1212,6 +1226,9 @@ fn before_a_new_fleet(
                 false => Agreed::CoordinatorInHerdr,
             });
         }
+        while crate::writers::WRITERS_ON && answers.merges.is_none() {
+            answers.merges = merge_mode::picked(&ask(merge_mode::QUESTION, "1")?).map(String::from);
+        }
         return Ok(());
     }
     let unasked = !said(Agreed::WorkWithoutAsking)?;
@@ -1256,6 +1273,7 @@ fn before_a_new_fleet(
         unasked,
         choice: (offer == Offer::Chat).then(|| herdr_command(session)),
         closed: offer == Offer::Closed,
+        merges: crate::writers::WRITERS_ON && answers.merges.is_none(),
         services: may_serve.then_some(match kind {
             MuxKind::Tmux => "the hub, the host and tmux's server",
             _ => "the hub and the host",
@@ -1437,7 +1455,7 @@ fn again(ctx: &Ctx) -> Result<last_words::Again> {
     let outright = std::env::var_os("AGENT_FLEET_HUB").is_some()
         || args.iter().any(|a| a == "--hub" || a.starts_with("--hub="));
     Ok(last_words::Again {
-        same: same_command(instance, &ctx.paths.dir),
+        same: same_command(instance, &ctx.paths.dir, None),
         args: with_instance(args, instance),
         words: in_this_folder,
         port_stays: outright || host_runs(&ctx.paths.dir)?,
@@ -2139,6 +2157,8 @@ async fn coordinator(
                                 "root-coordinator",
                                 "--profile",
                                 &profile,
+                                "--reason",
+                                "the coordinator's profile, chosen at setup",
                                 "--as",
                                 &me,
                             ],
@@ -2405,7 +2425,11 @@ async fn steps(
     if new && answers.agreed.contains(&Agreed::Services) {
         answers.service = true;
     }
+    if let Some(word) = answers.merges.as_deref().filter(|_| !new) {
+        merge_mode::persons_alone(ctx, word).await?;
+    }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
+        merge_mode::not_with_a_move(answers.merges.as_deref())?;
         migrate::run(ctx, dir, kind, &answers, person).await?;
         say_limits(ctx);
         let coordinator = coordinator_program(ctx).await;
@@ -2459,6 +2483,9 @@ async fn steps(
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
+    if new {
+        run::note_first_end(&ctx.paths.dir, true)?;
+    }
     journal.agreed(&answers.agreed)?;
     // A step that needs a yes has asked for it above.
     journal.reached(Step::Agreed)?;
@@ -2469,10 +2496,20 @@ async fn steps(
         .and_then(|p| p.program)
         .is_some_and(|p| p.alive());
     if !coordinated && !in_pane {
-        trust_first(dir, &ctx.paths.dir, &choice, &ctx.cli.instance, person)?;
+        let merges = answers.merges.as_deref();
+        trust_first(
+            dir,
+            &ctx.paths.dir,
+            &choice,
+            &ctx.cli.instance,
+            merges,
+            person,
+        )?;
     }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
+    let merges = answers.merges.as_deref();
+    let merge_mode = merge_mode::write(dir, merges, new)?;
     let new: Vec<PathBuf> = written
         .into_iter()
         .filter_map(|(file, wrote)| wrote.then_some(file))
@@ -2541,6 +2578,28 @@ async fn steps(
     };
     let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
     say_limits(ctx);
+    let repos = fleet_config::registered(dir)?;
+    let checkout = repos
+        .get(&slug)
+        .context("the repository is not connected")?;
+    let (now, here) = (self::state(ctx).await, ctx.host_name());
+    let about = merge_mode::About {
+        dir,
+        repo: &slug,
+        checkout,
+        state: now.as_ref(),
+        here: &here,
+    };
+    for line in merge_mode::said(merge_mode, &about) {
+        say(line);
+    }
+    if let Some(line) = closing::unproven(dir, &slug).await {
+        say(line);
+    }
+    let first_end = run::first_end_due(&ctx.paths.dir)?;
+    if first_end {
+        say(closing::own_rules(dir));
+    }
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
@@ -2580,11 +2639,11 @@ async fn steps(
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
     }
+    if first_end {
+        println!("\n{}", closing::IMPROVEMENTS);
+        run::note_first_end(&ctx.paths.dir, false)?;
+    }
     // Last: a test that does not pass leaves nothing else unsaid or undone.
-    let repos = fleet_config::registered(dir)?;
-    let checkout = repos
-        .get(&slug)
-        .context("the repository is not connected")?;
     if !tested {
         proof::run(ctx, journal, &slug, checkout, wanted).await?;
     }
@@ -3115,6 +3174,23 @@ mod tests {
             args.join(" "),
             "agent-fleet setup --agreed services --program claude"
         );
+    }
+
+    #[test]
+    fn a_choice_made_at_the_question_is_in_the_command_to_run_again_once() {
+        let of = |args: &[&str], chosen| {
+            let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            with_merges(&mut args, chosen);
+            args.join(" ")
+        };
+        assert_eq!(of(&["setup"], Some("leads")), "setup --merges leads");
+        assert_eq!(of(&["setup"], None), "setup");
+        for typed in [
+            &["setup", "--merges", "leads"][..],
+            &["setup", "--merges=leads"],
+        ] {
+            assert_eq!(of(typed, Some("leads")), typed.join(" "));
+        }
     }
 
     /// A choice of `setup` that the next command would lose is one the person's agent does not

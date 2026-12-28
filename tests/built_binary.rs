@@ -1955,6 +1955,79 @@ fn waited(root: &Path) -> Command {
     c
 }
 
+/// #2823: the ticket of an agent known by its pane alone names it, so the queue can rank it; no
+/// hub is asked.
+#[cfg(unix)]
+#[test]
+fn a_heavy_ticket_from_a_pane_names_the_panes_agent() {
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let (root, config) = (home.path().join("data"), home.path().join("config"));
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("fleet.toml"), "[heavy]\n").unwrap();
+    // A herdr whose every pane holds `me`.
+    let sock = home.path().join("herdr.sock");
+    let herdr = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for s in herdr.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+            let _ = s.write_all(b"{\"id\":\"fleet\",\"result\":{\"agent\":{\"name\":\"me\"}}}\n");
+        }
+    });
+    let run = |mut c: Command| {
+        c.args(["run", "--heavy", "--", "sleep", "60"])
+            .env("AGENT_FLEET_HOME", &root)
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env("AGENT_FLEET_HOST", "h")
+            .env_remove("AGENT_FLEET_AGENT")
+            .env_remove("AGENT_FLEET_HEAVY")
+            .env_remove("HERDR_ENV")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    let wait = |what: &str, found: &dyn Fn() -> bool| {
+        while !found() {
+            assert!(Instant::now() < until, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut first = run(waited(&root)).spawn().unwrap();
+    wait("the first job never ran", &|| {
+        root.join("heavy/running")
+            .join(first.id().to_string())
+            .exists()
+    });
+    let mut second = run(Command::new(env!("CARGO_BIN_EXE_agent-fleet")))
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w:1")
+        .env("HERDR_SESSION", "s")
+        .env("HERDR_SOCKET_PATH", &sock)
+        .spawn()
+        .unwrap();
+    let who = || {
+        let waiting = std::fs::read_dir(root.join("heavy.waiting")).ok()?;
+        let ticket = waiting.flatten().find(|f| {
+            let name = f.file_name().into_string().unwrap_or_default();
+            name.ends_with(&format!(".{}", second.id()))
+        })?;
+        let text = std::fs::read_to_string(ticket.path()).ok()?;
+        text.lines().nth(7).map(str::to_string)
+    };
+    wait("the second job filed no ticket", &|| who().is_some());
+    let named = who();
+    // The waiter first: the seat the first job frees must not start it.
+    for c in [&mut second, &mut first] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    assert_eq!(named.as_deref(), Some("agent:h/s/me"));
+}
+
 /// `run --heavy` with no `[heavy]` section in the machine's fleet.toml runs at once, in the
 /// foreground: the command's stdout and exit code pass straight through. `AGENT_FLEET_HOME`
 /// and `AGENT_FLEET_CONFIG_DIR` name the data and config dirs on every platform (XDG paths

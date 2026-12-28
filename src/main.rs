@@ -31,6 +31,7 @@ mod cmdline;
 mod comeback;
 mod context_snapshot;
 mod daemon_log;
+mod decide;
 mod dev;
 mod devin;
 mod did;
@@ -74,10 +75,12 @@ mod pane_input;
 mod pane_setup;
 mod pane_shell;
 mod peers;
+mod per_pr;
 mod platform;
 mod pr_lifecycle;
 mod presence;
 mod prices;
+mod priority;
 mod program;
 mod proof;
 mod provider;
@@ -98,6 +101,7 @@ mod retire_state;
 mod returns;
 mod review;
 mod right;
+mod roles;
 mod room;
 mod rotate;
 mod run_mode;
@@ -143,6 +147,7 @@ mod wakes;
 mod watch;
 mod whose;
 mod worktree;
+mod writers;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -521,11 +526,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
+    // Before the context: a look makes no data dir.
+    if let Cmd::Rules { .. } = &cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::rules::run(&Ctx { cli, paths }).await;
+    }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Rules { .. },
     } = &cli.cmd
     {
         return machine_config(&cli).await;
@@ -591,6 +601,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         session,
         port,
         agreed,
+        merges,
         service,
         no_service,
         test,
@@ -605,6 +616,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             session: session.clone(),
             port: *port,
             agreed: agreed.clone(),
+            merges: merges.clone(),
             service: *service,
             no_service: *no_service,
             test: *test,
@@ -638,11 +650,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Rules { .. }
         | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
-            cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
+            cmd:
+                RepoCmd::Add { .. }
+                | RepoCmd::Ls
+                | RepoCmd::Rules { .. }
+                | RepoCmd::Check { .. }
+                | RepoCmd::Sample { .. },
         } => unreachable!("handled above"),
         Cmd::Repo {
             cmd: RepoCmd::Rm { .. },
@@ -832,6 +850,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 repos.retain(|(_, d)| scratch_host::disposable(d).is_some());
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
+            }
+            // A copy of a shipped text that nobody edited follows the program (#2823).
+            if let Some(dir) = config_dir.as_deref() {
+                for line in shipped::renew(dir) {
+                    eprintln!("agent-fleet host: {line}");
+                }
             }
             let mut port = mux::for_host(
                 kind,
@@ -1184,11 +1208,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             did,
             tokens,
             parts,
+            per_pr,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *tokens {
+            if *per_pr {
+                let state = client.state().await?;
+                let events = client.all_events().await?;
+                let days = since.map_or(7, |s| s.unsigned_abs().div_ceil(86_400));
+                let today = chrono::Utc::now().date_naive();
+                let v = per_pr::per_pr(&events, &state, today, days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", per_pr::render(&v));
+                }
+            } else if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
                 let own = match fleet_config::machine_dir(&ctx.cli.instance) {
@@ -1638,7 +1674,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     &c,
                     Some(&d),
                 ));
+                f.extend(doctor::class_findings(&c, Some(&d)));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
                     .or_else(|| {
@@ -1825,6 +1863,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             events,
             concurrency,
         } => print!("{}", bench::run(*events, *concurrency).await?),
+        Cmd::Priority { json } => {
+            let state = ctx.state().await?;
+            if *json {
+                let v = cli::priority::listed(&state, now);
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                let v = cli::priority::listed(&state, now);
+                print!("{}", cli::priority::render(&v));
+            }
+        }
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
         Cmd::Ui { url, link, .. } => {
@@ -1921,6 +1969,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let command = || crate::platform::class_command(prog.as_ref(), lower);
             // The admitted job's processes carry the token its running mark records.
             let token = ulid::Ulid::new().to_string();
+            // The name the queue ranks its ticket by (`priority`): no hub is asked.
+            let who = match &heavy_rule {
+                Some(_) => ctx.me().await.map(|a| a.id).unwrap_or_default(),
+                None => String::new(),
+            };
             if !*detach {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
@@ -1933,9 +1986,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::heavy::admit(
                         &queue(),
                         rule,
-                        &scope,
-                        cwd.to_string_lossy().as_ref(),
-                        &token,
+                        &crate::heavy::Asking {
+                            scope: &scope,
+                            cwd: cwd.to_string_lossy().as_ref(),
+                            who: &who,
+                            token: &token,
+                        },
                         &crate::heavy::measure,
                         &mut register,
                     )?;
@@ -1998,9 +2054,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::heavy::admit(
                         &queue(),
                         rule,
-                        &scope,
-                        cwd.to_string_lossy().as_ref(),
-                        &token,
+                        &crate::heavy::Asking {
+                            scope: &scope,
+                            cwd: cwd.to_string_lossy().as_ref(),
+                            who: &who,
+                            token: &token,
+                        },
                         &crate::heavy::measure,
                         &mut spawn_it,
                     )?

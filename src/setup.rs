@@ -188,9 +188,7 @@ fn executable(kind: &str) -> &str {
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
-pub(crate) const BRIEF: &str = include_str!("../docs/brief.example.md");
-/// The generic coordinator agent: what any fleet needs, no project in it.
-pub(crate) const COORDINATOR: &str = include_str!("../agents/coordinator.md");
+pub(crate) use crate::shipped::{BRIEF, COORDINATOR};
 
 /// The kinds whose program is an executable on `PATH`.
 pub fn kinds_on_path() -> Vec<&'static str> {
@@ -428,7 +426,8 @@ pub fn missing_grok_block(dir: &Path, found: &[&str]) -> Option<String> {
     Some(block.join("\n").trim_end().to_string())
 }
 
-/// Writes `fleet.toml`, `brief.md` and `coordinator.md` into `dir`, each only if it does not exist yet.
+/// Writes `fleet.toml`, `brief.md`, `coordinator.md` and `rules.md` into `dir`, each only if it
+/// does not exist yet.
 /// Returns each file and whether it was written.
 pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -437,6 +436,7 @@ pub fn init(dir: &Path, found: &[&str]) -> Result<Vec<(PathBuf, bool)>> {
         ("fleet.toml", fleet_toml(found)),
         ("brief.md", BRIEF.to_string()),
         ("coordinator.md", COORDINATOR.to_string()),
+        (crate::roles::RULES, crate::roles::RULES_START.to_string()),
     ] {
         let p = dir.join(name);
         let wrote = match std::fs::OpenOptions::new()
@@ -475,17 +475,18 @@ pub fn heavy_limits(dir: &Path) -> Result<crate::doctor::HeavyLimits> {
             .map_or(d.rss_kb, |g| (g * 1024.0 * 1024.0) as u64),
         cpu_pct: c.heavy_cpu_pct.unwrap_or(d.cpu_pct),
         swap_used: c.swap_used_gb.map(crate::fleet_config::disk_floor_bytes),
+        quiet_tells: crate::fleet_config::tells_quiet(Some(dir)),
     })
 }
 
 /// The one key of a `key = value` line, if it is one.
-fn key_of(line: &str) -> Option<String> {
+pub(crate) fn key_of(line: &str) -> Option<String> {
     let t: toml::Table = toml::from_str(line).ok()?;
     let mut keys = t.into_iter().map(|(k, _)| k);
     keys.next().filter(|_| keys.next().is_none())
 }
 
-fn is_header(line: &str, name: Option<&str>) -> bool {
+pub(crate) fn is_header(line: &str, name: Option<&str>) -> bool {
     let t = line.split('#').next().unwrap_or_default().trim();
     match name {
         Some(n) => t == format!("[{n}]"),
@@ -597,6 +598,16 @@ fn replace(p: &Path, body: &str) -> Result<()> {
     let tmp = p.with_extension("toml.tmp");
     std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, p).with_context(|| format!("replace {}", p.display()))
+}
+
+/// The machine's fleet.toml with `edit` over it, written only when that changes it.
+pub(crate) fn edit_machine(cfg_dir: &Path, edit: impl Fn(&str) -> Result<String>) -> Result<()> {
+    let (p, src) = read_machine(cfg_dir)?;
+    let new = edit(&src).with_context(|| p.display().to_string())?;
+    if new == src {
+        return Ok(());
+    }
+    replace(&p, &new)
 }
 
 /// Whether `checkout` has an `origin` of no forge the fleet knows and no `[forge."<slug>"]` says
@@ -886,12 +897,16 @@ pub fn project_rules(checkout: &Path) -> Vec<PathBuf> {
 /// `coordinator.md` when it has one), then each connected repository with the project rules to
 /// read for it. Paths, not contents: the coordinator reads them fresh each time.
 pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
-    let mut out = match std::fs::read_to_string(cfg_dir.join("coordinator.md")) {
+    let path = cfg_dir.join("coordinator.md");
+    let mut out = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => COORDINATOR.to_string(),
         Err(e) => return Err(e).context("read coordinator.md"),
     };
-    out = with_card_rule(out);
+    out = with_card_rule(crate::shipped::in_force(&path, out));
+    if let Some(theirs) = crate::roles::operators(cfg_dir)? {
+        out = format!("{}\n\n{theirs}", out.trim_end());
+    }
     out.push_str("\n\n## Connected repositories\n\n");
     let repos = registered(cfg_dir)?;
     if repos.is_empty() {
@@ -1771,7 +1786,7 @@ digest_sec = 0
         let again = init(&dir, &["claude"]).unwrap();
         assert_eq!(
             again.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
-            [false, true, false]
+            [false, true, false, false]
         );
         assert_eq!(
             std::fs::read_to_string(dir.join("fleet.toml")).unwrap(),
@@ -2403,7 +2418,7 @@ digest_sec = 0
     }
 
     #[test]
-    fn a_repos_own_fleet_toml_replaces_the_machines_rules() {
+    fn a_repos_own_fleet_toml_goes_over_the_machines_per_key() {
         let machine = tempfile::tempdir().unwrap();
         init(machine.path(), &["codex"]).unwrap();
         let co = tempfile::tempdir().unwrap();
@@ -2420,7 +2435,10 @@ digest_sec = 0
         .unwrap();
         let (cfg, dir) = crate::fleet_config::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, own);
-        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["p"]);
+        // Its rules route; the machine's other profiles come along (#2823).
+        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "p"]);
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].profile, ["p"]);
         // An error names the file that was read.
         std::fs::write(own.join("fleet.toml"), "nope = 1").unwrap();
         let e = format!(

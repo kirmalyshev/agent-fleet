@@ -363,6 +363,9 @@ fn request(
     let agent = slot.next_agent();
     let name = crate::agent_id::short(agent).to_string();
     crate::event::SpawnRequested {
+        class: None,
+        estimate: None,
+        role: None,
         name: name.clone(),
         agent: agent.to_string(),
         host: me.host.to_string(),
@@ -464,7 +467,10 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                     );
                 }
             }
-            Act::Start(req) => {
+            Act::Start(mut req) => {
+                let checkout = host.cfg.checkouts_now().ok();
+                let checkout = checkout.as_ref().and_then(|c| c.get(&req.repo));
+                briefed(&mut req, dir, checkout.map(std::path::PathBuf::as_path));
                 let (repo, why) = (req.repo.clone(), req.why.clone());
                 let project = crate::state::task_project(&repo).to_string();
                 let e = Envelope::new(host.actor(), project, Known::SpawnRequested(req));
@@ -506,6 +512,15 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 }
             }
         }
+    }
+}
+
+/// The text of a standing lead's start: its brief as declared, then the project lead's layers.
+fn briefed(req: &mut crate::event::SpawnRequested, dir: &Path, checkout: Option<&Path>) {
+    let level = crate::event::Level::DomainLead;
+    match crate::roles::with_role(req.brief.clone(), level, true, Some(dir), checkout) {
+        Ok(brief) => req.brief = brief,
+        Err(e) => eprintln!("agent-fleet host: leads: the role's text: {e:#}"),
     }
 }
 

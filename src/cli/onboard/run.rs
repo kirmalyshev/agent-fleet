@@ -252,6 +252,9 @@ pub(crate) struct Record {
     /// `setup` has moved the coordinator into its chat, or tried to: it does so once (#2227).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_tried: bool,
+    /// A new fleet was begun, and no run has yet ended well to say what is said once (#2823).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_end_due: bool,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -430,6 +433,15 @@ pub(super) fn chat_to_do(data_dir: &Path) -> Result<bool> {
 
 pub(super) fn note_chat_tried(data_dir: &Path) -> Result<()> {
     Record::change(data_dir, |r| r.chat_tried = true)
+}
+
+/// Whether what a new fleet is told once, at the end of its first good run, is still to be said.
+pub(super) fn first_end_due(data_dir: &Path) -> Result<bool> {
+    Ok(Record::load(data_dir)?.first_end_due)
+}
+
+pub(super) fn note_first_end(data_dir: &Path, due: bool) -> Result<()> {
+    Record::change(data_dir, |r| r.first_end_due = due)
 }
 
 pub(super) fn proof(data_dir: &Path) -> Result<Option<Proof>> {

@@ -8,7 +8,7 @@
 use super::*;
 use crate::event::{
     Actor, BOARD_ACTOR, GoalChangeProposed, GoalChanged, GoalClosed, GoalCreated, GoalOutcome,
-    LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
+    LinkRole, LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
 };
 
 mod marks;
@@ -46,9 +46,58 @@ pub struct Goal {
     /// The Start new text it was written from (the `re` of its `goal.created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// `goal.linked` (#2823), the first added first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     /// The placed ones of its open tasks, the first first (#2576).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<Place>,
+}
+
+/// How many links one goal or task keeps.
+pub const MAX_LINKS: usize = 20;
+
+/// One link of a goal or a task (#2823).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Link {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "LinkRole::is_related")]
+    pub role: LinkRole,
+}
+
+/// Only a web address: the board shows it as a link.
+fn web_address(url: &str) -> bool {
+    ["http://", "https://"]
+        .iter()
+        .any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// Adds `url`, takes its new title and role, or with `removed` takes it away. One past `MAX_LINKS` is
+/// not taken.
+pub(super) fn set_link(
+    links: &mut Vec<Link>,
+    url: &str,
+    title: Option<&str>,
+    role: LinkRole,
+    removed: bool,
+) {
+    if removed {
+        links.retain(|l| l.url != url);
+        return;
+    }
+    if !web_address(url) {
+        return;
+    }
+    let title = title.map(str::to_string);
+    if let Some(l) = links.iter_mut().find(|l| l.url == url) {
+        l.title = title.or(l.title.take());
+        l.role = role;
+    } else if links.len() < MAX_LINKS {
+        let url = url.to_string();
+        links.push(Link { url, title, role });
+    }
 }
 
 /// What a version of a goal's words keeps once a newer one stands.
@@ -63,6 +112,12 @@ pub struct Version {
     /// The person said yes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
+    /// When the person said yes to it by `goal.accepted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
+    /// The project lead's `goal.checked` of this version (#2823). A new version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
 }
 
 /// The current version of a goal's words.
@@ -165,6 +220,14 @@ pub struct Closing {
     pub left: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Checked {
+    pub by: String,
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
 /// Table 1. `Reached` and `Dropped` are left only by a reopening that names their close.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -198,6 +261,8 @@ pub enum PhaseEvent<'a> {
         re: &'a str,
         actor: &'a str,
     },
+    /// `goal.checked`, by the project lead: that it is one is the caller's to check.
+    Check,
     Close {
         re: Option<&'a str>,
         outcome: GoalOutcome,
@@ -240,6 +305,7 @@ impl GoalPhase {
             {
                 Self::Open
             }
+            (Self::Proposed, E::Check) => Self::Proposed,
             (
                 Self::Closing(c),
                 E::Close {
@@ -481,6 +547,8 @@ impl Goal {
             at: words.at,
             why: words.why.clone(),
             accepted: false,
+            accepted_at: None,
+            checked: None,
         });
         self.words = GoalWords {
             version: self.words.version + 1,
@@ -763,7 +831,7 @@ impl State {
     }
 
     /// How `actor` stands to `goal` (none: a goal that is not made yet).
-    fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
+    pub(super) fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
         let agent = actor.kind == ActorKind::Agent;
         let id = actor.id.as_str();
         By {
@@ -832,6 +900,7 @@ impl State {
                 },
                 answers,
                 asked: Asked::None,
+                links: Vec::new(),
                 said: None,
                 waits: BTreeMap::new(),
                 versions: vec![Version {
@@ -840,6 +909,8 @@ impl State {
                     at: e.ts,
                     why: None,
                     accepted: false,
+                    accepted_at: None,
+                    checked: None,
                 }],
                 start: e.re.clone(),
                 order: Vec::new(),
@@ -851,6 +922,34 @@ impl State {
     fn goal_for(&mut self, id: &str, e: &Event) -> Option<(&mut Goal, By)> {
         let by = self.goal_by(&e.actor, self.goals.get(id));
         Some((self.goals.get_mut(id)?, by))
+    }
+
+    /// Who checks the proposed goal before the person's yes (#2823): the named lead of its
+    /// project. `None` where nobody is named, or the goal's own lead is that one.
+    pub fn goal_checker(&self, goal: &Goal) -> Option<String> {
+        let lead = self.project_lead(&goal.project)?;
+        let own = goal.answers.lead().map(|l| self.running_now(l));
+        (own.as_ref() != Some(&lead)).then_some(lead)
+    }
+
+    /// Only the goal's checker checks it, the version that stands, once.
+    fn goal_checked(&mut self, e: &Event, d: &crate::event::GoalChecked) {
+        let lead = |g: &Goal| self.goal_checker(g).as_deref() == Some(e.actor.id.as_str());
+        if e.actor.kind != ActorKind::Agent || !self.goals.get(&d.goal).is_some_and(lead) {
+            return;
+        }
+        if let Some((g, by)) = self.goal_for(&d.goal, e)
+            && d.version == g.words.version
+            && g.phase.next(&PhaseEvent::Check, by).is_some()
+            && let Some(v) = g.versions.last_mut()
+            && v.checked.is_none()
+        {
+            v.checked = Some(Checked {
+                by: e.actor.id.clone(),
+                at: e.ts,
+                words: d.words.clone(),
+            });
+        }
     }
 
     pub(super) fn fold_goals(&mut self, e: &Event, k: &Known) {
@@ -897,6 +996,7 @@ impl State {
                     g.words.persons = true;
                     if let Some(v) = g.versions.last_mut() {
                         v.accepted = true;
+                        v.accepted_at.get_or_insert(e.ts);
                     }
                 }
             }
@@ -1012,6 +1112,13 @@ impl State {
             Known::TaskGoalSet(d) => self.set_task_goal(e, d.goal.as_deref()),
             Known::TaskLooked(d) => self.task_looked(e, d),
             Known::GoalOrdered(_) | Known::TaskOrdered(_) => self.set_order(e, k),
+            Known::GoalChecked(d) => self.goal_checked(e, d),
+            Known::GoalLinked(d) => {
+                if let Some((g, _)) = self.goal_for(&d.goal, e) {
+                    set_link(&mut g.links, &d.url, d.title.as_deref(), d.role, d.removed);
+                }
+            }
+            Known::ProjectOrdered(d) => self.order_project(e, d),
             _ => {}
         }
     }

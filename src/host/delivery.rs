@@ -132,7 +132,8 @@ impl Host {
             }
             // Unread 10 min by an idle, blocked or hung agent: its sender is told once, in one
             // letter per recipient; the tells stay queued.
-            for (id, letter) in view.state.escalations(&self.cfg.host, now) {
+            let quiet = crate::fleet_config::tells_quiet(self.cfg.config_dir.as_deref());
+            for (id, letter) in view.state.escalations(&self.cfg.host, now, quiet) {
                 let mut ids = vec![id.clone()];
                 ids.extend(letter.closes.iter().cloned());
                 let n = ids.len();
@@ -299,6 +300,10 @@ impl Host {
                 };
                 if digest_plan.held.contains(id) {
                     skip(&mut rings, "it goes in the coordinator's next digest");
+                    continue;
+                }
+                if !again && quiet && view.state.held_quiet(id, now) {
+                    skip(&mut rings, "a quiet tell, it rings with others");
                     continue;
                 }
                 // A host's status line waits for the recipient's next `read` (`Msg::silent`);

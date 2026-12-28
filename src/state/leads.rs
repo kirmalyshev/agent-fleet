@@ -6,7 +6,7 @@
 //! a second lead.
 
 use super::*;
-use crate::event::{DeclaredLead, LeadDeclared, RetireOutcome};
+use crate::event::{BOARD_ACTOR, DeclaredLead, LeadDeclared, RetireOutcome};
 
 /// The host's caps on starts (`standing`): this many in an hour, and this many in a day. A slot
 /// remembers the last `DAY_CAP`.
@@ -888,6 +888,20 @@ impl State {
     /// only the host a set or a slot is of may write them.
     pub(super) fn fold_leads(&mut self, e: &Event, k: &Known) {
         match k {
+            // Named by the person or the coordinator alone.
+            Known::ProjectLead(d) => {
+                let by_person = e.actor.kind == ActorKind::Human && e.actor.id == BOARD_ACTOR;
+                if by_person || e.actor.kind == ActorKind::Agent && self.is_root(&e.actor.id) {
+                    match &d.lead {
+                        Some(lead) => {
+                            self.project_leads.insert(d.project.clone(), lead.clone());
+                        }
+                        None => {
+                            self.project_leads.remove(&d.project);
+                        }
+                    }
+                }
+            }
             Known::LeadDeclared(d) => {
                 if e.actor.id == format!("host:{}", d.host) {
                     self.declare_leads(d, e.ts);

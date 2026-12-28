@@ -28,6 +28,7 @@ pub(super) const CODEX: Program = Program {
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    stop_check: false,
     typed: None,
     newline: Some("\n"),
     screen: ProgramScreen {

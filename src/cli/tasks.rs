@@ -1020,6 +1020,8 @@ where
                 bail!("a person answers on the board");
             }
             let body = Known::AskAnswered(AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: text.trim().into(),
                 approve: false,
@@ -1140,6 +1142,14 @@ where
             if addressee.is_none() && (rule.is_none() || why.is_none()) {
                 bail!("{}", without_rule(std::env::args().skip(1)));
             }
+            let leads = rule.as_deref().and_then(crate::decide::leads_row);
+            if let Some(row) = leads.filter(|_| addressee.is_none()) {
+                bail!(
+                    "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
+                    row.decision,
+                    row.who.words().to_lowercase()
+                );
+            }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {
                 bail!(
@@ -1172,6 +1182,24 @@ where
             if let Ok(s) = &state {
                 let card = addressee.is_none() && new_fact.is_none();
                 look_back(ctx, now, s, &ctx.task_id(task), question, card).await?;
+            }
+            let merge_card = rule
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("merge approval"));
+            if addressee.is_none()
+                && merge_card
+                && let Some((repo, pr)) = reference
+                    .as_deref()
+                    .and_then(|r| crate::state::pr_of(r, ""))
+            {
+                let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                if let Ok(machine) = crate::merge::machine_config(dir.as_deref(), &repo)
+                    && let Some(why) =
+                        crate::merge::no_card_here(&crate::forge::program(), &repo, pr, &machine)
+                            .await
+                {
+                    bail!("{why}");
+                }
             }
             let context = match check(question.clone(), context.clone(), options.clone()).await? {
                 Some(note) => match context {
@@ -1425,21 +1453,6 @@ fn answer_on_board(instance: &str) -> String {
     format!("answer it on the board: agent-fleet{flag} ui")
 }
 
-/// The rules by which a question is the operator's, as `ask` names them when it gets none. A
-/// suggestion: any name is taken.
-const RULE_NAMES: [&str; 10] = [
-    "my lead cannot decide this",
-    "merge approval",
-    "deploy or shared environment",
-    "money",
-    "deleting or irreversible",
-    "sending or publishing outside",
-    "access or login",
-    "personal or customer data",
-    "product choice",
-    "fleet settings or guards",
-];
-
 /// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
 /// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
 fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
@@ -1496,8 +1509,9 @@ fn without_rule(args: impl Iterator<Item = String>) -> String {
         }
     }
     format!(
-        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own.",
-        RULE_NAMES.join(", ")
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own. {}",
+        crate::decide::suggested().join(", "),
+        crate::decide::DEPLOY_NAMES
     )
 }
 

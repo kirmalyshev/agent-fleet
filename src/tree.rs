@@ -605,6 +605,9 @@ mod tests {
     ) -> crate::state::Spawn {
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
+                role: None,
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),

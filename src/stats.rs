@@ -7,12 +7,14 @@ use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{ActorKind, AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats};
+use crate::event::{
+    ActorKind, AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats, TellKind,
+    TellRing,
+};
 use crate::state::{State, TELL_DIGEST};
 use crate::tell::MailState;
 
-/// A doorbell still undelivered after this long counts as lost.
-pub const LOST_AFTER_S: i64 = 600;
+pub(crate) use crate::state::LOST_AFTER_S;
 /// How often a host agent reports `host.health`.
 pub const HEALTH_EVERY_S: i64 = 60;
 
@@ -152,6 +154,17 @@ pub const BEFORE_WINDOW: [&str; 2] = ["agent.up", "agent.down"];
 /// less than this is still read, and `Window::add` keeps it by its `ts`.
 pub const CLOCK_MARGIN_S: i64 = 300;
 
+/// One delivered tell's ring times.
+struct Timed {
+    from: String,
+    to: String,
+    kind: String,
+    total: u64,
+    /// `(wait, react)`, where it was rung.
+    rung: Option<(u64, u64)>,
+    retried: bool,
+}
+
 /// A `msg.sent` of the window that nothing has ended.
 struct Sent {
     from: String,
@@ -182,6 +195,11 @@ pub struct Window {
     total: Vec<u64>,
     wait: Vec<u64>,
     react: Vec<u64>,
+    /// `[tells] quiet_to_leads`, of the machine that answers.
+    quiet: bool,
+    /// The ring times of tells whose kind may wait: they are samples only if the recipient turns
+    /// out to be no lead, which the fold of the whole log says.
+    maybe: Vec<Timed>,
     last_change: BTreeMap<String, DateTime<Utc>>,
     agents: BTreeSet<String>,
     health: BTreeMap<String, Beats>,
@@ -203,10 +221,19 @@ impl Window {
             total: Vec::new(),
             wait: Vec::new(),
             react: Vec::new(),
+            quiet: false,
+            maybe: Vec::new(),
             last_change: BTreeMap::new(),
             agents: BTreeSet::new(),
             health: BTreeMap::new(),
         }
+    }
+
+    /// With `[tells] quiet_to_leads` on, a tell that waits on purpose is never lost for that
+    /// wait and gives no sample to the ring times (#2823).
+    pub fn quiet(mut self, on: bool) -> Self {
+        self.quiet = on;
+        self
     }
 
     /// Where `Store::arrived_from` starts for this window, unix ms.
@@ -230,6 +257,7 @@ impl Window {
             return;
         }
         let s = &mut self.s;
+        let mut now = Vec::new();
         s.events += 1;
         if let Some(at) = at {
             self.lag.push((at - e.ts.timestamp_millis()).max(0) as u64);
@@ -275,12 +303,18 @@ impl Window {
                     if id != re {
                         continue;
                     }
-                    self.total.push(ms(e.ts - tell.since));
-                    if let Some(rung) = d.rung {
-                        self.wait.push(ms(rung - tell.since));
-                        self.react.push(ms(e.ts - rung));
+                    let timed = Timed {
+                        total: ms(e.ts - tell.since),
+                        rung: d.rung.map(|r| (ms(r - tell.since), ms(e.ts - r))),
+                        retried: d.attempts.is_some_and(|a| a > 1),
+                        from: tell.from,
+                        to: tell.to,
+                        kind: tell.kind,
+                    };
+                    match self.quiet && TellKind::parse(&timed.kind).ring() == TellRing::Waits {
+                        true => self.maybe.push(timed),
+                        false => now.push(timed),
                     }
-                    s.doorbells.retried += usize::from(d.attempts.is_some_and(|a| a > 1));
                 }
             }
             Known::MsgRead(_) => {
@@ -327,11 +361,27 @@ impl Window {
             }
             _ => {}
         }
+        now.into_iter().for_each(|t| self.sample(t));
+    }
+
+    fn sample(&mut self, t: Timed) {
+        self.total.push(t.total);
+        if let Some((wait, react)) = t.rung {
+            self.wait.push(wait);
+            self.react.push(react);
+        }
+        self.s.doorbells.retried += usize::from(t.retried);
     }
 
     /// The answer. `state` is the fold of the whole log: it says which tells it refused, and why
     /// one is still undelivered.
-    pub fn finish(self, state: &State) -> LogStats {
+    pub fn finish(mut self, state: &State) -> LogStats {
+        for t in std::mem::take(&mut self.maybe) {
+            if state.waits_for(&t.from, &t.to, &t.kind, true).is_zero() {
+                self.sample(t);
+            }
+        }
+        let quiet = self.quiet;
         let Self {
             now,
             mut s,
@@ -347,7 +397,10 @@ impl Window {
                 .is_some_and(|to| down.contains(to) && state.agents.get(to).is_none())
             {
                 s.doorbells.closed += 1;
-            } else if now - tell.since <= Duration::seconds(LOST_AFTER_S) {
+            } else if now - tell.since
+                <= Duration::seconds(LOST_AFTER_S)
+                    + state.waits_for(&tell.from, &tell.to, &tell.kind, quiet)
+            {
                 s.doorbells.pending += 1;
             } else if let Some(mail) = state.mail.get(id) {
                 // A digest still on its way is listed as the tells in it.
@@ -691,6 +744,43 @@ mod tests {
     fn count(events: Vec<Event>) -> Doorbells {
         let rows: Vec<_> = events.into_iter().map(|e| (e, None)).collect();
         compute(&rows, &folded(&rows), Utc::now(), Duration::hours(1)).doorbells
+    }
+
+    /// #2823: one log, the switch off and on: as many sent, and none lost by the switch.
+    #[test]
+    fn a_tell_that_waits_on_purpose_is_not_lost_and_times_no_ring() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let lead = at(
+            host(Known::AgentRole(AgentRole {
+                agent: b.into(),
+                level: Some(Level::DomainLead),
+                lead: None,
+                domain: None,
+            })),
+            Utc::now() - Duration::minutes(40),
+        );
+        // 30 minutes old at second 0, so these two are 12 minutes old.
+        let waiting = tell(a, b, "INFO", &[], 18 * 60);
+        let result = tell(a, b, "DONE", &[], 18 * 60);
+        let rung = tell(a, b, "FYI", &[], 0);
+        let ringed = ring(&rung, b);
+        let rows: Vec<_> = [lead, waiting, result, rung, ringed]
+            .into_iter()
+            .map(|e| (e, None))
+            .collect();
+        let state = folded(&rows);
+        let read = |quiet: bool| {
+            let mut w = Window::new(Utc::now(), Duration::hours(1)).quiet(quiet);
+            rows.iter().for_each(|(e, at)| w.add(e.clone(), *at));
+            w.finish(&state).doorbells
+        };
+        let (off, on) = (read(false), read(true));
+        assert_eq!((off.sent, on.sent), (3, 3));
+        assert_eq!((off.lost, off.pending), (2, 0));
+        assert_eq!((on.lost, on.pending), (1, 1), "the DONE is lost either way");
+        assert_eq!((off.delivered, on.delivered), (1, 1));
+        assert_eq!(off.total_ms, Dist::of(vec![5_000]));
+        assert_eq!(on.total_ms, Dist::of(vec![]));
     }
 
     #[test]

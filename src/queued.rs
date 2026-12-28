@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{Known, MsgSent, SpawnQueued, SpawnRetry, SpawnUnqueued, Unqueued};
 use crate::host::Host;
+use crate::priority::{self, Class, Rank};
 use crate::state::State;
 
 /// A `spawn.queued` and what became of it.
@@ -224,16 +225,51 @@ pub enum Step {
     Try { id: String, attempt: u32 },
 }
 
-/// What `host` does with its queue now, oldest first.
-pub fn due(s: &State, host: &str, now: DateTime<Utc>) -> Vec<Step> {
+/// The queued spawns of `host` in the one order (`priority`): a reviewer's first, then the
+/// place of the issue's task in the order of goals, then age.
+pub(crate) fn ordered<'a>(
+    s: &'a State,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Vec<(&'a String, &'a Queued)> {
+    let places = priority::places(s);
+    let key = |q: &Queued| {
+        let target = q.request.target.as_str();
+        let (repo, issue) = target.rsplit_once('#').unwrap_or((target, ""));
+        let task = (issue.parse().ok()).map(|n| crate::state::task_id(repo, n));
+        let args = &q.request.args;
+        // `--reviews` needs no `--profile` (#2823): the documented form of a review.
+        let reviewer = args
+            .iter()
+            .any(|a| a == "--profile=reviewer" || a == "--reviews" || a.starts_with("--reviews="))
+            || args.windows(2).any(|w| w == ["--profile", "reviewer"]);
+        let rank = Rank {
+            class: match reviewer {
+                true => Class::Review,
+                false => Class::Work,
+            },
+            place: priority::place_of(
+                s,
+                &places,
+                task.as_deref().unwrap_or_default(),
+                crate::state::task_project(repo),
+            ),
+        };
+        priority::key(rank, q.since.timestamp(), now.timestamp())
+    };
     let mut q: Vec<(&String, &Queued)> = s
         .queued
         .iter()
         .filter(|(_, q)| q.request.host == host)
         .collect();
-    q.sort_by_key(|(id, q)| (q.since, id.as_str()));
+    q.sort_by_cached_key(|(id, q)| (key(q), q.since, id.as_str()));
+    q
+}
+
+/// What `host` does with its queue now, in the one order.
+pub fn due(s: &State, host: &str, now: DateTime<Utc>) -> Vec<Step> {
     let mut out = Vec::new();
-    for (id, q) in q {
+    for (id, q) in ordered(s, host, now) {
         match &q.phase {
             Phase::Left { told: false, .. } => out.push(Step::Tell(id.clone())),
             Phase::Left { .. } => {}
@@ -255,15 +291,13 @@ pub fn due(s: &State, host: &str, now: DateTime<Utc>) -> Vec<Step> {
 }
 
 /// The 1-based place of the queued spawn `id` in its host's queue.
-pub fn place(s: &State, id: &str) -> Option<usize> {
+pub fn place(s: &State, id: &str, now: DateTime<Utc>) -> Option<usize> {
     let host = &s.queued.get(id)?.request.host;
-    let mut q: Vec<(&String, &Queued)> = s
-        .queued
-        .iter()
-        .filter(|(_, q)| &q.request.host == host && q.phase.open())
-        .collect();
-    q.sort_by_key(|(id, q)| (q.since, id.as_str()));
-    q.iter().position(|(i, _)| *i == id).map(|p| p + 1)
+    ordered(s, host, now)
+        .into_iter()
+        .filter(|(_, q)| q.phase.open())
+        .position(|(i, _)| i == id)
+        .map(|p| p + 1)
 }
 
 /// The command line a queued spawn keeps, from the arguments after the program: without what
@@ -428,12 +462,29 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     }
 }
 
+/// The ranks this machine's heavy queue orders by, as the state holds them now.
+fn keep_ranks(host: &Host, s: &State) {
+    let Some(root) = &host.cfg.heavy_root else {
+        return;
+    };
+    // The default instance's data dir is the root itself; a named one's is named after it.
+    let instance = match host.cfg.data_dir == *root {
+        true => None,
+        false => host.cfg.data_dir.file_name().and_then(|n| n.to_str()),
+    };
+    let instance = instance.unwrap_or(crate::client::DEFAULT_INSTANCE);
+    if let Err(e) = priority::store(root, instance, &priority::ranks(s, &host.cfg.host)) {
+        eprintln!("agent-fleet host: the queue's ranks were not kept: {e:#}");
+    }
+}
+
 pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe: &Path) {
     let now = Utc::now();
     if seen.last.is_some_and(|t| now - t < every()) {
         return;
     }
     seen.last = Some(now);
+    keep_ranks(host, s);
     let mut done = false;
     for step in due(s, &host.cfg.host, now) {
         match step {
@@ -762,6 +813,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_is_retried_before_older_work_until_the_work_has_waited_long() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.queued
+            .insert("work".into(), queued("box", "agent:box/s/l", 20, now));
+        let mut review = queued("box", "agent:box/s/l", 1, now);
+        review.request.args.push("--profile=reviewer".into());
+        s.queued.insert("review".into(), review);
+        assert_eq!(place(&s, "review", now), Some(1));
+        let later = now + Duration::minutes(10);
+        assert_eq!(place(&s, "review", later), Some(2));
+    }
+
+    /// `spawn <repo> --reviews <pr>` names no profile, and is a review all the same (#2823).
+    #[test]
+    fn a_review_asked_with_reviews_and_no_profile_goes_first_too() {
+        let now = Utc::now();
+        for form in [&["--reviews", "o/r#2"][..], &["--reviews=o/r#2"]] {
+            let mut s = State::default();
+            s.queued
+                .insert("work".into(), queued("box", "agent:box/s/l", 20, now));
+            let mut review = queued("box", "agent:box/s/l", 1, now);
+            review
+                .request
+                .args
+                .extend(form.iter().map(|a| a.to_string()));
+            s.queued.insert("review".into(), review);
+            assert_eq!(place(&s, "review", now), Some(1), "{form:?}");
+        }
+    }
+
+    #[test]
     fn a_host_retries_its_own_queue_oldest_first_and_expires_what_waited_too_long() {
         let now = Utc::now();
         let mut s = State::default();
@@ -787,9 +870,9 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(place(&s, "a"), Some(3));
-        assert_eq!(place(&s, "x"), Some(1));
-        assert_eq!(place(&s, "gone"), None);
+        assert_eq!(place(&s, "a", now), Some(3));
+        assert_eq!(place(&s, "x", now), Some(1));
+        assert_eq!(place(&s, "gone", now), None);
     }
 
     #[test]
@@ -844,8 +927,8 @@ mod tests {
             ]
         );
         // A `Left` entry no longer takes a queue place.
-        assert_eq!(place(&s, "f"), None);
-        assert_eq!(place(&s, "w"), Some(3));
+        assert_eq!(place(&s, "f", now), None);
+        assert_eq!(place(&s, "w", now), Some(3));
     }
 
     #[test]

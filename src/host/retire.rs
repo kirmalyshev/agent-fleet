@@ -3981,6 +3981,9 @@ mod tests {
             host_actor(),
             "p",
             Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
+                role: None,
                 name: "t-9".into(),
                 agent: "agent:h/s/t-9".into(),
                 host: "h".into(),
@@ -4184,6 +4187,9 @@ mod tests {
             host_actor(),
             "p",
             Known::SpawnRequested(Box::new(crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
+                role: None,
                 name: "rev".into(),
                 agent: "agent:h/s/rev".into(),
                 host: "h".into(),

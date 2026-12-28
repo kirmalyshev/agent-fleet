@@ -177,7 +177,7 @@ const linedUp = async (link: ReturnType<Page['locator']>, text: ReturnType<Page[
 
 run('Open pane stands on the asker’s row, or lined up with the card’s text', 'inbox', DESK, async page => {
   const q = card(page, 'q1');
-  await onTheRow(q.getByRole('link', {name: 'Open pane'}), q.getByText(/· .* ago/));
+  await onTheRow(q.getByRole('link', {name: 'Open pane'}), q.getByText(/asks you, .* ago/));
   await page.evaluate(() => void (location.hash = 'kanban'));
   const row = (text: string) => page.locator('[data-row]').filter({hasText: text});
   await onTheRow(row('Cart totals').getByRole('link', {name: 'Open pane'}), row('Cart totals').getByText('· studio'));

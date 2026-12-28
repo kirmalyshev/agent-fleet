@@ -375,6 +375,7 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
                 actor: LEAD,
             },
         ),
+        ("check", E::Check),
         ("reach", close(None, Reached)),
         ("drop", close(None, Dropped)),
         ("reach c2", close(Some("c2"), Reached)),
@@ -398,6 +399,8 @@ fn the_phase_table_lists_every_legal_move_and_no_other() {
         ("open", "given", "open", PR),
         ("closing", "given", "open", PR),
         ("open", "propose", "closing", L),
+        // Who is the project lead is the fold's to check, not the table's.
+        ("proposed", "check", "proposed", ANY),
         ("closing", "return", "open", P),
         ("closing", "return by writer", "open", ANY),
         ("open", "reach", "reached", P),
@@ -1523,4 +1526,176 @@ fn closed_goal(goal: &str, outcome: GoalOutcome) -> Known {
         outcome,
         why: None,
     })
+}
+
+fn project_lead(lead: Option<&str>) -> Known {
+    Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: lead.map(str::to_string),
+    })
+}
+
+/// #2823: a proposed goal is checked by the named project lead alone, the standing version of
+/// its words, once; new words take the check away, and the person's yes does not.
+#[test]
+fn only_the_named_project_lead_checks_a_proposed_goal() {
+    let mut l = Log::new();
+    l.by(ROOT, created(G, true));
+    let checked = |version| {
+        Known::GoalChecked(GoalChecked {
+            goal: G.into(),
+            version,
+            words: Some("fits the project".into()),
+        })
+    };
+    l.refused(OTHER, checked(1), None, None);
+    l.refused(OTHER, project_lead(Some(OTHER)), None, None);
+    l.by(ROOT, project_lead(Some(OTHER)));
+    l.refused(LEAD, checked(1), None, None);
+    l.refused(OTHER, checked(2), None, None);
+    let check = |g: &Goal| g.versions.last().unwrap().checked.clone();
+    l.by(OTHER, checked(1));
+    let first = check(l.goal()).unwrap();
+    assert_eq!(first.by, OTHER);
+    assert_eq!(first.words.as_deref(), Some("fits the project"));
+    assert_eq!(l.goal().phase, GoalPhase::Proposed, "it opens nothing");
+    l.refused(OTHER, checked(1), None, None);
+    l.by(PERSON, changed(1, Some("Checks end in five minutes"), None));
+    assert_eq!(check(l.goal()), None);
+    l.refused(OTHER, checked(1), None, None);
+    l.by(OTHER, checked(2));
+    l.by(
+        PERSON,
+        Known::GoalAccepted(GoalAccepted {
+            goal: G.into(),
+            version: 2,
+        }),
+    );
+    assert_eq!(l.goal().phase, GoalPhase::Open);
+    assert!(check(l.goal()).is_some());
+    let yes = l.goal().versions.last().unwrap().accepted_at;
+    assert_eq!(yes, Some(l.at));
+    let mut old = serde_json::to_value(&l.s).unwrap();
+    old["goals"][G]["versions"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("accepted_at");
+    let old: State = serde_json::from_value(old).unwrap();
+    assert_eq!(old.goals[G].versions[1].accepted_at, None);
+    l.refused(OTHER, checked(2), None, None);
+    l.by(PERSON, project_lead(None));
+    assert!(l.s.project_leads.is_empty());
+}
+
+/// #2823: links of a goal and of a task, and the order of projects; all of it survives the
+/// snapshot, and a snapshot without any of it loads.
+#[test]
+fn links_and_the_order_of_projects_are_read() {
+    let mut l = Log::with_goal();
+    let link = |url: &str, title: Option<&str>, removed| {
+        Known::GoalLinked(GoalLinked {
+            goal: G.into(),
+            url: url.into(),
+            title: title.map(str::to_string),
+            role: LinkRole::Related,
+            removed,
+        })
+    };
+    const U1: &str = "https://example.org/1";
+    const U2: &str = "http://example.org/2";
+    l.by(LEAD, link(U1, Some("one"), false));
+    l.by(LEAD, link(U2, None, false));
+    l.by(LEAD, link(U1, None, false));
+    l.by(LEAD, link(U2, None, true));
+    for not_web in ["javascript:alert(1)", "", "https://", "data:text/html,x"] {
+        l.refused(LEAD, link(not_web, None, false), None, None);
+    }
+    let one = vec![Link {
+        url: U1.into(),
+        title: Some("one".into()),
+        role: LinkRole::Related,
+    }];
+    assert_eq!(l.goal().links, one);
+    // The same address with another role takes it, and without one is related again.
+    let sourced = |role| {
+        Known::GoalLinked(GoalLinked {
+            goal: G.into(),
+            url: U1.into(),
+            title: None,
+            role,
+            removed: false,
+        })
+    };
+    l.by(LEAD, sourced(LinkRole::Source));
+    assert_eq!(l.goal().links[0].role, LinkRole::Source);
+    let wire = serde_json::to_value(l.goal()).unwrap();
+    assert_eq!(wire["links"][0]["role"], "source");
+    l.by(LEAD, sourced(LinkRole::Related));
+    let wire = serde_json::to_value(l.goal()).unwrap();
+    assert_eq!(wire["links"][0].get("role"), None);
+    l.task(T, ROOT);
+    let body = Known::TaskLinked(TaskLinked {
+        url: U1.into(),
+        title: Some("one".into()),
+        role: LinkRole::Related,
+        removed: false,
+    });
+    l.say(WORKER, body, Some(T), None);
+    assert_eq!(l.s.tasks[T].links, one);
+
+    let order = |project: &str, before: Option<&str>| {
+        Known::ProjectOrdered(ProjectOrdered {
+            project: project.into(),
+            before: before.map(str::to_string),
+        })
+    };
+    l.by(ROOT, order("p", None));
+    l.by(PERSON, order("q", Some("p")));
+    l.refused(LEAD, order("p", Some("q")), None, None);
+    let placed =
+        |s: &State| -> Vec<String> { s.project_order.iter().map(|p| p.id.clone()).collect() };
+    assert_eq!(placed(&l.s), ["q", "p"]);
+    l.by(ROOT, order("p", Some("q")));
+    assert_eq!(placed(&l.s), ["q", "p"], "the person placed q");
+
+    l.by(ROOT, project_lead(Some(LEAD)));
+    let mut v = serde_json::to_value(&l.s).unwrap();
+    let back: State = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(back.tasks, l.s.tasks);
+    assert_eq!(back.goals, l.s.goals);
+    assert_eq!(back.project_leads, l.s.project_leads);
+    assert_eq!(back.project_order, l.s.project_order);
+    for key in ["project_leads", "project_order"] {
+        v.as_object_mut().unwrap().remove(key);
+    }
+    v["goals"][G].as_object_mut().unwrap().remove("links");
+    v["tasks"][T].as_object_mut().unwrap().remove("links");
+    let old: State = serde_json::from_value(v).unwrap();
+    assert!(old.project_leads.is_empty() && old.project_order.is_empty());
+    assert!(old.goals[G].links.is_empty() && old.tasks[T].links.is_empty());
+}
+
+/// #2823: a project lead handed over without the name checks under its new id, and nobody
+/// checks a goal the successor answers for itself.
+#[test]
+fn a_successor_of_the_project_lead_checks_in_its_place() {
+    const NEXT: &str = "agent:h/s/next";
+    let mut l = Log::new();
+    l.by(ROOT, created(G, true));
+    l.by(ROOT, project_lead(Some(OTHER)));
+    l.s.renamed.clear();
+    l.s.successors.insert(OTHER.into(), NEXT.into());
+    assert_eq!(l.s.goal_checker(l.goal()).as_deref(), Some(NEXT));
+    l.by(
+        NEXT,
+        Known::GoalChecked(GoalChecked {
+            goal: G.into(),
+            version: 1,
+            words: None,
+        }),
+    );
+    let checked = l.goal().versions[0].checked.as_ref();
+    assert_eq!(checked.map(|c| c.by.as_str()), Some(NEXT));
+    l.by(ROOT, given(OTHER));
+    assert_eq!(l.s.goal_checker(l.goal()), None);
 }

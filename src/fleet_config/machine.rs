@@ -20,6 +20,10 @@ pub struct TellsConfig {
     /// direct.
     #[serde(default = "default_tell_digest_sec")]
     pub digest_sec: u64,
+    /// A lead is not woken by `INFO`, `FYI`, `NOTE` or `ACK`: they wait and ring together,
+    /// 15 minutes after the oldest at the latest (#2823). Off unless set.
+    #[serde(default)]
+    pub quiet_to_leads: bool,
 }
 
 /// The coordinator tell digest window when `[tells]` is absent.
@@ -33,6 +37,7 @@ impl Default for TellsConfig {
     fn default() -> Self {
         Self {
             digest_sec: default_tell_digest_sec(),
+            quiet_to_leads: false,
         }
     }
 }
@@ -337,6 +342,10 @@ pub struct CoordinatorConfig {
     /// Absent: `DEFAULT_ROTATE_AT_TOKENS` (#1168).
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
+    /// A lead that read the ask to hand itself over, did not, and sits at rest is handed over by
+    /// its host (#2506), where nothing of it would be lost. Off unless set.
+    #[serde(default)]
+    pub force_lead_handover: bool,
     /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
     /// Absent: the program's own default, which the operator's settings may set to another.
     #[serde(default)]
@@ -805,6 +814,12 @@ pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
     let c = machine(dir)?.map(|m| m.tells).unwrap_or_default();
     c.check()?;
     Ok(c.digest_sec)
+}
+
+/// Whether the machine's `[tells] quiet_to_leads` is on; a file that cannot be read says no.
+pub fn tells_quiet(dir: Option<&Path>) -> bool {
+    dir.and_then(|d| machine(d).ok().flatten())
+        .is_some_and(|m| m.tells.quiet_to_leads)
 }
 
 /// The machine's `[sweep]`, or its defaults when there is no fleet.toml.

@@ -18,8 +18,10 @@ pub(crate) mod panes;
 pub(crate) mod peek;
 pub(crate) mod peers;
 pub(crate) mod phones;
+pub(crate) mod priority;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
+pub(crate) mod rules;
 pub(crate) mod said;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -203,7 +205,7 @@ pub(crate) enum Cmd {
         #[arg(long = "stall-min", default_value_t = spawn::STALL_MIN)]
         stall_min: u64,
         /// Minutes an idle agent's BLOCKED/QUESTION may go unanswered before its lead is re-rung.
-        #[arg(long = "waiting-min", default_value_t = 10)]
+        #[arg(long = "waiting-min", default_value_t = crate::state::WAITING_MIN)]
         waiting_min: u64,
         /// Act on a stuck agent — Enter/Escape/continue keystrokes and handoffs. Off, the
         /// host only classifies, records `agent.stuck`, and tells the lead.
@@ -281,6 +283,32 @@ pub(crate) enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
+    /// The rules of this fleet's agents: which copies in the settings folder were edited.
+    /// `--show` prints the finished text a role starts with. Only `--take` and `--undo` change
+    /// anything, for a person or the coordinator.
+    Rules {
+        /// The role whose text to print.
+        #[arg(long, value_enum)]
+        show: Option<RoleName>,
+        /// The program's own text of today, not your edited copy.
+        #[arg(long, requires = "show")]
+        new: bool,
+        /// With the addition of this repository (`owner/repo`), from its default branch.
+        #[arg(long, requires = "show")]
+        repo: Option<String>,
+        /// Take the program's texts: your own parts move to `rules.md`, the old files are kept.
+        #[arg(long, conflicts_with = "show")]
+        take: bool,
+        /// Leave out for good the parts of the program's text that your copy does not have.
+        #[arg(long, requires = "take")]
+        leave_out: bool,
+        /// Bring back the files the newest `--take` replaced.
+        #[arg(long, conflicts_with_all = ["show", "take"])]
+        undo: bool,
+        /// Undo every `--take`, not only the newest: before you return to an older version.
+        #[arg(long, requires = "undo")]
+        all: bool,
+    },
     /// What the next release would be: the newest commit of `origin/main` whose checks all
     /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
     /// changes nothing.
@@ -357,6 +385,11 @@ pub(crate) enum Cmd {
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
         agreed: Vec<onboard::Agreed>,
+        /// Who says yes to merging a change that is ready: `ask` the person every time, `visible`
+        /// asks about what a user sees, `leads` decide, or `never`: people merge. It counts for
+        /// every repository of the fleet.
+        #[arg(long, hide = !crate::writers::WRITERS_ON, conflicts_with_all = ["guide", "check", "remove", "chat_skill"])]
+        merges: Option<String>,
         /// Make the hub, the host and, with tmux, its server services that start with the
         /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
         /// that `setup` started in panes is moved, its agents at work.
@@ -752,6 +785,17 @@ pub(crate) enum Cmd {
         /// Skip the rules and use this profile.
         #[arg(long)]
         profile: Option<String>,
+        /// The role whose model it takes, with `[classes]` in fleet.toml; its level and its
+        /// brief stay as they are [default: by its level; with `--reviews` reader].
+        #[arg(long, value_enum)]
+        role: Option<crate::fleet_config::Role>,
+        /// How hard an implementer's work is: with `[classes]`, the class of its model
+        /// [default: ordinary].
+        #[arg(long, value_enum)]
+        estimate: Option<crate::fleet_config::Estimate>,
+        /// Why this estimate, or why `--profile`: kept with the routing decision.
+        #[arg(long)]
+        reason: Option<String>,
         /// Spawn on this host [default: the rule's, else this machine].
         #[arg(long)]
         host: Option<String>,
@@ -1141,6 +1185,10 @@ pub(crate) enum Cmd {
         /// With `--tokens`: input as new input, cache write and cache read.
         #[arg(long, requires = "tokens")]
         parts: bool,
+        /// Tells and tokens per merged pull request, day by day over the whole UTC days before
+        /// today: the last `--since` days, `7d` by default. Tokens are kept 90 days.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "tokens", "wakes"])]
+        per_pr: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -1199,6 +1247,12 @@ pub(crate) enum Cmd {
         events: usize,
         #[arg(long, default_value_t = 8)]
         concurrency: usize,
+    },
+    /// The one order the queues go by: the open tasks of goals, the first first, and what
+    /// waits now. Changed with `goal before` and `task before`.
+    Priority {
+        #[arg(long)]
+        json: bool,
     },
     /// The folded state.
     State {
@@ -1321,6 +1375,15 @@ pub(crate) enum ApiCmd {
     },
 }
 
+/// The roles `rules --show` prints.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum RoleName {
+    Implementer,
+    GoalLead,
+    ProjectLead,
+    Coordinator,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum CoordinatorCmd {
     /// Hand the root-coordinator role to a fresh Claude session in this herdr pane, under the same
@@ -1415,6 +1478,14 @@ pub(crate) enum RepoCmd {
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// What each repository reads differently now that fleet.toml is read per key (the machine's
+    /// `[merge.repos]` section, the repository's file, the machine's file, built in): before,
+    /// after and from where. A value that would loosen a gate or a protection is not taken.
+    /// It changes nothing.
+    Rules {
+        /// `owner/repo` [default: every connected one].
+        repo: Option<String>,
+    },
     /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
     /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
     Check {
@@ -2153,6 +2224,12 @@ mod tests {
             .get_arguments()
             .filter_map(|a| Some(format!("--{}", a.get_long()?)))
             .collect();
+        // A hidden flag is not offered yet; once it shows, the guide has to name it.
+        let hidden: Vec<String> = setup
+            .get_arguments()
+            .filter(|a| a.is_hide_set())
+            .filter_map(|a| Some(format!("--{}", a.get_long()?)))
+            .collect();
         // The guide names a flag on its own too: each is one of setup's or of every command, and
         // none of setup's is left out.
         for span in guide.split('`').filter(|s| s.starts_with("--")) {
@@ -2164,7 +2241,10 @@ mod tests {
             assert!(known, "{flag} is no flag of setup");
         }
         // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
-        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
+        for flag in flags
+            .iter()
+            .filter(|f| *f != "--chat-skill" && !hidden.contains(f))
+        {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }

@@ -203,7 +203,11 @@ pub(crate) fn name_pending_tell(
 /// domain lead (the `ROTATE` it gets names none it must), its own again.
 pub fn handoff_to(cfg: &FleetConfig, own: &str, to: Option<&str>, lead: bool) -> Option<String> {
     to.map(str::to_string)
-        .or_else(|| cfg.profiles.get(own).and_then(|p| p.fallback.clone()))
+        .or_else(|| {
+            // A fallback keeps the class of the role (#2823).
+            let next = cfg.profiles.get(own).and_then(|p| p.fallback.clone());
+            next.filter(|f| cfg.same_class(own, f))
+        })
         .or_else(|| lead.then(|| own.to_string()))
 }
 
@@ -378,6 +382,7 @@ pub fn handoff_request(
         .then_some(worktree.as_str());
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
+    let src = crate::shipped::in_force(&cfg_dir.join(&cfg.brief), src);
     // REF and TASK as `spawn` gives them (#743), unless `[vars]` or `handoff --set` does.
     let tasks = current_tasks(state, sp);
     let mut vals = cfg.vars.clone();
@@ -436,6 +441,9 @@ pub fn handoff_request(
     };
     let agent = id_of(&name);
     Ok(SpawnRequested {
+        class: None,
+        estimate: None,
+        role: None,
         expect: old.expect,
         name: name.clone(),
         agent,
@@ -772,6 +780,17 @@ impl Here<'_> {
         let mut req =
             handoff_request(state, &cfg, &cfg_dir, sp, to, extra, title, self.config_dir)?;
         canonicalize_worktree_at_writer(&mut req, self.host);
+        if let Some(level) = req.level {
+            // Its predecessor's lead goes over to it, so the predecessor is who is asked about.
+            let standing = crate::roles::standing(state, &req.repo, &sp.request.agent);
+            req.brief = crate::roles::with_role(
+                req.brief,
+                level,
+                standing,
+                self.config_dir,
+                Some(checkout.as_path()),
+            )?;
+        }
         // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
         // through instead of a plain `handoff` that would fail (#779).
         handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
@@ -794,6 +813,35 @@ pub async fn hand_off(
     extra: &str,
     cause: crate::handoff::Why,
 ) -> Result<()> {
+    hand_off_noting(
+        host,
+        state,
+        old_spawn,
+        sp,
+        to,
+        extra,
+        cause,
+        |_| Ok(()),
+        |_| {},
+    )
+    .await
+}
+
+/// [`hand_off`] with `note` told the request's id before the request is written, so that what
+/// it records is there when the request is carried out. Its error writes nothing. `refused` is
+/// told the id of a request the hub refused, which is then not written.
+#[allow(clippy::too_many_arguments)]
+pub async fn hand_off_noting(
+    host: &Host,
+    state: &State,
+    old_spawn: &str,
+    sp: &Spawn,
+    to: &str,
+    extra: &str,
+    cause: crate::handoff::Why,
+    note: impl FnOnce(&str) -> Result<()>,
+    refused: impl FnOnce(&str),
+) -> Result<()> {
     // `state` is the pass's snapshot; an earlier initiator of the same pass may have written
     // since. The replica has that write.
     if let Ok(v) = host.view()
@@ -813,17 +861,22 @@ pub async fn hand_off(
     }
     // The envelope's project is the original request's, so the task id it feeds is the same
     // convention the requester used.
-    match host
-        .publish_outcome(Envelope::new(
-            host.actor(),
-            &sp.project,
-            Known::SpawnRequested(Box::new(req)),
-        ))
-        .await
-    {
+    let envelope = Envelope::new(
+        host.actor(),
+        &sp.project,
+        Known::SpawnRequested(Box::new(req)),
+    );
+    note(&envelope.id)?;
+    let id = envelope.id.clone();
+    match host.publish_outcome(envelope).await {
         crate::host::PublishOutcome::Written { .. } => Ok(()),
         // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
-        crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
+        crate::host::PublishOutcome::Refused(why) => {
+            refused(&id);
+            bail!("the handoff spawn.requested was not written: {why}")
+        }
+        // The answer may be what was lost: the request may be in the log.
+        crate::host::PublishOutcome::Unwritten(why) => {
             bail!("the handoff spawn.requested was not written: {why}")
         }
     }
@@ -1840,6 +1893,28 @@ mod tests {
         )
         .unwrap();
         assert!(out.brief.contains("HANDOFF from renamed:"), "{}", out.brief);
+    }
+
+    /// #2823: without `--to` a fallback is taken only within the class of the role.
+    #[test]
+    fn a_handoffs_fallback_keeps_the_class() {
+        let toml = |classes: &str| {
+            FleetConfig::parse(&format!(
+                "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\nfallback = \"mid\"\n[profiles.mid]\nkind = \"claude\"\n[[rules]]\nprofile = \"big\"\n{classes}"
+            ))
+            .unwrap()
+        };
+        let to = |c: &FleetConfig, lead| handoff_to(c, "big", None, lead);
+        assert_eq!(to(&toml(""), false).as_deref(), Some("mid"));
+        let within = toml("[classes]\nstrong = [\"big\", \"mid\"]\n");
+        assert_eq!(to(&within, false).as_deref(), Some("mid"));
+        let out = toml("[classes]\nstrong = [\"big\"]\nmedium = [\"mid\"]\n");
+        assert_eq!(to(&out, false), None);
+        assert_eq!(
+            to(&out, true).as_deref(),
+            Some("big"),
+            "a lead keeps its own"
+        );
     }
 
     /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.

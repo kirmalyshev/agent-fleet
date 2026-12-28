@@ -17,11 +17,14 @@ use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::decisions::Book;
 use crate::state::{
-    Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
+    Answers, AskState, Asked, Goal, GoalPhase, OPERATOR, Reminder, State, Task, TaskRow,
+    is_lead_level,
 };
+use crate::tell::MailState;
 
 pub(super) mod decisions;
 pub(super) mod press;
+pub(super) mod rules;
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
@@ -34,6 +37,10 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
+    /// Questions the coordinator was reminded of and still has not answered.
+    unanswered: Vec<Unanswered>,
+    /// The goals that wait for the person's yes, a card each in the Inbox.
+    proposed: Vec<Fresh>,
     /// The ones the person has not seen on the goals page.
     noted: Vec<decisions::NotedLine>,
     /// How many "All notes" lists.
@@ -201,6 +208,49 @@ struct Fresh {
     version: u32,
     by: String,
     at: DateTime<Utc>,
+    /// The project lead's check of these words (#2823).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked: Option<FreshCheck>,
+}
+
+#[derive(Serialize)]
+struct FreshCheck {
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Unanswered {
+    id: String,
+    by: String,
+    /// The coordinator, whose pane the card opens.
+    to: String,
+    question: String,
+    /// Since when the coordinator has had it.
+    since: DateTime<Utc>,
+}
+
+/// The questions the coordinator has had for a whole term with no answer
+/// ([`State::coordinator_silent_since`] decides), the longest first.
+fn unanswered(state: &State, now: DateTime<Utc>) -> Vec<Unanswered> {
+    let Some(root) = state.coordinator() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Unanswered> = (state.asks.iter())
+        .filter_map(|(id, a)| {
+            let AskState::Open(ask) = a else { return None };
+            Some(Unanswered {
+                since: state.coordinator_silent_since(id, now)?,
+                id: id.clone(),
+                by: ask.by.clone(),
+                to: root.into(),
+                question: ask.question.clone(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|u| u.since);
+    out
 }
 
 /// What one pass over the tasks and the questions gives every goal.
@@ -380,6 +430,7 @@ pub(super) fn board(
     };
     let mut waiting = Vec::new();
     let mut fresh = Vec::new();
+    let mut asked_for = Vec::new();
     // Ended goals too: a question of a finished task of one is still under it, and the Inbox
     // counts it.
     for (id, g) in &state.goals {
@@ -414,8 +465,9 @@ pub(super) fn board(
                 since: w.since,
             });
         }
-        if !proposed && !g.words.persons {
-            fresh.push(Fresh {
+        if proposed || !g.words.persons {
+            let list = if proposed { &mut asked_for } else { &mut fresh };
+            list.push(Fresh {
                 id: id.clone(),
                 project: g.project.clone(),
                 text: g.words.text.clone(),
@@ -423,10 +475,19 @@ pub(super) fn board(
                 version: g.words.version,
                 by: who(&g.words.by),
                 at: g.words.at,
+                checked: g
+                    .versions
+                    .last()
+                    .and_then(|v| v.checked.as_ref())
+                    .map(|c| FreshCheck {
+                        by: who(&c.by),
+                        words: c.words.clone(),
+                    }),
             });
         }
     }
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
+    asked_for.sort_by_key(|f| std::cmp::Reverse(f.at));
     let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
     GoalsBoard {
         decisions_failed: None,
@@ -438,6 +499,8 @@ pub(super) fn board(
         counts,
         waiting,
         fresh,
+        proposed: asked_for,
+        unanswered: unanswered(state, now),
         noted_all: noted.len(),
         noted,
     }
@@ -588,6 +651,9 @@ pub(super) struct GoalPage {
     closing: Option<PageClosing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<PageChange>,
+    /// Whether there is a Rules screen: the project's repository is connected on the hub.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rules: bool,
     #[serde(rename = "forYou")]
     for_you: Vec<ForYou>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,6 +665,20 @@ pub(super) struct GoalPage {
     counts: PageCounts,
     others: Vec<Other>,
     tasks: Vec<PageTask>,
+    /// The goal's own links (#2823), web addresses only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    links: Vec<crate::state::Link>,
+    /// Where the goal stands on its way; none for a dropped one.
+    steps: Vec<Step>,
+    #[serde(rename = "projectLead", skip_serializing_if = "Option::is_none")]
+    project_lead: Option<Lead>,
+    /// Open questions of the goal's tasks that an agent answers, the oldest first.
+    between: Vec<LeadAsk>,
+    /// The ones an agent answered, the newest first.
+    decided: Vec<LeadDecided>,
+    /// Whether the page offers what writes something new: [`crate::writers::WRITERS_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    writes: bool,
     /// Both absent while the decision book is being read.
     #[serde(skip_serializing_if = "Option::is_none")]
     decisions: Option<Vec<decisions::Decision>>,
@@ -607,6 +687,160 @@ pub(super) struct GoalPage {
     /// As [`GoalsBoard::decisions_failed`].
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
+}
+
+/// One step of a goal's way. `mark`: done, now or later.
+#[derive(Serialize)]
+struct Step {
+    is: &'static str,
+    mark: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct LeadAsk {
+    id: String,
+    question: String,
+    by: String,
+    /// The agent it waits on now.
+    to: String,
+    since: DateTime<Utc>,
+    /// The coordinator was rung about it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    escalated: bool,
+    /// Escalated, and `to` is up: it did not answer in time. Not so where the question is with
+    /// the coordinator because the one it was for is down.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    silent: bool,
+    /// What became of the reminder to `to`; absent: none, or not delivered yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reminder: Option<Reminded>,
+}
+
+/// `read`: when the reminder was read; absent: delivered and not read.
+#[derive(Serialize)]
+struct Reminded {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read: Option<DateTime<Utc>>,
+}
+
+fn reminded(state: &State, ask: &crate::state::Ask) -> Option<Reminded> {
+    let Reminder::Reminded { tell, .. } = &ask.reminder else {
+        return None;
+    };
+    let fate = |id: &str| state.mail.get(id).map(|m| m.state());
+    let mut at = fate(tell.as_deref()?)?;
+    if let MailState::Digested { digest } = at {
+        at = fate(digest)?;
+    }
+    match at {
+        MailState::Delivered { .. } => Some(Reminded { read: None }),
+        MailState::Read { at, .. } => Some(Reminded { read: Some(*at) }),
+        _ => None,
+    }
+}
+
+#[derive(Serialize)]
+struct LeadDecided {
+    id: String,
+    words: String,
+    by: String,
+    at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+}
+
+/// Proposed, checked (only where the project has a lead or somebody checked), the person's yes,
+/// open, their yes to close. A yes from before its time was kept shows none.
+fn steps(state: &State, g: &Goal) -> Vec<Step> {
+    let step = |is, mark| Step {
+        is,
+        mark,
+        by: None,
+        at: None,
+    };
+    let (open, close) = match g.phase() {
+        GoalPhase::Proposed => ("later", "later"),
+        GoalPhase::Open => ("now", "later"),
+        GoalPhase::Closing(_) => ("done", "now"),
+        GoalPhase::Reached { .. } => ("done", "done"),
+        GoalPhase::Dropped { .. } => return Vec::new(),
+    };
+    let proposed = *g.phase() == GoalPhase::Proposed;
+    let checked = g.versions.last().and_then(|v| v.checked.as_ref());
+    let mut out = vec![Step {
+        by: g.versions.first().map(|v| who(&v.by)),
+        at: g.versions.first().map(|v| v.at),
+        ..step("proposed", "done")
+    }];
+    let checking = proposed && checked.is_none() && state.project_leads.contains_key(&g.project);
+    if let Some(c) = checked {
+        out.push(Step {
+            by: Some(who(&c.by)),
+            at: Some(c.at),
+            ..step("checked", "done")
+        });
+    } else if checking {
+        out.push(step("checked", "now"));
+    }
+    let yes = match (g.words.persons, proposed && !checking) {
+        (true, _) => "done",
+        (false, true) => "now",
+        (false, false) => "later",
+    };
+    let said = Step {
+        at: g.versions.iter().find_map(|v| v.accepted_at),
+        ..step("yes", yes)
+    };
+    out.extend([said, step("open", open), step("close", close)]);
+    out
+}
+
+/// The questions of `id`'s tasks between agents: the open ones and the answered ones.
+fn leads_asks(state: &State, id: &str) -> (Vec<LeadAsk>, Vec<LeadDecided>) {
+    let (mut open, mut decided) = (Vec::new(), Vec::new());
+    let under = |ask: &crate::state::Ask| {
+        let task = ask.task.as_ref().and_then(|t| state.tasks.get(t));
+        task.is_some_and(|t| state.goal_of(t) == Some(id))
+    };
+    for (ask_id, a) in &state.asks {
+        match a {
+            AskState::Open(ask) if under(ask) => {
+                if let Some(to) = state.answerer(ask) {
+                    let escalated = matches!(ask.reminder, Reminder::Escalated { .. });
+                    let silent = escalated && state.coordinator() != Some(to.as_str());
+                    open.push(LeadAsk {
+                        id: ask_id.clone(),
+                        question: ask.question.clone(),
+                        by: ask.by.clone(),
+                        to,
+                        since: ask.since,
+                        escalated,
+                        silent,
+                        reminder: reminded(state, ask),
+                    });
+                }
+            }
+            AskState::Answered(x) if under(&x.ask) => {
+                if let Some(by) = &x.by {
+                    decided.push(LeadDecided {
+                        id: ask_id.clone(),
+                        words: x.answer.clone(),
+                        by: by.clone(),
+                        at: x.at,
+                        why: x.why.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    open.sort_by_key(|a| a.since);
+    decided.sort_by_key(|d| std::cmp::Reverse(d.at));
+    (open, decided)
 }
 
 #[derive(Serialize)]
@@ -954,6 +1188,16 @@ pub(super) fn page(
             agent_gone: implementer.is_some_and(|a| state.agent_gone(a, now).is_some()),
         }
     });
+    let (between, decided_by_leads) = leads_asks(state, id);
+    let project_lead = state.project_leads.get(&g.project).map(|l| {
+        let agent = state.current(l);
+        let gone = state.agent_gone(agent, now);
+        Lead {
+            agent: agent.into(),
+            gone: gone.is_some(),
+            gone_since: gone.flatten(),
+        }
+    });
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);
@@ -1007,6 +1251,13 @@ pub(super) fn page(
         counts,
         others: others.collect(),
         tasks,
+        links: g.links.clone(),
+        steps: steps(state, g),
+        project_lead,
+        between,
+        decided: decided_by_leads,
+        writes: crate::writers::WRITERS_ON,
+        rules: false,
         decisions_all: decided.as_ref().map(|d| d.1),
         decisions: decided.map(|d| d.0),
     })
@@ -1104,6 +1355,8 @@ impl Hub {
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
         let mut page = page(&self.state, id, self.book.get(), now)?;
         page.decisions_failed = self.book.failure();
+        let dir = self.machine_dir.as_deref();
+        page.rules = dir.is_some_and(|d| rules::connected(d, &page.project).is_some());
         Some(page)
     }
 }

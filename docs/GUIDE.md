@@ -132,33 +132,56 @@ coordinator only after a yes typed in a terminal; the settings, log, token and w
 `--guide` prints the steps for an agent that does this for a person, as the installed version does
 it: [SETUP-GUIDE.md](SETUP-GUIDE.md).
 
-Because `init` never overwrites, installing a newer `agent-fleet` leaves your `brief.md` and
-`coordinator.md` with the old text. It tells you, and writes neither file: `doctor`, `init` and
-`coordinator` say it each time, and `coordinator tick` wakes the coordinator with it once for
-each new shipped text. An unedited older copy is named as such, with the command that brings the
-new one; of an edited one, the number of blocks of the shipped text that are not in it. To take
-the new text and keep your edits, have the new binary write fresh copies into an empty dir, and
-compare:
+### Your own rules, and the program's
+
+Every agent starts with the program's text for its role, then your `rules.md`, then the
+repository's `.agent-fleet/rules.md`. Write your own rules into `rules.md` in the settings folder:
+an upgrade never touches it.
+
+`brief.md` and `coordinator.md` beside it are copies of the program's texts. A copy you never
+edited is renewed by the program itself. One you edited stays in full force as it is, and falls
+behind with each release: `doctor`, `setup --check`, `init` and `coordinator` say so, and the
+coordinator hears of it once for each new text.
 
 ```sh
-new=$(mktemp -d)
-AGENT_FLEET_CONFIG_DIR="$new" agent-fleet init
-dir=~/.config/agent-fleet              # your config dir (see above)
-diff -u "$dir/brief.md" "$new/brief.md"
-diff -u "$dir/coordinator.md" "$new/coordinator.md"
+agent-fleet rules                      # what of each copy is yours, and what it lacks; only looks
+agent-fleet rules --take               # your parts move to rules.md, the copies are the program's
+agent-fleet rules --take --leave-out   # the same, and what your copy lacks stays out for good
+agent-fleet rules --undo               # the files before the newest --take are back
+agent-fleet rules --undo --all         # those before the first one
 ```
 
-A passage you leave out on purpose is named until you say so:
+A part that was ever in a text of the program is the program's; every other one is yours and
+moves word for word, with the heading it stood under. Of a part you changed inside you see both:
+your words in `rules.md`, and the program's, which come back. Where both speak of one thing,
+yours counts: read them against `agent-fleet rules --show coordinator --new`. Every agent reads
+`rules.md`, so the parts of your `coordinator.md` stand there under a title that says they are for
+the coordinator alone. Write your own rules above those "From your ..." titles: a line at the end
+of the file belongs to the last of them.
+
+Nothing is deleted: the old file is kept as `coordinator.md.before-<version>`. Notes you keep in
+`brief.md` above a line `--- brief ---` stay there alone, as no agent was ever given them. Agents
+started from then on have the new rules, a lead after its next handover, the coordinator after
+`agent-fleet coordinator rotate`. Only a person or the coordinator runs `--take` and `--undo`.
+
+A part that is newer than your copy cannot be left out: you never took it out. Neither can what
+stands under "Guards" and "Asking the human" in `coordinator.md`. `brief.md` has no such protected
+section: any part of it that you took out can be left out. `agent-fleet rules` lists what stays
+out, and since when. Edit such a copy again and it is in force as it stands, with those parts,
+until the next `--take`.
+
+**Before you go back to an older version**, run `agent-fleet rules --undo --all` if you ever ran
+`--take`: an older program does not read `rules.md`, and your own rules would not count.
+
+To keep an edited copy and hear no more of a passage it lacks on purpose:
 `agent-fleet doctor --left-out coordinator.md --why "…"` (or `brief.md`) lists each passage your
 copy lacks now and records it in `shipped-left-out.json` beside the copy, with who, when and why.
-`doctor` and the tick then skip those; a passage the shipped text adds or words anew is named
-again. Only a person or the coordinator runs it; deleting the file undoes it.
+A passage the program adds or words anew is named again. Deleting the file undoes it.
+`doctor --left-out` only stops the reminder; `rules --take --leave-out` takes the part out of what
+agents are given.
 
-Copy the new lines into your files (a file you never edited can simply be replaced with the new
-one), then delete the `$new` directory.
-Agents started from then on get the new text; a running coordinator gets it when you restart or
-rotate it. Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's
-`brief`) are not shipped texts: add a new rule to them by hand.
+Briefs you wrote yourself (a repository's `.agent-fleet/brief.md`, a standing lead's `brief`) are
+no copies: `rules` does not touch them.
 
 ## Quick start
 
@@ -607,6 +630,29 @@ deletes it when it is finished). `dev ls` says `keep: goes in <time>` for a tree
 keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and the sweep name it
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
+
+### Give a repository a check
+
+`agent-fleet merge` merges a pull request only when something proved its head: the checks that the
+repository requires on GitHub, or a gate of its own. A repository with neither gets no merge from
+the fleet, also with your yes. Add one of the two:
+
+- **A required check on GitHub.** The repository needs a workflow that runs its tests on pull
+  requests. Then, on GitHub: Settings, Rules, Rulesets, New branch ruleset. Set it to active, take
+  the default branch as its target, turn on "Require status checks to pass" and add the job by its
+  name. GitHub offers this for public repositories, and for private ones on a paid plan.
+- **A gate of its own**, a script in the repository that builds and tests; one that fails stops the
+  merge. It runs from the default branch, in a separate copy of it, and gets the commit to judge as
+  `$1`: it merges that commit there and runs the tests. Name it in the `fleet.toml` of the machine
+  that merges:
+
+  ```toml
+  [merge.repos."owner/repo"]
+  gate = "scripts/merge-gate.sh"
+  ```
+
+You need not write the workflow or the script yourself: ask the coordinator for it. Turning the
+rule on at GitHub, or naming the gate in `fleet.toml`, is yours.
 
 ### A repository's own scripts
 

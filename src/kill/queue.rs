@@ -368,6 +368,7 @@ mod tests {
             pid: std::process::id(),
             scope: "gate",
             cwd: "/w",
+            who: "",
             token: "job-token",
             passed: Default::default(),
             overdue: false,

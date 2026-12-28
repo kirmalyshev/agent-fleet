@@ -116,6 +116,11 @@ pub struct Hub {
     pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
+    /// The machine's `[tells] quiet_to_leads`, read when the hub starts.
+    quiet_tells: bool,
+    /// The machine's settings folder, and what was last read there for the Rules screens.
+    machine_dir: Option<PathBuf>,
+    rules_read: goals::rules::Readings,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -408,6 +413,9 @@ impl Hub {
             remote: Default::default(),
             pane_tokens: None,
             instance: None,
+            quiet_tells: false,
+            machine_dir: None,
+            rules_read: Default::default(),
             pane_message_field: false,
         })
     }
@@ -572,6 +580,10 @@ impl Hub {
             vitals["cannot_write_since"] = json!(since);
         }
         vitals["db_bytes"] = json!(self.store.bytes()?);
+        // The Doorbells tab's words about what waits differ with it.
+        if self.quiet_tells {
+            vitals["quiet_to_leads"] = json!(true);
+        }
         Ok(vitals)
     }
 
@@ -1659,25 +1671,50 @@ impl Hub {
             )
         });
         // The implementer's lead hears what the operator told it.
-        let lead_msg = self
+        let told_lead = self
             .is_implementer(&open.by)
             .then(|| self.state.roles.get(&open.by).and_then(|r| r.lead.clone()))
             .flatten()
-            .filter(|lead| finder.as_ref() != Some(lead))
-            .map(|lead| {
-                tell(
-                    &lead,
-                    "FYI",
-                    format!(
-                        "the operator answered {}'s ask \"{}\": {answer}",
-                        open.by, open.question
-                    ),
-                )
-            });
+            .filter(|lead| finder.as_ref() != Some(lead));
+        let lead_msg = told_lead.as_ref().map(|lead| {
+            tell(
+                lead,
+                "FYI",
+                format!(
+                    "the operator answered {}'s ask \"{}\": {answer}",
+                    open.by, open.question
+                ),
+            )
+        });
+        // A question that waits on an agent is closed for it too: without this it would not
+        // hear (#2823). So are those its reminders reached above it. Once each: not where one of
+        // the tells above already goes there.
+        let above = match open.reminder {
+            crate::state::Reminder::Raised { .. } => self.state.project_lead(&open.project),
+            crate::state::Reminder::Escalated { .. } => {
+                self.state.coordinator().map(str::to_string)
+            }
+            _ => None,
+        };
+        let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
+        waiting.dedup();
+        waiting.retain(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
+        let waits_msgs = waiting.iter().map(|agent| {
+            tell(
+                agent,
+                "FYI",
+                format!(
+                    "the operator answered {}'s ask \"{}\": {answer}. It is closed for you",
+                    open.by, open.question
+                ),
+            )
+        });
         let mut answered = board_event(
             open,
             now,
             Known::AskAnswered(event::AskAnswered {
+                rule: None,
+                why: None,
                 avoidable,
                 answer: answer.into(),
                 approve,
@@ -1687,9 +1724,11 @@ impl Hub {
         )
         .re(ask);
         answered.task = open.task.clone();
-        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg, Some(answered)]
+        let mut events: Vec<_> = [Some(msg), find_msg, lead_msg]
             .into_iter()
             .flatten()
+            .chain(waits_msgs)
+            .chain([answered])
             .collect();
         // The questions this card passes on get the same answer, in the same transaction
         // (#1750); a changed answer replaces the one they had from this card.
@@ -1718,6 +1757,8 @@ impl Hub {
                 question,
                 now,
                 Known::AskAnswered(event::AskAnswered {
+                    rule: None,
+                    why: None,
                     avoidable: None,
                     answer: answer.into(),
                     approve: false,
@@ -2643,6 +2684,8 @@ pub async fn serve(
         Ok(table) => hub.prices = table,
         Err(e) => eprintln!("agent-fleet hub: [prices]: {e:#}; going by the repository's"),
     }
+    hub.quiet_tells = crate::fleet_config::tells_quiet(config_dir.as_deref());
+    hub.machine_dir = config_dir.clone();
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2887,6 +2930,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/rules", get(goals::rules::get_rules))
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
@@ -3345,7 +3389,11 @@ fn board_json(
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;
     let mut body = Vec::with_capacity(64 * 1024);
-    let mut findings = crate::doctor::findings(s, now);
+    let limits = crate::doctor::HeavyLimits {
+        quiet_tells: hub.quiet_tells,
+        ..Default::default()
+    };
+    let mut findings = crate::doctor::findings_with(s, now, limits);
     findings.extend(
         hub.runs
             .as_ref()
@@ -3936,12 +3984,12 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
 /// file-backed store, so it never sits inside the lock; a store with no file (tests) reads the
 /// live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
-    let (db, state) = {
+    let (db, state, quiet) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
-        (h.db.clone(), h.state.clone())
+        (h.db.clone(), h.state.clone(), h.quiet_tells)
     };
-    let mut fold = stats::Window::new(chrono::Utc::now(), window);
+    let mut fold = stats::Window::new(chrono::Utc::now(), window).quiet(quiet);
     let from = fold.read_from_ms();
     let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
     match db {
@@ -7003,6 +7051,9 @@ mod tests {
 
     fn spawn_request() -> SpawnRequested {
         SpawnRequested {
+            class: None,
+            estimate: None,
+            role: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
             host: "h".into(),
@@ -7470,9 +7521,25 @@ mod tests {
     /// not); an unknown kind promises nothing.
     #[test]
     fn every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red() {
-        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`.
+        // The kinds, read from where they are made: `finding("<kind>"` and `kind: "<kind>"`,
+        // in every file of src/, so a new maker is read too (#2823).
         let mut kinds = std::collections::BTreeSet::new();
-        for src in [include_str!("doctor.rs"), include_str!("main.rs")] {
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut sources = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("tests.rs")
+                {
+                    let src = std::fs::read_to_string(path).unwrap();
+                    let code = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                    sources.push(code.to_string());
+                }
+            }
+        }
+        for src in &sources {
             for (at, _) in src.match_indices("finding(") {
                 let rest = src[at + "finding(".len()..].trim_start();
                 if let Some(r) = rest.strip_prefix('"') {
@@ -7648,8 +7715,7 @@ console.log("ok");
                 recommendation: None,
                 context: None,
                 cause: None,
-                rung_lead: false,
-                rung_root: false,
+                reminder: Default::default(),
                 since: now,
             }),
         );
@@ -8218,6 +8284,8 @@ console.log("ok");
         };
         let answer = || {
             Known::AskAnswered(event::AskAnswered {
+                rule: None,
+                why: None,
                 avoidable: None,
                 answer: "a".into(),
                 approve: false,
@@ -8335,6 +8403,8 @@ console.log("ok");
         // The lead's own answer reaches the asker as the lead's.
         let q = post(&mut h, worker, ask(Some(lead), vec![]), None).unwrap();
         let answer = Known::AskAnswered(event::AskAnswered {
+            rule: None,
+            why: None,
             avoidable: None,
             answer: "yes".into(),
             approve: false,
@@ -9497,6 +9567,66 @@ console.log("ok");
             .map(|t| &t["text"])
             .collect();
         assert_eq!(texts, ["mine", "mine", "mine"]);
+    }
+
+    /// #2823: the person's answer to one lead's question to another reaches both, and whom its
+    /// reminders had reached above the other.
+    #[test]
+    fn an_answer_between_the_leads_tells_the_one_it_waited_on() {
+        use crate::state::Reminder;
+        let (root, asker, other) = ("agent:h/s/root", "agent:h/s/a", "agent:h/s/b");
+        let project = "agent:h/s/pl";
+        let rung = chrono::Utc::now();
+        let cases = [
+            (Reminder::default(), vec![other]),
+            (
+                Reminder::Raised {
+                    tell: "t".into(),
+                    at: rung,
+                },
+                vec![other, project],
+            ),
+            (
+                Reminder::Escalated {
+                    tell: None,
+                    at: None,
+                },
+                vec![other, root],
+            ),
+        ];
+        for (reminder, hear) in cases {
+            let mut h = hub();
+            for (who, level) in [
+                (root, Level::RootCoordinator),
+                (asker, Level::DomainLead),
+                (other, Level::DomainLead),
+                (project, Level::DomainLead),
+            ] {
+                let role = declares(who, level, None);
+                h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+                presence(&mut h, who, Some(AgentState::Idle));
+            }
+            h.state.project_leads.insert("p".into(), project.into());
+            let q = serde_json::json!({ "question": "keep it?", "addressee": other });
+            let body = Known::AskRaised(serde_json::from_value(q).unwrap());
+            let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
+            let ask = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+            let Some(AskState::Open(open)) = h.state.asks.get_mut(&ask) else {
+                panic!("open");
+            };
+            open.reminder = reminder.clone();
+            h.answer(&ask, "keep it", false, None).unwrap();
+            let mail = h.state.mail.values();
+            let mut told: Vec<_> = mail
+                .filter(|m| m.msg.reference == ask && m.msg.from == event::BOARD_ACTOR)
+                .map(|m| (m.msg.to.as_str(), m.msg.kind.as_str()))
+                .collect();
+            told.sort();
+            let mut expected: Vec<_> = hear.iter().map(|who| (*who, "FYI")).collect();
+            expected.push((asker, "ANSWER"));
+            expected.sort();
+            assert_eq!(told, expected, "{reminder:?}");
+        }
     }
 
     /// #2192: the chat that handed a task in closes a question of it with the person's words; the

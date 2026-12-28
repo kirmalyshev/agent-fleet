@@ -65,6 +65,7 @@ mod org;
 mod peers;
 pub(crate) mod pr;
 mod proofs;
+mod proposals;
 pub(crate) mod repeats;
 mod restarts;
 mod retire;
@@ -81,6 +82,7 @@ pub(crate) use org::*;
 pub(crate) use peers::*;
 pub(crate) use pr::*;
 pub(crate) use proofs::*;
+pub(crate) use proposals::*;
 pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use succession::*;
@@ -223,6 +225,15 @@ pub struct State {
     /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
     #[serde(default)]
     pub standing_leads: BTreeMap<String, LeadSlot>,
+    /// Who was named to lead each project (`lead.project`, #2823), by project.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_leads: BTreeMap<String, String>,
+    /// The projects somebody placed (`project.ordered`, #2823), the first first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_order: Vec<Place>,
+    /// What was proposed and what came of it (#2823), by the proposal's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proposals: BTreeMap<String, WorkProposal>,
     /// What waits on each lead, and where its reports' trees change files (#2009).
     #[serde(default)]
     pub lead_load: LeadLoad,
@@ -2290,7 +2301,9 @@ impl State {
                 );
             }
             Known::WatchReported(_) => {}
-            Known::LeadDeclared(_) | Known::LeadStopped(_) => self.fold_leads(e, k),
+            Known::LeadDeclared(_) | Known::LeadStopped(_) | Known::ProjectLead(_) => {
+                self.fold_leads(e, k)
+            }
             Known::WorktreeGone(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 self.worktrees.remove(&key);
@@ -2577,7 +2590,8 @@ impl State {
             | Known::BlockerResolved(_)
             | Known::Handoff(_)
             | Known::TaskRecord(_)
-            | Known::TaskDue(_) => self.fold_tasks(e, k),
+            | Known::TaskDue(_)
+            | Known::TaskLinked(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
@@ -2604,6 +2618,9 @@ impl State {
                     {
                         sp.handoff = next;
                     }
+                }
+                if let Some(ask) = self.ask_carried(d) {
+                    self.move_reminder(ask, &ReminderMove::Carried { tell: &e.id });
                 }
                 let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
                 if matches!(e.actor.kind, ActorKind::Agent | ActorKind::Human)
@@ -2722,7 +2739,7 @@ impl State {
                     }
                     ActorKind::Host if d.kind == STILL_WAITING => {
                         if let Some(re) = &e.re {
-                            self.ask_rung(re);
+                            self.ask_rang(re, &d.to, &e.id, ts);
                         }
                         if let Some(w) = self
                             .waiting
@@ -3076,7 +3093,14 @@ impl State {
             | Known::TaskGoalSet(_)
             | Known::TaskLooked(_)
             | Known::GoalOrdered(_)
-            | Known::TaskOrdered(_) => self.fold_goals(e, k),
+            | Known::TaskOrdered(_)
+            | Known::GoalChecked(_)
+            | Known::GoalLinked(_)
+            | Known::ProjectOrdered(_) => self.fold_goals(e, k),
+            Known::ProposalMade(_)
+            | Known::ProposalAccepted(_)
+            | Known::ProposalDeclined(_)
+            | Known::ProposalEnded(_) => self.fold_proposals(e, k),
             // Decisions and what was said would grow the state for ever: they are read off the
             // log.
             Known::SaidKept(_)
@@ -3084,7 +3108,8 @@ impl State {
             | Known::AnswerMarked(_)
             | Known::DecisionNoted(_)
             | Known::DecisionStruck(_)
-            | Known::DecisionRestored(_) => {}
+            | Known::DecisionRestored(_)
+            | Known::DecisionClaimed(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -3407,11 +3432,23 @@ impl State {
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
         self.disk_sweeps
             .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
-        self.asks.retain(|_, a| match a {
-            AskState::Open(_) | AskState::Passed(_) | AskState::Pending(_) => true,
-            AskState::Answered(a) => e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT,
-            AskState::Withdrawn(w) => e.ts - w.at <= ANSWER_KEPT,
-        });
+        let gone: Vec<String> = (self.asks.iter())
+            .filter(|(_, a)| {
+                let (ask, since) = match a {
+                    AskState::Answered(a) => (&a.ask, a.acked.unwrap_or(a.at)),
+                    AskState::Withdrawn(w) if w.answer.is_some() => (&w.ask, w.at),
+                    AskState::Withdrawn(w) => return e.ts - w.at > ANSWER_KEPT,
+                    _ => return false,
+                };
+                // The age first: this runs on every event.
+                let age = e.ts - since;
+                age > ANSWER_KEPT && (self.answer_kept_for(ask)).is_some_and(|kept| age > kept)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.asks.remove(id);
+        }
         self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.prune_mail(e.ts);
         self.prune_peer_tells(e.ts);
@@ -8569,6 +8606,7 @@ mod tests {
             include_str!("state/goals.rs"),
             include_str!("state/jobs.rs"),
             include_str!("state/leads.rs"),
+            include_str!("state/proposals.rs"),
             include_str!("state/org.rs"),
             include_str!("state/proofs.rs"),
             include_str!("state/restarts.rs"),
