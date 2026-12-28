@@ -111,7 +111,7 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
             <Dim>{`Goes to ${short(ask.by)}, who asked. ${short(ask.to)} is told, so the question is closed for it.`}</Dim>
             <HStack gap={2} wrap="wrap">
               <Button size={size} variant="primary" label="Send" isDisabled={!composed(draft, files) || isUploading(files)} onClick={send} />
-              <Button size={size} variant="secondary" label="Cancel" onClick={() => setOpen(false)} />
+              <Button size={size} variant="secondary" label="Cancel" onClick={() => (setOpen(false), setCard(ask.id, {isChanging: false}))} />
             </HStack>
           </VStack>
         ) : (

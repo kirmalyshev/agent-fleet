@@ -133,6 +133,18 @@ for (const what of ['a letter', 'a file'] as const) {
     }));
 }
 
+test('Cancel after Change shows the answer given in a lead’s place again', () =>
+  at(goal, COMPUTER, async tab => {
+    const ask = {by: agent('checkout-lead'), question: 'Keep the old address form?'};
+    page = {...goalPage(), between: [{...ask, id: 'b1', to: agent('shop-lead'), since: new Date().toISOString()}]};
+    board = {...board, inbox: [{id: 'b1', ask: ask as never, answer: {answer: 'Until spring'}}]};
+    await tab.getByText('Until spring').first().waitFor();
+    await tab.getByRole('button', {name: 'Change', exact: true}).last().click();
+    await tab.getByRole('button', {name: 'Cancel', exact: true}).click();
+    await tab.getByText('Until spring').first().waitFor({timeout: 2000});
+    assert.equal(await tab.getByRole('button', {name: 'Answer it yourself'}).count(), 0);
+  }));
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
