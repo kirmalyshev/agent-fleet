@@ -1101,7 +1101,7 @@ older:
   with.
 - Take these out of the machine's `fleet.toml` and every repository's, if you wrote them: `[merge]
   mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
-  quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`. 0.1.10
+  quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`. 0.1.10
   refuses a file that has any of them.
 
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
