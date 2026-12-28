@@ -270,8 +270,9 @@ fn repo_files(checkout: &Path) -> Vec<(String, Theirs)> {
 }
 
 const FIRST: &str = "This command does not install the older version. Do all of this before \
-                     0.1.10 (or older) starts: with some of these keys its host does not start, \
-                     and its hub runs without your fleet.toml, on defaults, and says nothing.";
+                     0.1.10 (or older) starts: with any of these keys no agent starts there, and \
+                     with some of them its host does not start either, and its hub runs without \
+                     your fleet.toml, on defaults, and says nothing.";
 
 const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
 
@@ -400,7 +401,7 @@ fn coordinator(dir: &Path) -> Option<(PathBuf, bool)> {
     let file = dir.join("coordinator.md");
     let text = std::fs::read_to_string(&file).ok()?;
     let edited = (crate::shipped::copies(dir).into_iter())
-        .any(|(name, edited, _)| name == "coordinator.md" && edited != Some(false));
+        .any(|(name, edited)| name == "coordinator.md" && edited != Some(false));
     text.contains("--estimate").then_some((file, edited))
 }
 
