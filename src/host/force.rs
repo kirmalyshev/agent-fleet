@@ -8,19 +8,28 @@ use std::path::Path;
 use chrono::{DateTime, Duration, Utc};
 
 use super::Host;
+use crate::rotate::LeadRead;
 use crate::state::{Spawn, State};
 
 /// A person's words to a lead hold its forced handover this long.
 const PERSON: Duration = Duration::hours(1);
 
+/// The read cursor may be this much older than the read of the ask: the hook that ends a turn
+/// can queue the read and write the cursor a moment later, and a file's time comes from a coarser
+/// clock than an event's.
+const CURSOR_SLACK: Duration = Duration::seconds(1);
+
 /// Why what was typed in `id`'s pane forbids it. The turn-end hook of a program that can tell a
 /// person's words apart writes `said/<id>` at every turn end, and `said/<id>.heard` when a
-/// person typed. `asked`: when the lead read the ask.
+/// person typed. The cursor is held against the read of the ask: it proves that the turn that
+/// read it was looked at for a person's words. The `.still` mark is written before the turn's
+/// reads (`signal::before_send`), so it is held against the sending: a cursor not older than the
+/// read proves that the hook of that turn ran past the mark, so the mark tells of that turn.
 fn typed_refusal(
     data: &Path,
     id: &str,
     kind: &str,
-    asked: DateTime<Utc>,
+    ask: LeadRead,
     now: DateTime<Utc>,
 ) -> Option<&'static str> {
     if crate::program::Program::of(kind)
@@ -33,14 +42,14 @@ fn typed_refusal(
         Some(std::fs::metadata(file).ok()?.modified().ok()?.into())
     };
     let cursor = data.join("said").join(crate::signal::file_part(id));
-    if written(&cursor).is_none_or(|at| at < asked) {
+    if written(&cursor).is_none_or(|at| at + CURSOR_SLACK < ask.read) {
         return Some("no turn of it since it read the ask was read for a person's words");
     }
     if written(&crate::signal::heard_file(&cursor)).is_some_and(|at| now - at < PERSON) {
         return Some("a person spoke to it within the hour");
     }
     written(&crate::signal::still_file(data, id))
-        .is_none_or(|at| at < asked)
+        .is_none_or(|at| at < ask.sent)
         .then_some("its last turn did not end with nothing running in the background")
 }
 
@@ -197,12 +206,12 @@ impl Host {
         now: DateTime<Utc>,
     ) -> Result<(), &'static str> {
         let sizes = crate::rotate::context_sizes(state, &self.cfg.host, &self.cfg.data_dir, now);
-        let asked = crate::rotate::force_refusal(state, id, sizes.get(id), now)?;
+        let ask = crate::rotate::force_refusal(state, id, sizes.get(id), now)?;
         let Some(a) = state.agents.get(id) else {
             return Err("it is not up");
         };
         let kind = a.kind.as_deref().unwrap_or_default();
-        if let Some(why) = typed_refusal(&self.cfg.data_dir, id, kind, asked, now) {
+        if let Some(why) = typed_refusal(&self.cfg.data_dir, id, kind, ask, now) {
             return Err(why);
         }
         if state
@@ -307,6 +316,10 @@ mod tests {
         let data = dir.path();
         let now = Utc::now();
         let asked = now - Duration::minutes(5);
+        let asked = LeadRead {
+            sent: asked,
+            read: asked,
+        };
         let id = "agent:h/s/lead";
         let refusal = |kind: &str| typed_refusal(data, id, kind, asked, now);
         assert!(refusal("grok").is_some_and(|w| w.contains("cannot tell")));
@@ -510,6 +523,75 @@ mod tests {
         all.filter(|(_, s)| s.request.replaces.is_some())
             .map(|(id, s)| (id.clone(), s.clone()))
             .collect()
+    }
+
+    fn set_written(file: &std::path::Path, time: chrono::DateTime<Utc>) {
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(time.into()).unwrap();
+    }
+
+    #[test]
+    fn the_mark_is_held_against_the_sending_and_the_cursor_against_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let ms = Duration::milliseconds;
+        let read = Utc::now() - Duration::hours(2);
+        let ask = LeadRead {
+            sent: read - ms(3000),
+            read,
+        };
+        let cursor = data.join("said").join(crate::signal::file_part(LEAD));
+        let still = crate::signal::still_file(data, LEAD);
+        std::fs::create_dir_all(data.join("said")).unwrap();
+        std::fs::write(&cursor, "").unwrap();
+        std::fs::write(&still, "").unwrap();
+        let why = |cursor_at, still_at| {
+            set_written(&cursor, cursor_at);
+            set_written(&still, still_at);
+            typed_refusal(data, LEAD, "claude", ask, Utc::now())
+        };
+        assert_eq!(why(read - ms(5), read - ms(5)), None);
+        let older = why(read, ask.sent - ms(5)).unwrap();
+        assert!(older.contains("in the background"), "{older}");
+        let older = why(read - ms(1005), read).unwrap();
+        assert!(older.contains("since it read the ask"), "{older}");
+    }
+
+    /// The real order of a claude's turn end, its prompt the ask: the mark is written before
+    /// the read it is held beside.
+    #[test]
+    fn a_turn_that_only_reads_the_ask_leaves_what_a_forced_handover_wants() {
+        use crate::shown::tests::{assistant, user};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::client::Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let sent = Utc::now();
+        let ask = "01J0000000000000000000000A";
+        let bell = format!("[fleet host→lead] ROTATE rotate:claude-1: t (ack {ask})");
+        let transcript = dir.path().join("t.jsonl");
+        std::fs::write(&transcript, user(json!(bell), json!({})) + &assistant("no")).unwrap();
+        let input = json!({ "transcript_path": transcript, "background_tasks": [] });
+        let hooked = |k: &str| match k {
+            "HERDR_ENV" => Some("1".into()),
+            "AGENT_FLEET_PROJECT" => Some("p".into()),
+            _ => None,
+        };
+        crate::signal::before_send(&paths, "p", LEAD, "claude", "turn_end", &input, hooked);
+        let spool = std::fs::read_to_string(paths.spool()).unwrap();
+        let read = spool
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+            .find(|e| e.re.as_deref() == Some(ask))
+            .unwrap_or_else(|| panic!("no read of the ask in {spool}"));
+        let ask = LeadRead {
+            sent,
+            read: read.ts,
+        };
+        assert_eq!(
+            typed_refusal(&paths.dir, LEAD, "claude", ask, Utc::now()),
+            None
+        );
     }
 
     #[tokio::test]

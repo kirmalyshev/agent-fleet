@@ -2094,15 +2094,26 @@ pub const FORCE_AFTER: chrono::Duration = LEAD_HOLD;
 /// And it must have rested this long at the moment.
 pub const FORCE_REST: chrono::Duration = chrono::Duration::minutes(15);
 
-/// Why the log forbids handing lead `id` over by force (#2506): the ask read, at rest since, no
-/// answer and no person's words unread, no person's words within the hour. `Ok`: when it read
-/// the ask of this session.
+/// The ask a lead read, by its two times.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeadRead {
+    /// When the ask was sent. The `.still` mark and the start of the rest are held against
+    /// this: the hook that ends the turn writes the mark before it marks the ask read, and the
+    /// host sees the rest on its own, so either can be a little earlier than `read`.
+    pub sent: DateTime<Utc>,
+    /// When it read it: the hour of [`FORCE_AFTER`] starts here.
+    pub read: DateTime<Utc>,
+}
+
+/// Why the log forbids handing lead `id` over by force (#2506): the ask read, at rest since it
+/// was sent, no answer and no person's words unread, no person's words within the hour. `Ok`:
+/// the first read ask of this session.
 pub fn force_refusal(
     state: &State,
     id: &str,
     size: Option<&crate::state::ContextSize>,
     now: DateTime<Utc>,
-) -> Result<DateTime<Utc>, &'static str> {
+) -> Result<LeadRead, &'static str> {
     use crate::tell::MailState;
     let Some(a) = state.agents.get(id) else {
         return Err("it is not up");
@@ -2116,18 +2127,22 @@ pub fn force_refusal(
         .values()
         .filter(|m| m.msg.to == id && m.msg.kind == "ROTATE" && m.msg.reference == asked)
         .filter_map(|m| match m.state() {
-            MailState::Read { at, .. } => Some(*at),
+            MailState::Read { at, .. } => Some(LeadRead {
+                sent: m.msg.since,
+                read: *at,
+            }),
             _ => None,
         })
-        .min();
-    let Some(read) = read else {
+        .min_by_key(|r| r.read);
+    let Some(ask) = read else {
         return Err("it has not read the ask to hand itself over");
     };
     let at_rest = matches!(
         a.state,
         crate::event::AgentState::Idle | crate::event::AgentState::Done
     );
-    if !at_rest || a.since < read || now - a.since < FORCE_REST || now - read < FORCE_AFTER {
+    if !at_rest || a.since < ask.sent || now - a.since < FORCE_REST || now - ask.read < FORCE_AFTER
+    {
         return Err("it has not been at rest since it read the ask");
     }
     let mine = |to: &str| to == id || state.recipient(to) == Some(id);
@@ -2142,7 +2157,7 @@ pub fn force_refusal(
             return Err("it has an answer it has not read");
         }
     }
-    Ok(read)
+    Ok(ask)
 }
 
 /// The domain-leads on `host` that are past their `limit` or worn out by compactions and have a
@@ -4770,7 +4785,21 @@ mod tests {
             why(&s)
         );
         s.mail.insert("1".into(), read(ask, 90));
-        assert_eq!(force_refusal(&s, lead, Some(&now_at), now), Ok(ago(90)));
+        let ask_read = LeadRead {
+            sent: ago(100),
+            read: ago(90),
+        };
+        assert_eq!(force_refusal(&s, lead, Some(&now_at), now), Ok(ask_read));
+        // The host sees the turn's end on its own, so the rest can start before the read.
+        let rested = |since: DateTime<Utc>| {
+            let mut s = s.clone();
+            s.agents.get_mut(lead).unwrap().since = since;
+            force_refusal(&s, lead, Some(&now_at), now)
+        };
+        let just_before = ago(90) - chrono::Duration::milliseconds(5);
+        assert_eq!(rested(just_before), Ok(ask_read));
+        let older = rested(ago(101)).unwrap_err();
+        assert!(older.contains("at rest since"), "{older}");
         // After `/clear` the program's session is another and the `agent.up` the same: the
         // ask of the earlier one does not count.
         let cleared = force_refusal(&s, lead, Some(&size("claude-2")), now).unwrap_err();
