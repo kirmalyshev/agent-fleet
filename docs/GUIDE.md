@@ -2157,9 +2157,10 @@ browser; the work goes on, and an older one may come into the three that are sho
 prompt says so and keeps your text.
 
 A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
-among themselves (you can step in), its links, and, for a repository connected on the hub's
-machine, **Rules**: who decides what, and who says yes to a merge where `[merge] mode` is set.
-The screen only shows; it changes nothing.
+among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
+machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
+mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
+asks for a softer rule than yours. The page only shows; it changes nothing.
 
 A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
@@ -2733,7 +2734,8 @@ cleanup, starting agents, the test environment) is refused as a card: the lead d
 A lead that many agents report to is interrupted often. With `[tells] quiet_to_leads = true` in
 `fleet.toml` (off unless you set it), a domain or implementation lead is not rung at once for an
 agent's `INFO`, `FYI`, `NOTE` or `ACK`: all that wait ring once, 15 minutes after the oldest at
-the latest. Set it on every machine, the hub's too; version 0.1.10 and older refuse a file that
+the latest. The board's Doorbells page then says so under "Undelivered". Set it on every machine,
+the hub's too; version 0.1.10 and older refuse a file that
 has it ([PROTOCOL](PROTOCOL.md#quiet-tells-to-a-lead)).
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,

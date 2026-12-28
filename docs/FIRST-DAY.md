@@ -94,8 +94,8 @@ repository's settings ask for your yes. If merging publishes your site, that put
 When a question needs you, it appears in **Inbox**. It often comes with answers to pick from and
 a recommendation. You do not have to watch the agents work.
 
-The leads also ask each other. A goal's page on the board shows those questions, and you can step
-in. Its **Rules** button shows who decides what for that project. The screen only shows; it
+The leads also ask each other. A goal's page on the board shows those questions, and **Answer it
+yourself** lets you step in. Its **Rules** button shows who decides what for that project. The screen only shows; it
 changes nothing.
 
 ### 5. Accept the result, then give a second task
