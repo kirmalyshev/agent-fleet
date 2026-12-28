@@ -1219,6 +1219,15 @@ impl Tmux {
                 self.run(&["kill-pane", "-t", &pane]).await?;
                 Ok(json!({}))
             }
+            // Every pane of one window of the fleet's, for a close that asks of each (#2851).
+            "workspace.panes" => {
+                let (id, _) = self.fleet_window(&s("workspace_id")).await?;
+                let list = self
+                    .run(&["list-panes", "-t", &id, "-F", "#{pane_id}"])
+                    .await?;
+                let panes: Vec<Value> = list.lines().map(|p| json!({ "pane_id": p })).collect();
+                Ok(json!({ "panes": panes }))
+            }
             "workspace.close" => {
                 let win = s("workspace_id");
                 let (id, _) = self.fleet_window(&win).await?;
