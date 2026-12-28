@@ -158,6 +158,9 @@ fn verdict<'a>(
             {
                 why.push_str("; a lead's or the root's is lifted only by its writer or the root");
             }
+            why.push_str(&format!(
+                "; next: answer it, then its writer runs `agent-fleet verdict {key} READY <sha>`, after the time named"
+            ));
             Err(why)
         }
         VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
