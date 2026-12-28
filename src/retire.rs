@@ -2574,6 +2574,8 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
 pub struct Clean {
     /// `stop`'s line, e.g. "stopped 12 TERM, 34 KILL"; empty when nothing was stopped.
     pub stopped: String,
+    /// The patch of what was written in the tree after its stash.
+    pub stashed_later: Option<PathBuf>,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
     /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
@@ -2622,6 +2624,15 @@ impl Clean {
     /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
     pub fn text(&self) -> String {
         let mut out = self.stopped.clone();
+        if let Some(f) = &self.stashed_later {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!(
+                "written after the stash, saved in {} (on this host)",
+                f.display()
+            );
+        }
         if let Some(b) = self.freed {
             if !out.is_empty() {
                 out += "; ";
@@ -2696,6 +2707,7 @@ impl Clean {
     /// Nothing stopped, measured, or left a note.
     pub fn empty(&self) -> bool {
         self.stopped.is_empty()
+            && self.stashed_later.is_none()
             && self.freed.is_none()
             && self.left.is_none()
             && self.slot.is_none()
@@ -2799,7 +2811,7 @@ async fn finish_leaving(
                     b
                 };
                 match save_patch(tree, plan.patches, &name, &found) {
-                    Ok(f) => stashed = Some(f),
+                    Ok(f) => stashed = Some((f, name)),
                     Err(e) => {
                         let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
                         return Ok((
@@ -2887,6 +2899,20 @@ async fn finish_leaving(
                 dev_hint(wt)
             );
             return Ok((Outcome::Refused(Keep::plain(why)), clean));
+        }
+    }
+    // Read again now the last process ended: one may have written after the stash, and the
+    // hook is told to delete what is uncommitted (#2851).
+    if let Some((first, name)) = &stashed {
+        match saved_since(plan, tree, name, first) {
+            Ok(later) => clean.stashed_later = later,
+            Err(e) => {
+                let why = Keep::of_error(&e).within(&format!(
+                    "could not stash what {wt} holds since {} was written: ",
+                    first.display()
+                ));
+                return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
+            }
         }
     }
     let before = crate::scan::freeable_wait(tree).await;
@@ -2980,7 +3006,24 @@ async fn finish_leaving(
             clean.transcripts_measured += b.measured();
         }
     }
-    Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
+    let outcome = stashed.map_or(Outcome::Retired, |(f, _)| Outcome::Stashed(f));
+    Ok((outcome, clean))
+}
+
+/// What `tree` holds that `first`, its stash, does not, saved as a patch of its own. `None`:
+/// the tree is as saved.
+fn saved_since(plan: &Plan<'_>, tree: &Path, name: &str, first: &Path) -> Result<Option<PathBuf>> {
+    let found = read(plan, tree)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let again = save_patch(tree, plan.patches, name, &found)?;
+    let read = |f: &Path| std::fs::read(f).with_context(|| format!("read {}", f.display()));
+    if again != first && read(&again)? == read(first)? {
+        std::fs::remove_file(&again).with_context(|| format!("remove {}", again.display()))?;
+        return Ok(None);
+    }
+    Ok((again != first).then_some(again))
 }
 
 /// The provable test daemons rooted in `dir` (`kill::test_daemon`): `agent-fleet` hub/host
@@ -7438,6 +7481,59 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// #2851: what a process writes after the stash, before it ends, is saved too.
+    #[tokio::test]
+    async fn what_is_written_after_the_stash_is_saved_too() {
+        for late in [true, false] {
+            let f = fx();
+            std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
+            let ready = f.co.parent().unwrap().join("ready");
+            let write = if late { "echo late > late.txt; " } else { "" };
+            let mut leftover = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap '{write}exit 0' TERM; : > {}; while :; do sleep 0.1; done",
+                    ready.display()
+                ))
+                .current_dir(&f.wt)
+                .spawn()
+                .unwrap();
+            while !ready.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // It ends as the stop would end it, after the stash was written: the hook's first
+            // step, which runs before the tree goes.
+            let pid = leftover.id() as libc::pid_t;
+            let patches = f.patches.clone();
+            let ends = std::thread::spawn(move || {
+                while std::fs::read_dir(&patches).map_or(true, |mut d| d.next().is_none()) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: a signal to the child this test started.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                leftover.wait().unwrap();
+            });
+            let (a, b) = locks(&f.co, &f.wt, WAIT).await.unwrap();
+            let (outcome, clean) = finish(&f.plan(), f.wt(), Some(Decide::Stash), &b)
+                .await
+                .unwrap();
+            drop(a);
+            ends.join().unwrap();
+            assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
+            match late {
+                true => {
+                    let later = clean.stashed_later.as_ref().expect("saved");
+                    assert!(std::fs::read_to_string(later).unwrap().contains("late"));
+                    assert!(clean.text().contains(&later.display().to_string()));
+                }
+                false => {
+                    assert_eq!(clean.stashed_later, None);
+                    assert_eq!(std::fs::read_dir(&f.patches).unwrap().count(), 1);
+                }
+            }
+        }
     }
 
     #[tokio::test]
