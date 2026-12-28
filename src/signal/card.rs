@@ -23,10 +23,10 @@ use steps::steps;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-fn reason() -> String {
+fn reason(root: bool) -> String {
     format!(
         "{REASON} A step that is not the operator's gets no card. {}",
-        crate::decide::whose_it_is()
+        crate::decide::whose_it_is(root)
     )
 }
 
@@ -62,8 +62,9 @@ pub async fn hook(
         let client = crate::client::Client::new(&url, token, paths.spool());
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
-        uncarded(&state, &agent, message, &steps, &turn)
-            .then(|| json!({ "decision": "block", "reason": reason() }).to_string())
+        uncarded(&state, &agent, message, &steps, &turn).then(|| {
+            json!({ "decision": "block", "reason": reason(state.is_root(&agent)) }).to_string()
+        })
     })
     .await
     .ok()?
