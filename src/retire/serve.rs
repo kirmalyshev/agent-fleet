@@ -1104,6 +1104,7 @@ mod tests {
                 crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     expect: None,
                     name: "a".into(),
                     agent: "agent:kir/s/a".into(),

@@ -522,6 +522,12 @@ pub fn decide(
             ));
         }
     }
+    // Without `[classes]` the estimate chooses nothing, and is kept beside its reason.
+    if cfg.classes.is_empty()
+        && let Some(e) = o.estimate
+    {
+        why.push(format!("estimate {}", word(e)));
+    }
     if let Some(reason) = o.reason {
         why.push(format!("reason: {reason}"));
     }
@@ -721,6 +727,13 @@ mod tests {
         let today = pick(&plain, &s, "x", Some(Estimate::Hard), None).unwrap();
         assert_eq!(today.profile, "big");
         assert!(!today.why.contains("class"), "{}", today.why);
+        let o = Overrides {
+            estimate: Some(Estimate::Hard),
+            reason: Some("on the fold"),
+            ..Default::default()
+        };
+        let why = decide(&plain, &issue("x", &[]), &o, &s, "h").unwrap().why;
+        assert!(why.contains("estimate hard; reason: on the fold"), "{why}");
         let ordinary = pick(&classed, &s, "x", None, None).unwrap();
         assert_eq!(ordinary.profile, "mid");
         assert!(ordinary.why.contains("class medium"), "{}", ordinary.why);
@@ -1421,6 +1434,7 @@ host = ["rule-a", "rule-b"]
         let req = SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "p".into(),
             agent: "agent:h/s/p".into(),
@@ -1517,6 +1531,7 @@ profile = "work"
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: id.into(),
                 agent: id.into(),
@@ -1716,6 +1731,7 @@ profile = ["devin", "codex", "agy"]
             let req = SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 expect: None,
                 name: name.into(),
                 agent: id,

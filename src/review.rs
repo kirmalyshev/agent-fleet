@@ -1264,6 +1264,7 @@ After posting the review comment and before closing the task, record its evidenc
         request: SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             branch,
             name,
             agent,
