@@ -1,6 +1,6 @@
 // What a goal's page says about its way and its leads (#2823): the steps, the questions the leads
 // answer among themselves, and what they decided.
-import {useRef, useState, type ReactNode} from 'react';
+import {useRef, useLayoutEffect, useState, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -84,6 +84,12 @@ export function InLeadsPlace({ask, board, skew, head, beside}: {ask: Asked; boar
   const actions = useActions();
   const [isOpen, setOpen] = useState(false);
   const {draft = '', files = []} = kept;
+  // Words and files stay only on a card that says `beside`, and a new board may have dropped the
+  // one the press made: every change sets it again, before the next board is read.
+  const hasWords = !!draft || files.length > 0;
+  useLayoutEffect(() => {
+    if (isOpen && hasWords && !kept.beside) setCard(ask.id, {beside: true});
+  }, [isOpen, hasWords, kept.beside, ask.id]);
   const item = board.inbox?.find(i => i.id === ask.id) ?? ({id: ask.id, ask: {by: ask.by, question: ask.question}} as Item);
   const going = folded(item, mine);
   if (going) return <OnTheWay item={item} mine={mine} skew={skew} answer={going} heading={ask.question} />;

@@ -110,6 +110,29 @@ test('a file alone answers in a lead’s place', () =>
     assert.equal(posted[0].avoidable, undefined);
   }));
 
+for (const what of ['a letter', 'a file'] as const) {
+  test(`${what} in a lead’s place stays when a board came between the press and it`, () =>
+    at('inbox', COMPUTER, async tab => {
+      board = {...board, inbox: []};
+      board.goals!.unanswered = [{id: 'q9', by: agent('shop-lead'), to: agent('coordinator'), question: 'May two agents?', since: new Date().toISOString()}];
+      await tab.route(/\/files\?name=/, route => route.fulfill({json: {file: 'a.txt', name: 'notes.txt', marker: '[file "notes.txt" af:a.txt]'}}));
+      await tab.getByRole('button', {name: 'Answer it yourself'}).click();
+      await tab.clock.runFor(11_000);
+      const field = tab.getByRole('textbox', {name: 'Your answer'});
+      if (what === 'a letter') await field.pressSequentially('N');
+      else {
+        const chooser = tab.waitForEvent('filechooser');
+        await tab.getByRole('button', {name: 'Add files'}).click();
+        await tab.getByRole('menuitem', {name: 'Add photos & files'}).click();
+        await (await chooser).setFiles({name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('words')});
+        await tab.locator('[data-attached="done"]').waitFor();
+      }
+      await tab.clock.runFor(11_000);
+      if (what === 'a letter') assert.equal(await field.evaluate((e: HTMLElement) => ((e as HTMLTextAreaElement).value ?? e.innerText).trim()), 'N');
+      else await tab.locator('[data-attached="done"]').waitFor({timeout: 2000});
+    }));
+}
+
 const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
 for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
   test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
