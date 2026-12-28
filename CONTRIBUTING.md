@@ -93,7 +93,7 @@ installers goes there.
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
 | `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof; `found/take.rs` takes a chat in on the person's yes and gives it back. |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/chat.rs` offers a new fleet the coordinator as a chat in T3 Code, asks at once for all that needs the person, and moves it (#2227). `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/chat.rs` offers a new fleet the coordinator as a chat in T3 Code, asks at once for all that needs the person, and moves it (#2227). `onboard/closing.rs` has what the end of a good run says of a repository where nothing could merge, and once to a new fleet (#2823). `onboard/merge_mode.rs` asks who says yes to a merge and writes it (#2823), off while `src/writers.rs` is. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
 | `src/cli/peers.rs` | `peer add`, `rm` and `ls`: the links to other hubs (#2570), refused to an agent. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/onboard/last_words.rs` | `setup` (#2773): the hub or the host it typed into a pane stopped as it started; its last words from that pane, and for a taken port what to run. |
@@ -127,6 +127,8 @@ installers goes there.
 | `src/state/repeats.rs` | A question asked again (#2509): a card the task had within the hour, an answer that says only "already decided", and the follow-up after one. |
 | `src/state/jobs.rs` | The reducer's jobs (#1412): long work a host detached from itself, its transition table, and which finished ones are dropped. |
 | `src/state/leads.rs` | The reducer's standing leads (#1265): one slot per declared lead (holder, last starts, phase) and its transition table, `LeadPhase::next`, moved by declarations, the host's starts, the holder's up and down, handoffs, renames, `retire --replace-lead` with its result, and `lead.stopped`; and which up lead already leads a repository (`other_lead`). |
+| `src/state/proposals.rs` | The reducer's proposals (#2823): what was proposed, its transition table and what came of it. |
+| `src/decide.rs` | Who decides what (#2823): the one table behind `ask`'s refusals, the words at the end of a turn and the chat's closing rules. |
 | `src/state/load.rs` | What waits on each lead (#2009): a direct report's `READY`, `PLAN`, question, blocker or card until a reply settles it (`GO`, `CHANGES`, `ANSWER`, `MERGED`, the lead's verdict, a merge, a closed card; a verdict or a merge finds it by the implementer or by the `ref`), without the time the report worked; what waits on the operator is left out. And the areas each lead's trees change. |
 | `src/state/given.rs` | What came of a task given on the board (#1535): the agents linked to it by the `ref` of a `GO` or by a new agent's spawn, their tasks, and the outcome. |
 | `src/state/giveups.rs` | The reducer's give-ups asked through the hub (#1830): each `giveup.requested` and the one answer of the host it names. |
@@ -156,8 +158,10 @@ installers goes there.
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/ended/unproved.rs` | The data-dir list of earlier coordinators whose end is not proved (#2409): no second one is started while one may still run; `coordinator forget` is a person's way out. |
 | `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
+| `src/host/force.rs` | The forced handover of a lead (#2506): what only this machine knows forbids it, and the pass. |
 | `src/host/seat_move.rs` | The host's side of the move: reads the facts, ends the old coordinator, starts the chat, or starts the coordinator where it was. |
-| `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
+| `src/shipped.rs`, `docs/shipped/` | The program's own `brief.md` and `coordinator.md`, and when a machine's copy is behind (#1469). Change either text and two tests ask for its line in the history and its passages (first made by `scripts/shipped-passages.py`). |
+| `src/shipped/take.rs`, `src/cli/rules.rs` | `agent-fleet rules --take` and `--undo` (#2823): what of an edited copy is the person's, the move to `rules.md` and the way back; and the command's words. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
@@ -239,6 +243,7 @@ installers goes there.
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
 | `src/watch.rs` | The watch tick: classifies agent-started processes as working, waiting, idle, hung or orphan. |
+| `src/writers.rs` | `WRITERS_ON`, the one switch over what would write something new of #2823 (links, rules, a merge mode): off until every hub and host reads it. The board learns it from the hub. |
 | `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. The host's `idle`, `still_waiting` and `tell_unblocked` passes. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. The host's `slow` pass. |
@@ -288,11 +293,16 @@ installers goes there.
 | `src/provider.rs` | The model providers whose keys the fleet can ask about: `PROVIDERS`, which one a profile is pointed at, one read of a key's balance. `src/provider/<name>.rs`: one provider each. |
 | `src/leftovers.rs` | Worktrees nobody owns (#1830): the host asks the likely maker, then their lead, and keeps one card a host for the rest. |
 | `src/leftovers/card.rs` | #2797: a person's yes on a card to one scratch folder of a gone agent, checked and carried out by the host. |
+| `src/priority.rs` | The one order of what waits (#2823): the rank, pure, and the last known ranks on disk for the heavy queue. `src/cli/priority.rs`: `agent-fleet priority`. |
+| `src/per_pr.rs` | `stats --per-pr`: tells and tokens per merged PR, per UTC day; pure. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/handoff.rs` | An agent incarnation's replacement as one explicit state: `Handoff`, its transition table `next`, pure. |
 | `src/handoff/request.rs` | A handoff's request and tree: what the replacement takes over, the `spawn.requested` the CLI or a host writes for it, and which worktree it may take. |
 | `src/fleet_config.rs` | `fleet.toml`: its shape (`FleetConfig`, `Profile`, `Rule`), its validation, and which file a CLI or a host reads (`load_in`, `find_for`). A section's type lives here, not in the module that reads it. |
+| `src/fleet_config/layers.rs` | `fleet.toml` per key (#2823): which place a value comes from, what of the machine's file is not taken as it would loosen a protection, and how one key's two readings differ. |
+| `src/merge/rules.rs` | What one repository reads differently per key: what `repo rules` prints and `doctor` names. |
 | `src/fleet_config/machine.rs` | What only the machine's own `fleet.toml` sets: its sections (`[sweep]`, `[coordinator]`, `[doctor]`, `[repos]`, `mux`, …) and a reader for each. |
+| `src/fleet_config/roles.rs` | `[classes]` and `[roles]` (#2823): a model by role. The roles, their classes, what a repository's file may not say, and whether a fallback keeps the class. |
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
 | `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
@@ -320,6 +330,7 @@ installers goes there.
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
 | `src/review/release.rs` | `[review] release = "ready"`: which implementers the host releases (pane closed, tree kept) and the live clean/pushed check. |
 | `src/context_snapshot.rs` | The context size of a claude session as its status line last said it: one file per agent, for the host and the hooks. |
+| `src/roles.rs` | The text a role starts with (#2823): `agents/<role>.md`, the machine's `rules.md`, the repository's `.agent-fleet/rules.md` of its default branch. |
 | `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, who goes first between a due update and a new merge (and the lock that says so), and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
@@ -350,7 +361,7 @@ installers goes there.
 | `src/tui.rs` | The operator's screen. |
 | `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
-| `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
+| `src/stats.rs`, `src/bench.rs` | Metrics read off the log (`stats --log`), and the hub load test. |
 | `src/board-csp.txt` | The board page's content security policy, one line with no newline: the hub sends it, the web tests' fake hubs read it |
 | `src/cleanup_watch.rs` | The daily look at a repository's own cleanup (#1891): the verdicts, the offer's state table and the card; pure. The host runs the scripts (`src/host/disk.rs`). |
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |

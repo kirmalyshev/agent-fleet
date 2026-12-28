@@ -655,6 +655,56 @@ fn just_unblocked(s: &State, id: &str, now: DateTime<Utc>, within: Duration) -> 
     })
 }
 
+/// What a lead and the coordinator read at the end of a turn where their program's `Stop` can
+/// be refused (`decide::whose_it_is`, #2823), sent to the others: once in each of their lives,
+/// after its first turn. The id is made of the life, so a restarted host repeats nothing.
+pub(crate) async fn tell_whose(host: &Host, state: &State, told: &mut HashSet<String>) {
+    let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
+    for (id, msg) in whose_unsaid(state, &prefix) {
+        if told.contains(&id) {
+            continue;
+        }
+        let mut env = host.presence(Known::MsgSent(msg));
+        env.id.clone_from(&id);
+        if host.publish(env).await {
+            told.insert(id);
+        }
+    }
+}
+
+fn whose_unsaid(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
+    (s.agents.iter())
+        .filter(|(id, a)| {
+            let checked = (a.kind.as_deref())
+                .and_then(crate::program::Program::of)
+                .is_none_or(|p| p.stop_check);
+            let leads = (s.roles.get(*id)).is_some_and(|r| r.level != Level::Implementer);
+            id.starts_with(prefix)
+                && leads
+                && !checked
+                && a.worked.is_some()
+                && a.state != AgentState::Working
+                && !s.outside_tree(id)
+        })
+        .map(|(id, a)| {
+            let hash = fnv1a(FNV_START, format!("whose {id} {}", a.life).as_bytes());
+            // The life began with an `agent.up`, whose id has its time.
+            let at = ulid::Ulid::from_string(&a.life).map_or(0, |u| u.timestamp_ms());
+            (
+                ulid::Ulid::from_parts(at, hash.into()).to_string(),
+                MsgSent {
+                    to: id.clone(),
+                    kind: TellKind::Card.wire().into(),
+                    reference: "who-decides".into(),
+                    text: crate::decide::whose_it_is(s.is_root(id)),
+                    closes: Vec::new(),
+                    group: None,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Tells each waiting agent of this host that what it waited for has ended (#1880). `told`
 /// holds what this run already wrote; after a restart the hub drops the repeat by its id.
 pub(crate) async fn tell_unblocked(host: &Host, state: &State, told: &mut HashSet<String>) {
@@ -4435,8 +4485,8 @@ mod tests {
             ("", None, 1),
             (OFF, None, 0),
             ("", Some(""), 1),
-            // With no entry the project's file stands, whatever the machine's `[idle]` says.
-            ("", Some(OFF), 1),
+            // Per key (#2823): a project that says nothing takes the machine's `[idle]` 'off'.
+            ("", Some(OFF), 0),
             (OFF, Some(OTHER), 0),
             ("", Some(OTHER), 1),
             (OFF, Some(ENTRY_ON), 1),
@@ -4552,5 +4602,55 @@ mod tests {
             .filter(|e| matches!(&e.body, Body::Known(Known::RetireRequested(_))))
             .count();
         assert_eq!(retires, 0);
+    }
+
+    /// #2823: a lead of a program whose `Stop` cannot be refused is told the table once in a
+    /// life, after its first turn; Claude reads it at the refusal, an implementer not at all.
+    #[test]
+    fn a_lead_without_the_stop_check_is_told_who_decides_once() {
+        let mut s = State::default();
+        for (id, kind, level) in [
+            ("agent:h/s/root", "claude", Level::RootCoordinator),
+            ("agent:h/s/codex", "codex", Level::DomainLead),
+            ("agent:h/s/claude", "claude", Level::DomainLead),
+            ("agent:h/s/worker", "codex", Level::Implementer),
+        ] {
+            let mut say = |body: Known| {
+                let actor = crate::event::Actor {
+                    kind: crate::event::ActorKind::Host,
+                    id: "host:h".into(),
+                };
+                s.apply(&Envelope::new(actor, "p", body).into_event());
+            };
+            say(Known::AgentRole(crate::event::AgentRole {
+                agent: id.into(),
+                level: Some(level),
+                lead: (level != Level::RootCoordinator).then(|| "agent:h/s/root".into()),
+                domain: None,
+            }));
+            for (state, known) in [(AgentState::Working, true), (AgentState::Idle, false)] {
+                let body = if known {
+                    Known::AgentUp(crate::event::AgentUp {
+                        agent: id.into(),
+                        host: "h".into(),
+                        kind: Some(kind.into()),
+                        state,
+                        pane: None,
+                    })
+                } else {
+                    Known::AgentState(crate::event::AgentStateChanged {
+                        agent: id.into(),
+                        state,
+                        session: None,
+                        bg_job: None,
+                    })
+                };
+                say(body);
+            }
+        }
+        let told = whose_unsaid(&s, "agent:h/s/");
+        let to: Vec<&str> = told.iter().map(|(_, m)| m.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/codex"]);
+        assert_eq!(told[0].0, whose_unsaid(&s, "agent:h/s/")[0].0);
     }
 }

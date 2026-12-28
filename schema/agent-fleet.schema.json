@@ -626,6 +626,20 @@
             "msg": {
               "description": "The `msg.sent` that carries the answer to the asker.",
               "type": "string"
+            },
+            "rule": {
+              "description": "The row of the table of who decides what by which the answerer decided (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "description": "One sentence: why that rule (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1081,6 +1095,19 @@
           "required": [
             "secs"
           ],
+          "type": "object"
+        },
+        "DecisionClaimed": {
+          "additionalProperties": false,
+          "description": "The person says of the answer `re` names that the decision was theirs to make (#2823). Read\nnow, written once every host reads it.",
+          "properties": {
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "DecisionNoted": {
@@ -1590,6 +1617,31 @@
           ],
           "type": "object"
         },
+        "GoalChecked": {
+          "additionalProperties": false,
+          "description": "The project lead read the proposed goal and finds it fit for the person's yes (#2823):\n`version` of its words, and in `words` what was seen. It opens nothing. Read now, written once\nevery host reads it.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "goal",
+            "version"
+          ],
+          "type": "object"
+        },
         "GoalCloseProposed": {
           "additionalProperties": false,
           "description": "The goal's lead says it is reached. Its event id names the proposal.",
@@ -1710,6 +1762,35 @@
           "required": [
             "goal",
             "lead"
+          ],
+          "type": "object"
+        },
+        "GoalLinked": {
+          "additionalProperties": false,
+          "description": "One more link on a goal, or with `removed` one less (#2823). Read now, written once every\nhost reads it.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "removed": {
+              "type": "boolean"
+            },
+            "role": {
+              "$ref": "#/$defs/LinkRole"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "url"
           ],
           "type": "object"
         },
@@ -2504,6 +2585,14 @@
             "implementation-lead",
             "domain-lead",
             "root-coordinator"
+          ],
+          "type": "string"
+        },
+        "LinkRole": {
+          "description": "What a link is to its goal or task: where it came from, or anything else that belongs to it.",
+          "enum": [
+            "source",
+            "related"
           ],
           "type": "string"
         },
@@ -3477,6 +3566,137 @@
           ],
           "type": "object"
         },
+        "ProjectLead": {
+          "additionalProperties": false,
+          "description": "Who leads a project above the leads of its goals (#2823). No `lead`: nobody is named. Read\nnow, written once every host reads it.",
+          "properties": {
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
+          ],
+          "type": "object"
+        },
+        "ProjectOrdered": {
+          "additionalProperties": false,
+          "description": "Put `project` before `before`, or last of the placed projects (#2823). Read now, written once\nevery host reads it.",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project"
+          ],
+          "type": "object"
+        },
+        "ProposalAccepted": {
+          "additionalProperties": false,
+          "description": "A proposal is taken: the goal or the task it became, if one is named.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "proposal": {
+              "type": "string"
+            },
+            "task": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalDeclined": {
+          "additionalProperties": false,
+          "properties": {
+            "proposal": {
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalEnded": {
+          "additionalProperties": false,
+          "description": "What came of an accepted proposal.",
+          "properties": {
+            "outcome": {
+              "type": "string"
+            },
+            "proposal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "ProposalMade": {
+          "additionalProperties": false,
+          "description": "An agent proposes work (#2823); `proposal` names it from here on. Read now, written once every\nhost reads it, as are the three events that follow it.",
+          "properties": {
+            "cost": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gain": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "proposal": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal",
+            "project",
+            "text"
+          ],
+          "type": "object"
+        },
         "QuotaWindow": {
           "additionalProperties": false,
           "description": "One quota window: `used_pct` of the limit spent, resetting at `resets_at`.",
@@ -4150,6 +4370,20 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "class": {
+              "description": "The kind of work the requester named; the profile is chosen by it (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "estimate": {
+              "description": "How hard the requester judged the work to be (#2823); how long it may stay open is\n`expect`. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "anyOf": [
                 {
@@ -4230,6 +4464,13 @@
             "repo": {
               "description": "`owner/repo`; the host maps it to a checkout (`agent-fleet repo add`, `host --repo`).",
               "type": "string"
+            },
+            "role": {
+              "description": "The role the agent was started in, where its level does not say it: a reader, an\nanalysis (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "session": {
               "description": "The herdr session it runs in.",
@@ -4648,6 +4889,31 @@
               ]
             }
           },
+          "type": "object"
+        },
+        "TaskLinked": {
+          "additionalProperties": false,
+          "description": "`goal.linked` for the envelope's task.",
+          "properties": {
+            "removed": {
+              "type": "boolean"
+            },
+            "role": {
+              "$ref": "#/$defs/LinkRole"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
           "type": "object"
         },
         "TaskLooked": {
@@ -7469,10 +7735,170 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/DecisionClaimed"
+            },
+            "type": {
+              "const": "decision.claimed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/SaidKept"
             },
             "type": {
               "const": "said.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectLead"
+            },
+            "type": {
+              "const": "lead.project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChecked"
+            },
+            "type": {
+              "const": "goal.checked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectOrdered"
+            },
+            "type": {
+              "const": "project.ordered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalLinked"
+            },
+            "type": {
+              "const": "goal.linked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskLinked"
+            },
+            "type": {
+              "const": "task.linked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalMade"
+            },
+            "type": {
+              "const": "proposal.made",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalAccepted"
+            },
+            "type": {
+              "const": "proposal.accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalDeclined"
+            },
+            "type": {
+              "const": "proposal.declined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProposalEnded"
+            },
+            "type": {
+              "const": "proposal.ended",
               "type": "string"
             }
           },
@@ -7788,6 +8214,19 @@
             "msg": {
               "description": "The `msg.sent` that carries the answer to the asker.",
               "type": "string"
+            },
+            "rule": {
+              "description": "`ask.answered`'s `rule` and `why` (#2823).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -7930,6 +8369,16 @@
                 "null"
               ]
             },
+            "reminder": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Reminder"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "rule": {
               "description": "`ask.raised`'s `rule` (#1741).",
               "type": [
@@ -7938,7 +8387,6 @@
               ]
             },
             "rung_lead": {
-              "description": "A host rang the one it waits on again (#1750), then the root coordinator: once each.",
               "type": "boolean"
             },
             "rung_root": {
@@ -8383,6 +8831,28 @@
               "type": "object"
             }
           ]
+        },
+        "Checked": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "by",
+            "at"
+          ],
+          "type": "object"
         },
         "CiHistory": {
           "description": "One repository's: `base` then `recent`, oldest first, one entry per head.",
@@ -9275,6 +9745,13 @@
             },
             "asked": {
               "$ref": "#/$defs/Asked"
+            },
+            "links": {
+              "description": "`goal.linked` (#2823), the first added first.",
+              "items": {
+                "$ref": "#/$defs/Link"
+              },
+              "type": "array"
             },
             "made": {
               "format": "date-time",
@@ -10765,6 +11242,35 @@
             "implementation-lead",
             "domain-lead",
             "root-coordinator"
+          ],
+          "type": "string"
+        },
+        "Link": {
+          "description": "One link of a goal or a task (#2823).",
+          "properties": {
+            "role": {
+              "$ref": "#/$defs/LinkRole"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        },
+        "LinkRole": {
+          "description": "What a link is to its goal or task: where it came from, or anything else that belongs to it.",
+          "enum": [
+            "source",
+            "related"
           ],
           "type": "string"
         },
@@ -13266,6 +13772,103 @@
           ],
           "type": "object"
         },
+        "Reminder": {
+          "description": "The reminders of a question: the one it waits on once, then the project lead where one is\nnamed above that one (#2823), then the root coordinator once.\n`tell` carries the question as it was last put: its fate (`MailState`) says when the term\nbegins.",
+          "oneOf": [
+            {
+              "properties": {
+                "at_step": {
+                  "const": "asked",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "description": "`None`: read from the flags of an older binary, which kept no time.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "at_step": {
+                  "const": "reminded",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The project lead was rung too.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "at_step": {
+                  "const": "raised",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at_step",
+                "tell",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The root coordinator was rung. `None` both: read from the flags of an older binary.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "at_step": {
+                  "const": "escalated",
+                  "type": "string"
+                },
+                "tell": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "at_step"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Report": {
           "description": "An agent's last `msg.sent`.",
           "properties": {
@@ -14328,6 +14931,20 @@
               "description": "The rendered brief.",
               "type": "string"
             },
+            "class": {
+              "description": "The kind of work the requester named; the profile is chosen by it (#2823). Read now,\nwritten once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "estimate": {
+              "description": "How hard the requester judged the work to be (#2823); how long it may stay open is\n`expect`. Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "anyOf": [
                 {
@@ -14408,6 +15025,13 @@
             "repo": {
               "description": "`owner/repo`; the host maps it to a checkout (`agent-fleet repo add`, `host --repo`).",
               "type": "string"
+            },
+            "role": {
+              "description": "The role the agent was started in, where its level does not say it: a reader, an\nanalysis (#2823). Read now, written once every host reads it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "session": {
               "description": "The herdr session it runs in.",
@@ -14969,6 +15593,13 @@
                 "string",
                 "null"
               ]
+            },
+            "links": {
+              "description": "`task.linked` (#2823), the first added first.",
+              "items": {
+                "$ref": "#/$defs/Link"
+              },
+              "type": "array"
             },
             "owner": {
               "description": "Compatibility view of the current owner, or the owner a finished task had.",
@@ -15724,12 +16355,31 @@
               "description": "The person said yes to it.",
               "type": "boolean"
             },
+            "accepted_at": {
+              "description": "When the person said yes to it by `goal.accepted`.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "at": {
               "format": "date-time",
               "type": "string"
             },
             "by": {
               "type": "string"
+            },
+            "checked": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Checked"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project lead's `goal.checked` of this version (#2823). A new version has none."
             },
             "from": {
               "description": "The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.",
@@ -16001,6 +16651,156 @@
             "at"
           ],
           "type": "object"
+        },
+        "WorkProposal": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "cost": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gain": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/WorkProposalState"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "project",
+            "text",
+            "by",
+            "at",
+            "state"
+          ],
+          "type": "object"
+        },
+        "WorkProposalState": {
+          "description": "`Declined` and `Ended` are not left: what is proposed again is a new proposal.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "made",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "goal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "const": "accepted",
+                  "type": "string"
+                },
+                "task": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "by": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "declined",
+                  "type": "string"
+                },
+                "why": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "goal": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "ended",
+                  "type": "string"
+                },
+                "task": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "outcome",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Worktree": {
           "properties": {
@@ -16647,12 +17447,33 @@
           "title": "456: each PR's latest `pr.state` observation, keyed `<repo>#<pr>`; an older one is",
           "type": "object"
         },
+        "project_leads": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Who was named to lead each project (`lead.project`, #2823), by project.",
+          "type": "object"
+        },
+        "project_order": {
+          "description": "The projects somebody placed (`project.ordered`, #2823), the first first.",
+          "items": {
+            "$ref": "#/$defs/Place"
+          },
+          "type": "array"
+        },
         "proofs": {
           "additionalProperties": {
             "$ref": "#/$defs/ProcProof"
           },
           "default": {},
           "description": "Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The\nrecord is one explicit state machine: scan proof (killable or report-only), keep or\nservice claim, or an `Unproved` tombstone that refuses a late event of its attempt.",
+          "type": "object"
+        },
+        "proposals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkProposal"
+          },
+          "description": "What was proposed and what came of it (#2823), by the proposal's name.",
           "type": "object"
         },
         "prs": {

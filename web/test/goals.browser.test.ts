@@ -9,8 +9,10 @@ import {fakeHub, overflow, widen} from './harness.ts';
 
 let board: Board = withGoals();
 let page: unknown = goalPage();
+let rules: unknown;
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
+  if (path === '/board/goals/rules') return rules;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
   if (path === '/board/panes') return {panes: [{agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'}]};
 });
@@ -101,6 +103,108 @@ for (const options of WIDTHS) {
     });
   });
 }
+
+test('links: one row for each role, only web addresses, and "Add a link" only where the hub writes', () => {
+  const link = (url: string, title?: string, role?: 'source' | 'related') => ({url, title, role});
+  page = {...goalPage(), links: [link('https://example.com/87', 'GitHub #87'), link('https://example.com/214', 'Linear SHOP-214', 'source'), link('http://example.com/bare'), link('javascript:alert(1)', 'Never')]};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('heading', {name: 'Links 3'}).waitFor();
+    const rows = await tab.locator('li', {has: tab.getByRole('link', {name: /GitHub|SHOP|bare/})}).allInnerTexts();
+    assert.deepEqual(rows.map(r => r.split(/\s/)[0]), ['Source', 'Related']);
+    assert.equal(await tab.getByText('Never').count(), 0);
+    assert.equal(await tab.locator('a[href^="javascript"]').count(), 0);
+    assert.equal(await tab.getByRole('button', {name: 'Add a link'}).count(), 0);
+  });
+});
+
+test('links: "Add a link" shows where the hub says that it writes them', () => {
+  page = {...goalPage(), writes: true};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('button', {name: 'Add a link'}).waitFor();
+    await tab.getByRole('heading', {name: 'Links 0'}).waitFor();
+  });
+});
+
+test('a question between the leads says where it stands', () => {
+  const since = new Date(Date.now() - 14 * 60_000).toISOString();
+  const ask = {by: agent('checkout-lead'), to: agent('shop-lead'), since};
+  page = {
+    ...goalPage(),
+    steps: [{is: 'proposed', mark: 'done', by: agent('checkout-lead'), at: since}, {is: 'yes', mark: 'done'}, {is: 'open', mark: 'now'}, {is: 'close', mark: 'later'}],
+    between: [{...ask, id: 'b1', question: 'Keep the old address form?', reminder: {read: new Date(Date.now() - 3 * 60_000).toISOString()}}, {...ask, id: 'b2', question: 'May two agents change the code?', escalated: true, silent: true}],
+  };
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.getByRole('link', {name: new RegExp(WORDS)}).click();
+    await tab.getByRole('heading', {name: 'Questions between the leads 2'}).waitFor();
+    for (const words of ['Reminder read 3 min ago', 'Now with the coordinator', 'shop-lead did not answer in time.', 'The leads settle these. You can step in.', 'Your yes to close', 'not yet']) await tab.getByText(words).first().waitFor();
+    await tab.getByRole('button', {name: 'Answer it yourself'}).first().click();
+    await tab.getByText('Goes to checkout-lead, who asked. shop-lead is told, so the question is closed for it.').waitFor();
+    await fits(tab);
+  });
+});
+
+test('the rules of a repository offer no press while the switch is off, and each of them with it on', () => {
+  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}, {decision: 'What a user sees', who: 'You', source: 'Default'}];
+  rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, asked: 'leads', rows, writes: false};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByRole('heading', {name: 'Rules of storefront'}).waitFor();
+    for (const words of ['The repository asks for “Leads decide”.', 'Ask me about what a user sees', 'Set in: Your settings', 'cannot be changed']) await tab.getByText(words).first().waitFor();
+    assert.equal(await tab.getByRole('radio', {checked: true}).count(), 1);
+    assert.equal(await tab.getByRole('radio').first().isDisabled(), true);
+    assert.equal(await tab.getByRole('button', {name: /^(Change|Save|Allow it|Keep mine)$/}).count(), 0);
+    await tab.getByText('That is softer than your setting, so yours holds.').waitFor();
+    await tab.getByText('Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.').waitFor();
+    await tab.getByRole('cell', {name: 'Default', exact: true}).waitFor();
+    await fits(tab);
+    rules = {project: 'storefront', rows, writes: false};
+    await tab.clock.runFor(11_000);
+    await tab.getByRole('heading', {name: 'When a pull request is ready'}).waitFor({state: 'detached'});
+    rules = {project: 'storefront', asked: 'leads', rows, writes: true};
+    await tab.clock.runFor(11_000);
+    for (const name of ['Change', 'Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
+    assert.equal(await tab.getByRole('radio', {checked: true}).count(), 0);
+    assert.equal(await tab.getByRole('radio').count(), 4);
+  });
+});
+
+test('the rules of a repository list the models by role, last on a phone', async () => {
+  const models = [{role: 'Project lead', model: 'Opus'}, {role: 'Implementer', model: 'The lead picks by the task'}];
+  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}];
+  for (const [options, writes] of [[COMPUTER, false], [PHONE, true]] as const) {
+    rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, rows, models, writes};
+    await open('#tab=goals&token=good', options, async tab => {
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      for (const words of ['Models', 'Project lead', 'Opus', 'The lead picks by the task']) await tab.getByText(words, {exact: true}).waitFor();
+      assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), writes ? 1 : 0);
+      const top = async (name: string) => (await tab.getByRole('heading', {name}).boundingBox())!.y;
+      if (options === PHONE) assert.ok((await top('Models')) > (await top('Who decides what')));
+      else assert.equal(await top('Models'), await top('When a pull request is ready'));
+      await fits(tab);
+    });
+  }
+});
+
+test('with no merge choice to stand beside, the models take the whole width', () => {
+  rules = {project: 'storefront', rows: [{decision: 'What a user sees', who: 'You', source: 'Default'}], models: [{role: 'Project lead', model: 'Opus'}], writes: false};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    const value = (await tab.getByText('Opus', {exact: true}).boundingBox())!;
+    assert.ok(value.x + value.width > COMPUTER.viewport!.width * 0.75, `${value.x}`);
+    await fits(tab);
+  });
+});
+
+test('rules the hub cannot read say the hub’s reason', () => {
+  rules = undefined;
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.route('**/board/goals/rules?*', route => route.fulfill({status: 409, json: {error: 'fleet.toml: expected a table'}}));
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByText('fleet.toml: expected a table. Asking again.', {exact: true}).waitFor();
+  }, /409/);
+});
 
 test('a long group shows five, and the rest on a press', () => {
   const [first] = goalPage().tasks;

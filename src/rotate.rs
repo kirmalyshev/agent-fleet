@@ -2028,6 +2028,18 @@ pub fn lead_rotate_ref(session: &str) -> String {
     format!("rotate:{session}")
 }
 
+/// The session an ask of lead `id` is for: the program's own, as its context size names it, else
+/// the one of its `agent.up`. The ask is written with it and looked for with it.
+pub fn lead_ask_session(
+    state: &State,
+    id: &str,
+    size: Option<&crate::state::ContextSize>,
+) -> String {
+    size.and_then(|c| c.session.clone())
+        .or_else(|| state.session_of(id))
+        .unwrap_or_default()
+}
+
 /// The threshold of lead `id`: what its repository sets, else `machine`'s.
 pub fn lead_limit(
     state: &State,
@@ -2074,6 +2086,105 @@ fn is_lead(state: &State, id: &str) -> bool {
         .roles
         .get(id)
         .is_some_and(|r| r.level == crate::event::Level::DomainLead)
+}
+
+/// A lead that read the ask to hand itself over has this long before its host may do it.
+pub const FORCE_AFTER: chrono::Duration = LEAD_HOLD;
+
+/// And it must have rested this long at the moment.
+pub const FORCE_REST: chrono::Duration = chrono::Duration::minutes(15);
+
+/// The ask a lead read, by its two times.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeadRead {
+    /// When the ask was sent. The `.still` mark and the start of the rest are held against
+    /// this: the hook that ends the turn writes the mark before it marks the ask read, and the
+    /// host sees the rest on its own, so either can be a little earlier than `read`.
+    pub sent: DateTime<Utc>,
+    /// When it read it: the hour of [`FORCE_AFTER`] starts here.
+    pub read: DateTime<Utc>,
+}
+
+/// Why the log forbids handing lead `id` over by force (#2506): the ask read, at rest since it
+/// was sent, no answer and no person's words unread, no person's words within the hour. `Ok`:
+/// the first read ask of this session.
+pub fn force_refusal(
+    state: &State,
+    id: &str,
+    size: Option<&crate::state::ContextSize>,
+    now: DateTime<Utc>,
+) -> Result<LeadRead, &'static str> {
+    use crate::tell::MailState;
+    let Some(a) = state.agents.get(id) else {
+        return Err("it is not up");
+    };
+    let Some(size) = size else {
+        return Err("its context size cannot be read");
+    };
+    let asked = lead_rotate_ref(&lead_ask_session(state, id, Some(size)));
+    let read = state
+        .mail
+        .values()
+        .filter(|m| m.msg.to == id && m.msg.kind == "ROTATE" && m.msg.reference == asked)
+        .filter_map(|m| match m.state() {
+            MailState::Read { at, .. } => Some(LeadRead {
+                sent: m.msg.since,
+                read: *at,
+            }),
+            _ => None,
+        })
+        .min_by_key(|r| r.read);
+    let Some(ask) = read else {
+        return Err("it has not read the ask to hand itself over");
+    };
+    let at_rest = matches!(
+        a.state,
+        crate::event::AgentState::Idle | crate::event::AgentState::Done
+    );
+    if !at_rest || a.since < ask.sent || now - a.since < FORCE_REST || now - ask.read < FORCE_AFTER
+    {
+        return Err("it has not been at rest since it read the ask");
+    }
+    let mine = |to: &str| to == id || state.recipient(to) == Some(id);
+    for m in state.mail.values().filter(|m| mine(&m.msg.to)) {
+        let persons = m.msg.from.starts_with("human:");
+        if persons && now - m.msg.since < chrono::Duration::hours(1) {
+            return Err("a person spoke to it within the hour");
+        }
+        if matches!(m.state(), MailState::Sent | MailState::Delivered { .. })
+            && (persons || ["ANSWER", "APPROVED", "DECISION"].contains(&m.msg.kind.as_str()))
+        {
+            return Err("it has an answer it has not read");
+        }
+    }
+    Ok(ask)
+}
+
+/// The domain-leads on `host` that are past their `limit` or worn out by compactions and have a
+/// spawn a handoff may move.
+pub fn leads_worn(
+    state: &State,
+    sizes: &BTreeMap<String, crate::state::ContextSize>,
+    host: &str,
+    limit: &dyn Fn(&str) -> u64,
+) -> Vec<String> {
+    let worn = |id: &str| {
+        sizes.get(id).is_some_and(|c| c.tokens >= limit(id)) || compacted_out(state, id).is_some()
+    };
+    state
+        .agents
+        .iter()
+        .filter(|(id, a)| {
+            a.host == host
+                && is_lead(state, id)
+                && state.coordinator() != Some(id.as_str())
+                && state.spawn_of(id).is_some_and(|sp| {
+                    crate::handoff::may_request(&sp.handoff, crate::handoff::Why::Worn)
+                })
+                && worn(id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Whether a lead's handover is open anywhere on the hub: its replacement is asked for and has
@@ -2166,10 +2277,7 @@ fn leads_due(
                 )
             })
             .or_else(|| compacted_out(state, id))?;
-        let session = size
-            .and_then(|c| c.session.clone())
-            .or_else(|| state.session_of(id))
-            .unwrap_or_default();
+        let session = lead_ask_session(state, id, size);
         let asked = last_ask(events, id)
             .is_some_and(|(at, r)| now - at < RENUDGE && r == lead_rotate_ref(&session));
         if asked {
@@ -4616,6 +4724,102 @@ mod tests {
             "the exact command, quoted: {err}"
         );
         assert!(handover_path(d.path()).exists());
+    }
+
+    /// #2506: each thing the log knows stops a forced handover, and without them it goes.
+    #[test]
+    fn a_forced_handover_wants_the_ask_read_rest_and_nothing_unread() {
+        use crate::state::Msg;
+        use crate::tell::{Mail, MailState};
+        let now = Utc::now();
+        let ago = |m: i64| now - chrono::Duration::minutes(m);
+        let lead = "agent:h/s/lead";
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: lead.into(),
+            },
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: lead.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        );
+        let mut up = up.into_event();
+        up.ts = ago(30);
+        let mut base = State::default();
+        base.apply(&up);
+        let msg = |from: &str, kind: &str, reference: &str, sent: i64| Msg {
+            from: from.into(),
+            to: lead.into(),
+            kind: kind.into(),
+            reference: reference.into(),
+            text: "t".into(),
+            since: ago(sent),
+        };
+        let size = |session: &str| crate::state::ContextSize {
+            tokens: 900_000,
+            session: Some(session.into()),
+            at: now,
+        };
+        // The program's own session, not the id of the `agent.up`.
+        let now_at = size("claude-1");
+        let asked = lead_rotate_ref(&lead_ask_session(&base, lead, Some(&now_at)));
+        let read = |mail: Mail, at: i64| Mail::read(mail.msg, lead.into(), ago(at));
+        let ask = Mail::sent(msg("host:h", "ROTATE", &asked, 100));
+        let mut s = base.clone();
+        s.mail.insert("1".into(), ask.clone());
+        let why = |s: &State| {
+            force_refusal(s, lead, Some(&now_at), now)
+                .err()
+                .unwrap_or("forced")
+        };
+        assert!(why(&s).contains("has not read the ask"), "{}", why(&s));
+        s.mail.insert("1".into(), read(ask.clone(), 30));
+        assert!(
+            why(&s).contains("at rest since"),
+            "read too lately: {}",
+            why(&s)
+        );
+        s.mail.insert("1".into(), read(ask, 90));
+        let ask_read = LeadRead {
+            sent: ago(100),
+            read: ago(90),
+        };
+        assert_eq!(force_refusal(&s, lead, Some(&now_at), now), Ok(ask_read));
+        // The host sees the turn's end on its own, so the rest can start before the read.
+        let rested = |since: DateTime<Utc>| {
+            let mut s = s.clone();
+            s.agents.get_mut(lead).unwrap().since = since;
+            force_refusal(&s, lead, Some(&now_at), now)
+        };
+        let just_before = ago(90) - chrono::Duration::milliseconds(5);
+        assert_eq!(rested(just_before), Ok(ask_read));
+        let older = rested(ago(101)).unwrap_err();
+        assert!(older.contains("at rest since"), "{older}");
+        // After `/clear` the program's session is another and the `agent.up` the same: the
+        // ask of the earlier one does not count.
+        let cleared = force_refusal(&s, lead, Some(&size("claude-2")), now).unwrap_err();
+        assert!(cleared.contains("has not read the ask"), "{cleared}");
+        let unread = force_refusal(&s, lead, None, now).unwrap_err();
+        assert!(unread.contains("size cannot be read"), "{unread}");
+        let with = |mail: Mail| {
+            let mut s = s.clone();
+            s.mail.insert("2".into(), mail);
+            why(&s)
+        };
+        let answer = Mail::sent(msg("agent:h/s/x", "ANSWER", "r", 200));
+        assert!(with(answer.clone()).contains("answer it has not read"));
+        assert_eq!(with(read(answer, 1)), "forced");
+        let spoke = Mail::sent(msg("human:board", "NOTE", "r", 5));
+        assert!(with(read(spoke, 1)).contains("a person spoke"));
+        let mut working = s.clone();
+        working.agents.get_mut(lead).unwrap().state = AgentState::Working;
+        assert!(why(&working).contains("at rest since"));
+        assert!(!matches!(s.mail["1"].state(), MailState::Sent));
     }
 
     fn coordinator_state(host: &str, kind: Option<&str>) -> State {

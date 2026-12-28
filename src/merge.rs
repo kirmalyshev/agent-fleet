@@ -20,6 +20,8 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
+use crate::fleet_config::ReviewAsks;
+use crate::fleet_config::layers::{self, Under};
 // In `git`: what a host asks of them too.
 pub(crate) use crate::git::gate_running;
 use crate::git::{GATE_LOCK, answer as git, scrub_git_env};
@@ -27,8 +29,13 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
+mod mode;
+mod readers;
+pub(crate) use mode::no_card_here;
+pub(crate) use mode::nothing_could_prove;
 mod old_runs;
 mod rebuild;
+pub(crate) mod rules;
 mod serve;
 pub(crate) mod server;
 pub(crate) mod stack;
@@ -344,10 +351,10 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     }
 }
 
-/// The `[merge]` of the machine's own fleet.toml in `dir` that `repo` merges by when it has no
-/// fleet.toml of its own on its base branch (#1051): its `[merge.repos."owner/repo"]` table
-/// (slug compared case-insensitively, #1062), else the machine-wide `[merge]` keys. Absent file
-/// or table: the default. A table is never merged into another.
+/// The `[merge]` `repo` merges by, as far as the machine's own fleet.toml in `dir` says it: per
+/// key, its `[merge.repos."owner/repo"]` table (slug compared case-insensitively, #1062), then
+/// the machine-wide `[merge]` keys. Absent file or table: the default. What a repository's own
+/// file says goes between the two (`of_base`, #2823).
 pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
     let Some(file) = dir.map(|d| d.join("fleet.toml")).filter(|f| f.exists()) else {
         return Ok(Config::default());
@@ -358,33 +365,76 @@ pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
 
 fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
     let mut c = file_merge(src)?;
-    let Some(k) = c
+    let listed = c
         .repos
         .keys()
         .find(|k| k.eq_ignore_ascii_case(repo))
-        .cloned()
-    else {
-        c.repos.clear();
-        return Ok(c);
+        .cloned();
+    if let Some(k) = &listed {
+        let own = c.repos.remove(k).unwrap_or_default();
+        if !own.repos.is_empty() {
+            bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
+        }
+        if let Some(g) = &own.gate {
+            crate::fleet_config::check_ready(g)
+                .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
+        }
+    }
+    let mut wide = merge_table(src)?;
+    let section = match (wide.remove("repos"), &listed) {
+        (Some(toml::Value::Table(mut all)), Some(k)) => match all.remove(k) {
+            Some(toml::Value::Table(t)) => Some(t),
+            _ => None,
+        },
+        _ => None,
     };
-    let own = c.repos.remove(&k).unwrap_or_default();
-    if !own.repos.is_empty() {
-        bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
-    }
-    if let Some(g) = &own.gate {
-        crate::fleet_config::check_ready(g)
-            .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
-    }
-    Ok(own)
+    let under = Under { section, wide };
+    let (keys, found) = layers::merge_layers(under.section.as_ref(), None, &under.wide);
+    let mut c: Config = keys.try_into()?;
+    c.gate_inherited = inherits_the_gate(&found);
+    c.under = under;
+    c.review = ReviewAsks::of(src)?;
+    Ok(c)
 }
 
-/// fleet.toml's `[merge]` on the PR's base branch; `machine`'s when the file is not there. A
-/// repository file wins wholesale, and neither file comes from the PR head.
+/// The `[merge]` table as written.
+pub(crate) fn merge_table(src: &str) -> Result<toml::Table> {
+    let mut file: toml::Table = src.parse()?;
+    Ok(match file.remove("merge") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::Table::new(),
+    })
+}
+
+/// The `[merge]` of a repository whose base branch has the fleet.toml `src`, over the machine's.
+pub(crate) fn of_base(src: &str, machine: &Config) -> Result<Config> {
+    config_of(src)?;
+    let under = &machine.under;
+    let (keys, found) = layers::merge_layers(
+        under.section.as_ref(),
+        Some(&merge_table(src)?),
+        &under.wide,
+    );
+    let mut c: Config = keys.try_into()?;
+    c.gate_inherited = inherits_the_gate(&found);
+    c.review = machine.review.and(&ReviewAsks::of(src)?);
+    Ok(c)
+}
+
+/// Whether the gate is one the repository did not have: the machine-wide one, over a
+/// `[merge.repos]` section or a repository's file that sets none. One the section names counts.
+fn inherits_the_gate(found: &[layers::Difference]) -> bool {
+    found
+        .iter()
+        .any(|d| d.key == "merge.gate" && d.from == layers::Source::Machine && d.held.is_none())
+}
+
+/// fleet.toml's `[merge]` on the PR's base branch over `machine`'s, per key; `machine`'s alone
+/// when the file is not there. Neither file comes from the PR head.
 pub async fn config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<Config> {
     match fleet_toml(gh_bin, repo, base).await? {
-        Some(src) => {
-            config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
-        }
+        Some(src) => of_base(&src, machine)
+            .with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}")),
         None => Ok(machine.clone()),
     }
 }
@@ -405,7 +455,7 @@ async fn base_config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> 
     };
     let at = || format!("{repo}'s .agent-fleet/fleet.toml on {base}");
     Ok(BaseConfig {
-        merge: config_of(&src).with_context(at)?,
+        merge: of_base(&src, machine).with_context(at)?,
         review: review_config_of(&src).with_context(at)?,
     })
 }
@@ -1765,10 +1815,16 @@ async fn main_gate(
     )
 }
 
+/// Why the machine-wide gate alone merges nothing in a repository that had no gate (#2823).
+pub(crate) const NO_PROOF_BY_AN_INHERITED_GATE: &str = "no required checks, and the [merge] gate \
+    is only the machine-wide one: nothing proves the head. To merge by the gate alone, write `gate` \
+    into [merge.repos.\"owner/repo\"] of the machine's fleet.toml, or into [merge] of the \
+    repository's";
+
 /// The required checks, waited on while they run. All that `base` requires must be listed:
 /// GitHub lists a check once its job exists, and one that needs other jobs comes late.
 ///
-/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
+/// `merge`: whether a `[merge] gate` of the repository's own already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
 ///
 /// `pushed`: this run just pushed the head (#1459). Its checks take a moment to appear and run
@@ -1776,7 +1832,7 @@ async fn main_gate(
 async fn required_checks(
     a: &Ask<'_>,
     base: &str,
-    gated: bool,
+    merge: &Config,
     pushed: bool,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
@@ -1810,7 +1866,10 @@ async fn required_checks(
             Ok(None) => passed = true,
             Ok(Some(_)) => {}
             Err(f) if f.is_empty() && pushed && poll < 9 => {}
-            Err(f) if f.is_empty() && gated => passed = true,
+            Err(f) if f.is_empty() && merge.gate_proves() => passed = true,
+            Err(f) if f.is_empty() && merge.gate_inherited => {
+                bail!("#{}: {NO_PROOF_BY_AN_INHERITED_GATE}", a.pr)
+            }
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
@@ -2176,6 +2235,8 @@ pub(crate) async fn run_detaching(
         mut proven,
         ..
     } = admit(a, &pr, say).await?;
+    // Before the gate, so that a merge nobody may make costs none.
+    mode::hold(a, &cfg.merge, a.hub, &pr.base, &head, &mut proven, say).await?;
     let gated = cfg.merge.gate.is_some();
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -2213,7 +2274,7 @@ pub(crate) async fn run_detaching(
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
-    required_checks(a, &pr.base, cfg.merge.gate.is_some(), pushed, say)
+    required_checks(a, &pr.base, &cfg.merge, pushed, say)
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
@@ -2262,6 +2323,20 @@ pub(crate) async fn run_detaching(
         .await
         .and_then(|state| brake(a, state.as_ref()))
         .map_err(|e| with_retry(e, a, pushed, &head))?;
+    // The mode as the base branch has it now (#2823), and the yes as the hub has it now.
+    let latest = mode::again(a, &pr.base, &cfg.merge).await?;
+    let latest_state = last_state(a).await?;
+    mode::hold(
+        a,
+        &latest,
+        latest_state.as_ref(),
+        &pr.base,
+        &head,
+        &mut proven,
+        say,
+    )
+    .await
+    .map_err(|e| with_retry(e, a, pushed, &head))?;
     // Only the approved head: a push since then fails it.
     let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
     // One that failed or gave no answer may still have merged it: only the forge showing that
@@ -2649,6 +2724,7 @@ case "$*" in
     [ -f $d/super_err ] && {{ cat $d/super_err >&2; exit 1; }}
     [ -f $d/super.toml ] && cat $d/super.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
+  "api --paginate repos/o/r/pulls/7/files --jq .[] | .filename"*) cat $d/paths 2>/dev/null; true ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
   "api repos/o/r/compare/"*.files*) cat $d/changed 2>/dev/null; true ;;
@@ -2664,8 +2740,9 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
+  "pr view 7 -R o/r --json baseRefName") echo '{{"baseRefName":"main"}}' ;;
   "api repos/o/r/branches/"*) cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
-  "api repos/o/r/rules/branches/"*) echo '[]' ;;
+  "api repos/o/r/rules/branches/"*) cat $d/rules 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
   "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
@@ -3454,6 +3531,9 @@ esac
         let agent = format!("agent:h/s/{name}");
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
+                role: None,
                 name: name.clone(),
                 agent,
                 host: "h".into(),
@@ -4828,40 +4908,40 @@ prefix = \"s-\"
         assert!(!f.calls().contains("pr merge"));
     }
 
+    fn pair(f: &Fake) -> PathBuf {
+        let dir = f.dir.path();
+        let co = dir.join("checkout");
+        sh(dir, &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir(&co).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        co
+    }
+    // On feat: commit the approved sha, advance main, merge it back, push the PR head.
+    fn approved_at_x(f: &Fake, co: &Path, build: &dyn Fn(&Path)) -> (String, String) {
+        let x = {
+            sh(co, &["checkout", "-q", "-B", "feat", "main"]);
+            sh(co, &["commit", "-q", "--allow-empty", "-m", "x"]);
+            sh(co, &["rev-parse", "HEAD"])
+        };
+        sh(co, &["checkout", "-q", "main"]);
+        sh(co, &["commit", "-q", "--allow-empty", "-m", "m1"]);
+        sh(co, &["push", "-q", "-f", "origin", "main"]);
+        sh(co, &["checkout", "-q", "feat"]);
+        build(co);
+        let h = sh(co, &["rev-parse", "HEAD"]);
+        sh(co, &["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"]);
+        sh(co, &["checkout", "-q", "main"]);
+        f.put("head", &h);
+        (h, x)
+    }
+
     #[tokio::test]
     async fn a_ready_at_another_sha_carries_only_across_clean_merges_of_the_base() {
         // `checkout` is a working clone of the bare `origin`: `main` and the PR head
         // (`pull/7/head`) are pushed to it, so `carried` has real objects to walk.
-        let pair = |f: &Fake| -> PathBuf {
-            let dir = f.dir.path();
-            let co = dir.join("checkout");
-            sh(dir, &["init", "-q", "--bare", "origin"]);
-            std::fs::create_dir(&co).unwrap();
-            sh(&co, &["init", "-q", "-b", "main"]);
-            sh(&co, &["remote", "add", "origin", "../origin"]);
-            sh(&co, &["commit", "-q", "--allow-empty", "-m", "m0"]);
-            sh(&co, &["push", "-q", "origin", "main"]);
-            co
-        };
-        // On feat: commit the approved sha, advance main, merge it back, push the PR head.
-        let approved_at_x = |f: &Fake, co: &Path, build: &dyn Fn(&Path)| {
-            let x = {
-                sh(co, &["checkout", "-q", "-B", "feat", "main"]);
-                sh(co, &["commit", "-q", "--allow-empty", "-m", "x"]);
-                sh(co, &["rev-parse", "HEAD"])
-            };
-            sh(co, &["checkout", "-q", "main"]);
-            sh(co, &["commit", "-q", "--allow-empty", "-m", "m1"]);
-            sh(co, &["push", "-q", "-f", "origin", "main"]);
-            sh(co, &["checkout", "-q", "feat"]);
-            build(co);
-            let h = sh(co, &["rev-parse", "HEAD"]);
-            sh(co, &["push", "-q", "-f", "origin", "HEAD:refs/pull/7/head"]);
-            sh(co, &["checkout", "-q", "main"]);
-            f.put("head", &h);
-            (h, x)
-        };
-
         // A READY at X counts at a head that is only X plus a clean merge of main.
         let f = Fake::new();
         let co = pair(&f);
@@ -5028,6 +5108,295 @@ prefix = \"s-\"
         assert!(!f.calls().contains("pr merge"));
     }
 
+    /// #2823: `[review] readers` asks for posted reviews of that many agents; unset, none.
+    #[tokio::test]
+    async fn readers_asks_for_that_many_posted_reviews() {
+        let posted = |by: &[&str]| {
+            let mut state = verdict_state(H);
+            for (n, agent) in by.iter().enumerate() {
+                let e = serde_json::json!({"id": format!("p{n}"), "v": 1,
+                    "ts": "2026-12-01T00:00:00Z", "project": "p",
+                    "actor": {"kind": "agent", "id": agent}, "type": "review.posted",
+                    "data": {"repo": "o/r", "pr": 7, "sha": H, "findings": 0}});
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            state
+        };
+        let merged = async |toml: &str, by: &[&str]| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\n{toml}\n"));
+            f.put("paths", "src/auth/token.rs\n");
+            let (r, _) = f.run_review(H, None, None, Some(&posted(by))).await;
+            r.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        let (a, b) = ("agent:h/s/rv-a", "agent:h/s/rv-b");
+        assert_eq!(merged("", &[]).await, Ok(()));
+        let e = merged("readers = 2", &[a, a]).await.unwrap_err();
+        assert!(
+            e.contains("1 more posted review(s)") && e.contains(a),
+            "{e}"
+        );
+        assert_eq!(merged("readers = 2", &[a, b]).await, Ok(()));
+        let more = "one_more_for = [\"src/auth/*\"]";
+        assert!(merged(more, &[a]).await.is_err());
+        assert_eq!(merged(more, &[a, b]).await, Ok(()));
+        assert_eq!(merged("one_more_for = [\"web/*\"]", &[]).await, Ok(()));
+    }
+
+    /// `state` with the operator's answer to a card of `rule` about o/r#7 at `head`.
+    fn with_card(
+        mut state: crate::state::State,
+        head: &str,
+        approve: bool,
+        rule: &str,
+    ) -> crate::state::State {
+        let question = format!("Merge o/r#7 at {head}?");
+        let events = [
+            serde_json::json!({"id": "a1", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                "type": "ask.raised",
+                "data": {"question": question, "reference": "o/r#7", "rule": rule}}),
+            serde_json::json!({"id": "a2", "re": "a1",
+                "actor": {"kind": "human", "id": "human:op"}, "type": "ask.answered",
+                "data": {"answer": "yes", "approve": approve, "approves": question, "msg": "m1"}}),
+        ];
+        for mut e in events {
+            e["v"] = 1.into();
+            e["ts"] = "2026-12-01T00:00:00Z".into();
+            e["project"] = "p".into();
+            state.apply(&serde_json::from_value(e).unwrap());
+        }
+        state
+    }
+
+    /// #2823: under `visible` a merge card marks the change: a commit of the PR's own after it
+    /// needs a new yes; a clean merge of the base carries the yes.
+    #[tokio::test]
+    async fn a_merge_card_under_visible_holds_the_later_heads() {
+        let own: &[&str] = &["commit", "-q", "--allow-empty", "-m", "own"];
+        let clean: &[&str] = &["merge", "-q", "--no-edit", "main"];
+        for (step, approve, passes) in
+            [(own, false, false), (own, true, false), (clean, true, true)]
+        {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let co = pair(&f);
+            let (h, x) = approved_at_x(&f, &co, &|co| {
+                sh(co, step);
+            });
+            let state = with_card(verdict_state(&h), &x, approve, "merge approval");
+            let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
+            assert_eq!(
+                r.is_ok(),
+                passes,
+                "{step:?} {approve}: {:?} {said:?}",
+                r.err()
+            );
+        }
+    }
+
+    /// #2823: the author and the lead who wrote READY are no readers; a post at a sha the head
+    /// is carried from is one; a lead names a second reviewer and its post counts while the
+    /// lead's READY stands.
+    #[tokio::test]
+    async fn who_counts_as_a_reader() {
+        let under = |n: u32| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\nreaders = {n}\n"));
+            f
+        };
+        let (a, b, dv) = ("agent:h/s/rv-a", "agent:h/s/rv-b", "agent:h/s/dv-7");
+        let post = |state: &mut crate::state::State, by: &str, sha: &str| {
+            let body = crate::event::Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            });
+            apply_agent(state, by, body);
+        };
+        let name = |state: &mut crate::state::State, reviewer: &str| {
+            let body = crate::event::Known::ReviewerNamed(crate::event::ReviewerNamed {
+                repo: "o/r".into(),
+                pr: 7,
+                reviewer: reviewer.into(),
+            });
+            apply_agent(state, "agent:h/s/root", body);
+        };
+
+        let mut state = verdict_state(H);
+        apply_agent(&mut state, dv, tell(dv, "READY", &format!("o/r#7 {H}")));
+        apply_lead_verdict(&mut state, crate::event::Verdict::Ready, H);
+        let lead = verdict("o/r", 7, Some(&state)).unwrap().1.to_string();
+        post(&mut state, dv, H);
+        post(&mut state, &lead, H);
+        let f = under(1);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("read by nobody"), "{e}");
+        assert!(e.contains("--reviews o/r#7 --name rv7-reader1"), "{e}");
+
+        name(&mut state, a);
+        post(&mut state, a, H);
+        name(&mut state, b);
+        post(&mut state, b, H);
+        let f = under(2);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+
+        let f = under(1);
+        let co = pair(&f);
+        let (h, x) = approved_at_x(&f, &co, &|co| {
+            sh(co, &["merge", "-q", "--no-edit", "main"]);
+        });
+        let mut state = verdict_state(&h);
+        post(&mut state, a, &x);
+        let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+    }
+
+    #[test]
+    fn a_repositorys_readers_do_not_lower_the_machines() {
+        let machine = machine_config_of("[review]\nreaders = 2\n", "o/r").unwrap();
+        let both = of_base("[review]\nreaders = 1\n", &machine).unwrap();
+        assert_eq!(both.review.readers, Some(2));
+    }
+
+    /// #2823: an answer on a merge card is not forgotten while the PR is open: 25 hours later a
+    /// no still holds the merge and a yes at the head still passes it.
+    #[tokio::test]
+    async fn a_merge_cards_answer_still_counts_25_hours_later() {
+        for approve in [false, true] {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let mut state = with_card(verdict_state(H), H, approve, "merge approval");
+            let later = serde_json::json!({"id": "a3", "v": 1, "ts": "2026-12-02T01:00:00Z",
+                "project": "p", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                "type": "ask.raised", "data": {"question": "Another?"}});
+            state.apply(&serde_json::from_value(later).unwrap());
+            assert!(state.asks.contains_key("a1"), "the card is kept");
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.is_ok(), approve, "{:?} {said:?}", r.err());
+        }
+    }
+
+    /// #2823: a card withdrawn with the operator's words marks a visible change; one the lead
+    /// withdrew by itself leaves nothing.
+    #[tokio::test]
+    async fn a_withdrawn_merge_card_marks_only_with_the_operators_words() {
+        for (answer, passes) in [(Some("not now"), false), (None, true)] {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let mut state = verdict_state(H);
+            let events = [
+                serde_json::json!({"id": "a1", "type": "ask.raised", "data":
+                    {"question": format!("Merge o/r#7 at {H}?"), "reference": "o/r#7",
+                     "rule": "merge approval"}}),
+                serde_json::json!({"id": "a2", "re": "a1", "type": "ask.withdrawn",
+                    "data": {"reason": "settled", "answer": answer}}),
+            ];
+            for mut e in events {
+                e["v"] = 1.into();
+                e["ts"] = "2026-12-01T00:00:00Z".into();
+                e["project"] = "p".into();
+                e["actor"] = serde_json::json!({"kind": "agent", "id": "agent:h/s/lead"});
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            assert!(state.asks["a1"].open().is_none(), "withdrawn");
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.is_ok(), passes, "{answer:?}: {:?} {said:?}", r.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_merge_card_where_nothing_could_prove_the_merge() {
+        let off = r#"{"protection":{"required_status_checks":{"enforcement_level":"off","contexts":[]}}}"#;
+        let why = async |branch: Option<&str>, toml: &str| {
+            let f = Fake::new();
+            if let Some(b) = branch {
+                f.put("branch", b);
+            }
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &(kept + toml));
+            let gh = f.dir.path().join("gh").display().to_string();
+            no_card_here(&gh, "o/r", 7, &f.machine).await
+        };
+        assert!(
+            why(Some(off), "")
+                .await
+                .unwrap()
+                .contains("requires no status check")
+        );
+        assert_eq!(why(Some(off), "[merge]\ngate = \"gate.sh\"\n").await, None);
+        assert_eq!(why(None, "").await, None);
+        let f = Fake::new();
+        f.put("branch", off);
+        let empty =
+            r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[]}}]"#;
+        f.put("rules", empty);
+        let gh = f.dir.path().join("gh").display().to_string();
+        assert!(nothing_could_prove(&gh, "o/r", "main", &f.machine).await);
+        assert_eq!(why(Some("not json"), "").await, None);
+    }
+
+    /// #2823: the mode of the base adds the operator's yes, and `never` merges nothing.
+    #[tokio::test]
+    async fn the_merge_mode_asks_for_the_operators_yes() {
+        let under = |mode: &str| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[merge]\nmode = \"{mode}\"\n"));
+            f
+        };
+        let answered = |head: &str, approve: bool| {
+            with_card(verdict_state(H), head, approve, "merge approval")
+        };
+        for (mode, says) in [
+            ("never", "does not merge"),
+            ("ask", "needs the operator's yes"),
+            ("someday", "needs the operator's yes"),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run(H, None).await;
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(says), "{mode}: {e}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
+        for (mode, state) in [
+            ("leads", verdict_state(H)),
+            ("visible", verdict_state(H)),
+            ("ask", answered(H, true)),
+        ] {
+            let f = under(mode);
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_ok(), "{mode}: {:?} {said:?}", r.err());
+        }
+        for (mode, state) in [
+            ("ask", answered(H, false)),
+            ("visible", answered(H, false)),
+            ("ask", answered(&"9".repeat(40), true)),
+            ("ask", with_card(verdict_state(H), H, true, "a picture")),
+        ] {
+            let f = under(mode);
+            let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+            assert!(r.is_err(), "{mode}");
+            assert!(!f.calls().contains("pr merge"), "{mode}: {}", f.calls());
+        }
+    }
+
     #[tokio::test]
     async fn a_base_that_moved_past_the_head_refuses() {
         for st in ["diverged", "behind"] {
@@ -5110,6 +5479,63 @@ prefix = \"s-\"
         let f = rewind();
         f.put("compare", "identical\n");
         assert!(f.run(H, None).await.0.is_ok(), "a forward pin merges");
+    }
+
+    /// #2823: a machine-wide gate the repository did not have adds to the checks and proves
+    /// nothing alone; one its section names does.
+    #[tokio::test]
+    async fn an_inherited_gate_does_not_stand_for_required_checks() {
+        const WIDE: &str = "[merge]\ngate = \"gate.sh\"\n";
+        let listed = format!("{WIDE}[merge.repos.\"o/r\"]\nup_to_date = false\n");
+        let named = "[merge.repos.\"o/r\"]\ngate = \"gate.sh\"\n";
+        for (machine, own_file, proves) in [
+            (listed.as_str(), false, false),
+            (WIDE, true, false),
+            (WIDE, false, true),
+            (named, true, true),
+        ] {
+            for required in [true, false] {
+                let mut f = Fake::new();
+                f.machine = machine_config_of(machine, "o/r").unwrap();
+                // The fake's own fleet.toml on the base goes, or is one without a gate.
+                if own_file {
+                    f.put("fleet.toml", "[merge]\nup_to_date = false\n");
+                } else {
+                    let _ = std::fs::remove_file(f.dir.path().join("fleet.toml"));
+                }
+                if !required {
+                    f.put("checks", "[]");
+                    f.put("branch", "{}");
+                }
+                let co = f.dir.path().join("checkout");
+                std::fs::create_dir(&co).unwrap();
+                crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
+                for args in [
+                    vec!["init", "-q", "-b", "main"],
+                    vec!["add", "gate.sh"],
+                    vec!["commit", "-qm", "gate"],
+                    vec!["remote", "add", "origin", co.to_str().unwrap()],
+                ] {
+                    let ok = std::process::Command::new("git")
+                        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                        .arg(&co)
+                        .args(&args)
+                        .status()
+                        .unwrap()
+                        .success();
+                    assert!(ok, "git {args:?}");
+                }
+                let r = f.run(H, None).await.0;
+                let case = format!("{machine:?} own_file={own_file} required={required}");
+                if required || proves {
+                    assert!(r.is_ok(), "{case}: {r:?}");
+                } else {
+                    let e = format!("{:#}", r.unwrap_err());
+                    assert!(e.contains("only the machine-wide one"), "{case}: {e}");
+                    assert!(!f.calls().contains("pr merge"), "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -5415,12 +5841,12 @@ prefix = \"s-\"
     }
 
     #[test]
-    fn a_listed_repository_gets_its_own_machine_table_an_unlisted_one_the_machine_wide_keys() {
+    fn a_listed_repository_has_its_own_machine_keys_over_the_machine_wide_ones() {
         let src = "[merge]\nhost = \"box\"\n[merge.repos.\"Own/Repo\"]\ngate = \"g.sh\"\n";
         let listed = machine_config_of(src, "own/repo").unwrap();
         assert_eq!(listed.gate.as_deref(), Some("g.sh"));
-        // The listed table replaces the machine-wide keys; it does not inherit them.
-        assert_eq!(listed.host, None);
+        // Per key: what the listed table leaves out comes from the machine-wide keys (#2823).
+        assert_eq!(listed.host.as_deref(), Some("box"));
         let other = machine_config_of(src, "own/other").unwrap();
         assert_eq!((other.gate, other.host.as_deref()), (None, Some("box")));
         assert!(machine_config_of("[merge.repos.\"o/r\"]\nbogus = 1\n", "o/r").is_err());

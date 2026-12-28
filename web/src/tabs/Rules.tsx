@@ -1,0 +1,192 @@
+// The rules of a project's repository (#2823): who says yes to its merges, and who decides what.
+import {Fragment, useEffect, useRef, useState} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
+import {Button} from '@astryxdesign/core/Button';
+import {Card} from '@astryxdesign/core/Card';
+import {Divider} from '@astryxdesign/core/Divider';
+import {EmptyState} from '@astryxdesign/core/EmptyState';
+import {Grid} from '@astryxdesign/core/Grid';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
+import {Section} from '@astryxdesign/core/Section';
+import {Skeleton} from '@astryxdesign/core/Skeleton';
+import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {GOAL_PATHS, type Rules} from '../goals.ts';
+import {askError, isSettled, useAsked} from '../useAsked.ts';
+import {Crumb} from './goalParts.tsx';
+
+const CHOICES = [
+  ['ask', 'Ask me every time', 'Your yes for each one'],
+  ['visible', 'Ask me about what a user sees', 'You: screens and texts. Leads: the rest'],
+  ['leads', 'Leads decide', 'Tests and another agent’s review still have to pass'],
+  ['never', 'The fleet does not merge', 'People merge'],
+] as const;
+
+function Models({rules}: {rules: Rules}) {
+  const {isMobile} = useAppShellMobile();
+  if (!rules.models) return null;
+  return (
+    <VStack gap={2}>
+      <HStack gap={2} hAlign="between" vAlign="center">
+        <Heading level={2}>Models</Heading>
+        {/* TODO(second PR): the writer. */}
+        {rules.writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" />}
+      </HStack>
+      <Card padding={0}>
+        {rules.models.map((m, i) => (
+          <Fragment key={m.role}>
+            {i > 0 && <Divider />}
+            <Section variant="transparent" padding={3}>
+              <HStack gap={2} hAlign="between" wrap="wrap">
+                <Text>{m.role}</Text>
+                <Text weight="semibold">{m.model}</Text>
+              </HStack>
+            </Section>
+          </Fragment>
+        ))}
+      </Card>
+    </VStack>
+  );
+}
+
+type Line = Rules['rows'][number] & {id: string};
+
+const hasWhen = ({writes, mode}: Rules) => writes || !!mode;
+
+/** `writes` is the switch: off, the screen says what holds and offers no press. */
+function When({rules}: {rules: Rules}) {
+  const {writes, mode} = rules;
+  const [chosen, setChosen] = useState<string>();
+  if (!hasWhen(rules)) return null;
+  const value = chosen ?? mode?.word ?? '';
+  return (
+    <VStack gap={2}>
+      <Heading level={2}>When a pull request is ready</Heading>
+      <Card padding={4}>
+        <VStack gap={2}>
+          <RadioList label="When a pull request is ready" isLabelHidden value={value} onChange={setChosen} isDisabled={!writes}>
+            {CHOICES.map(([word, label, description]) => <RadioListItem key={word} value={word} label={label} description={description} />)}
+          </RadioList>
+          {!writes && mode && <Text type="supporting" color="secondary">{`Set in: ${mode.from === 'repository' ? 'Repository' : 'Your settings'}`}</Text>}
+        </VStack>
+      </Card>
+    </VStack>
+  );
+}
+
+/** The repository's own file asks for a looser rule than yours. */
+function Asked({rules}: {rules: Rules}) {
+  const {isMobile} = useAppShellMobile();
+  const wanted = CHOICES.find(([word]) => word === rules.asked)?.[1];
+  if (!wanted) return null;
+  const size = isMobile ? ('lg' as const) : ('sm' as const);
+  return (
+    <Card variant="yellow" padding={4}>
+      <VStack gap={2}>
+        <Text display="block">
+          <Text weight="semibold">{`The repository asks for “${wanted}”.`}</Text>
+          {` That is softer than your setting, so ${rules.writes ? 'it is off until you say yes' : 'yours holds'}.`}
+        </Text>
+        {/* TODO(second PR): the writer. */}
+        {rules.writes && (
+          <HStack gap={2} wrap="wrap">
+            <Button size={size} variant="primary" label="Allow it" />
+            <Button size={size} variant="secondary" label="Keep mine" />
+          </HStack>
+        )}
+      </VStack>
+    </Card>
+  );
+}
+
+function Who({rules}: {rules: Rules}) {
+  const {isMobile} = useAppShellMobile();
+  const lines: Line[] = rules.rows.map(r => ({...r, id: r.decision}));
+  const act = (r: Line) =>
+    r.source === 'Built in' ? <Text type="supporting" color="secondary">cannot be changed</Text> : rules.writes && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" />;
+  const columns: TableColumn<Line>[] = [
+    {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => <Text wordBreak="break-word">{r.decision}</Text>},
+    {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
+    {key: 'source', header: 'Set in', width: proportional(1), renderCell: r => <Text color="secondary">{r.source}</Text>},
+    {key: 'act', header: '', width: pixel(160), renderCell: act},
+  ];
+  return (
+    <VStack gap={2}>
+      <Heading level={2}>Who decides what</Heading>
+      {isMobile ? (
+        <VStack gap={2}>
+          {lines.map(r => (
+            <Card key={r.id} padding={3}>
+              <VStack gap={1}>
+                <Text display="block">{r.decision}</Text>
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Text weight="semibold">{r.who}</Text>
+                  <Text color="secondary">{r.source}</Text>
+                  {act(r)}
+                </HStack>
+              </VStack>
+            </Card>
+          ))}
+        </VStack>
+      ) : (
+        <Card padding={0}>
+          <Table idKey="id" data={lines} columns={columns} verticalAlign="top" />
+        </Card>
+      )}
+      <Text type="supporting" color="secondary" display="block">Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.</Text>
+    </VStack>
+  );
+}
+
+export function RepoRules({project, token}: {project: string; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const path = GOAL_PATHS.rules(project);
+  const rules = useAsked<Rules>(path, token, 10000);
+  const top = useRef<HTMLDivElement>(null);
+  const isDrawn = rules !== null;
+  useEffect(() => {
+    if (isDrawn) top.current?.focus();
+  }, [isDrawn]);
+  return (
+    <VStack gap={4}>
+      <VStack gap={3}>
+        <Crumb project={`${project} / Rules`} />
+        <VStack gap={1}>
+          <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
+            <Heading level={isMobile ? 2 : 1} accessibilityLevel={1}>{`Rules of ${project}`}</Heading>
+          </div>
+          <Text color="secondary" display="block">{rules?.writes ? 'Who decides, and how work gets in. Agents can propose a change here, only you make it.' : 'Who decides, and how work gets in.'}</Text>
+        </VStack>
+      </VStack>
+      {!rules ? (
+        isSettled(path, token) ? <EmptyState headingLevel={2} title="No rules to show" description={`${askError(path, token) ?? 'The hub did not give them'}. Asking again.`} /> : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
+      ) : (
+        <>
+          <Asked rules={rules} />
+          {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
+          {!isMobile && rules.models && hasWhen(rules) ? (
+            <Grid columns={2} gap={4} align="start">
+              <When rules={rules} />
+              <Models rules={rules} />
+            </Grid>
+          ) : (
+            <>
+              <When rules={rules} />
+              {!isMobile && <Models rules={rules} />}
+            </>
+          )}
+          <Who rules={rules} />
+          {isMobile && <Models rules={rules} />}
+          {/* TODO(second PR): the writer. */}
+          {rules.writes && (
+            <VStack gap={1}>
+              <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" /></HStack>
+              <Text type="supporting" color="secondary">{`Opens a pull request in ${project}. Saving is your yes to it.`}</Text>
+            </VStack>
+          )}
+        </>
+      )}
+    </VStack>
+  );
+}

@@ -175,6 +175,14 @@ impl Mail {
         }
     }
 
+    #[cfg(test)]
+    pub fn read(msg: Msg, by: String, at: DateTime<Utc>) -> Self {
+        Mail {
+            msg,
+            mail: MailState::Read { by, at },
+        }
+    }
+
     pub fn state(&self) -> &MailState {
         &self.mail
     }

@@ -11,11 +11,15 @@ use crate::event::Level;
 use crate::program::account::own_account;
 use crate::program::start::{browser_arg_conflict, chosen_log, claude_setup};
 
+pub(crate) mod layers;
 mod machine;
 mod project;
+mod roles;
 
 pub(crate) use machine::*;
 pub(crate) use project::*;
+#[allow(unused_imports)] // `Model` and `SetIn` are the board's (#2823, part 14)
+pub use roles::{Class, Classes, Estimate, Model, Role, Roles, SetIn, word};
 
 /// `brief` is required; `session` defaults to the caller's herdr session, `base` to `origin/main`.
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +73,17 @@ pub struct FleetConfig {
     pub vars: BTreeMap<String, String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    /// `[classes]`: the profiles of each class, a model by role (#2823). Read now; setup writes
+    /// none.
+    #[serde(default)]
+    pub classes: Classes,
+    /// `[roles]`: a role's class where it is not the built-in one.
+    #[serde(default)]
+    pub roles: Roles,
+    /// The roles the repository's own file sets.
+    #[serde(skip)]
+    // lint-allow(wire): skipped by serde, so no file has the key.
+    pub repo_roles: std::collections::BTreeSet<Role>,
     /// First match wins; a rule with no `match` is the default.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -206,6 +221,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub t3code: Option<T3Config>,
+    /// `[decide]`: `user_sees`, `deploy`, `test_server`, `code` = `"you"` or `"lead"` (#2823).
+    /// Read, with no effect yet: any word and any other key load.
+    #[allow(dead_code)] // nothing decides by it in this release
+    #[serde(default)]
+    pub decide: BTreeMap<String, toml::Value>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -284,10 +304,73 @@ pub struct MergeConfig {
     /// Set it only once every machine that merges runs a binary that knows the key, as above.
     #[serde(default)]
     pub ends_older_runs: Vec<String>,
-    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
-    /// in place of the machine-wide keys. A repository's file refuses it.
+    /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own keys,
+    /// over the repository's file and the machine-wide keys (`layers::merge_layers`). A
+    /// repository's file refuses it.
     #[serde(default)]
     pub repos: BTreeMap<String, MergeConfig>,
+    /// What the machine's file says under a repository's own, set by `merge::machine_config`.
+    #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
+    pub under: layers::Under,
+    /// The gate comes from the machine-wide keys over a repository's own that set none, set
+    /// where the two are read together (#2823): it adds to the checks and does not stand for them.
+    #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
+    pub gate_inherited: bool,
+    /// The checkout and the base's tip, set by a merge on a server of its own: what a merge
+    /// reads of the head comes from there and `gh` is not asked.
+    #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
+    pub on_server: Option<(std::path::PathBuf, String)>,
+    /// Who says yes to a merge (#2823): `ask`, `visible`, `leads` or `never`, read by
+    /// `mode()`. Absent: no program holds anyone to it. Read now, written by nothing yet: an
+    /// older binary refuses the whole `[merge]` with it.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Filled from `[review]` of the same files, not a key of `[merge]`.
+    #[serde(skip)]
+    pub review: ReviewAsks,
+}
+
+/// Who says yes to a merge, the looser first: a stricter one compares greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MergeMode {
+    /// The lead of the work, with the proofs.
+    Leads,
+    /// The operator for what users see, the lead for the rest.
+    Visible,
+    /// The operator, for that pull request at that head.
+    Ask,
+    /// The fleet merges nothing.
+    Never,
+}
+
+impl MergeMode {
+    /// A word this binary does not know is the careful mode.
+    pub fn of(word: &str) -> Self {
+        match word {
+            "leads" => Self::Leads,
+            "visible" => Self::Visible,
+            "never" => Self::Never,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn known(word: &str) -> bool {
+        ["ask", "visible", "leads", "never"].contains(&word)
+    }
+}
+
+impl MergeConfig {
+    /// Whether the gate alone proves a head of a repository that requires no check.
+    pub(crate) fn gate_proves(&self) -> bool {
+        self.gate.is_some() && !self.gate_inherited
+    }
+
+    pub(crate) fn mode(&self) -> Option<MergeMode> {
+        self.mode.as_deref().map(MergeMode::of)
+    }
 }
 
 /// A PR with `label` merges only when the newest run, at the head that merges, of `check` succeeded.
@@ -452,6 +535,51 @@ pub struct ReviewLimits {
     /// subagents is released at READY (`review::release`).
     #[serde(default)]
     pub release: Release,
+    /// Read for [`ReviewAsks`] (#2823); nothing writes them yet.
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub also: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub readers: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub one_more_for: Vec<String>,
+}
+
+/// What `[review]` adds to the check of a PR (#2823). The machine's file and the base branch's
+/// both count: a repository only adds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReviewAsks {
+    /// A file added to the reviewer's brief.
+    pub also: Option<String>,
+    /// How many agents' posted reviews a merge asks for. Absent: none beyond today's.
+    pub readers: Option<usize>,
+    /// Paths (`*` globs) a PR touches to ask for one reader more.
+    #[serde(default)]
+    pub one_more_for: Vec<String>,
+}
+
+impl ReviewAsks {
+    /// The `[review]` of a fleet.toml's text; other keys of the table are not its concern.
+    pub fn of(src: &str) -> anyhow::Result<Self> {
+        let mut file: toml::Table = src.parse()?;
+        let Some(table) = file.remove("review") else {
+            return Ok(Self::default());
+        };
+        Ok(table.try_into()?)
+    }
+
+    /// Both together: the larger number and both lists.
+    pub fn and(&self, other: &Self) -> Self {
+        let mut one_more_for = self.one_more_for.clone();
+        one_more_for.extend(other.one_more_for.iter().cloned());
+        Self {
+            also: None,
+            readers: self.readers.max(other.readers),
+            one_more_for,
+        }
+    }
 }
 
 /// `[review] release`: what happens to the implementer's seat at READY.
@@ -1294,10 +1422,11 @@ pub fn load(dir: &Path, instance: &str) -> Result<(FleetConfig, PathBuf)> {
     load_in(dir, machine_dir(instance).as_deref())
 }
 
-/// `load` with the machine's config dir given: the checkout's own fleet.toml replaces the
-/// machine's wholesale whenever it exists, unless it only adds to it (`is_addition`). Errors name
-/// the file that was read.
+/// `load` with the machine's config dir given. A checkout's own fleet.toml is read over the
+/// machine's, per key (`parse_over`); one that only adds to it (`is_addition`) keeps its keys
+/// over it. Errors name the file that was read.
 pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathBuf)> {
+    let checkout = dir;
     let mut dir = dir.join(".agent-fleet");
     if !dir.join("fleet.toml").exists()
         && let Some(m) = machine.filter(|d| d.join("fleet.toml").exists())
@@ -1306,7 +1435,14 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
     }
     let file = dir.join("fleet.toml");
     let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    if let Some(m) = machine.filter(|m| *m != dir && m.join("fleet.toml").exists())
+    // The machine's own file, where the checkout has none: its `[classes]` and `[roles]` are the
+    // machine's word, not a repository's (#2823).
+    if machine.is_some_and(|m| m == dir) {
+        let cfg = FleetConfig::parse(&src).with_context(|| file.display().to_string())?;
+        return Ok((cfg, dir));
+    }
+    let machine = machine.filter(|m| m.join("fleet.toml").exists());
+    if let Some(m) = machine
         && is_addition(&src)
     {
         let base = m.join("fleet.toml");
@@ -1316,8 +1452,45 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
         add(&mut cfg, &src).with_context(|| file.display().to_string())?;
         return Ok((cfg, m.to_path_buf()));
     }
-    let cfg = FleetConfig::parse(&src).with_context(|| file.display().to_string())?;
+    let cfg = parse_over(&src, machine, checkout)
+        .with_context(|| file.display().to_string())?
+        .0;
     Ok((cfg, dir))
+}
+
+/// A repository's whole fleet.toml, `src`, over the machine's file in `machine`, per key
+/// (`layers::over_machine`). Where the two cannot be read together, the repository's file alone,
+/// as before, with why.
+pub(crate) fn parse_over(
+    src: &str,
+    machine: Option<&Path>,
+    checkout: &Path,
+) -> Result<(FleetConfig, Vec<layers::Difference>, Option<String>)> {
+    let alone = || -> Result<FleetConfig> {
+        let mut cfg = FleetConfig::parse(src)?;
+        cfg.keep_machines(src, None);
+        Ok(cfg)
+    };
+    let Some(m) = machine.filter(|m| m.join("fleet.toml").exists()) else {
+        return Ok((alone()?, Vec::new(), None));
+    };
+    let both = || -> Result<_> {
+        let repo: toml::Table = src.parse()?;
+        let file = m.join("fleet.toml");
+        let read =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let theirs: toml::Table = read.parse().with_context(|| file.display().to_string())?;
+        let has_ready_sh = checkout.join(".agent-fleet/ready.sh").exists();
+        let (table, found) = layers::over_machine(&repo, &theirs, m, has_ready_sh);
+        let merged = toml::to_string(&table)?;
+        let mut cfg = FleetConfig::parse(&merged)?;
+        cfg.keep_machines(src, Some(&read));
+        Ok((cfg, found))
+    };
+    match both() {
+        Ok((cfg, found)) => Ok((cfg, found, None)),
+        Err(why) => Ok((alone()?, Vec::new(), Some(format!("{why:#}")))),
+    }
 }
 
 /// Where one instance's fleet.toml, brief.md and connected repos live: `AGENT_FLEET_CONFIG_DIR`
@@ -1983,9 +2156,16 @@ digest_sec = 0
             format!("{e:#}").contains(".agent-fleet/fleet.toml"),
             "{e:#}"
         );
-        // Any other key makes it a whole file, refused for what one lacks.
-        let e = load("base = \"origin/main\"\n[sweep]\nclean = [\"c\"]\n").unwrap_err();
-        assert!(format!("{e:#}").contains("missing field `brief`"), "{e:#}");
+        // Any other key makes it a whole file: its own keys over the machine's (#2823).
+        let (c, dir) = load("base = \"origin/next\"\n[sweep]\nclean = [\"c\"]\n").unwrap();
+        assert_eq!(dir, co.path().join(".agent-fleet"));
+        assert_eq!(c.base, "origin/next");
+        assert!(!c.profiles.is_empty());
+        // What is not taken from the machine's stays out: its `retire` and its transcripts.
+        assert!(!c.transcripts_delete());
+        // A whole file that cannot be read with the machine's is read alone, and refused.
+        let e = load("nope = 1\n").unwrap_err();
+        assert!(format!("{e:#}").contains("unknown field `nope`"), "{e:#}");
     }
 
     #[test]

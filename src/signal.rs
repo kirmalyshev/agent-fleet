@@ -149,7 +149,6 @@ async fn emit(
     input: &Value,
     spooled: &AtomicBool,
 ) {
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let env = |k: &str| std::env::var(k).ok();
     let Some((agent, program)) = who_with(host, env, Some(&paths.dir)).await else {
         return;
@@ -157,15 +156,7 @@ async fn emit(
     let Some(token) = cli_token(paths, token_file) else {
         return;
     };
-    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
-    // Only queued here; the signal's own flush sends them.
-    queue_shown(paths, project, &agent);
-    if signal == "turn_end" {
-        queue_turn_read(paths, project, &agent, &program, transcript);
-        queue_said(paths, project, &agent, &program, input, |k| {
-            std::env::var(k).ok()
-        });
-    }
+    before_send(paths, project, &agent, &program, signal, input, env);
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
@@ -195,6 +186,12 @@ fn queue_said(
         return;
     };
     if !typed.is_empty() {
+        // A forced handover asks this (#2506).
+        let heard = heard_file(&cursor);
+        if let Some(dir) = heard.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(heard, "");
         let client =
             crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
         let reply = input["last_assistant_message"].as_str().unwrap_or_default();
@@ -232,6 +229,29 @@ fn queue_shown(paths: &Paths, project: &str, agent: &str) {
     let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
     for id in crate::shown::take(&handed_file(paths, agent)) {
         let _ = client.queue(&crate::read_ack(&me, project, &id));
+    }
+}
+
+/// What a hook spools and writes before its signal is sent. The order is read by the forced
+/// handover (`host::force`): the `.still` mark is written before the turn's reads are queued,
+/// the read cursor after them.
+pub(crate) fn before_send(
+    paths: &Paths,
+    project: &str,
+    agent: &str,
+    program: &str,
+    signal: &str,
+    input: &Value,
+    var: impl Fn(&str) -> Option<String>,
+) {
+    // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
+    // Only queued here; the signal's own flush sends them.
+    queue_shown(paths, project, agent);
+    note_still(&paths.dir, agent, signal, input);
+    if signal == "turn_end" {
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        queue_turn_read(paths, project, agent, program, transcript);
+        queue_said(paths, project, agent, program, input, var);
     }
 }
 
@@ -640,8 +660,42 @@ fn with_context(out: Option<String>, text: &str) -> String {
     .to_string()
 }
 
+/// Beside the read cursor `said/<agent>`: there while the agent's last turn ended with nothing
+/// running in the background.
+pub(crate) fn still_file(data: &Path, agent: &str) -> std::path::PathBuf {
+    data.join("said")
+        .join(format!("{}.still", file_part(agent)))
+}
+
+/// Keeps [`still_file`] for a forced handover (#2506). `background_tasks` of a `Stop` lists
+/// what is in flight, subagents and shells: empty writes the file, anything else, or a program
+/// that does not say, takes it away. A new turn takes it away too: an interrupted one ends
+/// with no `Stop`.
+fn note_still(data: &Path, agent: &str, signal: &str, input: &Value) {
+    if input.get("agent_id").is_some() || !matches!(signal, "turn_end" | "prompt") {
+        return;
+    }
+    let file = still_file(data, agent);
+    let none = input["background_tasks"]
+        .as_array()
+        .is_some_and(Vec::is_empty);
+    if signal == "turn_end" && none {
+        let _ = std::fs::create_dir_all(data.join("said"));
+        let _ = std::fs::write(file, "");
+    } else {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Beside the read cursor `said/<agent>`: written when a person typed in the pane.
+pub(crate) fn heard_file(cursor: &Path) -> std::path::PathBuf {
+    let mut name = cursor.as_os_str().to_owned();
+    name.push(".heard");
+    name.into()
+}
+
 /// `name` as a file-name part: ASCII letters, digits and `-` kept, anything else `_`.
-fn file_part(name: &str) -> String {
+pub(crate) fn file_part(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
@@ -1951,5 +2005,30 @@ mod tests {
         );
         let out = unread(&c, &b, dir.path()).await.expect("the tell");
         assert!(out.contains("gate: DECIDE"));
+    }
+
+    #[test]
+    fn only_a_turn_that_ends_with_nothing_in_flight_is_still() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, id) = (dir.path(), "agent:h/s/a");
+        let note = |signal: &str, input: Value| note_still(data, id, signal, &input);
+        let still = || still_file(data, id).exists();
+        note("turn_end", json!({ "background_tasks": [] }));
+        assert!(still());
+        note(
+            "turn_end",
+            json!({ "background_tasks": [{ "type": "subagent" }] }),
+        );
+        assert!(!still(), "a subagent runs");
+        note("turn_end", json!({ "background_tasks": [] }));
+        note(
+            "turn_end",
+            json!({ "background_tasks": [], "agent_id": "x" }),
+        );
+        assert!(still(), "a subagent's own stop says nothing");
+        note("prompt", json!({}));
+        assert!(!still(), "a turn began");
+        note("turn_end", json!({}));
+        assert!(!still(), "a program that does not say");
     }
 }

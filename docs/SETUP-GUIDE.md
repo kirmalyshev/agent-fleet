@@ -250,11 +250,16 @@ Then tell the person:
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
    `coordinator`. With services, the hub and the host have no workspace: only `coordinator` is
    there. Settings are in the folder that setup named; `fleet.toml` there
-   says which agents run without asking.
+   says which agents run without asking. Rules of their own for the agents go into `rules.md` there.
+   The fleet's rules come with the program and are renewed with it.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again. With services, the hub and the host do come back, the coordinator does
    not: the same command brings it.
 7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
+8. Once, after the first setup: "The fleet can also look through your repository and propose
+   improvements. Nothing starts by itself: when you want it, ask the coordinator. The look changes
+   nothing in your project. It is paid by your own subscription to Claude, Codex or another AI
+   program."
 
 Say what you saw, not only that a command ended well.
 

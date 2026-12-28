@@ -1648,6 +1648,8 @@ mod tests {
         assert_eq!((got.open, got.pending), (false, true));
 
         let answered = Known::AskAnswered(AskAnswered {
+            rule: None,
+            why: None,
             answer: "keep all".into(),
             approve: false,
             approves: None,

@@ -2163,6 +2163,15 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             return;
         }
     }
+    // A forced handover (#2506) is asked again right before the replacement starts: since the
+    // request, a person may have spoken or the old lead begun to work.
+    if let Some(old) = r.replaces.as_deref().map(|x| state.replaced_agent(x))
+        && let Some(why) = host.forced_refused(id, old).await
+    {
+        let why = format!("the forced handover no longer holds: {why}");
+        reject(host, id, sp, &why, state).await;
+        return;
+    }
     let mut made = Made::default();
     match run_spawn(host, id, r, &mut made, state).await {
         Ok(done) => {
@@ -2233,6 +2242,15 @@ fn may_run_on(why: &str) -> String {
         " The old agent's pane was left open: a session of it may run on outside it, and would \
          go on beside the replacement ({why}). See `claude agents`, end the session with `claude \
          stop <id>`; the host then closes the pane itself."
+    )
+}
+
+/// What a handoff's report says when a forced one was held back at the close (#2506).
+fn held_open(old: &str, why: &str) -> String {
+    format!(
+        " The old agent's pane was left open: this handover was the host's own, and {why}. \
+         Nothing closes it by itself; once nothing in it is wanted, `agent-fleet retire {old} \
+         --pane-only` does."
     )
 }
 
@@ -2396,6 +2414,7 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
 /// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
 /// log is known to hold the success.
 pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
+    let asked = sp;
     let r = &sp.request;
     let lead = spawned_lead(sp);
     // A role written since the spawn was asked stands: this may be a pass hours later (#2698).
@@ -2496,6 +2515,19 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             }
         }
     }
+    // A forced handover is asked once more before anything of the old agent is ended: asked
+    // here, while its id and its mail are still under its name.
+    let forced = host.is_forced(sp);
+    let held_back = match landed && tasks_known && untransferred.is_empty() {
+        true => host.forced_refused_of(sp).await,
+        false => None,
+    };
+    if let Some(why) = held_back {
+        eprintln!(
+            "agent-fleet host: handoff of {}: the old pane stays open, forced: {why}",
+            r.agent
+        );
+    }
     // The name goes before the old session does, so a pane that will not close costs no suffix
     // (#1356). Taken or not, one view gives both records below: the agent and the old session
     // each under the id they have in it.
@@ -2560,9 +2592,10 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     left_open = true;
                     // What the program moved out of the old pane goes first: closing the pane
                     // does not end it, and it would go on beside the replacement.
-                    if let Some((v, pane)) = view
-                        .as_ref()
-                        .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
+                    if held_back.is_none()
+                        && let Some((v, pane)) = view
+                            .as_ref()
+                            .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
                         && let Err(no) = host.end_noted(old_agent, pane, moved_turn()).await
                     {
                         match no {
@@ -2571,14 +2604,16 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                             }
                             no => {
                                 still = Some(format!("{:#}", no.why()));
-                                if let Some((id, _)) = v.state.spawn_entry_of(&r.agent) {
+                                // A kept pane is closed later with nothing asked again, so
+                                // a forced handover keeps none.
+                                if !forced && let Some((id, _)) = v.state.spawn_entry_of(&r.agent) {
                                     host.kept_panes.lock().unwrap().insert(id.into(), None);
                                 }
                             }
                         }
                     }
                     for _ in 0..3 {
-                        if still.is_some() {
+                        if still.is_some() || held_back.is_some() {
                             break;
                         }
                         let live = view
@@ -2629,13 +2664,16 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             .and_then(|v| v.state.prev_id(old_agent));
         if let (Some(l), Some(prev)) = (lead.as_deref(), prev) {
             let moved = landed && tasks_known && untransferred.is_empty();
-            let left = (left_open && still.is_none()) || !moved;
+            let left = (left_open && still.is_none() && held_back.is_none()) || !moved;
             let mut m = name_pending_tell(r, l, old_agent, &prev, left);
             if let Some(why) = &still {
                 m.text.push_str(&may_run_on(why));
             }
             if let Some(why) = &unproved {
                 m.text.push_str(&not_proved(why));
+            }
+            if let Some(why) = held_back {
+                m.text.push_str(&held_open(old_agent, why));
             }
             host.publish(host.presence(Known::MsgSent(m))).await;
         } else if let Some(mut m) = lead.as_deref().and_then(|l| {
@@ -2652,7 +2690,9 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             if let Some(why) = &unproved {
                 m.text.push_str(&not_proved(why));
             }
-            if let Some(why) = &still {
+            if let Some(why) = held_back {
+                m.text.push_str(&held_open(old_agent, why));
+            } else if let Some(why) = &still {
                 m.text.push_str(&may_run_on(why));
             } else if left_open {
                 // #699: a lead has no pane to close by hand — the fleet way is a pane-only
@@ -2687,6 +2727,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
             host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
+    host.forced_over(asked);
 }
 
 /// How often and how many times a handoff asks whether the old agent's down folded.
@@ -3562,6 +3603,9 @@ pub(crate) mod tests {
     #[test]
     fn reducer_tracks_and_prunes_spawns() {
         let req = |_id: &str| SpawnRequested {
+            class: None,
+            estimate: None,
+            role: None,
             expect: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
@@ -3689,6 +3733,10 @@ pub(crate) mod tests {
                 });
             }
         }
+        pub(crate) fn on(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+            *self.on_call.lock().unwrap() = Some(Box::new(f));
+        }
+
         pub(crate) fn calls(&self) -> Vec<String> {
             self.calls
                 .lock()
@@ -3711,7 +3759,7 @@ pub(crate) mod tests {
             "worktree": { "path": wt } } })
     }
 
-    fn ws_created(wt: &str) -> Value {
+    pub(crate) fn ws_created(wt: &str) -> Value {
         json!({ "result": {
             "type": "workspace_created",
             "root_pane": { "pane_id": "w:2" },
@@ -3851,7 +3899,7 @@ profile = "devin"
 
     const RUN: &str = "run";
 
-    fn busy(host: &Host) -> Busy<'_> {
+    pub(crate) fn busy(host: &Host) -> Busy<'_> {
         host.busy_guard("test").unwrap()
     }
 
@@ -3859,6 +3907,9 @@ profile = "devin"
 
     pub(crate) fn req(wt: Option<String>) -> SpawnRequested {
         SpawnRequested {
+            class: None,
+            estimate: None,
+            role: None,
             expect: None,
             name: "dv-7".into(),
             agent: "agent:h/s/dv-7".into(),
@@ -5366,7 +5417,7 @@ profile = "devin"
     }
 
     /// Write an already shaped event through the same client path production uses.
-    async fn write_replayed(host: &Host, e: &Event) {
+    pub(crate) async fn write_replayed(host: &Host, e: &Event) {
         let e = typed(e);
         match &e.body {
             Known::TaskAssigned(_) => host.client.write_exclusive(&e).await.map(|_| ()),
@@ -5523,7 +5574,10 @@ profile = "devin"
     }
 
     /// `run` against a real hub, for a write that only counts once the hub takes it.
-    async fn run_hubbed(dir: &Path, script: &[(&str, Vec<Value>)]) -> (Arc<Host>, Arc<Stub>) {
+    pub(crate) async fn run_hubbed(
+        dir: &Path,
+        script: &[(&str, Vec<Value>)],
+    ) -> (Arc<Host>, Arc<Stub>) {
         run_hubbed_tokens(dir, script, crate::hub::Tokens::new("t".into()), "t").await
     }
 
@@ -14028,6 +14082,49 @@ env = { API_KEY = "sk-made-up-env" }"#,
             .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
             .collect();
         assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
+    /// #2823: the retry of a spawn whose class is held exits as one that cannot start, and the
+    /// younger one, of another class, starts in the same pass.
+    #[tokio::test]
+    async fn a_queued_spawn_held_by_its_class_lets_the_one_behind_it_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        let ran = dir.path().join("ran");
+        crate::write_script(
+            &exe,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in *o/r#1*) exit 69;; esac\necho \"$*\" >> {}\n",
+                ran.display()
+            ),
+        );
+        let mut s = State::default();
+        for (id, n, estimate) in [("Q1", 1, "hard"), ("Q2", 2, "ordinary")] {
+            s.queued.insert(
+                id.into(),
+                crate::queued::Queued {
+                    request: crate::event::SpawnQueued {
+                        target: format!("o/r#{n}"),
+                        args: ["spawn", &format!("o/r#{n}"), "--estimate", estimate]
+                            .map(String::from)
+                            .to_vec(),
+                        host: host.cfg.host.clone(),
+                        dir: dir.path().display().to_string(),
+                        reason: "class".into(),
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    since: Utc::now() - chrono::Duration::minutes(10 - n),
+                    phase: crate::queued::Phase::default(),
+                    tell_sent: false,
+                },
+            );
+        }
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let ran = std::fs::read_to_string(&ran).unwrap();
+        assert!(ran.contains("o/r#2"), "{ran}");
     }
 
     /// #1644: a retry whose target cannot start an agent stays queued, and holds up no

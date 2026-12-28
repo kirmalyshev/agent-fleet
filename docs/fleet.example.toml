@@ -5,10 +5,11 @@
 # it), next to brief.md, reduced to the agent programs found on PATH: a profile whose program is
 # missing is dropped, and every reference to it — a fallback, a rule — resolves down the fallback
 # chain to the first program that is there. These are the machine's rules: every connected
-# repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
-# replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A repository file with only `ready`, `retire`, `[sweep]` and `[heavy]` adds to
-# this file instead. A commented-out key shows its default or an example: uncomment it to use it.
+# repository uses them. A repository's own `.agent-fleet/fleet.toml` is read over this file, key
+# by key: what it has wins, what it leaves out comes from here, except where that would loosen a
+# gate or a protection (`agent-fleet repo rules` shows each difference). [repos] below is only
+# ever read from the machine's file. Every agent-fleet here must be new enough for this before a
+# repository's file leaves out what an older one requires. A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # base = "origin/main"           # branch point for a new worktree
@@ -22,6 +23,11 @@
 #                                # fleet.toml refuses unknown keys, so an older host cannot read the file.
 # release = "keep"              # "keep" (default) or "ready" (#566): close a finished implementer's pane once its reviewer works in its tree
 #                                # (clean, pushed; the tree stays). A review with findings then spawns one fix agent into that tree. Try it on one project first.
+# also = "review-also.md"       # added to the reviewer's brief (#2823)
+# readers = 2                   # posted reviews of this many agents before a merge
+# one_more_for = ["src/auth/*"] # one reader more where a PR changes such a path
+#                                # These three work when set. An older binary refuses the whole file: set them only once
+#                                # every agent-fleet here is new enough, and remove them before a rollback.
 brief = "brief.md"               # brief template next to this file; @@KEY@@ placeholders: NAME, KIND, PROGRAM,
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
@@ -46,6 +52,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
 # digest_sec = 300               # seconds between root digests; BLOCKED, ASK, STOP, HOLD and humans bypass it
+# quiet_to_leads = true          # a lead is not woken by INFO, FYI, NOTE or ACK: all that wait ring
+#                                # once, 15 minutes after the oldest, or with the next tell that
+#                                # rings. Set it on every host and on the hub's machine (which
+#                                # counts them; read when the hub starts). An older binary refuses
+#                                # the whole file: remove it before a rollback
 
 # [sweep]                        # stale cargo target caches under ~/.cache; only this machine file sets it
 # target_cache_free_gb = 15      # removed only while free disk is under this
@@ -110,6 +121,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
+# force_lead_handover = true     # a lead that read the ask to hand itself over, did not, and is at
+#                                # rest for an hour is handed over by its host, unless something
+#                                # of it would be lost. Off unless set. An older binary refuses the
+#                                # whole file: remove it before a rollback. Never tried on a
+#                                # live lead yet: leave it off until a release says it was
 # rotate_at_tokens = 200000      # context tokens at which the host asks the coordinator to rotate
 #                                # and domain-leads to hand over; default 150000 for the
 #                                # coordinator, 250000 for a lead. A repository's own fleet.toml
@@ -319,6 +335,20 @@ prefix = "o-"
 # `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
 # seat (`cap`) and quota; list order breaks ties.
 
+# A model by role. `[classes]` names the profiles of each class; only the machine's file is read
+# for it. With it, a rule's list is cut to the class of the role: coordinator, project-lead,
+# reader, analysis = strong; goal-lead = medium; implementer by `spawn --estimate` (small = cheap,
+# ordinary = medium, hard = strong), none = medium. No fallback leaves the class. `[roles]`, also
+# in a repository's file, gives a role another class (a repository's file never lowers a reader's).
+# Set them only once every machine runs a build that knows them: an older one refuses the whole
+# file.
+# [classes]
+# strong = ["opus"]
+# medium = ["sonnet"]
+# cheap = ["haiku"]
+# [roles]
+# goal-lead = "strong"
+
 [[rules]]
 # a label pins the program: the asker wants agy itself, not the chain's substitute
 match = ["label:agy"]
@@ -385,14 +415,15 @@ profile = ["devin", "sonnet", "haiku"]
 # bad = "refused"                # or: unit = "my-unit.service" (not ok while failed)
 
 # `agent-fleet merge`, in a repository's own .agent-fleet/fleet.toml: read from the PR's base
-# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] applies to a
-# repository with no .agent-fleet/fleet.toml on its base branch (a repository file wins).
+# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] gives each key the
+# repository's file leaves out; a [merge.repos] section of the machine's goes over both, except
+# where it would loosen the merge.
 # [merge]
 # gate = "scripts/merge-gate.sh"  # run in a detached worktree of origin/<base> with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
 # ends_older_runs = ["Rust"]     # `merge --batch` cancels these workflows' push runs of a merge it has merged over (never the first or newest); absent = none. Set it on a host only once that host runs a version that knows it: an older one refuses the table.
-# The machine file can name [merge] per repository (a listed repository gets only its own table; an
-# unlisted one gets the machine-wide keys above). Set it on a host only once that host runs a
+# The machine file can name [merge] per repository: its keys go over the ones above, and what it
+# leaves out comes from the repository's file, then from above. Set it on a host only once that host runs a
 # binary that knows it: an older one refuses the table.
 # [merge.repos."owner/repo"]
 # gate = "scripts/merge-gate.sh"
@@ -402,6 +433,13 @@ profile = ["devin", "sonnet", "haiku"]
 # [checks]
 # ios = true                     # measure Xcode/simulator/Maestro/Playwright caches; treat
 #                                #   xcodebuild, simctl, maestro, idb, xctest, WDA as device tools
+
+# [decide]                       # who decides what (#2823): "you" or "lead". Read, and without
+#                                # effect in this release. An older binary refuses the whole file
+# user_sees = "you"              # what a user sees: screens, texts
+# deploy = "you"                 # deploy, rollout
+# test_server = "lead"           # a shared test server
+# code = "lead"                  # code design, size of a pull request, cleanup, starting agents
 
 # Repositories connected on this machine: "owner/repo" = "<checkout>". Edit with
 # `agent-fleet repo add <owner/repo> [<dir>]` and `agent-fleet repo rm <owner/repo>`; the host

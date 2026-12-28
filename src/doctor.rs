@@ -30,6 +30,8 @@ pub struct HeavyLimits {
     pub cpu_pct: u32,
     /// Swap in use past which a host is a `swap` finding; off unless the machine sets it.
     pub swap_used: Option<u64>,
+    /// `[tells] quiet_to_leads`: a tell that waits on purpose is not yet `undelivered`.
+    pub quiet_tells: bool,
 }
 
 impl Default for HeavyLimits {
@@ -38,6 +40,7 @@ impl Default for HeavyLimits {
             rss_kb: HEAVY_RSS_KB,
             cpu_pct: HEAVY_CPU_PCT,
             swap_used: None,
+            quiet_tells: false,
         }
     }
 }
@@ -200,7 +203,7 @@ pub struct Finding {
     pub detail: String,
 }
 
-fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
+pub(crate) fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
     Finding {
         kind,
         subject: subject.into(),
@@ -417,6 +420,50 @@ pub fn unknown_kind_findings(
         }
     }
     out
+}
+
+/// What `[classes]` does not say well for a connected repository: a profile there is none of, and
+/// a class a role needs with none (#2823). A rule with no profile of a class is no fault: it pins
+/// a program or an account. `[classes]` is the machine's, so its fault is said once, with no
+/// repository named but where the repository's own `[roles]` asks for the class.
+pub fn class_findings(
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    use crate::fleet_config::{SetIn, word};
+    let mut said = BTreeSet::new();
+    for (repo, checkout) in checkouts {
+        let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
+            continue;
+        };
+        if cfg.classes.is_empty() {
+            continue;
+        }
+        for (class, names) in &cfg.classes {
+            for n in names.iter().filter(|n| !cfg.profiles.contains_key(*n)) {
+                said.insert((
+                    format!("classes {}", word(class)),
+                    format!("there is no profile {n:?}"),
+                ));
+            }
+        }
+        for m in cfg.models().iter().filter(|m| m.profiles.is_empty()) {
+            let by = match m.set_in {
+                SetIn::Repository => format!(" by [roles] of {repo}"),
+                SetIn::Machine | SetIn::BuiltIn => String::new(),
+            };
+            said.insert((
+                format!("classes {}", word(m.class)),
+                format!(
+                    "no profile has this class, which the {} takes{by}",
+                    word(m.role)
+                ),
+            ));
+        }
+    }
+    said.into_iter()
+        .map(|(on, why)| finding("model-class", on, why))
+        .collect()
 }
 
 /// This machine's Grok Build is of another major version than the fleet's guard was proven on.
@@ -3455,7 +3502,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     // oldest, and what the recipient is doing. A recipient that is not up has no host to ring
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
-    for m in s.msgs().values().filter(|m| now - m.since >= UNDELIVERED) {
+    let waited = |m: &crate::state::Msg| {
+        UNDELIVERED + s.waits_for(&m.from, &m.to, &m.kind, heavy.quiet_tells)
+    };
+    for m in s.msgs().values().filter(|m| now - m.since >= waited(m)) {
         let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(r)) else {
             continue;
         };
@@ -8394,5 +8444,44 @@ profile = "devin"
         let said = coordinator_seat_findings(dir.path(), false);
         assert_eq!(said.len(), 1);
         assert!(coordinator_seat_findings(dir.path(), true).is_empty());
+    }
+
+    /// #2823: the machine's fault is said once, a rule that pins a program not at all.
+    #[test]
+    fn a_fault_of_classes_is_said_once_and_a_pinned_rule_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("m");
+        std::fs::create_dir(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "[classes]\nstrong = [\"p\", \"gone\"]\nmedium = [\"p\"]\n",
+        )
+        .unwrap();
+        let repo = |name: &str, extra: &str| {
+            let co = dir.path().join(name);
+            std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                co.join(".agent-fleet/fleet.toml"),
+                format!(
+                    "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[profiles.q]\nkind = \"codex\"\n\
+                     [[rules]]\nmatch = [\"own\"]\nprofile = \"q\"\n[[rules]]\nprofile = \"p\"\n{extra}"
+                ),
+            )
+            .unwrap();
+            (format!("o/{name}"), co)
+        };
+        let checkouts =
+            BTreeMap::from([repo("a", ""), repo("b", "[roles]\ngoal-lead = \"cheap\"\n")]);
+        let got: Vec<String> = class_findings(&checkouts, Some(&machine))
+            .into_iter()
+            .map(|f| format!("{}: {}", f.subject, f.detail))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "classes cheap: no profile has this class, which the goal-lead takes by [roles] of o/b",
+                "classes strong: there is no profile \"gone\"",
+            ]
+        );
     }
 }

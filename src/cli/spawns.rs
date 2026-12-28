@@ -97,6 +97,8 @@ pub(crate) async fn sample_agent(
         profile: profile.as_deref(),
         host: None,
         level: None,
+        reason: profile.is_some().then_some("the person named it"),
+        ..Default::default()
     };
     let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
     println!(
@@ -158,6 +160,8 @@ fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) 
         profile,
         "--host",
         host,
+        "--reason",
+        "what the person agreed to",
         "--no-queue",
     ];
     Ok(Cli::try_parse_from(args)?.cmd)
@@ -291,6 +295,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile,
         host,
         level,
+        role,
+        estimate,
+        reason,
         expect,
         kind,
         set,
@@ -342,9 +349,22 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
+    // #2823: where a role has its model, another one is taken with a reason.
+    if cfg.classes.is_empty() && role.is_some() {
+        eprintln!("agent-fleet: fleet.toml has no [classes], so --role changes nothing");
+    }
+    // What the program runs again by itself needs none.
+    if reason.is_none() && queued.is_none() {
+        if estimate.is_some() {
+            bail!("--estimate is a judgement: say why with --reason \"<why>\"");
+        }
+        if !cfg.classes.is_empty() && profile.is_some() {
+            bail!("--profile goes past the role's class: say why with --reason \"<why>\"");
+        }
+    }
     let profile = profile
         .as_deref()
-        .or_else(|| reviews.is_some().then_some("reviewer"));
+        .or_else(|| reviews.as_ref().and_then(|_| cfg.default_reviewer()));
     if reviews.is_some()
         && let Some(p) = profile
         && !cfg.profiles.contains_key(p)
@@ -361,13 +381,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile,
         host: host.as_deref(),
         level: *level,
+        role: *role,
+        estimate: *estimate,
+        reason: reason.as_deref(),
+        reviews: reviews.is_some(),
     };
     let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
     // Before anything is written, a queue entry included: a review that would not count starts no
     // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
     // stands in for it.
     let unlimited = match &decided {
-        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() => spawn::decide(
+        Err(e) if waits_for_room(e) => spawn::decide(
             &cfg,
             &issue,
             &overrides,
@@ -396,12 +420,12 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let d = match decided {
         Ok(d) => d,
-        // Queued already: it waits for the multiplexer, as it waits for room.
-        Err(e) if e.downcast_ref::<spawn::CannotStart>().is_some() && queued.is_some() => {
+        // Queued already, and only this entry waits: for a multiplexer, or for a seat of its class.
+        Err(e) if queued.is_some() && waits_alone(&e) => {
             eprintln!("{e:#}");
             std::process::exit(queued::EXIT_CANNOT_START);
         }
-        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
+        Err(e) if waits_for_room(&e) && !*dry_run => {
             if *no_queue {
                 eprintln!("agent-fleet: {e:#}");
                 std::process::exit(queued::EXIT_OVER_LIMITS);
@@ -451,7 +475,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .state()
                 .await
                 .ok()
-                .and_then(|s| queued::place(&s, &id))
+                .and_then(|s| queued::place(&s, &id, chrono::Utc::now()))
                 .map_or_else(String::new, |p| format!(", place {p}"));
             println!(
                 "queued {target_ref} ({id}{place}): {reason}; {} retries it for up to 2 h (`agent-fleet unqueue {id}` drops it)",
@@ -536,6 +560,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
+    let src = crate::shipped::in_force(&cfg_dir.join(&cfg.brief), src);
     let brief = crate::brief::render(crate::brief::brief_body(&src), &vals)?;
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
@@ -549,6 +574,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         }
         None => setup::brief_for(d.level, brief, &machine)?,
     };
+    // The role's text, the operator's rules and the repository's addition (#2823).
+    let checkout = crate::fleet_config::registered(&machine)?.remove(&repo);
+    let brief = crate::roles::with_role(
+        brief,
+        d.level,
+        crate::roles::standing(&state, &repo, &agent),
+        Some(&machine),
+        checkout.as_deref(),
+    )?;
     // Said after a brief of the spawner's own too: it may not know.
     let brief = match crate::forge::to_ask(&repo) {
         crate::forge::Forge::None if d.level != Level::RootCoordinator => {
@@ -678,6 +712,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     .task(&task);
     let agent_id = agent.clone();
     let req = SpawnRequested {
+        class: None,
+        estimate: None,
+        role: None,
         name,
         agent,
         host: d.host.clone(),
@@ -987,6 +1024,32 @@ fn sends_to_the_operator(text: &str) -> bool {
             .iter()
             .any(|no| before.ends_with(no))
     })
+}
+
+/// A spawn that is queued and not refused: its machine is full, or its class is.
+fn waits_for_room(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<spawn::OverLimits>().is_some()
+        || e.downcast_ref::<spawn::ClassHeld>().is_some()
+}
+
+/// A queued spawn that waits and lets younger ones be tried. A machine over its limits is not
+/// one: that ends the queue's pass.
+fn waits_alone(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<spawn::CannotStart>().is_some()
+        || e.downcast_ref::<spawn::ClassHeld>().is_some()
+}
+
+#[cfg(test)]
+mod waits_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_class_waits_alone_and_a_full_machine_ends_the_pass() {
+        let held = anyhow::Error::from(spawn::ClassHeld("x".into()));
+        assert!(waits_alone(&held) && waits_for_room(&held));
+        let full = anyhow::Error::from(spawn::OverLimits("x".into()));
+        assert!(!waits_alone(&full) && waits_for_room(&full));
+    }
 }
 
 #[cfg(test)]

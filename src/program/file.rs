@@ -79,6 +79,7 @@ const CAREFUL: Program = Program {
     cache_dir: None,
     ends_turn_with: None,
     turn_prompt: None,
+    stop_check: false,
     typed: None,
     newline: None,
     screen: ProgramScreen {
@@ -424,6 +425,7 @@ mod tests {
             cache_dir,
             ends_turn_with,
             turn_prompt,
+            stop_check,
             typed,
             newline,
             screen,
@@ -438,7 +440,7 @@ mod tests {
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input && !takes_in);
-        assert!(turn_prompt.is_none() && typed.is_none());
+        assert!(turn_prompt.is_none() && !stop_check && typed.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());

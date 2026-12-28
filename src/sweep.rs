@@ -1806,7 +1806,7 @@ async fn docker_prune_with(
 }
 
 /// Whether `*` globs `pat` (any run of characters, also none) matches the whole of `name`.
-fn glob_match(pat: &str, name: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, name: &str) -> bool {
     match pat.split_once('*') {
         None => pat == name,
         Some((lit, rest)) => name.strip_prefix(lit).is_some_and(|tail| {
@@ -6934,6 +6934,9 @@ mod tests {
     fn spawn_of(agent: &str, since: chrono::DateTime<chrono::Utc>) -> crate::state::Spawn {
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                class: None,
+                estimate: None,
+                role: None,
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),

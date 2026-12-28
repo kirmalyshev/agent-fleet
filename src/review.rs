@@ -17,7 +17,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::agent_id::agent_place;
 use crate::brief::render;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
-use crate::fleet_config::{FleetConfig, load_in};
+use crate::fleet_config::{FleetConfig, load_in, parse_over};
 use crate::host::Host;
 use crate::state::name_problem;
 use crate::state::{
@@ -352,6 +352,9 @@ pub(crate) fn worker_profile<'a>(
 pub struct Repo {
     pub cfg: FleetConfig,
     pub brief: Option<String>,
+    /// The `[review] also` files, the machine's and the base branch's: added to whatever brief is
+    /// used.
+    pub also: Vec<String>,
     /// The connected checkout on this host: scanned worktrees whose main checkout is this path
     /// belong to the repository, so one still at the PR head can be borrowed even when the
     /// author's spawn record is gone (#713).
@@ -627,6 +630,14 @@ fn named_word(
         key: Some(key.into()),
         ask: Some(Box::new((tell, sha.to_string()))),
     }
+}
+
+/// The sha of the newest recorded review of an open PR that is not `sha`: what a second reading
+/// starts from (#2823).
+fn read_before<'a>(s: &'a State, slug: &str, pr: u64, sha: &str) -> Option<&'a str> {
+    let reviews = &s.open_pr(slug, pr)?.recorded_reviews;
+    let last = reviews.last()?;
+    (!crate::pr_lifecycle::same_sha(&last.sha, sha)).then_some(last.sha.as_str())
 }
 
 /// The handoffs this host owes: a PR whose review is `Due` at a new sha, whose worker is this
@@ -930,8 +941,25 @@ fn pick(
     let mut last: Option<Skip> = None;
     let mut attempts = 0;
     let mut trusted_out = 0;
-    for rv in rvs {
-        if *rv == w.profile {
+    // #2823: with `[classes]`, a reader never goes down a class. Only the candidates that may
+    // read, another profile than the author's first; the author's own where it alone is left.
+    let classed = !cfg.classes.is_empty();
+    let order: Vec<&String> = if classed {
+        for rv in rvs.iter().filter(|r| !cfg.may_read(r)) {
+            skipped.push(format!("{rv} skipped: not of a reader's class"));
+            keys.push(format!("{rv} other class"));
+        }
+        let (others, own): (Vec<&String>, Vec<&String>) =
+            (rvs.iter().filter(|r| cfg.may_read(r))).partition(|r| **r != w.profile);
+        match others.is_empty() {
+            true => own,
+            false => others,
+        }
+    } else {
+        rvs.iter().collect()
+    };
+    for rv in order {
+        if !classed && *rv == w.profile {
             skipped.push(format!("{rv} skipped: it is the author's profile"));
             continue;
         }
@@ -1190,8 +1218,20 @@ fn want(
         vals.insert(k.into(), v.into());
     }
     let template = repo.brief.as_deref().unwrap_or(GENERIC);
-    let brief = render(template, &vals)
+    let mut brief = render(template, &vals)
         .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
+    for also in &repo.also {
+        brief.push_str("\n\n");
+        brief.push_str(also);
+    }
+    if let Some(old) = read_before(s, slug, pr, sha) {
+        brief.push_str(&format!(
+            "\n\nThis pull request was already reviewed at {old}: review only what changed since \
+             (`git diff {old} {sha}`), say of each finding of that first review whether it is \
+             settled, and the first review stands for the rest. Where {old} is no \
+             ancestor of {sha}, review it whole."
+        ));
+    }
     // A custom brief written before @@TREE@@ existed still describes the borrowed-tree case; in a
     // fresh tree it must first learn how to reach the PR's commit.
     let brief = if place.fresh && !template.contains("@@TREE@@") {
@@ -1222,6 +1262,9 @@ After posting the review comment and before closing the task, record its evidenc
         pr,
         sha: sha.to_string(),
         request: SpawnRequested {
+            class: None,
+            estimate: None,
+            role: None,
             branch,
             name,
             agent,
@@ -1263,15 +1306,21 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     // One that only adds to the machine's file holds no profiles: the working tree's load reads
     // both.
     let at_base = show("fleet.toml");
+    let at_base_src = at_base.clone();
     let adds = at_base
         .as_deref()
         .is_some_and(crate::fleet_config::is_addition);
+    // Whether `review_brief` is the machine's, and so is there and not on the base.
+    let mut brief_is_the_machines = false;
     let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
-        Some(src) => (
-            FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
-            None,
-            None,
-        ),
+        Some(src) => {
+            let (cfg, differ, _) = parse_over(&src, machine, dir)
+                .with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?;
+            brief_is_the_machines = differ
+                .iter()
+                .any(|d| d.key == "review_brief" && d.held.is_none());
+            (cfg, None, None)
+        }
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
             let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
@@ -1303,6 +1352,9 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     let brief = match (&cfg.review_brief, &cfg_dir) {
         _ if cfg.profiles.values().all(|p| p.review.is_empty()) => None,
         (None, _) => None,
+        (Some(f), None) if brief_is_the_machines => {
+            Some(std::fs::read_to_string(f).with_context(|| format!("read review_brief {f:?}"))?)
+        }
         (Some(f), None) => {
             Some(show(f).ok_or_else(|| anyhow!("review_brief: git show {base}:.agent-fleet/{f}"))?)
         }
@@ -1311,10 +1363,38 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
                 .with_context(|| format!("read review_brief {f:?}"))?,
         ),
     };
+    let mut also = Vec::new();
+    let of = |src: &str| crate::fleet_config::ReviewAsks::of(src).map(|a| a.also);
+    if let Some(m) = machine
+        && let Ok(src) = std::fs::read_to_string(m.join("fleet.toml"))
+        && let Some(f) = of(&src)?
+    {
+        let f = m.join(f);
+        also.push(
+            std::fs::read_to_string(&f).with_context(|| format!("read [review] also {f:?}"))?,
+        );
+    }
+    if let Some(src) = &at_base_src
+        && let Some(f) = of(src)?
+    {
+        let text = show(&f);
+        also.push(text.ok_or_else(|| anyhow!("[review] also: git show {base}:.agent-fleet/{f}"))?);
+    }
+    // With no base file the working tree's own counts, as for the brief.
+    if at_base_src.is_none()
+        && let Some(d) = cfg_dir.as_deref().filter(|d| Some(*d) != machine)
+        && let Ok(src) = std::fs::read_to_string(d.join("fleet.toml"))
+        && let Some(f) = of(&src)?
+    {
+        let f = d.join(f);
+        let text = std::fs::read_to_string(&f);
+        also.push(text.with_context(|| format!("read [review] also {f:?}"))?);
+    }
     Ok((
         Repo {
             cfg,
             brief,
+            also,
             dir: dir.to_path_buf(),
         },
         note,
@@ -1943,6 +2023,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(toml).unwrap(),
                 brief: brief.map(Into::into),
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         )])
@@ -2482,6 +2563,17 @@ mod tests {
         let sp = s.spawns.get_mut(&spawn_id).unwrap();
         sp.set_result_for_test(None);
         assert!(handoffs(&s, "h", "s").is_empty());
+    }
+
+    /// #2823: a cold reviewer of a PR already reviewed starts from that review's sha.
+    #[test]
+    fn a_second_reading_starts_from_the_last_recorded_review() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let none = worker("devin");
+        assert_eq!(read_before(&none, "o/r", 12, NEW), None);
+        let (s, ..) = standing();
+        assert_eq!(read_before(&s, "o/r", 12, NEW), Some(SHA));
+        assert_eq!(read_before(&s, "o/r", 12, SHA), None);
     }
 
     /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
@@ -3431,6 +3523,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(TOML).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3516,6 +3609,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(&pinned).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3547,6 +3641,7 @@ mod tests {
                 cfg: FleetConfig::parse(&TOML.replace("prefix = \"s-\"", "prefix = \"p-\""))
                     .unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -3567,6 +3662,7 @@ mod tests {
             Repo {
                 cfg: FleetConfig::parse(TOML).unwrap(),
                 brief: None,
+                also: Vec::new(),
                 dir: std::path::PathBuf::new(),
             },
         );
@@ -4384,6 +4480,58 @@ mod tests {
         assert!(note.is_some_and(|n| n.contains("working tree")));
     }
 
+    /// #2823: only a `review_brief` that came from the machine's file is read from this machine.
+    #[test]
+    fn a_base_file_cannot_name_a_file_of_this_machine_as_its_review_brief() {
+        let d = tempfile::tempdir().unwrap();
+        let (co, machine) = (d.path().join("co"), d.path().join("machine"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), "").unwrap();
+        std::fs::write(machine.join("secret"), "not for a reviewer").unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let named = machine.join("secret");
+        let toml = format!("review_brief = \"{}\"\n{TOML}", named.display());
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "review"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
+        assert!(e.contains("review_brief: git show"), "{e}");
+    }
+
+    /// #2823: the machine's `also` and the base's both count, and a missing one is said.
+    #[test]
+    fn review_also_of_both_files_is_read_and_a_missing_one_is_said() {
+        let d = tempfile::tempdir().unwrap();
+        let (co, machine) = (d.path().join("co"), d.path().join("machine"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), "[review]\nalso = \"mine.md\"\n").unwrap();
+        std::fs::write(machine.join("mine.md"), "of the machine").unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let toml = format!("{TOML}\n[review]\nalso = \"theirs.md\"\n");
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        let push = || {
+            sh(&co, &["add", "."]);
+            sh(&co, &["commit", "-q", "-m", "review"]);
+            sh(&co, &["push", "-q", "origin", "main"]);
+            sh(&co, &["fetch", "-q", "origin"]);
+        };
+        push();
+        let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
+        assert!(e.contains("[review] also: git show"), "{e}");
+        std::fs::write(co.join(".agent-fleet/theirs.md"), "of the base").unwrap();
+        push();
+        let (repo, _) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(repo.also, ["of the machine", "of the base"]);
+    }
+
     #[test]
     fn a_base_file_that_only_adds_to_the_machines_still_has_its_reviewers() {
         let d = tempfile::tempdir().unwrap();
@@ -4675,6 +4823,74 @@ mod tests {
         s.agents.remove("agent:h/s/dv-7");
         s.agents.insert_away("agent:h/s/dv-7".into(), Utc::now());
         (s, r)
+    }
+
+    /// #2823: with `[classes]` the reviewer never goes down a class.
+    #[test]
+    fn the_hosts_reviewer_keeps_a_readers_class() {
+        let toml = |review: &str, classes: &str| {
+            let profiles: String = ["opus", "opus2", "sonnet"]
+                .map(|p| format!("[profiles.{p}]\nkind = \"claude\"\nprefix = \"{p}-\"\n"))
+                .concat();
+            format!(
+                "session = \"s\"\nbrief = \"b.md\"\n{profiles}[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = {review}\n[[rules]]\nprofile = \"devin\"\n{classes}"
+            )
+            .replace("[profiles.opus]\n", &format!("[profiles.opus]\nreview = {review}\n"))
+        };
+        let classes = "[classes]\nstrong = [\"opus\", \"opus2\"]\nmedium = [\"sonnet\"]\n";
+        let pick = |author: &str, review: &str, classes: &str| {
+            let mut s = worker(author);
+            tell(&mut s, "READY", "o/r#12", SHA);
+            s.spawns.clear();
+            due(&s, "h", "s", &repos(&toml(review, classes), None))
+                .remove(0)
+                .map(|w| w.request.profile)
+        };
+        let got = |a: &str, r: &str, c: &str| pick(a, r, c).map_err(|e| e.why).unwrap();
+        // The first candidate is of another class: the one of the reader's is taken.
+        assert_eq!(got("devin", r#"["sonnet", "opus"]"#, classes), "opus");
+        assert_eq!(got("devin", r#"["sonnet", "opus"]"#, ""), "sonnet");
+        // The author's profile alone is left in the class; another of it goes first.
+        assert_eq!(got("opus", r#"["opus", "sonnet"]"#, classes), "opus");
+        assert_eq!(got("opus", r#"["opus", "sonnet"]"#, ""), "sonnet");
+        assert_eq!(got("opus", r#"["opus", "opus2"]"#, classes), "opus2");
+        let e = pick("devin", r#"["sonnet"]"#, classes).unwrap_err();
+        assert!(e.why.contains("reader's class"), "{}", e.why);
+    }
+
+    /// #2823: the fix agent's fallback keeps the class of the implementer's profile.
+    #[test]
+    fn a_fix_agents_fallback_keeps_the_class() {
+        let (mut s, _) = reviewed_and_released(1);
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: Vec::new(),
+                plan: Some("no credit".into()),
+                exhausted: true,
+                read_at: Utc::now(),
+                ts: Utc::now(),
+                exhausted_since: Some(Utc::now() - chrono::Duration::minutes(1)),
+            },
+        );
+        let toml = |classes: &str| {
+            let t = RELEASE_TOML.replace(
+                "review = \"sonnet\"\n",
+                "review = \"sonnet\"\nfallback = \"sonnet\"\n",
+            );
+            format!("{t}{classes}")
+        };
+        let to = |classes: &str| {
+            release::fix_due(&s, "h", "s", &repos(&toml(classes), None))
+                .first()
+                .map(|f| f.to.clone())
+        };
+        assert_eq!(to("").as_deref(), Some("sonnet"));
+        assert_eq!(
+            to("[classes]\ncheap = [\"devin\", \"sonnet\"]\n").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(to("[classes]\ncheap = [\"devin\"]\n"), None);
     }
 
     #[test]

@@ -563,7 +563,7 @@ HOSTS
             "QUEUED", "TARGET", "HOST", "FOR", "BY"
         );
         for (id, q) in s.queued.iter().filter(|(_, q)| q.phase.open()) {
-            let place = crate::queued::place(s, id).unwrap_or(0);
+            let place = crate::queued::place(s, id, now).unwrap_or(0);
             let _ = writeln!(
                 out,
                 "{id:<28} {:<16} {:<10} {:>7}  {:<12} {}",
@@ -1610,6 +1610,8 @@ mod tests {
         assert!(!text.chars().any(raw) && !json.to_string().chars().any(raw));
 
         let answer = Known::AskAnswered(AskAnswered {
+            rule: None,
+            why: None,
             avoidable: None,
             answer: "keep\u{7}".into(),
             approve: false,
@@ -2263,8 +2265,7 @@ mod tests {
                 recommendation: None,
                 context: None,
                 cause: None,
-                rung_lead: false,
-                rung_root: false,
+                reminder: Default::default(),
                 since: now - chrono::Duration::minutes(2),
             }),
         );
@@ -2308,8 +2309,7 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
-                    rung_lead: false,
-                    rung_root: false,
+                    reminder: Default::default(),
                     since: now - chrono::Duration::minutes(5),
                 }),
             );
@@ -2337,8 +2337,7 @@ mod tests {
                     recommendation: None,
                     context: None,
                     cause: None,
-                    rung_lead: false,
-                    rung_root: false,
+                    reminder: Default::default(),
                     since: now,
                 },
                 reason: "moot".into(),

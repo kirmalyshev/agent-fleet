@@ -26,6 +26,7 @@ pub(super) const DEVIN: Program = Program {
     cache_dir: Some("devin"),
     ends_turn_with: Some(StuckCause::RateLimit),
     turn_prompt: None,
+    stop_check: false,
     typed: None,
     newline: None,
     screen: ProgramScreen {

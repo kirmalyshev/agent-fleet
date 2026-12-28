@@ -175,6 +175,33 @@ impl State {
         self.order_move(&e.actor, e.task.as_deref(), k)?.err()
     }
 
+    /// The order of the projects. The state has no list of them, so what can be placed is what
+    /// is placed and the two named here.
+    pub(super) fn order_project(&mut self, e: &Event, d: &crate::event::ProjectOrdered) {
+        let by = self.goal_by(&e.actor, None);
+        if !(by.person || by.root) {
+            return;
+        }
+        let mut all: Vec<&str> = self.project_order.iter().map(|p| p.id.as_str()).collect();
+        for named in [d.before.as_deref(), Some(d.project.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if !all.contains(&named) {
+                all.push(named);
+            }
+        }
+        if let Ok(order) = moved(
+            &self.project_order,
+            &all,
+            &d.project,
+            d.before.as_deref(),
+            by.person,
+        ) {
+            self.project_order = order;
+        }
+    }
+
     pub(super) fn set_order(&mut self, e: &Event, k: &Known) {
         let Some(Ok(m)) = self.order_move(&e.actor, e.task.as_deref(), k) else {
             return;

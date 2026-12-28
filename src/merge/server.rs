@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
-    Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, config_of, head_matches,
-    last_state, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
+    Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, head_matches, last_state,
+    mode, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
 use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
@@ -51,9 +51,38 @@ async fn base_config(co: &Path, repo: &str, tip: &str, machine: &Config) -> Resu
     };
     let at = || format!("{repo}'s {path} on the base branch");
     Ok(BaseConfig {
-        merge: config_of(&src).with_context(at)?,
+        merge: super::of_base(&src, machine).with_context(at)?,
         review: review_config_of(&src).with_context(at)?,
     })
+}
+
+/// The head's own `.agent-fleet/fleet.toml`, from the checkout; `None` where it has none, or one
+/// that only adds to the machine's.
+pub(super) async fn head_file(co: &Path, head: &str) -> Result<Option<String>> {
+    let path = ".agent-fleet/fleet.toml";
+    let listed = git(co, &["ls-tree", "--name-only", head, "--", path])
+        .await
+        .map_err(|e| anyhow!("git ls-tree {head}: {e}"))?;
+    if listed.trim().is_empty() {
+        return Ok(None);
+    }
+    let src = git(co, &["show", &format!("{head}:{path}")])
+        .await
+        .map_err(|e| anyhow!("git show {head}:{path}: {e}"))?;
+    Ok(Some(src).filter(|s| !crate::fleet_config::is_addition(s)))
+}
+
+/// The paths `head` changes since it left `tip`, a rename's old name too.
+pub(super) async fn head_paths(co: &Path, tip: &str, head: &str) -> Result<Vec<String>> {
+    let range = format!("{tip}...{head}");
+    let listed = git(co, &["diff", "--name-only", "--no-renames", "-z", &range])
+        .await
+        .map_err(|e| anyhow!("git diff {range}: {e}"))?;
+    Ok(listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// The jobs a merge of `repo` wants green, or the refusal that says where to name them.
@@ -405,8 +434,10 @@ pub(super) async fn run(
             .unreadable
             .insert(wr, "not read for a repository on a server".into());
     }
+    cfg.merge.on_server = Some((co.clone(), tip.clone()));
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
+    mode::hold(a, &cfg.merge, a.hub, &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &co, &tip, &merge, say).await?;
     let builds = server.builds(&built).await?;
@@ -436,6 +467,17 @@ pub(super) async fn run(
     let fresh = last_state(a).await?;
     brake(a, fresh.as_ref())?;
     let approved_sha = approved(a, fresh.as_ref(), &base, &head, &mut proven, say).await?;
+    // `cfg` is the base's at the tip just proven unmoved; the yes is as the hub has it now.
+    mode::hold(
+        a,
+        &cfg.merge,
+        fresh.as_ref(),
+        &base,
+        &head,
+        &mut proven,
+        say,
+    )
+    .await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     let builds = server.builds(&built).await?;
     judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;

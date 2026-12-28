@@ -68,7 +68,8 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             println!(
                 "\nNext: agent-fleet setup, in your repository's checkout. It starts the hub, \
                  the host and the coordinator, and opens the board.\n\
-                 To change what the agents are told, read fleet.toml and brief.md."
+                 To tell the agents your own rules, write them into rules.md; brief.md and \
+                 coordinator.md are the program's and are renewed with it."
             );
             print!("{}", for_the_person(instance));
             let found = setup::terminal_skills(&setup::user_skill_dirs());
@@ -115,6 +116,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     "no forge: no pull requests, issues or checks. A worker reports the sha it pushed, and its lead merges it with git"
                 ),
                 crate::forge::Forge::Elsewhere => {}
+            }
+            if let Some(line) = crate::cli::onboard::merges_of_added(&dir, repo, &top) {
+                println!("{line}");
             }
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
@@ -233,6 +237,35 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     "(missing)"
                 };
                 println!("{repo:<30} {}  {said}", co.display());
+            }
+        }
+        Cmd::Repo {
+            cmd: RepoCmd::Rules { repo },
+        } => {
+            let all = crate::fleet_config::registered(&dir)?;
+            let asked = |slug: &str| repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(slug));
+            if let Some(r) = repo
+                && !all.keys().any(|k| asked(k))
+            {
+                bail!("{r} is not connected: agent-fleet repo ls lists those that are");
+            }
+            for (slug, co) in all.iter().filter(|(slug, _)| asked(slug)) {
+                if !co.is_dir() {
+                    println!("{slug}: its checkout {} is missing", co.display());
+                    continue;
+                }
+                let (found, why) =
+                    crate::merge::rules::report(&dir, slug, co).with_context(|| slug.clone())?;
+                if let Some(why) = why {
+                    println!("{slug}: its fleet.toml is read alone, without the machine's: {why}");
+                }
+                match found.is_empty() {
+                    true => println!("{slug}: nothing differs"),
+                    false => println!("{slug}:"),
+                }
+                for d in found {
+                    println!("  {d}");
+                }
             }
         }
         Cmd::Repo {
