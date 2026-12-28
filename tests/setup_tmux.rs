@@ -55,6 +55,12 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         said.contains("the coordinator runs on the model `opus`"),
         "{said}"
     );
+    // By this process `setup --merges` knows a coordinator that has no name in its environment.
+    let made = std::fs::read_to_string(home.at("data/setup.json")).unwrap();
+    let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+    let panes = made["panes"].as_array().unwrap();
+    let coordinator = panes.iter().find(|p| p["role"] == "coordinator").unwrap();
+    assert!(coordinator["program"]["pid"].is_u64(), "{made}");
     // #2823: what a new fleet is told once, and that nothing could merge.
     let rules = home.at("cfg/rules.md");
     let once = [

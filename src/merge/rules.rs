@@ -181,6 +181,27 @@ mod tests {
         );
     }
 
+    /// The finding names `setup --merges`, which is no flag yet. A word nobody knows is named
+    /// all the same.
+    #[test]
+    fn a_repository_with_no_mode_is_not_named_while_none_may_be_set() {
+        const { assert!(!crate::writers::WRITERS_ON) }
+        let dir = tempfile::tempdir().unwrap();
+        let checkouts = BTreeMap::from([("o/r".to_string(), dir.path().join("co"))]);
+        let said = |toml: &str| {
+            std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+            let found = held_rule_findings(&checkouts, dir.path());
+            found.into_iter().map(|f| f.detail).collect::<Vec<_>>()
+        };
+        let none = said("[merge]\n");
+        assert!(!none.iter().any(|d| d.contains("--merges")), "{none:?}");
+        let odd = said("[merge]\nmode = \"later\"\n");
+        assert!(
+            odd.iter().any(|d| d.contains("\"later\" is not known")),
+            "{odd:?}"
+        );
+    }
+
     #[test]
     fn an_inherited_gate_the_repository_lacks_is_named() {
         let dir = tempfile::tempdir().unwrap();

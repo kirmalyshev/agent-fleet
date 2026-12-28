@@ -2427,6 +2427,7 @@ async fn steps(
         merge_mode::persons_alone(ctx, word).await?;
     }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
+        merge_mode::not_with_a_move(answers.merges.as_deref())?;
         migrate::run(ctx, dir, kind, &answers, person).await?;
         say_limits(ctx);
         let coordinator = coordinator_program(ctx).await;

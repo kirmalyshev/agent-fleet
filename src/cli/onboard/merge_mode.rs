@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::made::{Made, Role};
 use super::stop::Halt;
 use super::{Line, fyi, good, note};
 use crate::cli::ctx::Ctx;
 use crate::cli::remote_board;
 use crate::fleet_config::MergeMode;
 use crate::forge::{self, Forge};
+use crate::kill::Table;
 use crate::merge::rules::mode_of;
 use crate::state::State;
 use crate::writers::WRITERS_ON;
@@ -105,11 +107,61 @@ pub(super) async fn persons_alone(ctx: &Ctx, word: &str) -> Result<()> {
 }
 
 async fn is_coordinator(ctx: &Ctx) -> Result<bool> {
+    let var = |key: &str| std::env::var(key).ok();
+    // Processes that cannot be read prove no person.
+    let Ok(procs) = crate::kill::table() else {
+        return Ok(true);
+    };
+    if coordinators_own(&ctx.paths.dir, var, &procs, std::process::id())? {
+        return Ok(true);
+    }
     if ctx.cli.me.is_none() && std::env::var_os("HERDR_ENV").is_none() {
         return Ok(false);
     }
     let me = ctx.me().await?.id;
     Ok(ctx.state().await?.coordinator() == Some(me.as_str()))
+}
+
+/// Whether `pid` belongs to a coordinator that no name in its environment tells of: the chat in
+/// T3 Code it sits in, or the program `setup` started for it in a pane, tmux's too.
+fn coordinators_own(
+    data: &Path,
+    var: impl Fn(&str) -> Option<String>,
+    procs: &Table,
+    pid: u32,
+) -> Result<bool> {
+    if crate::seat::coordinator_chat(data, var).is_some() {
+        return Ok(true);
+    }
+    let made = Made::load(data)?;
+    let program = made.pane(Role::Coordinator).and_then(|p| p.program);
+    let Some(program) = program.filter(|p| p.alive()) else {
+        return Ok(false);
+    };
+    let mut at = pid;
+    // Bounded, so a table that goes in a circle cannot hang it.
+    for _ in 0..=procs.len() {
+        if at == program.pid {
+            return Ok(true);
+        }
+        let Some(parent) = procs.get(&at) else { break };
+        at = parent.ppid;
+    }
+    Ok(false)
+}
+
+/// Refuses `--merges` in a run that moves the hub and the host, or finishes such a move: that
+/// run does nothing else, and the choice would be lost without a word.
+pub(super) fn not_with_a_move(word: Option<&str>) -> Result<()> {
+    let Some(word) = word else { return Ok(()) };
+    Err(Halt::told(
+        "a merge mode was given with a move",
+        super::named(&format!(
+            "--merges does not go with a move of the hub and the host into or out of services. \
+             Nothing was changed. Finish the move without it, then: agent-fleet setup --merges \
+             {word}\n"
+        )),
+    ))
 }
 
 /// What a run did about the mode of the fleet.
@@ -312,6 +364,61 @@ fn hosts(state: &State, here: &str, mine: &str, now: chrono::DateTime<chrono::Ut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither has a name in its environment that says who it is.
+    #[test]
+    fn a_coordinator_in_a_chat_or_in_a_pane_of_setups_is_known() {
+        use super::super::made::{MadePane, Proven};
+        let dir = tempfile::tempdir().unwrap();
+        let nothing = |_: &str| None;
+        let me = std::process::id();
+        let proc = |ppid| crate::kill::Proc {
+            ppid,
+            name: "x".into(),
+            args: None,
+            service: None,
+        };
+        // 7 runs under this process, 9 beside it.
+        let procs = Table::from([(7, proc(8)), (8, proc(me)), (me, proc(1)), (9, proc(1))]);
+        let is = |var: &dyn Fn(&str) -> Option<String>, pid| {
+            coordinators_own(dir.path(), var, &procs, pid).unwrap()
+        };
+        assert!(!is(&nothing, 7), "no record of a coordinator");
+
+        let seat = serde_json::json!({"version": 1, "attempt": "a", "state": "seated",
+            "session": "s", "program": "claude", "url": "http://127.0.0.1:1",
+            "token_file": "/none", "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let chat =
+            |of: &'static str| move |key: &str| (key == "T3CODE_THREAD_ID").then(|| of.to_string());
+        assert!(is(&chat("mcp:chat"), 9));
+        assert!(!is(&chat("mcp:of-a-person"), 9));
+
+        let mut made = Made::default();
+        made.put(MadePane {
+            role: Role::Coordinator,
+            pane: "%1".into(),
+            workspace: "w".into(),
+            shell: None,
+            program: Proven::of(me),
+            typed: true,
+        });
+        made.save(dir.path()).unwrap();
+        assert!(is(&nothing, 7) && is(&nothing, me));
+        assert!(!is(&nothing, 9), "a person's own terminal");
+        // The pid was handed out again: that program is not the one setup started.
+        let mut other = Proven::of(me).unwrap();
+        other.started -= chrono::Duration::hours(1);
+        made.panes[0].program = Some(other);
+        made.save(dir.path()).unwrap();
+        assert!(!is(&nothing, 7));
+    }
+
+    #[test]
+    fn a_choice_beside_a_move_is_refused_and_not_dropped() {
+        assert!(not_with_a_move(None).is_ok());
+        assert!(not_with_a_move(Some("leads")).is_err());
+    }
 
     #[test]
     fn an_answer_is_a_number_of_the_four_and_anything_else_is_asked_again() {
