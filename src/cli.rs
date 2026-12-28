@@ -21,6 +21,7 @@ pub(crate) mod phones;
 pub(crate) mod priority;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
+pub(crate) mod rules;
 pub(crate) mod said;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -283,14 +284,30 @@ pub(crate) enum Cmd {
         host: Option<String>,
     },
     /// The rules of this fleet's agents: which copies in the settings folder were edited.
-    /// `--show` prints the finished text a role starts with. It changes nothing.
+    /// `--show` prints the finished text a role starts with. Only `--take` and `--undo` change
+    /// anything, for a person or the coordinator.
     Rules {
         /// The role whose text to print.
         #[arg(long, value_enum)]
         show: Option<RoleName>,
+        /// The program's own text of today, not your edited copy.
+        #[arg(long, requires = "show")]
+        new: bool,
         /// With the addition of this repository (`owner/repo`), from its default branch.
         #[arg(long, requires = "show")]
         repo: Option<String>,
+        /// Take the program's texts: your own parts move to `rules.md`, the old files are kept.
+        #[arg(long, conflicts_with = "show")]
+        take: bool,
+        /// Leave out for good the parts of the program's text that your copy does not have.
+        #[arg(long, requires = "take")]
+        leave_out: bool,
+        /// Bring back the files the newest `--take` replaced.
+        #[arg(long, conflicts_with_all = ["show", "take"])]
+        undo: bool,
+        /// Undo every `--take`, not only the newest: before you return to an older version.
+        #[arg(long, requires = "undo")]
+        all: bool,
     },
     /// What the next release would be: the newest commit of `origin/main` whose checks all
     /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It

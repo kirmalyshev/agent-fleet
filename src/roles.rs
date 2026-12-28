@@ -104,10 +104,18 @@ fn operators_said(cfg_dir: &Path) -> Result<Option<String>> {
 /// The operator's rules, as a section of a prompt; `None` while there is nothing in them.
 pub fn operators(cfg_dir: &Path) -> Result<Option<String>> {
     Ok(operators_said(cfg_dir)?.map(|text| {
+        // A part that `rules --take` moved here from a brief may hold a place of the brief's.
+        let places = match text.contains("@@") {
+            true => {
+                " A name between two `@@` stands for your own: your task, your branch, your \
+                 lead and so on."
+            }
+            false => "",
+        };
         format!(
             "## The operator's rules\n\nThe operator is the person. Where these and the text above \
              speak of one thing, these count. What is always asked of the person stays \
-             asked.\n\n{text}"
+             asked.{places}\n\n{text}"
         )
     }))
 }

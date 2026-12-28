@@ -560,6 +560,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     }
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
+    let src = crate::shipped::in_force(&cfg_dir.join(&cfg.brief), src);
     let brief = crate::brief::render(crate::brief::brief_body(&src), &vals)?;
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
