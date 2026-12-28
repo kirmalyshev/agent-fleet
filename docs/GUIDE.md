@@ -700,8 +700,8 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
-skipped). A committed `fleet.toml` with other keys is read over the machine's file, key by key
-(`agent-fleet repo rules` shows what that changes; [PROTOCOL](PROTOCOL.md#fleettoml-per-key)). Once a day,
+skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
+`[heavy]` replaces the machine's whole file for spawns there. Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —
@@ -2595,8 +2595,7 @@ tell to a lead or the coordinator, raise a question for its addressee, not a car
 answers it (`agent-fleet ask answer <id> "<text>"`) or passes it on to the operator in its own name
 (`--passes <id>` on its card), and the operator's answer reaches both. With the lead gone it waits
 on the coordinator, and with no coordinator either, on the operator. One left unanswered rings the
-addressee again, then the coordinator (`host --waiting-min`), and that time runs from when they got
-it, not while they work. A `BLOCKED` tell raises a blocker its
+addressee again, then the coordinator (`host --waiting-min`). A `BLOCKED` tell raises a blocker its
 recipient owns, as before.
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
@@ -2688,7 +2687,6 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
 | `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
-| `rules` | The rules of this fleet's agents: which copies in the settings folder were edited. `--show` prints the finished text a role starts with. It changes nothing |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |
