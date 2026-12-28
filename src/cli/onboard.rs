@@ -22,6 +22,7 @@ mod board;
 mod chat;
 mod closing;
 mod made;
+mod merge_mode;
 mod proof;
 mod run;
 mod session;
