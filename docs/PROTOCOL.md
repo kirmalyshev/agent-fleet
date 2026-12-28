@@ -3826,7 +3826,9 @@ life began, answered `yes` by a press, and named by no retire that is open or re
 that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). A
 standing lead still needs `--replace-lead`. Deleting unsaved work is a person's own command: an
 agent's `--decide=delete` is refused, of an agent or of a tree, with a card or `by_agents` or not;
-it has `stash`, which loses nothing. `retire
+it has `stash`, which loses nothing: the tree is read again after the last process left in it
+ended, and what was written since the patch goes into a second one, named beside it; a patch is
+never written over one that holds anything else (#2851). `retire
 --worktree` of the tree an agent is up or away in is refused too. A person's command is one whose
 standard input is a terminal and whose parents can be read up to the first one with no agent
 program among them; whatever cannot be read counts as an agent, so a person in a pane whose
