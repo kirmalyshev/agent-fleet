@@ -11,6 +11,9 @@ use super::{Ask, Config, carried, config, fleet_toml, of_base};
 use crate::fleet_config::MergeMode;
 use crate::state::{AskState, State};
 
+/// The `--rule` of the only card that says yes to a merge.
+const RULE: &str = "merge approval";
+
 /// The `[merge]` of the base branch read once more, right before the merge: the gate takes
 /// minutes. A read that fails refuses only where a mode was already set.
 pub(super) async fn again(a: &Ask<'_>, base: &str, admitted: &Config) -> Result<Config> {
@@ -38,25 +41,31 @@ fn head_named(text: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// The cards to the operator whose `--ref` is this pull request, the newest first. An answer
-/// that another agent gave is not the operator's.
+/// The operator's merge cards, those of [`RULE`] whose `--ref` is this pull request, the newest
+/// first. An answer that another agent gave is not the operator's.
 fn cards(s: &State, repo: &str, pr: u64) -> Vec<Card> {
-    let about = |r: Option<&str>| r.is_some_and(|r| s.refers_to_pr(r, repo, pr));
+    let about = |a: &crate::state::Ask| {
+        let rule = a.rule.as_deref();
+        a.addressee.is_none()
+            && rule.is_some_and(|r| r.trim().eq_ignore_ascii_case(RULE))
+            && a.reference
+                .as_deref()
+                .is_some_and(|r| s.refers_to_pr(r, repo, pr))
+    };
     let mut out: Vec<Card> = s
         .asks
         .values()
         .filter_map(|ask| {
             if let AskState::Answered(a) = ask {
-                (a.ask.addressee.is_none() && a.by.is_none() && about(a.ask.reference.as_deref()))
-                    .then(|| Card {
-                        // An approval is of the exact question text it names.
-                        head: head_named(a.approves.as_deref().unwrap_or(&a.ask.question)),
-                        at: a.at,
-                        yes: Some(a.approve),
-                    })
+                (a.by.is_none() && about(&a.ask)).then(|| Card {
+                    // An approval is of the exact question text it names.
+                    head: head_named(a.approves.as_deref().unwrap_or(&a.ask.question)),
+                    at: a.at,
+                    yes: Some(a.approve),
+                })
             } else {
                 let a = ask.open()?;
-                (a.addressee.is_none() && about(a.reference.as_deref())).then(|| Card {
+                about(a).then(|| Card {
                     head: head_named(&a.question),
                     at: a.since,
                     yes: None,
@@ -134,10 +143,12 @@ pub(super) async fn hold(
     };
     let all = cards(state, repo, n);
     let card = format!(
-        "`agent-fleet ask <task> \"Merge {repo}#{n} at {head}?\" --ref {repo}#{n} --rule merge --why \"...\"`"
+        "`agent-fleet ask <task> \"Merge {repo}#{n} at {head}?\" --ref {repo}#{n} --rule \"{RULE}\" --why \"...\"`"
     );
-    if mode == MergeMode::Visible && all.iter().any(|c| c.yes.is_none()) {
-        bail!("#{n}: a card to the operator about it is not answered");
+    // What a user sees is the lead's to judge. A merge card says it is such a change, whatever
+    // its head and answer: from then on it needs the yes at this head.
+    if mode == MergeMode::Visible && all.is_empty() {
+        return Ok(());
     }
     match card_for(a, all, base, head, proven, say).await {
         Some(Card {
@@ -152,12 +163,47 @@ pub(super) async fn hold(
             bail!("#{n}: the operator's answer on its card was not an approval")
         }
         Some(Card { yes: None, .. }) => bail!("#{n}: the operator has not answered its card yet"),
-        // What a user sees is the lead's to judge: with no card there is nothing to wait for.
-        None if mode == MergeMode::Visible => Ok(()),
         None => bail!(
             "#{n}: this merge needs the operator's yes at {head}, and none is on record (one is kept a day after it was read). Raise {card}"
         ),
     }
+}
+
+/// Why no merge card for `repo#pr` should be raised: nothing could prove its merge, neither a
+/// required check of its base nor a gate of the repository's own. What cannot be read counts as
+/// possible.
+pub(crate) async fn no_card_here(
+    gh: &str,
+    repo: &str,
+    pr: u64,
+    machine: &Config,
+) -> Option<String> {
+    if crate::forge::remote_of(repo).is_some() {
+        return None;
+    }
+    let n = pr.to_string();
+    let view = [
+        "pr",
+        "view",
+        &n,
+        "-R",
+        repo,
+        "--json",
+        "baseRefName",
+        "--jq",
+        ".baseRefName",
+    ];
+    let base = crate::forge::github::text(gh, &view).await.ok()?;
+    let base = base.trim();
+    if base.is_empty() || config(gh, repo, base, machine).await.ok()?.gate_proves() {
+        return None;
+    }
+    let required = crate::red_main::required_names(gh, repo, base).await.ok()?;
+    required.is_empty().then(|| {
+        format!(
+            "nothing was raised: {repo}#{pr} cannot be merged whatever the answer: {base} requires no status check and the repository has no [merge] gate. Require a check in {base}'s branch protection, or set [merge] gate in .agent-fleet/fleet.toml on {base}"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -168,19 +214,20 @@ mod tests {
 
     #[test]
     fn a_card_is_the_operators_about_this_pull_request() {
-        let ask = |id: &str, reference: &str, to: Option<&str>| {
+        let ask = |id: &str, reference: &str, to: Option<&str>, rule: &str| {
             serde_json::json!({
                 "id": id, "v": 1, "ts": "2026-12-01T00:00:00Z", "project": "p",
                 "actor": {"kind": "agent", "id": "agent:h/s/lead"},
                 "type": "ask.raised",
                 "data": {"question": format!("Merge o/r#7 at {HEAD}?"),
-                         "reference": reference, "addressee": to},
+                         "reference": reference, "addressee": to, "rule": rule},
             })
         };
         let events: Vec<crate::event::Event> = [
-            ask("a1", "o/r#7", None),
-            ask("a2", "o/r#8", None),
-            ask("a3", "o/r#7", Some("coordinator")),
+            ask("a1", "o/r#7", None, "Merge Approval"),
+            ask("a2", "o/r#8", None, RULE),
+            ask("a3", "o/r#7", Some("coordinator"), RULE),
+            ask("a4", "o/r#7", None, "money"),
         ]
         .into_iter()
         .map(|v| serde_json::from_value(v).unwrap())

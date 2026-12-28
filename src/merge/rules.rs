@@ -115,7 +115,8 @@ fn mode_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<F
             Some(_) => {}
         }
     }
-    if !unset.is_empty() {
+    // Nobody may set the key yet: an older binary refuses the file.
+    if crate::writers::WRITERS_ON && !unset.is_empty() {
         out.push(finding(
             "merge-mode",
             "merges",
