@@ -2028,6 +2028,18 @@ pub fn lead_rotate_ref(session: &str) -> String {
     format!("rotate:{session}")
 }
 
+/// The session an ask of lead `id` is for: the program's own, as its context size names it, else
+/// the one of its `agent.up`. The ask is written with it and looked for with it.
+pub fn lead_ask_session(
+    state: &State,
+    id: &str,
+    size: Option<&crate::state::ContextSize>,
+) -> String {
+    size.and_then(|c| c.session.clone())
+        .or_else(|| state.session_of(id))
+        .unwrap_or_default()
+}
+
 /// The threshold of lead `id`: what its repository sets, else `machine`'s.
 pub fn lead_limit(
     state: &State,
@@ -2088,14 +2100,17 @@ pub const FORCE_REST: chrono::Duration = chrono::Duration::minutes(15);
 pub fn force_refusal(
     state: &State,
     id: &str,
+    size: Option<&crate::state::ContextSize>,
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, &'static str> {
     use crate::tell::MailState;
     let Some(a) = state.agents.get(id) else {
         return Err("it is not up");
     };
-    let session = state.session_of(id).unwrap_or_default();
-    let asked = lead_rotate_ref(&session);
+    let Some(size) = size else {
+        return Err("its context size cannot be read");
+    };
+    let asked = lead_rotate_ref(&lead_ask_session(state, id, Some(size)));
     let read = state
         .mail
         .values()
@@ -2247,10 +2262,7 @@ fn leads_due(
                 )
             })
             .or_else(|| compacted_out(state, id))?;
-        let session = size
-            .and_then(|c| c.session.clone())
-            .or_else(|| state.session_of(id))
-            .unwrap_or_default();
+        let session = lead_ask_session(state, id, size);
         let asked = last_ask(events, id)
             .is_some_and(|(at, r)| now - at < RENUDGE && r == lead_rotate_ref(&session));
         if asked {
@@ -4733,12 +4745,23 @@ mod tests {
             text: "t".into(),
             since: ago(sent),
         };
-        let asked = lead_rotate_ref(&base.session_of(lead).unwrap_or_default());
+        let size = |session: &str| crate::state::ContextSize {
+            tokens: 900_000,
+            session: Some(session.into()),
+            at: now,
+        };
+        // The program's own session, not the id of the `agent.up`.
+        let now_at = size("claude-1");
+        let asked = lead_rotate_ref(&lead_ask_session(&base, lead, Some(&now_at)));
         let read = |mail: Mail, at: i64| Mail::read(mail.msg, lead.into(), ago(at));
         let ask = Mail::sent(msg("host:h", "ROTATE", &asked, 100));
         let mut s = base.clone();
         s.mail.insert("1".into(), ask.clone());
-        let why = |s: &State| force_refusal(s, lead, now).err().unwrap_or("forced");
+        let why = |s: &State| {
+            force_refusal(s, lead, Some(&now_at), now)
+                .err()
+                .unwrap_or("forced")
+        };
         assert!(why(&s).contains("has not read the ask"), "{}", why(&s));
         s.mail.insert("1".into(), read(ask.clone(), 30));
         assert!(
@@ -4747,7 +4770,13 @@ mod tests {
             why(&s)
         );
         s.mail.insert("1".into(), read(ask, 90));
-        assert_eq!(force_refusal(&s, lead, now), Ok(ago(90)));
+        assert_eq!(force_refusal(&s, lead, Some(&now_at), now), Ok(ago(90)));
+        // After `/clear` the program's session is another and the `agent.up` the same: the
+        // ask of the earlier one does not count.
+        let cleared = force_refusal(&s, lead, Some(&size("claude-2")), now).unwrap_err();
+        assert!(cleared.contains("has not read the ask"), "{cleared}");
+        let unread = force_refusal(&s, lead, None, now).unwrap_err();
+        assert!(unread.contains("size cannot be read"), "{unread}");
         let with = |mail: Mail| {
             let mut s = s.clone();
             s.mail.insert("2".into(), mail);

@@ -196,7 +196,8 @@ impl Host {
         id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), &'static str> {
-        let asked = crate::rotate::force_refusal(state, id, now)?;
+        let sizes = crate::rotate::context_sizes(state, &self.cfg.host, &self.cfg.data_dir, now);
+        let asked = crate::rotate::force_refusal(state, id, sizes.get(id), now)?;
         let Some(a) = state.agents.get(id) else {
             return Err("it is not up");
         };
@@ -459,11 +460,12 @@ mod tests {
         put(&host, by("agent:h/s/me", role), 100).await;
         let usage = serde_json::from_value(json!({
             "agent": LEAD, "context_tokens": 900_000, "session": session,
+            "context_session": "claude-1",
         }))
         .unwrap();
         put(&host, by(&host_actor().id, Known::AgentUsage(usage)), 100).await;
-        let state = host.view().unwrap().state.clone();
-        let ask = crate::rotate::lead_rotate_ref(&state.session_of(LEAD).unwrap_or_default());
+        // A claude's ask names its own session, which is not the id of its `agent.up`.
+        let ask = crate::rotate::lead_rotate_ref("claude-1");
         let ask = put(&host, tell(&host_actor().id, "ROTATE", &ask), 130).await;
         if !case.unread_ask {
             let read = Event {
