@@ -139,8 +139,7 @@ for (const [press, field] of [['No, keep it…', 'Why not?'], ['Not yet…', 'Wh
 
 test('the words of a reword are unsent, also after its window closes', () =>
   open(`goals/${CHECKOUT}`, async page => {
-    await page.getByRole('button', {name: 'Change', exact: true}).click();
-    await page.getByRole('menuitem', {name: 'Reword'}).click();
+    await page.getByRole('button', {name: 'Reword'}).click();
     // Emptied, with other words changed: no draft text, and still words the hub does not have.
     await page.getByLabel('How we will know it').fill('At once.');
     await page.getByLabel('What should be true in the end').fill('');

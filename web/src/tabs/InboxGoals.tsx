@@ -10,10 +10,17 @@ import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {Token} from '@astryxdesign/core/Token';
+import {Banner} from '@astryxdesign/core/Banner';
 import {ChevronRight, Target} from 'lucide-react';
 import type {GivenGoal, GoalsBoard, InboxWait} from '../goals.ts';
-import {ago, brief, goalAddress, plural, short} from '../goalsView.ts';
+import {ago, brief, goalAddress, plural, short, spelled} from '../goalsView.ts';
 import {Accept, Failed, Foot, Reword, usePress, Window, type Wording} from './GoalActs.tsx';
+import type {Board} from '../board.ts';
+import {usePanes} from '../OpenPane.tsx';
+import {InLeadsPlace} from './GoalLeads.tsx';
+import {sayNotAGoal} from '../goalNo.ts';
+import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {Dim, Shape, Words} from './goalParts.tsx';
 
 const Bold = ({children}: {children: string}) => <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>{children}</span>;
@@ -56,9 +63,75 @@ function Fresh({goal, token, now}: {goal: GoalsBoard['fresh'][number]; token: st
   );
 }
 
+const theName = (name: string) => (name === 'coordinator' ? 'the coordinator' : name);
+
+/** A goal that waits for the person's yes, as a card among the questions. */
+function NewGoal({goal, goals, token, now}: {goal: GoalsBoard['fresh'][number]; goals: GoalsBoard; token: string; now: number}) {
+  const {isMobile} = useAppShellMobile();
+  const [isReword, setReword] = useState(false);
+  const not = useNotAGoal(goal.id, goals.rows.find(r => r.id === goal.id));
+  const wording: Wording = {id: goal.id, phase: 'proposed', words: {version: goal.version, text: goal.text, known: goal.known}};
+  const by = short(goal.by);
+  const size = isMobile ? ('md' as const) : ('sm' as const);
+  if (not.away) return <Card padding={4}><NotAGoalLine id={goal.id} {...not} skew={now - Date.now()} /></Card>;
+  return (
+    <Card padding={5}>
+      <VStack gap={3}>
+        <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
+          <Heading level={2} wordBreak="break-word"><Link href={goalAddress(goal.id)} type="inherit" weight="semibold" color="primary">{goal.text}</Link></Heading>
+          <Token size="sm" color="orange" label="New goal" />
+        </HStack>
+        {goal.known && <Words><b>Reached when: </b>{goal.known}</Words>}
+        <Dim>{`Written by ${theName(by)}.${goal.checked ? ` Checked by ${theName(short(goal.checked.by))}${goal.checked.words ? `: ${goal.checked.words}` : '.'}` : ''}`}</Dim>
+        <HStack gap={2} vAlign="center" wrap="wrap">
+          <Accept key={goal.version} goal={wording} token={token} label="Yes, start" />
+          <Button size={size} variant="secondary" label="Reword" onClick={() => setReword(true)} />
+          <Button size={size} variant="secondary" label="Not a goal" onClick={() => sayNotAGoal(goal.id, goal.text)} />
+        </HStack>
+        {not.mine?.phase === 'failed' && <Banner status="error" title={`Not saved: ${not.mine.error}`} endContent={<Button size={size} variant="primary" label="Try again" onClick={() => sayNotAGoal(goal.id, goal.text)} />} />}
+        {isReword && <Reword goal={wording} token={token} onClose={() => setReword(false)} />}
+      </VStack>
+    </Card>
+  );
+}
+
+/** A question the coordinator was reminded of and has not answered. */
+function Unanswered({ask, board, token, now}: {ask: NonNullable<GoalsBoard['unanswered']>[number]; board: Board; token: string; now: number}) {
+  const {isMobile} = useAppShellMobile();
+  const paneOf = usePanes(token, true);
+  const pane = paneOf(ask.to);
+  return (
+    <InLeadsPlace
+      ask={ask}
+      board={board}
+      skew={now - Date.now()}
+      head={
+        <>
+          <HStack gap={2} vAlign="start" hAlign="between" wrap="wrap">
+            <Heading level={2}>The coordinator does not answer</Heading>
+            <Token size="sm" color="yellow" label={`No answer for ${spelled(ask.since, now)}`} />
+          </HStack>
+          <Words><Text type="code">{short(ask.by)}</Text>{` asks it: “${ask.question}”`}</Words>
+        </>
+      }
+      beside={pane && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Open the coordinator’s pane" href={pane} />}
+    />
+  );
+}
+
+export function NewGoals({goals, board, token, now}: {goals: GoalsBoard; board: Board; token: string; now: number}) {
+  return (
+    <>
+      {goals.proposed?.map(goal => <NewGoal key={goal.id} goal={goal} goals={goals} token={token} now={now} />)}
+      {/* On a phone each is a line of the list, which opens to this. */}
+      {goals.unanswered?.map(ask => <Unanswered key={ask.id} ask={ask} board={board} token={token} now={now} />)}
+    </>
+  );
+}
+
 export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: string; now: number}) {
-  // One line for all of them: each is read and accepted on the Goals page.
-  const proposed = goals.counts.proposed ?? 0;
+  // One line for all of them where the hub sends no cards for them.
+  const proposed = goals.proposed ? 0 : (goals.counts.proposed ?? 0);
   return (
     <>
       {goals.waiting.length > 0 && (

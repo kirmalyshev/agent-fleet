@@ -104,7 +104,9 @@ export const answers = answerStore({
 });
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
+/** `beside`: the field of a question between agents (#2823), which the Inbox does not list: its words
+ *  stay until the hub has them. */
+export type Card = {beside?: true; draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
@@ -248,7 +250,7 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
   listed.forEach(ask => theirs.delete(ask));
-  const stays = ([ask, card]: [string, Card]) => theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || ask.startsWith('words:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  const stays = ([ask, card]: [string, Card]) => (card.beside && (card.draft || card.files?.length) && answers.get()[ask]?.phase !== 'sent') || theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || ask.startsWith('words:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (cards.every(stays)) return;
   cards.filter(entry => !stays(entry)).forEach(([, card]) => card.files?.forEach(file => forgetFile(file.key)));
