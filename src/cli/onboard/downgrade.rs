@@ -189,9 +189,55 @@ struct Found {
     chat: bool,
     services: bool,
     rules: bool,
-    /// A connected repository's own fleet.toml with such a key, and the keys.
-    repos: Vec<(PathBuf, Vec<String>)>,
+    /// A connected repository's own fleet.toml with such a key, or one that cannot be read:
+    /// this command changes none of them.
+    repos: Vec<(String, Theirs)>,
 }
+
+#[derive(Debug, PartialEq)]
+enum Theirs {
+    Has(Vec<String>),
+    Unreadable,
+}
+
+/// What an older release refuses in a repository's fleet.toml, `text`.
+fn theirs(text: &str) -> Option<Theirs> {
+    let Ok(t) = text.parse::<Table>() else {
+        return Some(Theirs::Unreadable);
+    };
+    let mut paths = Vec::new();
+    leaves(&t, &mut Vec::new(), &mut paths);
+    let mut keys: Vec<String> = (paths.iter())
+        .filter(|p| refused(p))
+        .map(|p| format!("[{}]", p[0]))
+        .collect();
+    keys.dedup();
+    (!keys.is_empty()).then_some(Theirs::Has(keys))
+}
+
+/// The fleet.toml of `checkout` as it stands and as its base branch has it: a review and a
+/// merge read the second.
+fn repo_files(checkout: &Path) -> Vec<(String, Theirs)> {
+    const FILE: &str = ".agent-fleet/fleet.toml";
+    let git = |args: &[&str]| crate::worktree::git(checkout, args);
+    let base =
+        git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
+    let path = checkout.join(FILE);
+    let here = match std::fs::read_to_string(&path) {
+        Ok(text) => theirs(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(Theirs::Unreadable),
+    };
+    let there = git(&["show", &format!("{base}:{FILE}")]).and_then(|text| theirs(&text));
+    let on_base = format!("{base}:{FILE} of {}", checkout.display());
+    (here.map(|t| (path.display().to_string(), t)).into_iter())
+        .chain(there.map(|t| (on_base, t)))
+        .collect()
+}
+
+const FIRST: &str = "Do all of it before the older program starts: with some of these keys its \
+                     host does not start, and its hub runs without your fleet.toml, on defaults, \
+                     and says nothing.";
 
 const COSTS: &str = "These settings stop counting as soon as they are out, on this version too.";
 
@@ -238,17 +284,22 @@ fn report(f: &Found, applied: bool) -> String {
             true => "Still to do",
             false => "Before this machine goes back",
         };
-        out += &format!("{head} to {OLDER} or older, in this order:\n");
+        out += &format!("{head} to {OLDER} or older, in this order. {FIRST}\n");
         for (n, s) in steps.iter().enumerate() {
             out += &format!("{}. {s}\n", n + 1);
         }
     }
-    for (file, keys) in &f.repos {
+    if !f.repos.is_empty() {
         out += &format!(
-            "{} has {} too: edit it in the repository.\n",
-            file.display(),
-            keys.join(", ")
+            "Files of a repository, which this command does not change; take these out in the \
+             repository before the older program starts, as {OLDER} and older refuse them too:\n"
         );
+    }
+    for (file, what) in &f.repos {
+        out += &match what {
+            Theirs::Has(keys) => format!("  {file}: {}\n", keys.join(", ")),
+            Theirs::Unreadable => format!("  {file}: cannot be read, so look at it yourself\n"),
+        };
     }
     if out.is_empty() {
         out = format!("{}: nothing an older release refuses.\n", f.file.display());
@@ -284,18 +335,7 @@ fn look(ctx: &Ctx, dir: &Path) -> Result<(Found, String, String)> {
     let repos = crate::fleet_config::registered(dir)
         .unwrap_or_default()
         .into_values()
-        .filter_map(|checkout| {
-            let file = checkout.join(".agent-fleet/fleet.toml");
-            let t: Table = std::fs::read_to_string(&file).ok()?.parse().ok()?;
-            let mut paths = Vec::new();
-            leaves(&t, &mut Vec::new(), &mut paths);
-            let mut keys: Vec<String> = (paths.iter())
-                .filter(|p| refused(p))
-                .map(|p| format!("[{}]", p[0]))
-                .collect();
-            keys.dedup();
-            (!keys.is_empty()).then_some((file, keys))
-        })
+        .flat_map(|checkout| repo_files(&checkout))
         .collect();
     let found = Found {
         choices: merge_choices(&src),
@@ -468,7 +508,13 @@ kind = "claude"
             chat: true,
             services: true,
             rules: true,
-            repos: vec![("/r/fleet.toml".into(), vec!["[roles]".into()])],
+            repos: vec![
+                (
+                    "/r/fleet.toml".into(),
+                    theirs("[roles]\nreader = \"cheap\"").unwrap(),
+                ),
+                ("/s/fleet.toml".into(), theirs("[roles").unwrap()),
+            ],
         };
         let said = report(&all, false);
         let at = |what: &str| said.find(what).unwrap_or_else(|| panic!("{what}: {said}"));
@@ -477,7 +523,9 @@ kind = "claude"
         assert!(at("rules --undo --all") < at("prepare-downgrade --apply"));
         assert!(at("goes too") < at("0.1.10 and older refuse"));
         at(COSTS);
-        at("has [roles] too");
+        at("before the older program starts");
+        at("/r/fleet.toml: [roles]");
+        at("/s/fleet.toml: cannot be read");
         assert!(said.ends_with("Nothing is changed.\n"));
     }
 
