@@ -184,7 +184,8 @@ pub(crate) fn cleanup_off(host: &Host, state: &State, id: &str) -> Option<&'stat
         .then_some("its program's state is only read from a file")
 }
 
-/// How long after its last ask the cleanup asks again for a reviewer whose PR has ended.
+/// How long after its last ask the cleanup asks again for a finished reviewer with a tree of its
+/// own, or one whose PR has ended.
 const LANDED_AGAIN: Duration = Duration::hours(1);
 
 /// Whether the PR the reviewer spawn `sp` was made for is merged or closed.
@@ -281,6 +282,11 @@ pub fn due(
         // ask is made again every `LANDED_AGAIN` while nothing below holds it.
         let landed = sp.is_some_and(|sp| crate::state::borrowed(s, sp) && pr_ended(s, sp));
         let done = finished || (landed && tasks_ended(s, id));
+        // #2830: a finished reviewer with a tree of its own, refused for want of a proof (a
+        // remote that did not answer), is asked again as often.
+        let again = landed
+            || finished
+                && sp.is_some_and(|sp| !sp.request.in_place && !crate::state::borrowed(s, sp));
         if done && sp.is_some_and(|sp| !sp.adopted) && pane_idle {
             let asks: Vec<_> = s.retires_of(id).collect();
             let open = asks.iter().any(|r| r.open());
@@ -292,7 +298,7 @@ pub fn due(
             let asked = asks.iter().any(|r| {
                 r.since >= since
                     && (r.request.decide.is_some()
-                        || r.request.rule.is_some() && (!landed || now - r.since < LANDED_AGAIN))
+                        || r.request.rule.is_some() && (!again || now - r.since < LANDED_AGAIN))
             });
             // Its own review task closes after the post, the reviewer implements no PR, and
             // the retire itself checks its tree.
@@ -1377,12 +1383,12 @@ mod tests {
         let mut working = s.clone();
         working.agents.get_mut(&reviewer).unwrap().state = AgentState::Working;
         assert!(!retires(&working, now + hour), "it works");
-        // Its own tree: not this way.
+        // Its own tree: a finished reviewer is asked again as often (#2830).
         let mut own = s;
         own.spawns
             .values_mut()
             .for_each(|sp| sp.request.worktree = None);
-        assert!(!retires(&own, now + hour), "not borrowed");
+        assert!(retires(&own, now + hour), "its own tree");
     }
 
     /// #2437: a finished reviewer does not count against its profile's cap.
@@ -1629,10 +1635,10 @@ mod tests {
         );
     }
 
-    /// A refused ask still owns its idle stretch, but work moves the stretch: once that work
-    /// ends, the recorded reviewer's end is due again.
+    /// A refused ask owns its idle stretch for an hour (#2830: a remote that did not answer
+    /// keeps the tree of a finished reviewer only until the next ask); new work ends it at once.
     #[test]
-    fn a_refused_review_retire_is_asked_again_only_after_new_work() {
+    fn a_refused_review_retire_is_asked_again_after_an_hour_or_new_work() {
         let (mut s, reviewer) = reviewed_reviewer();
         let recorded = crate::review::recorded_at(&s, &reviewer).unwrap();
         let ask = |since| {
@@ -1652,16 +1658,30 @@ mod tests {
             .answered(crate::event::RetireOutcome::Refused)
         };
         s.retires.insert("r1".into(), ask(recorded));
-        let acts = |s: &State, id: &str| {
-            due(s, "h", Utc::now(), &|_| Config::default(), &|_| false)
+        let at = |s: &State, id: &str, now| {
+            due(s, "h", now, &|_| Config::default(), &|_| false)
                 .into_iter()
                 .filter(|(got, _)| got == id)
                 .collect::<Vec<_>>()
         };
+        let after = |m| recorded + Duration::minutes(m);
+        assert!(at(&s, &reviewer, after(59)).is_empty(), "within the hour");
+        let again = at(&s, &reviewer, after(61));
         assert!(
-            acts(&s, &reviewer).is_empty(),
-            "the same idle stretch is not asked twice"
+            matches!(again.as_slice(), [(_, Act::RetireReviewed)]),
+            "{again:?}"
         );
+        let mut open = s.clone();
+        let asked = crate::retire_state::Retire::requested(
+            s.retires["r1"].request.clone(),
+            "host:h".into(),
+            "p".into(),
+            after(61),
+            None,
+        );
+        open.retires.insert("r2".into(), asked);
+        assert!(at(&open, &reviewer, after(125)).is_empty(), "one is open");
+        let acts = |s: &State, id: &str| at(s, id, after(30));
         s.agents.get_mut(&reviewer).unwrap().worked = Some(recorded + Duration::seconds(1));
         assert!(
             matches!(acts(&s, &reviewer).as_slice(), [(_, Act::RetireReviewed)]),
@@ -3383,7 +3403,7 @@ mod tests {
             )
             .answered(crate::event::RetireOutcome::Refused),
         );
-        // idle -> done at +15: a.since moves past the retire, the refusal still stands
+        // `since` past the retire, with no work between: the refusal still stands
         s.agents.get_mut("agent:h/s/a").unwrap().since = t0() + Duration::minutes(15);
         let on = opted_in();
         assert!(!acts(&s, 40, on).iter().any(|(_, a)| *a == Act::RetireEnded));

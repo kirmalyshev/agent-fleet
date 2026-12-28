@@ -188,40 +188,111 @@ fn head_advertised(inner: &Path) -> bool {
     let Some(head) = git(inner, &["rev-parse", "HEAD"]) else {
         return false;
     };
-    let head = head.trim();
-    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
-        || git(inner, &["config", "core.sshCommand"]).is_some();
     git(inner, &["remote"])
         .unwrap_or_default()
         .lines()
-        .any(|r| {
-            let mut c = crate::git::untrusted(inner, &["ls-remote", "--", r]);
-            c.env("GIT_TERMINAL_PROMPT", "0");
-            if !own_ssh {
-                c.env(
-                    "GIT_SSH_COMMAND",
-                    "ssh -o BatchMode=yes -o ConnectTimeout=15",
-                );
+        .any(|r| advertises(inner, r, &[], head.trim()))
+}
+
+/// Whether `remote` lists `head` under one of `refs`, or under any ref when `refs` is empty.
+fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> bool {
+    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || git(inner, &["config", "core.sshCommand"]).is_some();
+    let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
+    c.args(refs).env("GIT_TERMINAL_PROMPT", "0");
+    if !own_ssh {
+        c.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        );
+    }
+    match c.output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.split('\t').next() == Some(head)),
+        Ok(o) => {
+            eprintln!(
+                "agent-fleet: retire: {} could not ask its remote {remote} for {head}: {}",
+                inner.display(),
+                crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
+            );
+            false
+        }
+        Err(e) => {
+            let e = crate::cmdline::without_userinfo(&e.to_string());
+            eprintln!("agent-fleet: retire: git ls-remote {remote}: {e}");
+            false
+        }
+    }
+}
+
+/// #2830: whether `sha` is the head of the pull request `sp` was made to review, where that one
+/// is of another repository than its tree. The repository and the number are the spawn's
+/// record's, never the tree's. Asked only when the tree's own remote does not list its HEAD; no
+/// answer and no such head are both no.
+fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) -> bool {
+    if !crate::state::made(sp) {
+        return false;
+    }
+    let Some((_, slug, pr, _)) = crate::state::made_parts(&sp.request.why) else {
+        return false;
+    };
+    if slug.eq_ignore_ascii_case(&sp.request.repo) || head_advertised(tree) {
+        return false;
+    }
+    let origin = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
+    let remote = crate::spawn::pr_remote(&origin, &sp.request.repo, &slug);
+    advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
+}
+
+/// #2830: what a reviewer's detached tree proves to hold nothing of its own. `Err` names the
+/// part that is missing; no answer from git or from the remote is a missing part.
+fn reviewer_tree(tree: &Path, merged: &MergedHead<'_>) -> Result<(), String> {
+    if git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_none_or(|s| s.trim() != "HEAD") {
+        return Err("its HEAD is not proved detached".into());
+    }
+    match changes(tree, "origin/main", "", true) {
+        Ok(found) => {
+            if let Some(c) = found.first() {
+                return Err(format!("it has uncommitted or untracked work: {}", c.path));
             }
-            match c.output() {
-                Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.split('\t').next() == Some(head)),
-                Ok(o) => {
-                    eprintln!(
-                        "agent-fleet: retire: {} could not ask its remote {r} for {head}: {}",
-                        inner.display(),
-                        crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
-                    );
-                    false
-                }
-                Err(e) => {
-                    let e = crate::cmdline::without_userinfo(&e.to_string());
-                    eprintln!("agent-fleet: retire: git ls-remote {r}: {e}");
-                    false
-                }
-            }
-        })
+        }
+        Err(e) => return Err(format!("its changes cannot be read: {e:#}")),
+    }
+    let head = git(tree, &["rev-parse", "HEAD"]).ok_or("git could not read its HEAD")?;
+    let head = head.trim();
+    let ahead = git(tree, &["rev-list", "--count", head, "--not", "--remotes"]);
+    if ahead.is_none_or(|n| n.trim() != "0") && !head_advertised(tree) && !merged(tree, head) {
+        return Err(format!(
+            "its commit {} is on no remote and heads no pull request the remote or GitHub names",
+            crate::pr_lifecycle::short_sha(head)
+        ));
+    }
+    let unread = "its HEAD reflog cannot be read";
+    let (_, log) = head_log(tree).ok_or(unread)?;
+    log.map_err(|_| unread)?;
+    let entries = git(tree, &["reflog", "show", "--format=%H", "HEAD"]).ok_or(unread)?;
+    let kept = git(
+        tree,
+        &["for-each-ref", "--format=%(objectname)", "refs/worktree"],
+    )
+    .ok_or("its own refs cannot be read")?;
+    // What HEAD reaches was proved with HEAD.
+    // No empty line: it would end what `--stdin` reads.
+    let mut input: String = (entries.lines().chain(kept.lines()))
+        .filter(|l| !l.is_empty())
+        .map(|sha| format!("{sha}\n"))
+        .collect();
+    input += &format!("^{head}\n");
+    let lost = git_fed(tree, &["rev-list", "--stdin", "--not", "--remotes"], &input)
+        .ok_or("git could not look through its HEAD reflog")?;
+    match lost.lines().next() {
+        None => Ok(()),
+        Some(one) => Err(format!(
+            "only its HEAD reflog or refs/worktree holds commit {}",
+            crate::pr_lifecycle::short_sha(one)
+        )),
+    }
 }
 
 /// `wt`'s initialized submodules, None when it has none, else whether each is `pushed_clean`:
@@ -821,10 +892,32 @@ pub(crate) fn open_pr_keeps(
     let unnamed = || Some("the branch of its worktree cannot be named".to_string());
     let current = current.filter(|b| !b.is_empty());
     // #2768: a tree detached on merged work is judged by the branches its reflog names.
-    if current.is_none() && !tree.as_deref().is_some_and(detached_in_default) {
+    let own_reviewer =
+        !sp.request.in_place && !crate::state::borrowed(state, sp) && state.reviewer_record(sp);
+    if current.is_none() && !own_reviewer && !tree.as_deref().is_some_and(detached_in_default) {
         return unnamed();
     }
     let detached = current.is_none();
+    // #2830: a reviewer's own detached tree that proves it holds nothing names no branch, and
+    // the pull request it reviewed does not keep it.
+    let mut reviewed = false;
+    if detached
+        && own_reviewer
+        && let Some(t) = &tree
+    {
+        let repo = &sp.request.repo;
+        let merged =
+            |t: &Path, sha: &str| merged_head(t, repo, sha) || heads_reviewed_elsewhere(sp, t, sha);
+        match reviewer_tree(t, &merged) {
+            Ok(()) => reviewed = true,
+            Err(why) if !detached_in_default(t) => {
+                return Some(format!(
+                    "the branch of its worktree cannot be named, and as a reviewer's tree {why}"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
     branches.extend(current);
     // A shared checkout's reflog (in place, or a reviewer in its author's tree) is not this
     // agent's history.
@@ -837,8 +930,11 @@ pub(crate) fn open_pr_keeps(
             _ => return Some(format!("the HEAD reflog of {} cannot be read", t.display())),
         }
     }
-    if detached && !branches.iter().any(|b| is_own_branch(b)) {
-        return unnamed();
+    if detached && !reviewed {
+        let in_default = tree.as_deref().is_some_and(detached_in_default);
+        if !in_default || !branches.iter().any(|b| is_own_branch(b)) {
+            return unnamed();
+        }
     }
     let repo = &sp.request.repo;
     match open(repo) {
@@ -847,6 +943,11 @@ pub(crate) fn open_pr_keeps(
             .iter()
             // A fork's `main` is no branch of ours, and every tree has been on ours.
             .filter(|p| !(p.fork && matches!(p.branch.as_str(), "main" | "master")))
+            .filter(|p| {
+                !(reviewed
+                    && state.reviewer_of(repo, p.number, agent).is_some()
+                    && state.implementer_of(repo, p.number) != Some(agent))
+            })
             .find(|p| branches.contains(&p.branch))
             .map(|p| format!("{repo}#{} is open on its branch {}", p.number, p.branch)),
     }
@@ -1517,7 +1618,7 @@ pub struct Plan<'a> {
     /// Whether the HEAD of a tree is in a merged PR (`merged_head`): commits on no remote keep
     /// an extra tree unless it is.
     pub merged: &'a MergedHead<'a>,
-    /// The tree is a reviewer's (`state::made`): it changes nothing, so a submodule whose HEAD
+    /// The tree is a reviewer's (`State::reviewer_record`): it changes nothing, so a submodule whose HEAD
     /// its remote advertises (a PR head under `refs/pull/`) holds no work.
     pub reviewer: bool,
     /// `[retire] transcripts = "delete"` leftovers of a claude agent (`transcripts::for_agent`):
@@ -1846,6 +1947,8 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
                 ],
             )
             .is_some_and(|n| n.trim() != "0")
+            // #2830: but not a reviewer's proved one, whose commits are its pull request's.
+            && !(plan.reviewer && reviewer_tree(tree, plan.merged).is_ok())
         {
             return Err(Keep::work(format!(
                 "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
@@ -4159,7 +4262,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &wt,
         &sp.request.agent,
     );
-    let merged = |t: &Path, sha: &str| merged_head(t, &repo, sha);
+    let merged =
+        |t: &Path, sha: &str| merged_head(t, &repo, sha) || heads_reviewed_elsewhere(sp, t, sha);
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
@@ -4174,7 +4278,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         extra: &extra.take,
         unproven: &extra.kept,
         merged: &merged,
-        reviewer: crate::state::made(sp),
+        reviewer: h.state.reviewer_record(sp),
         transcripts: &transcripts,
         devin: &devin,
         protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
@@ -4191,7 +4295,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
         Ready::Go => {
             if h.rule
-                && let Some(why) = rule_refuses(Path::new(&wt), &merged, crate::state::made(sp))
+                && let Some(why) =
+                    rule_refuses(Path::new(&wt), &merged, h.state.reviewer_record(sp))
             {
                 let why = rule_leaves(&wt, &why);
                 return Ok(Done {
@@ -5328,7 +5433,6 @@ async fn try_path(
         .map(|agent| extras(h.state, &clones(h.state, h.host, &repo), &wt, agent))
         .unwrap_or_default();
     let slug = crate::fleet_config::slug_of(&repo);
-    let merged = |t: &Path, sha: &str| slug.as_deref().is_some_and(|r| merged_head(t, r, sha));
     let cmd = format!("agent-fleet retire --worktree {}", h.wt);
     // The spawn whose record names the tree, else the one its marker names: it is the
     // reviewer's answer and the profile `[retire] transcripts` is read from.
@@ -5348,7 +5452,11 @@ async fn try_path(
                 .as_deref()
                 .and_then(|a| crate::state::find_spawn(h.state, a))
         });
-    let reviewer = maker.is_some_and(crate::state::made);
+    let reviewer = maker.is_some_and(|m| h.state.reviewer_record(m));
+    let merged = |t: &Path, sha: &str| {
+        slug.as_deref().is_some_and(|r| merged_head(t, r, sha))
+            || maker.is_some_and(|m| heads_reviewed_elsewhere(m, t, sha))
+    };
     let transcripts = cfg
         .as_ref()
         .map(|c| {
@@ -8276,6 +8384,217 @@ profile = "p"
             };
         }
         assert_eq!(open_pr_keeps(&s, id, &heads(&["feat"])), None);
+    }
+
+    /// A host's reviewer of `o/r#7` whose tree stands detached on that PR's head, which the
+    /// remote lists only as `refs/pull/7/head`. `of`: the repository the reviewed PR is in.
+    fn reviewer_in(f: &Fx, of: &str) -> (crate::state::State, crate::state::Spawn, String) {
+        let remote = f.co.parent().unwrap().join("remote.git");
+        sh(
+            f.co.parent().unwrap(),
+            &["init", "-q", "--bare", "remote.git"],
+        );
+        let url = remote.to_str().unwrap();
+        sh(&f.co, &["remote", "add", "origin", url]);
+        sh(&f.co, &["push", "-q", "origin", "main"]);
+        sh(&f.co, &["switch", "-qc", "pr"]);
+        sh(&f.co, &["commit", "-q", "--allow-empty", "-m", "the PR"]);
+        let head = git(&f.co, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        if of == "o/r" {
+            sh(&f.co, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+        } else {
+            let other = f.co.parent().unwrap().join("other.git");
+            sh(
+                f.co.parent().unwrap(),
+                &["init", "-q", "--bare", "other.git"],
+            );
+            sh(
+                &f.co,
+                &[
+                    "push",
+                    "-q",
+                    other.to_str().unwrap(),
+                    "HEAD:refs/pull/7/head",
+                ],
+            );
+            let key = format!("url.{}.insteadOf", other.display());
+            let asked = format!("https://github.com/{of}.git");
+            sh(&f.co, &["config", &key, &asked]);
+        }
+        sh(&f.co, &["switch", "-q", "main"]);
+        sh(&f.co, &["branch", "-qD", "pr"]);
+        sh(&f.wt, &["switch", "-q", "--detach", &head]);
+        let (mut s, mut sp) = spawned_in(f, "agent:h/s/t-1");
+        sp.by = "host:h".into();
+        sp.request.why =
+            format!("agent:h/s/w READY {of}#7 at {head}; profile x has review = \"y\"");
+        s.spawns.insert("e1".into(), sp.clone());
+        (s, sp, head)
+    }
+
+    /// #2830: a finished reviewer's detached tree with nothing of its own names no branch, and
+    /// the PR it reviewed does not keep it; an agent that is no reviewer still stays.
+    #[test]
+    fn a_reviewers_clean_detached_tree_is_not_kept_by_the_pr_it_reviewed() {
+        let id = "agent:h/s/t-1";
+        for of in ["o/r", "other/lib"] {
+            let f = fx();
+            let (mut s, _, _) = reviewer_in(&f, of);
+            assert_eq!(
+                open_pr_keeps(&s, id, &heads(&["feat"])).filter(|_| of == "o/r"),
+                None
+            );
+            assert_eq!(open_pr_keeps(&s, id, &heads(&[])), None, "{of}");
+            for sp in s.spawns.values_mut() {
+                sp.by = "agent:h/s/me".into();
+            }
+            let why = open_pr_keeps(&s, id, &heads(&[])).expect("no reviewer");
+            assert!(why.contains("cannot be named"), "{why}");
+        }
+    }
+
+    /// #2830: an open PR of the reviewer's own still keeps it.
+    #[test]
+    fn a_reviewers_own_open_pr_still_keeps_it() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        let (s, _, _) = reviewer_in(&f, "o/r");
+        let eight = |_: &str| {
+            Ok(vec![crate::worktree::OpenHead {
+                number: 8,
+                branch: "feat".into(),
+                fork: false,
+            }])
+        };
+        let why = open_pr_keeps(&s, id, &eight).expect("kept");
+        assert!(why.contains("o/r#8"), "{why}");
+    }
+
+    /// #2830: each missing part of the proof keeps the tree and is said.
+    #[test]
+    fn a_reviewers_detached_tree_with_something_of_its_own_stays_and_says_what() {
+        type Spoil = fn(&Fx, &str);
+        let cases: [(Spoil, &str); 5] = [
+            (
+                |f, _| sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]),
+                "on no remote",
+            ),
+            (
+                |f, _| std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap(),
+                "uncommitted or untracked work: a.txt",
+            ),
+            (
+                |f, _| std::fs::write(f.wt.join("new.txt"), "new\n").unwrap(),
+                "uncommitted or untracked work: new.txt",
+            ),
+            (
+                |f, head| {
+                    sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "own"]);
+                    sh(&f.wt, &["switch", "-q", "--detach", head]);
+                },
+                "holds commit",
+            ),
+            // The remote does not answer.
+            (
+                |f, _| sh(&f.co, &["remote", "set-url", "origin", "/nowhere/at/all"]),
+                "on no remote",
+            ),
+        ];
+        for (spoil, said) in cases {
+            let f = fx();
+            let (s, _, head) = reviewer_in(&f, "o/r");
+            // Unanswering remote: nothing tracks the PR's head but the remote itself.
+            spoil(&f, &head);
+            let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+            assert!(why.contains(said), "{said}: {why}");
+        }
+    }
+
+    /// #2830: another repository's PR head is proved by that repository alone, as the record
+    /// names it, and it is not asked while the tree's own remote lists the commit.
+    #[test]
+    fn a_reviewers_head_of_another_repository_is_proved_by_the_recorded_pr_alone() {
+        assert_eq!(
+            crate::spawn::pr_remote("git@github.com:o/r.git", "o/r", "O/R"),
+            "origin"
+        );
+        assert_eq!(
+            crate::spawn::pr_remote("git@github.com:o/r.git\n", "o/r", "other/lib"),
+            "git@github.com:other/lib.git"
+        );
+        let f = fx();
+        let (_, sp, head) = reviewer_in(&f, "other/lib");
+        assert!(heads_reviewed_elsewhere(&sp, &f.wt, &head));
+        let recorded = |pr: &str| {
+            let mut other = sp.clone();
+            other.request.why = sp.request.why.replace("other/lib#7", pr);
+            other
+        };
+        for pr in ["other/lib#8", "third/lib#7"] {
+            assert!(
+                !heads_reviewed_elsewhere(&recorded(pr), &f.wt, &head),
+                "{pr}"
+            );
+        }
+        // The tree's own remote lists it: the other repository is not the one to ask.
+        sh(
+            &f.co,
+            &["push", "-q", "origin", &format!("{head}:refs/pull/1/head")],
+        );
+        assert!(!heads_reviewed_elsewhere(&sp, &f.wt, &head));
+        let id = "agent:h/s/t-1";
+        let gone = |f: &Fx| {
+            let other = f.co.parent().unwrap().join("other.git");
+            std::fs::remove_dir_all(other).unwrap();
+        };
+        let f = fx();
+        let (s, _, _) = reviewer_in(&f, "other/lib");
+        gone(&f);
+        let why = open_pr_keeps(&s, id, &heads(&[])).expect("no answer");
+        assert!(why.contains("on no remote"), "{why}");
+    }
+
+    /// #2830: a reviewer's clean detached tree goes the whole way, by a host's spawn and by a
+    /// `--reviews` one.
+    #[tokio::test]
+    async fn a_reviewers_detached_tree_is_retired() {
+        for by_hand in [false, true] {
+            let f = fx();
+            let (mut s, mut sp, _) = reviewer_in(&f, "o/r");
+            if by_hand {
+                sp.by = "agent:h/s/lead".into();
+                sp.request.profile = "reviewer".into();
+                sp.request.why = "asked".into();
+                s.spawns.insert("e1".into(), sp.clone());
+                s.roles.insert(
+                    "agent:h/s/lead".into(),
+                    crate::state::Role {
+                        level: crate::event::Level::DomainLead,
+                        lead: None,
+                        domain: None,
+                        by: "agent:h/s/root".into(),
+                        since: chrono::Utc::now(),
+                    },
+                );
+            }
+            unstoppable(&mut s, "agent:h/s/t-1");
+            crate::spawn::tests::fleet_toml(&f.co);
+            let (sock, _) = herdr(f.co.parent().unwrap());
+            // The remote is a folder, so the checkout is named as the connected one.
+            let machine = f.co.parent().unwrap().join("machine");
+            std::fs::create_dir(&machine).unwrap();
+            let repos = format!("[repos]\n\"o/r\" = \"{}\"\n", f.co.display());
+            std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+            let recheck = || None;
+            let mut here = here_with(&f, &s, &sp, sock, &recheck);
+            here.machine = Some(machine);
+            let d = run_here(&here).await;
+            assert_eq!(d.outcome, RetireOutcome::Retired, "{by_hand}: {}", d.text);
+            assert!(!f.wt.exists(), "{by_hand}: {}", d.text);
+        }
     }
 
     /// Makes `f`'s checkout's `main` the default branch of its remote.

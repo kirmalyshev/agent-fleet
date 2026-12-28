@@ -129,6 +129,17 @@ struct Done {
 }
 
 /// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
+/// Where the head of a pull request of `slug` is fetched from in a checkout of `repo` whose
+/// `origin` is `origin`: the spawn of its reviewer fetches it from there, and the retire that
+/// proves that reviewer's tree asks there (#2830).
+pub(crate) fn pr_remote(origin: &str, repo: &str, slug: &str) -> String {
+    if slug.eq_ignore_ascii_case(repo) {
+        "origin".to_string()
+    } else {
+        fetch_remote(origin.trim(), slug)
+    }
+}
+
 fn fetch_remote(origin: &str, slug: &str) -> String {
     if origin.starts_with("git@github.com:") {
         format!("git@github.com:{slug}.git")
@@ -841,16 +852,12 @@ async fn run_spawn(
             .await
             .is_err()
         {
-            let remote = if slug.eq_ignore_ascii_case(&r.repo) {
-                "origin".to_string()
-            } else {
-                // The same transport the checkout's own origin uses, so a private repository
-                // is fetched with the credentials that already work here (#629).
-                let origin = git(&checkout, &["remote", "get-url", "origin"])
-                    .await
-                    .unwrap_or_default();
-                fetch_remote(origin.trim(), slug)
-            };
+            // The same transport the checkout's own origin uses, so a private repository is
+            // fetched with the credentials that already work here (#629).
+            let origin = git(&checkout, &["remote", "get-url", "origin"])
+                .await
+                .unwrap_or_default();
+            let remote = pr_remote(&origin, &r.repo, slug);
             let head = crate::forge::pr_ref(slug, *pr);
             git(&checkout, &["fetch", "-q", &remote, &head])
                 .await

@@ -182,6 +182,21 @@ impl State {
                 || !self.numbers_apart(repo) && names_pr(&text, &format!("#{pr}")))
     }
 
+    /// #2830: whether `sp` is a reviewer's spawn by the record: a host's (`made`), or one with
+    /// no issue that a lead or root asked for with the `reviewer` profile and that came up (a
+    /// `--reviews` one). What a retire may believe of its tree follows from this alone.
+    pub(crate) fn reviewer_record(&self, sp: &Spawn) -> bool {
+        self.asked_to_review(sp) && (crate::state::made(sp) || sp.result().is_some_and(|r| r.ok))
+    }
+
+    /// Whether `sp` asked for a reviewer, whatever became of it.
+    fn asked_to_review(&self, sp: &Spawn) -> bool {
+        crate::state::made(sp)
+            || sp.request.profile == "reviewer"
+                && sp.request.issue.is_none()
+                && self.lead_or_root(&sp.by)
+    }
+
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
     pub fn reviewer_of(&self, repo: &str, pr: u64, agent: &str) -> Option<&Spawn> {
         self.spawns

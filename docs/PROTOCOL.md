@@ -2385,7 +2385,14 @@ candidate a pass, the longest-unasked first, and one a lookup kept not again for
 its HEAD reflog names keeps the agent, and so does a list, branch or reflog that cannot be read
 (15 s limit, 1000 PRs at most). A tree with no branch is one that cannot be named, unless it is
 detached on a commit the remote's default branch holds (`origin/HEAD`, as last fetched) and its
-reflog names a branch: then the reflog's branches alone are judged (#2768). The lead of an agent kept this way is rung `IDLE` as before. The same
+reflog names a branch: then the reflog's branches alone are judged (#2768). A reviewer's own
+detached tree (a host's reviewer, or a `reviewer` spawn with no issue by a lead or the root) is
+also judged when it proves it holds nothing: HEAD detached, no uncommitted or untracked file, the
+HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included), the head
+of the recorded PR of another repository, or in a merged PR, and no commit of the HEAD reflog
+outside those. The PR it reviewed then does not keep it; another open PR on its branches does
+(#2830). A finished reviewer with a tree of its own whose retire was refused is asked again an
+hour later. The lead of an agent kept this way is rung `IDLE` as before. The same
 lookup runs again right before the retire closes a pane. A person's `retire` and the
 `review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
