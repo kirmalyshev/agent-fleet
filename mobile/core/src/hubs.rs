@@ -63,6 +63,9 @@ impl Paired {
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
     hubs: Vec<Paired>,
+    /// The hub whose board was last opened, to open at the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last: Option<[u8; 32]>,
 }
 
 /// Why a link did not pair.
@@ -144,11 +147,35 @@ impl Hubs {
         let mut kept = read(&entry)?;
         let before = kept.hubs.len();
         kept.hubs.retain(|h| hex(&h.hub_key) != id);
+        if kept.last.is_some_and(|key| hex(&key) == id) {
+            kept.last = None;
+        }
         if kept.hubs.len() == before {
             return Ok(false);
         }
         write(&entry, &kept)?;
         Ok(true)
+    }
+
+    /// Keeps that the board of the hub `id` was opened.
+    pub fn opened(&self, id: &str) -> Result<(), VaultError> {
+        let entry = self.entry();
+        let mut kept = read(&entry)?;
+        let key = kept
+            .hubs
+            .iter()
+            .map(|h| h.hub_key)
+            .find(|key| hex(key) == id);
+        if key.is_some() && kept.last != key {
+            kept.last = key;
+            write(&entry, &kept)?;
+        }
+        Ok(())
+    }
+
+    /// The hub whose board was last opened, if the phone still knows it.
+    pub fn last(&self) -> Result<Option<String>, VaultError> {
+        Ok(read(&self.entry())?.last.map(|key| hex(&key)))
     }
 
     /// Whether the hub `id` lets this phone in now; `None` when the phone knows no such hub.
@@ -247,6 +274,32 @@ pub(crate) mod tests {
         let e = hubs.pair(&link(&gone.to_string(), &[9; 32]), "p").await;
         assert_eq!(e, Err(PairError::Hub(Failure::Unreachable)));
         assert_eq!(hubs.list().unwrap(), []);
+    }
+
+    #[test]
+    fn the_hub_last_opened_is_kept_until_it_is_forgotten() {
+        let hubs = Hubs::new(memory());
+        let paired = |key: u8| Paired {
+            address: "hub.invalid:1".to_owned(),
+            hub_key: [key; 32],
+            private: [0; 32],
+            name: None,
+        };
+        let both = Kept {
+            hubs: vec![paired(1), paired(2)],
+            last: None,
+        };
+        write(&hubs.entry(), &both).unwrap();
+        let (first, second) = ("01".repeat(32), "02".repeat(32));
+        assert_eq!(hubs.last(), Ok(None));
+        hubs.opened(&second).unwrap();
+        // One the phone does not know changes nothing.
+        hubs.opened(&"03".repeat(32)).unwrap();
+        assert_eq!(hubs.last(), Ok(Some(second.clone())));
+        hubs.forget(&first).unwrap();
+        assert_eq!(hubs.last(), Ok(Some(second.clone())));
+        hubs.forget(&second).unwrap();
+        assert_eq!(hubs.last(), Ok(None));
     }
 
     #[tokio::test]

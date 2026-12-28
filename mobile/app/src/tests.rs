@@ -17,6 +17,9 @@ fn ask(from: &str, command: &str) -> Result<(), String> {
             forget,
             start_over,
             open,
+            check,
+            back,
+            unsent,
             cancel,
             launch_cookies
         ])
@@ -48,6 +51,9 @@ fn a_hub_page_is_refused_every_command() {
         "forget",
         "start_over",
         "open",
+        "check",
+        "back",
+        "unsent",
         "cancel",
         "launch_cookies",
         "plugin:barcode-scanner|scan",

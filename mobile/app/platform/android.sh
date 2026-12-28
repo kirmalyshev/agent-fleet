@@ -7,7 +7,7 @@ activity=$(find "$main" -name MainActivity.kt)
 [ -n "$activity" ]
 cp "$here/MainActivity.kt" "$activity"
 # A release build takes every *.pro of the app's folder.
-cp "$here/proguard-mlkit.pro" "$main/../../"
+cp "$here/proguard-mlkit.pro" "$here/proguard-strip.pro" "$main/../../"
 mkdir -p "$main/res/xml"
 cp "$here/data_extraction_rules.xml" "$here/network_security_config.xml" "$main/res/xml/"
 manifest=$main/AndroidManifest.xml
