@@ -1687,18 +1687,27 @@ impl Hub {
             )
         });
         // A question that waits on an agent is closed for it too: without this it would not
-        // hear (#2823). So are those its reminders reached above it. Once each: not where one of
+        // hear (#2823). So are those its reminders reached above it; an escalated one has passed
+        // the project lead too, though it keeps no trace of that. Once each: not where one of
         // the tells above already goes there.
+        let lead = || self.state.project_lead(&open.project);
         let above = match open.reminder {
-            crate::state::Reminder::Raised { .. } => self.state.project_lead(&open.project),
+            crate::state::Reminder::Raised { .. } => [lead(), None],
             crate::state::Reminder::Escalated { .. } => {
-                self.state.coordinator().map(str::to_string)
+                [self.state.coordinator().map(str::to_string), lead()]
             }
-            _ => None,
+            _ => [None, None],
         };
-        let mut waiting: Vec<String> = self.state.answerer(open).into_iter().chain(above).collect();
-        waiting.dedup();
-        waiting.retain(|a| *a != to && finder.as_ref() != Some(a) && told_lead.as_ref() != Some(a));
+        let mut waiting: Vec<String> = Vec::new();
+        for a in (self.state.answerer(open).into_iter()).chain(above.into_iter().flatten()) {
+            let told = a == to
+                || a == open.by
+                || finder.as_ref() == Some(&a)
+                || told_lead.as_ref() == Some(&a);
+            if !told && !waiting.contains(&a) {
+                waiting.push(a);
+            }
+        }
         let waits_msgs = waiting.iter().map(|agent| {
             tell(
                 agent,
@@ -9594,10 +9603,17 @@ console.log("ok");
                     tell: None,
                     at: None,
                 },
-                vec![other, root],
+                vec![other, root, project],
             ),
         ];
-        for (reminder, hear) in cases {
+        // The project lead: somebody else, the one asked, the one who asks.
+        let leads = [project, other, asker];
+        for ((reminder, mut hear), leads) in
+            (cases.into_iter()).flat_map(|c| leads.map(|l| (c.clone(), l)))
+        {
+            if leads != project {
+                hear.retain(|who| *who != project);
+            }
             let mut h = hub();
             for (who, level) in [
                 (root, Level::RootCoordinator),
@@ -9609,7 +9625,7 @@ console.log("ok");
                 h.submit(&serde_json::to_value(role).unwrap()).unwrap();
                 presence(&mut h, who, Some(AgentState::Idle));
             }
-            h.state.project_leads.insert("p".into(), project.into());
+            h.state.project_leads.insert("p".into(), leads.into());
             let q = serde_json::json!({ "question": "keep it?", "addressee": other });
             let body = Known::AskRaised(serde_json::from_value(q).unwrap());
             let e = Envelope::new(agent(asker), "p", body).task("task:p/1");
@@ -9628,7 +9644,7 @@ console.log("ok");
             let mut expected: Vec<_> = hear.iter().map(|who| (*who, "FYI")).collect();
             expected.push((asker, "ANSWER"));
             expected.sort();
-            assert_eq!(told, expected, "{reminder:?}");
+            assert_eq!(told, expected, "{reminder:?}, project lead {leads}");
         }
     }
 
