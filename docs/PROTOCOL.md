@@ -2388,13 +2388,14 @@ detached on a commit the remote's default branch holds (`origin/HEAD`, as last f
 reflog names a branch: then the reflog's branches alone are judged (#2768). A reviewer's own
 detached tree (a host's reviewer, or a `reviewer` spawn with no issue by a lead or the root) is
 also judged when it proves it holds nothing: HEAD detached, no uncommitted or untracked file, the
-HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included), the head
-of the recorded PR of another repository, or in a merged PR, and no commit of the HEAD reflog
-outside those. The PR it reviewed then does not keep it; another open PR on its branches does
-(#2830). A finished reviewer with a tree of its own whose retire was refused is asked again an
-hour later. The lead of an agent kept this way is rung `IDLE` as before. The same
-lookup runs again right before the retire closes a pane. A person's `retire` and the
-`review.recorded` rule do not ask it.
+HEAD commit on a remote ref, listed by the remote (`git ls-remote`, a PR's ref included; no answer
+in 20 s proves nothing), the head of the recorded PR of another repository, or in a merged PR, and
+no commit of the HEAD reflog outside those. The PR it reviewed then does not keep it; another open
+PR on its branches does (#2830). A finished reviewer with a tree of its own whose retire was
+refused is asked again an hour later. The lead of an agent kept this way is rung `IDLE` as before.
+The same lookup runs again right before the retire closes a pane. A person's `retire` and the
+`review.recorded` rule do not ask it. The idle pass asks it beside its loop and takes a late answer
+on a later pass.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
 does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire

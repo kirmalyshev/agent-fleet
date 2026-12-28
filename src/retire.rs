@@ -185,17 +185,30 @@ fn pushed_clean(inner: &Path, reviewer: bool) -> bool {
 /// unless the operator set an ssh command. A remote that cannot be asked is logged, and is no.
 // ponytail: no overall timeout; a remote that stalls mid-transfer holds the retire until git gives up.
 fn head_advertised(inner: &Path) -> bool {
-    let Some(head) = git(inner, &["rev-parse", "HEAD"]) else {
-        return false;
-    };
-    git(inner, &["remote"])
-        .unwrap_or_default()
-        .lines()
-        .any(|r| advertises(inner, r, &[], head.trim()))
+    git(inner, &["rev-parse", "HEAD"]).and_then(|h| own_remotes_list(inner, h.trim())) == Some(true)
 }
 
+/// Whether a remote of `inner` lists `head`; `None`: none did, and one did not answer.
+fn own_remotes_list(inner: &Path, head: &str) -> Option<bool> {
+    let mut all = Some(false);
+    for remote in git(inner, &["remote"])?.lines() {
+        match advertises(inner, remote, &[], head) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => all = None,
+        }
+    }
+    all
+}
+
+/// How long one `git ls-remote` may run before it is killed: a remote that stalls proves nothing
+/// and must hold nobody (#2830). A test's remotes are folders.
+const LS_REMOTE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 5 } else { 20 });
+
 /// Whether `remote` lists `head` under one of `refs`, or under any ref when `refs` is empty.
-fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> bool {
+/// `None`: it did not answer.
+fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> Option<bool> {
     let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
         || git(inner, &["config", "core.sshCommand"]).is_some();
     let mut c = crate::git::untrusted(inner, &["ls-remote", "--", remote]);
@@ -206,39 +219,41 @@ fn advertises(inner: &Path, remote: &str, refs: &[&str], head: &str) -> bool {
             "ssh -o BatchMode=yes -o ConnectTimeout=15",
         );
     }
-    match c.output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .any(|l| l.split('\t').next() == Some(head)),
+    match crate::kill::limited_sync(c, LS_REMOTE_LIMIT) {
+        Ok(o) if o.status.success() => Some(
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.split('\t').next() == Some(head)),
+        ),
         Ok(o) => {
             eprintln!(
                 "agent-fleet: retire: {} could not ask its remote {remote} for {head}: {}",
                 inner.display(),
                 crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
             );
-            false
+            None
         }
         Err(e) => {
-            let e = crate::cmdline::without_userinfo(&e.to_string());
+            let e = crate::cmdline::without_userinfo(&format!("{e:#}"));
             eprintln!("agent-fleet: retire: git ls-remote {remote}: {e}");
-            false
+            None
         }
     }
 }
 
 /// #2830: whether `sha` is the head of the pull request `sp` was made to review, where that one
 /// is of another repository than its tree. The repository and the number are the spawn's
-/// record's, never the tree's. Asked only when the tree's own remote does not list its HEAD; no
-/// answer and no such head are both no.
-fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) -> bool {
+/// record's, never the tree's. A caller asks the tree's own remote first, and this only when
+/// that one does not list the HEAD. `None`: the repository did not answer.
+fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) -> Option<bool> {
     if !crate::state::made(sp) {
-        return false;
+        return Some(false);
     }
     let Some((_, slug, pr, _)) = crate::state::made_parts(&sp.request.why) else {
-        return false;
+        return Some(false);
     };
-    if slug.eq_ignore_ascii_case(&sp.request.repo) || head_advertised(tree) {
-        return false;
+    if slug.eq_ignore_ascii_case(&sp.request.repo) {
+        return Some(false);
     }
     let origin = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
     let remote = crate::forge::pr_remote(&origin, &sp.request.repo, &slug);
@@ -246,8 +261,13 @@ fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) ->
 }
 
 /// #2830: what a reviewer's detached tree proves to hold nothing of its own. `Err` names the
-/// part that is missing; no answer from git or from the remote is a missing part.
-fn reviewer_tree(tree: &Path, merged: &MergedHead<'_>) -> Result<(), String> {
+/// part that is missing; no answer from git or from the remote is a missing part. `elsewhere`
+/// asks another repository ([`heads_reviewed_elsewhere`]), after the tree's own remote.
+fn reviewer_tree(
+    tree: &Path,
+    elsewhere: &dyn Fn(&str) -> Option<bool>,
+    merged: &MergedHead<'_>,
+) -> Result<(), String> {
     if git(tree, &["rev-parse", "--abbrev-ref", "HEAD"]).is_none_or(|s| s.trim() != "HEAD") {
         return Err("its HEAD is not proved detached".into());
     }
@@ -262,11 +282,25 @@ fn reviewer_tree(tree: &Path, merged: &MergedHead<'_>) -> Result<(), String> {
     let head = git(tree, &["rev-parse", "HEAD"]).ok_or("git could not read its HEAD")?;
     let head = head.trim();
     let ahead = git(tree, &["rev-list", "--count", head, "--not", "--remotes"]);
-    if ahead.is_none_or(|n| n.trim() != "0") && !head_advertised(tree) && !merged(tree, head) {
-        return Err(format!(
-            "its commit {} is on no remote and heads no pull request the remote or GitHub names",
-            crate::pr_lifecycle::short_sha(head)
-        ));
+    if ahead.is_none_or(|n| n.trim() != "0") {
+        let own = own_remotes_list(tree, head);
+        let other = if own == Some(true) {
+            own
+        } else {
+            elsewhere(head)
+        };
+        if other != Some(true) && !merged(tree, head) {
+            let sha = crate::pr_lifecycle::short_sha(head);
+            return Err(if own.is_none() || other.is_none() {
+                format!(
+                    "its commit {sha} is on no tracked ref, and a remote asked for it did not answer"
+                )
+            } else {
+                format!(
+                    "its commit {sha} is on no remote and heads no pull request the remote or GitHub names"
+                )
+            });
+        }
     }
     let unread = "its HEAD reflog cannot be read";
     let (_, log) = head_log(tree).ok_or(unread)?;
@@ -906,9 +940,9 @@ pub(crate) fn open_pr_keeps(
         && let Some(t) = &tree
     {
         let repo = &sp.request.repo;
-        let merged =
-            |t: &Path, sha: &str| merged_head(t, repo, sha) || heads_reviewed_elsewhere(sp, t, sha);
-        match reviewer_tree(t, &merged) {
+        let merged = |t: &Path, sha: &str| merged_head(t, repo, sha);
+        let elsewhere = |sha: &str| heads_reviewed_elsewhere(sp, t, sha);
+        match reviewer_tree(t, &elsewhere, &merged) {
             Ok(()) => reviewed = true,
             Err(why) if !detached_in_default(t) => {
                 return Some(format!(
@@ -1948,7 +1982,7 @@ fn read(plan: &Plan<'_>, tree: &Path) -> Result<Vec<Change>> {
             )
             .is_some_and(|n| n.trim() != "0")
             // #2830: but not a reviewer's proved one, whose commits are its pull request's.
-            && !(plan.reviewer && reviewer_tree(tree, plan.merged).is_ok())
+            && !(plan.reviewer && reviewer_tree(tree, &|_| Some(false), plan.merged).is_ok())
         {
             return Err(Keep::work(format!(
                 "{} has commits {} (a detached HEAD or a rebase in progress), which `git worktree remove` would lose; branch them, or add a `retire` hook",
@@ -4262,8 +4296,9 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         &wt,
         &sp.request.agent,
     );
-    let merged =
-        |t: &Path, sha: &str| merged_head(t, &repo, sha) || heads_reviewed_elsewhere(sp, t, sha);
+    let merged = |t: &Path, sha: &str| {
+        merged_head(t, &repo, sha) || heads_reviewed_elsewhere(sp, t, sha) == Some(true)
+    };
     let cmd = format!("agent-fleet retire {agent}");
     let transcripts =
         crate::transcripts::for_agent_here(&cfg, Some(sp.request.profile.as_str()), &wt);
@@ -4961,8 +4996,8 @@ fn unpushed(tree: &Path, merged: &MergedHead<'_>, reviewer: bool) -> Option<Stri
     match (&head, &ahead) {
         (Some(h), Some(n))
             if n.trim() != "0"
-                && !merged(tree, h.trim())
-                && !(reviewer && head_advertised(tree)) =>
+                && !(reviewer && head_advertised(tree))
+                && !merged(tree, h.trim()) =>
         {
             let n = n.trim();
             Some(format!(
@@ -5455,7 +5490,7 @@ async fn try_path(
     let reviewer = maker.is_some_and(|m| h.state.reviewer_record(m));
     let merged = |t: &Path, sha: &str| {
         slug.as_deref().is_some_and(|r| merged_head(t, r, sha))
-            || maker.is_some_and(|m| heads_reviewed_elsewhere(m, t, sha))
+            || maker.is_some_and(|m| heads_reviewed_elsewhere(m, t, sha) == Some(true))
     };
     let transcripts = cfg
         .as_ref()
@@ -8443,10 +8478,15 @@ profile = "p"
         for of in ["o/r", "other/lib"] {
             let f = fx();
             let (mut s, _, _) = reviewer_in(&f, of);
-            assert_eq!(
-                open_pr_keeps(&s, id, &heads(&["feat"])).filter(|_| of == "o/r"),
-                None
-            );
+            let listed = open_pr_keeps(&s, id, &heads(&["feat"]));
+            match of {
+                "o/r" => assert_eq!(listed, None),
+                // o/r#7 is another pull request than the reviewed other/lib#7: it keeps.
+                _ => assert!(
+                    listed.as_ref().is_some_and(|w| w.contains("o/r#7")),
+                    "{listed:?}"
+                ),
+            }
             assert_eq!(open_pr_keeps(&s, id, &heads(&[])), None, "{of}");
             for sp in s.spawns.values_mut() {
                 sp.by = "agent:h/s/me".into();
@@ -8500,7 +8540,7 @@ profile = "p"
             // The remote does not answer.
             (
                 |f, _| sh(&f.co, &["remote", "set-url", "origin", "/nowhere/at/all"]),
-                "on no remote",
+                "did not answer",
             ),
         ];
         for (spoil, said) in cases {
@@ -8527,24 +8567,23 @@ profile = "p"
         );
         let f = fx();
         let (_, sp, head) = reviewer_in(&f, "other/lib");
-        assert!(heads_reviewed_elsewhere(&sp, &f.wt, &head));
+        assert_eq!(heads_reviewed_elsewhere(&sp, &f.wt, &head), Some(true));
         let recorded = |pr: &str| {
             let mut other = sp.clone();
             other.request.why = sp.request.why.replace("other/lib#7", pr);
             other
         };
         for pr in ["other/lib#8", "third/lib#7"] {
-            assert!(
-                !heads_reviewed_elsewhere(&recorded(pr), &f.wt, &head),
-                "{pr}"
-            );
+            let answer = heads_reviewed_elsewhere(&recorded(pr), &f.wt, &head);
+            assert_ne!(answer, Some(true), "{pr}");
         }
         // The tree's own remote lists it: the other repository is not the one to ask.
         sh(
             &f.co,
             &["push", "-q", "origin", &format!("{head}:refs/pull/1/head")],
         );
-        assert!(!heads_reviewed_elsewhere(&sp, &f.wt, &head));
+        let asked = |_: &str| panic!("the other repository was asked");
+        assert_eq!(reviewer_tree(&f.wt, &asked, &none_merged), Ok(()));
         let id = "agent:h/s/t-1";
         let gone = |f: &Fx| {
             let other = f.co.parent().unwrap().join("other.git");
@@ -8554,16 +8593,17 @@ profile = "p"
         let (s, _, _) = reviewer_in(&f, "other/lib");
         gone(&f);
         let why = open_pr_keeps(&s, id, &heads(&[])).expect("no answer");
-        assert!(why.contains("on no remote"), "{why}");
+        assert!(why.contains("did not answer"), "{why}");
     }
 
     /// #2830: a reviewer's clean detached tree goes the whole way, by a host's spawn and by a
     /// `--reviews` one.
     #[tokio::test]
     async fn a_reviewers_detached_tree_is_retired() {
-        for by_hand in [false, true] {
+        let cases = [(false, "o/r"), (true, "o/r"), (false, "other/lib")];
+        for ((by_hand, of), rule) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
             let f = fx();
-            let (mut s, mut sp, _) = reviewer_in(&f, "o/r");
+            let (mut s, mut sp, _) = reviewer_in(&f, of);
             if by_hand {
                 sp.by = "agent:h/s/lead".into();
                 sp.request.profile = "reviewer".into();
@@ -8591,10 +8631,36 @@ profile = "p"
             let recheck = || None;
             let mut here = here_with(&f, &s, &sp, sock, &recheck);
             here.machine = Some(machine);
+            here.rule = rule;
             let d = run_here(&here).await;
-            assert_eq!(d.outcome, RetireOutcome::Retired, "{by_hand}: {}", d.text);
-            assert!(!f.wt.exists(), "{by_hand}: {}", d.text);
+            assert_eq!(
+                d.outcome,
+                RetireOutcome::Retired,
+                "{by_hand} {of} {rule}: {}",
+                d.text
+            );
+            assert!(!f.wt.exists(), "{by_hand} {of} {rule}: {}", d.text);
         }
+    }
+
+    /// #2830: a remote that never answers ends at the limit, and the tree stays.
+    #[test]
+    fn a_remote_that_never_answers_ends_at_the_limit_and_the_tree_stays() {
+        let f = fx();
+        let (s, _, _) = reviewer_in(&f, "o/r");
+        sh(&f.co, &["config", "core.sshCommand", "sleep 60;:"]);
+        sh(
+            &f.co,
+            &["remote", "set-url", "origin", "ssh://nowhere.invalid/o/r"],
+        );
+        let start = std::time::Instant::now();
+        let why = open_pr_keeps(&s, "agent:h/s/t-1", &heads(&[])).expect("kept");
+        assert!(why.contains("did not answer"), "{why}");
+        assert!(
+            start.elapsed() < LS_REMOTE_LIMIT * 3,
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// Makes `f`'s checkout's `main` the default branch of its remote.
