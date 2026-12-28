@@ -378,6 +378,7 @@ pub fn handoff_request(
         .then_some(worktree.as_str());
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
+    let src = crate::shipped::in_force(&cfg_dir.join(&cfg.brief), src);
     // REF and TASK as `spawn` gives them (#743), unless `[vars]` or `handoff --set` does.
     let tasks = current_tasks(state, sp);
     let mut vals = cfg.vars.clone();

@@ -616,6 +616,12 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         &dir,
         looked.repos.iter().map(|(repo, checkout)| (repo, checkout)),
     ));
+    settled.extend(crate::shipped::stale(&dir).into_iter().map(|copy| {
+        fyi(format!(
+            "the agents' rules: {}",
+            copy.detail(&ctx.cli.instance)
+        ))
+    }));
     let mut report = Report(vec![
         (
             "Programs",

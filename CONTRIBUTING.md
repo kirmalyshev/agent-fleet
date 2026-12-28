@@ -160,7 +160,8 @@ installers goes there.
 | `src/seat_move.rs` | What the host does next with a coordinator's move, a pure function of the facts; the move's notes and its log. |
 | `src/host/force.rs` | The forced handover of a lead (#2506): what only this machine knows forbids it, and the pass. |
 | `src/host/seat_move.rs` | The host's side of the move: reads the facts, ends the old coordinator, starts the chat, or starts the coordinator where it was. |
-| `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
+| `src/shipped.rs`, `docs/shipped/` | The program's own `brief.md` and `coordinator.md`, and when a machine's copy is behind (#1469). Change either text and two tests ask for its line in the history and its passages (first made by `scripts/shipped-passages.py`). |
+| `src/shipped/take.rs`, `src/cli/rules.rs` | `agent-fleet rules --take` and `--undo` (#2823): what of an edited copy is the person's, the move to `rules.md` and the way back; and the command's words. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/commit.rs` | One commit for all that waits (#2649): the writes are held in `store`'s list and a thread commits them outside the hub's lock; what a write request waits for, and what a failed commit takes back. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |

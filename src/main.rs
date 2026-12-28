@@ -526,7 +526,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Rules { .. } | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
+    // Before the context: a look makes no data dir.
+    if let Cmd::Rules { .. } = &cli.cmd {
+        let paths = Paths::resolve(&cli.instance)?;
+        return cli::rules::run(&Ctx { cli, paths }).await;
+    }
+    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {

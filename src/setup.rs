@@ -188,9 +188,7 @@ fn executable(kind: &str) -> &str {
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
-pub(crate) const BRIEF: &str = include_str!("../docs/brief.example.md");
-/// The generic coordinator agent: what any fleet needs, no project in it.
-pub(crate) const COORDINATOR: &str = include_str!("../agents/coordinator.md");
+pub(crate) use crate::shipped::{BRIEF, COORDINATOR};
 
 /// The kinds whose program is an executable on `PATH`.
 pub fn kinds_on_path() -> Vec<&'static str> {
@@ -899,12 +897,13 @@ pub fn project_rules(checkout: &Path) -> Vec<PathBuf> {
 /// `coordinator.md` when it has one), then each connected repository with the project rules to
 /// read for it. Paths, not contents: the coordinator reads them fresh each time.
 pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
-    let mut out = match std::fs::read_to_string(cfg_dir.join("coordinator.md")) {
+    let path = cfg_dir.join("coordinator.md");
+    let mut out = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => COORDINATOR.to_string(),
         Err(e) => return Err(e).context("read coordinator.md"),
     };
-    out = with_card_rule(out);
+    out = with_card_rule(crate::shipped::in_force(&path, out));
     if let Some(theirs) = crate::roles::operators(cfg_dir)? {
         out = format!("{}\n\n{theirs}", out.trim_end());
     }

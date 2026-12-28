@@ -9,12 +9,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::hub::{FNV_START, fnv1a};
 
+mod take;
+pub use take::{By, Passage, Split, Took, Undone, in_force, splits, take, undo, unfinished};
+
+/// The program's own texts, of which `init` writes the copies.
+pub(crate) const BRIEF: &str = include_str!("../docs/brief.example.md");
+/// The generic coordinator agent: what any fleet needs, no project in it.
+pub(crate) const COORDINATOR: &str = include_str!("../agents/coordinator.md");
+
 /// A text `init` writes, and the hash of each version of it that was ever shipped, oldest
 /// first. A test fails until a new version's line is appended.
 struct Text {
     name: &'static str,
     now: &'static str,
     history: &'static str,
+    /// The hash of each passage of all those versions, headings too: what an edited copy has
+    /// beside them is its person's (`scripts/shipped-passages.py`).
+    passages: &'static str,
     /// What brings a new copy into use.
     after: &'static str,
 }
@@ -22,14 +33,16 @@ struct Text {
 const TEXTS: [Text; 2] = [
     Text {
         name: "brief.md",
-        now: crate::setup::BRIEF,
+        now: BRIEF,
         history: include_str!("../docs/shipped/brief.md.history"),
+        passages: include_str!("../docs/shipped/brief.md.passages"),
         after: "agents spawned from then on get it",
     },
     Text {
         name: "coordinator.md",
-        now: crate::setup::COORDINATOR,
+        now: COORDINATOR,
         history: include_str!("../docs/shipped/coordinator.md.history"),
+        passages: include_str!("../docs/shipped/coordinator.md.passages"),
         after: "then restart or rotate the coordinator",
     },
 ];
@@ -58,30 +71,76 @@ fn hash(text: &[u8]) -> String {
     format!("{:016x}", fnv1a(FNV_START, text))
 }
 
-/// The paragraphs, headings and list items of `text`, each as one line, so that rewrapping
-/// changes none.
-pub(crate) fn blocks(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut block = Vec::new();
-    for line in text.lines().map(str::trim) {
+/// One paragraph, heading or list item of a text.
+#[derive(Debug, Clone)]
+struct Part {
+    /// Its words, each one space apart, so that rewrapping changes none.
+    words: String,
+    /// Its lines in the text, `to` not one of them.
+    from: usize,
+    to: usize,
+    heading: bool,
+    /// Which fenced block it belongs to, if to one.
+    fence: Option<usize>,
+}
+
+impl Part {
+    /// As it stands in `text`.
+    fn raw(&self, text: &str) -> String {
+        let lines: Vec<&str> = text
+            .lines()
+            .skip(self.from)
+            .take(self.to - self.from)
+            .collect();
+        lines.join("\n")
+    }
+}
+
+fn parts(text: &str) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    let (mut open, mut fences, mut fenced) = (false, 0, false);
+    for (i, line) in text.lines().map(str::trim).enumerate() {
         let item = line.starts_with("- ")
             || line.starts_with("* ")
             || line
                 .split_once(". ")
                 .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if line.is_empty() || item || line.starts_with('#') {
-            out.push(std::mem::take(&mut block));
+        let mark = line.starts_with("```") || line.starts_with("~~~");
+        if mark && !fenced {
+            fences += 1;
         }
-        block.extend(line.split_whitespace());
-        if line.starts_with('#') {
-            out.push(std::mem::take(&mut block));
+        let fence = (fenced || mark).then_some(fences);
+        let heading = line.starts_with('#');
+        if line.is_empty() || item || heading {
+            open = false;
         }
+        if !line.is_empty() {
+            let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            match out.last_mut().filter(|_| open) {
+                Some(part) => {
+                    part.words = format!("{} {words}", part.words);
+                    part.to = i + 1;
+                    part.fence = part.fence.or(fence);
+                }
+                None => out.push(Part {
+                    words,
+                    from: i,
+                    to: i + 1,
+                    heading: heading && fence.is_none(),
+                    fence,
+                }),
+            }
+            open = !heading;
+        }
+        fenced ^= mark;
     }
-    out.push(block);
-    out.into_iter()
-        .filter(|words| !words.is_empty())
-        .map(|words| words.join(" "))
-        .collect()
+    out
+}
+
+/// The paragraphs, headings and list items of `text`, each as one line.
+#[cfg(test)]
+fn blocks(text: &str) -> Vec<String> {
+    parts(text).into_iter().map(|p| p.words).collect()
 }
 
 fn behind(text: &Text, copy: &str, left: &BTreeSet<String>) -> Option<Behind> {
@@ -104,11 +163,16 @@ fn behind(text: &Text, copy: &str, left: &BTreeSet<String>) -> Option<Behind> {
 
 /// The blocks of `now` that `copy` does not have.
 fn lacking(now: &str, copy: &str) -> Vec<String> {
+    let lacking = lacking_parts(now, copy).into_iter();
+    lacking.map(|p| p.words).collect()
+}
+
+fn lacking_parts(now: &str, copy: &str) -> Vec<Part> {
     // Spaced, so that a block is found only between words.
     let spaced = |s: &str| format!(" {} ", s.split_whitespace().collect::<Vec<_>>().join(" "));
     let has = spaced(copy);
-    let mut out = blocks(now);
-    out.retain(|block| !has.contains(&spaced(block)));
+    let mut out = parts(now);
+    out.retain(|p| !has.contains(&spaced(&p.words)));
     out
 }
 
@@ -210,25 +274,13 @@ fn renew_of(texts: &[Text], dir: &Path) -> Vec<String> {
     out
 }
 
-/// What `agent-fleet rules` says of the copy of each text in `dir`: its name, whether there is
-/// one and it was edited (`None`: no copy), and how many passages of the program's text an
-/// edited one lacks.
-pub fn copies(dir: &Path) -> Vec<(&'static str, Option<bool>, usize)> {
-    let stale = stale(dir);
-    TEXTS
-        .iter()
-        .map(|text| {
-            let found = stale.iter().find(|s| s.name == text.name);
-            let copy = std::fs::read_to_string(dir.join(text.name)).ok();
-            let edited = copy
-                .map(|c| c != text.now && !text.history.lines().any(|l| l == hash(c.as_bytes())));
-            let lacks = match found.map(|s| &s.behind) {
-                Some(Behind::Lacks(n)) => *n,
-                _ => 0,
-            };
-            (text.name, edited, lacks)
-        })
-        .collect()
+/// The name of each text, and whether the copy of it in `dir` was edited (`None`: no copy).
+pub fn copies(dir: &Path) -> Vec<(&'static str, Option<bool>)> {
+    let edited = |text: &Text| {
+        let copy = std::fs::read_to_string(dir.join(text.name)).ok()?;
+        Some(copy != text.now && !text.history.lines().any(|l| l == hash(copy.as_bytes())))
+    };
+    TEXTS.iter().map(|text| (text.name, edited(text))).collect()
 }
 
 /// The copies in the config dir that are behind or do not read. A missing one is not: the
@@ -263,6 +315,18 @@ fn stale_of(texts: &[Text], dir: &Path) -> Vec<Stale> {
         .collect()
 }
 
+/// A command as it is typed for the fleet `instance`.
+pub(crate) fn in_fleet(command: &str, instance: &str) -> String {
+    match instance {
+        crate::client::DEFAULT_INSTANCE => command.to_string(),
+        _ => command.replacen(
+            "agent-fleet",
+            &format!("agent-fleet --instance {instance}"),
+            1,
+        ),
+    }
+}
+
 fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
@@ -277,8 +341,9 @@ impl Stale {
                 quoted(&self.path.with_extension("md.old")),
                 self.after,
             ),
-            Behind::Lacks(n) => format!(
-                "{n} blocks of the shipped text are not in yours. Compare: new=$(mktemp -d) && AGENT_FLEET_CONFIG_DIR=\"$new\" agent-fleet init >/dev/null && diff -u {path} \"$new/{name}\" ; merge by hand and keep your own edits. Left out on purpose: agent-fleet --instance {instance} doctor --left-out {name} --why \"…\""
+            Behind::Lacks(_) => format!(
+                "your edited {name} is older than the program's. What would change: {}",
+                in_fleet("agent-fleet rules", instance)
             ),
             Behind::Unread(why) => format!("cannot be read: {why}"),
         }
@@ -356,13 +421,38 @@ mod tests {
         }
     }
 
+    /// The program's text of today is in the list that tells its parts from a person's.
+    #[test]
+    fn each_passage_of_a_shipped_text_is_listed() {
+        for text in &TEXTS {
+            let mut all: BTreeSet<String> = text.passages.lines().map(String::from).collect();
+            let had = all.len();
+            all.extend(blocks(text.now).iter().map(|b| hash(b.as_bytes())));
+            if all.len() == had {
+                continue;
+            }
+            assert!(
+                std::env::var_os("AGENT_FLEET_SHIPPED_APPEND").is_some(),
+                "the shipped {} has new passages: run `AGENT_FLEET_SHIPPED_APPEND=1 cargo test shipped` and commit docs/shipped/",
+                text.name
+            );
+            let file = format!(
+                "{}/docs/shipped/{}.passages",
+                env!("CARGO_MANIFEST_DIR"),
+                text.name
+            );
+            let lines: String = all.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(file, lines).unwrap();
+        }
+    }
+
     /// #2581: what was left out is not named again; a passage the shipped text adds or words
     /// anew is.
     #[test]
     fn a_passage_left_out_is_said_once() {
         let d = tempfile::tempdir().unwrap();
         let name = "coordinator.md";
-        let now = crate::setup::COORDINATOR;
+        let now = COORDINATOR;
         let gone = blocks(now).into_iter().max_by_key(|b| b.len()).unwrap();
         let copy = blocks(now)
             .into_iter()
@@ -404,6 +494,7 @@ mod tests {
                     .collect::<String>()
                     .into_boxed_str(),
             ),
+            passages: "",
             after: "",
         }
     }
@@ -430,7 +521,11 @@ mod tests {
         std::fs::write(&path, "my own coordinator\n").unwrap();
         let said = untold(dir.path());
         assert_eq!(said.len(), 1);
-        assert!(said[0].line("default").contains("keep your own edits"));
+        assert!(
+            said[0]
+                .line("default")
+                .ends_with("What would change: agent-fleet rules")
+        );
         mark_told(dir.path(), &said).unwrap();
         assert!(untold(dir.path()).is_empty());
         assert_eq!(stale(dir.path()).len(), 1, "doctor still says it");
@@ -458,14 +553,14 @@ mod tests {
     fn only_a_copy_nobody_edited_is_renewed() {
         let dir = tempfile::tempdir().unwrap();
         // The first text ever shipped is not at hand as bytes; a present one stays as it is.
-        std::fs::write(dir.path().join("brief.md"), crate::setup::BRIEF).unwrap();
+        std::fs::write(dir.path().join("brief.md"), BRIEF).unwrap();
         std::fs::write(dir.path().join("coordinator.md"), "mine").unwrap();
         assert!(renew(dir.path()).is_empty());
         let kept = std::fs::read_to_string(dir.path().join("coordinator.md")).unwrap();
         assert_eq!(kept, "mine");
         let lines = copies(dir.path());
         assert_eq!((lines[0].0, lines[0].1), ("brief.md", Some(false)));
-        assert!(lines[1].1 == Some(true) && lines[1].2 > 0, "{lines:?}");
+        assert_eq!(lines[1].1, Some(true));
         std::fs::remove_file(dir.path().join("brief.md")).unwrap();
         assert_eq!(copies(dir.path())[0].1, None);
     }
@@ -477,6 +572,7 @@ mod tests {
             name: "brief.md",
             now: "new\n",
             history,
+            passages: "",
             after: "",
         }];
         let dir = tempfile::tempdir().unwrap();
