@@ -1106,11 +1106,11 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let file = dir.join(format!("{}-{stamp}.patch", name.replace('/', "-")));
     if let Some(line) = tree_line(&crate::scan::real(&wt.to_string_lossy())) {
         patch.splice(0..0, line.into_bytes());
     }
-    std::fs::write(&file, &patch).with_context(|| format!("write {}", file.display()))?;
+    let stem = format!("{}-{stamp}", name.replace('/', "-"));
+    let (file, made) = write_beside(dir, &stem, &patch)?;
     // Proof it gives the work back: applied to HEAD in a scratch index, never this tree's.
     let index = dir.join(format!(".check-{stamp}.index"));
     let applies = git_bytes(wt, &["read-tree", "HEAD"], Some(&index)).is_some()
@@ -1122,10 +1122,42 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         .is_some();
     let _ = std::fs::remove_file(&index);
     if !applies {
-        let _ = std::fs::remove_file(&file);
+        if made {
+            let _ = std::fs::remove_file(&file);
+        }
         bail!("the patch does not apply back to HEAD");
     }
     Ok(file)
+}
+
+/// Writes `body` to `<dir>/<stem>.patch`, else `<stem>-2.patch` and on: a file that holds
+/// anything else is never written over (#2851). Whether this call made the file.
+fn write_beside(dir: &Path, stem: &str, body: &[u8]) -> Result<(PathBuf, bool)> {
+    use std::io::Write;
+    for n in 1u32.. {
+        let file = match n {
+            1 => dir.join(format!("{stem}.patch")),
+            _ => dir.join(format!("{stem}-{n}.patch")),
+        };
+        let new = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&file);
+        match new {
+            Ok(mut f) => {
+                f.write_all(body)
+                    .with_context(|| format!("write {}", file.display()))?;
+                return Ok((file, true));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&file).is_ok_and(|held| held == body) {
+                    return Ok((file, false));
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("write {}", file.display())),
+        }
+    }
+    bail!("no free name for {stem}.patch in {}", dir.display())
 }
 
 /// The first line of a saved patch, naming the tree it was saved from: `git apply` skips what
@@ -1201,10 +1233,25 @@ fn patches_of(
     // worse than an older one named, whose time is in its name.
     let since = since.map(|t| std::time::SystemTime::from(t - chrono::Duration::minutes(10)));
     let line = tree_line(tree);
-    let commits_names: Vec<String> = names
+    let commits_stems: Vec<String> = names
         .iter()
-        .map(|n| format!("{}-commits.patch", n.replace('/', "-")))
+        .map(|n| format!("{}-commits", n.replace('/', "-")))
         .collect();
+    // `<stem>.patch`, or numbered beside one with other commits.
+    let is_commits = |file: &Path| {
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        commits_stems.iter().any(|c| {
+            stem.strip_prefix(c.as_str()).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix('-')
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        })
+    };
     let (mut changes, mut commits) = (Vec::new(), Vec::new());
     for entry in entries {
         let entry = entry.with_context(|| format!("list {}", dir.display()))?;
@@ -1223,10 +1270,7 @@ fn patches_of(
         if !meta.is_file() || since.is_some_and(|s| meta.modified().is_ok_and(|m| m < s)) {
             continue;
         }
-        if commits_names
-            .iter()
-            .any(|n| entry.file_name().as_os_str() == std::ffi::OsStr::new(n))
-        {
+        if is_commits(&file) {
             commits.push(file);
         } else if let Some(line) = &line {
             let mut head = Vec::new();
@@ -1251,9 +1295,8 @@ pub(crate) fn stash_commits(wt: &Path, ahead: u64, dir: &Path, name: &str) -> Re
     let patch = git(wt, &["format-patch", "--stdout", &format!("-{ahead}")])
         .context("git format-patch failed")?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let file = dir.join(format!("{}-commits.patch", name.replace('/', "-")));
-    std::fs::write(&file, patch).with_context(|| format!("write {}", file.display()))?;
-    Ok(file)
+    let stem = format!("{}-commits", name.replace('/', "-"));
+    Ok(write_beside(dir, &stem, patch.as_bytes())?.0)
 }
 
 /// (A) this worktree's lock, then (B) the repository's, both in the WORKTREE's git common dir —
@@ -2667,6 +2710,8 @@ pub fn assess(plan: &Plan<'_>, wt: &str, decide: Option<Decide>) -> Ready {
 pub struct Clean {
     /// `stop`'s line, e.g. "stopped 12 TERM, 34 KILL"; empty when nothing was stopped.
     pub stopped: String,
+    /// The patch of what was written in the tree after its stash.
+    pub stashed_later: Option<PathBuf>,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
     /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
@@ -2715,6 +2760,15 @@ impl Clean {
     /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
     pub fn text(&self) -> String {
         let mut out = self.stopped.clone();
+        if let Some(f) = &self.stashed_later {
+            if !out.is_empty() {
+                out += "; ";
+            }
+            out += &format!(
+                "written after the stash, saved in {} (on this host)",
+                f.display()
+            );
+        }
         if let Some(b) = self.freed {
             if !out.is_empty() {
                 out += "; ";
@@ -2789,6 +2843,7 @@ impl Clean {
     /// Nothing stopped, measured, or left a note.
     pub fn empty(&self) -> bool {
         self.stopped.is_empty()
+            && self.stashed_later.is_none()
             && self.freed.is_none()
             && self.left.is_none()
             && self.slot.is_none()
@@ -2892,7 +2947,7 @@ async fn finish_leaving(
                     b
                 };
                 match save_patch(tree, plan.patches, &name, &found) {
-                    Ok(f) => stashed = Some(f),
+                    Ok(f) => stashed = Some((f, name)),
                     Err(e) => {
                         let why = Keep::of_error(&e).within(&format!("could not stash {wt}: "));
                         return Ok((
@@ -2980,6 +3035,20 @@ async fn finish_leaving(
                 dev_hint(wt)
             );
             return Ok((Outcome::Refused(Keep::plain(why)), clean));
+        }
+    }
+    // Read again now the last process ended: one may have written after the stash, and the
+    // hook is told to delete what is uncommitted (#2851).
+    if let Some((first, name)) = &stashed {
+        match saved_since(plan, tree, name, first) {
+            Ok(later) => clean.stashed_later = later,
+            Err(e) => {
+                let why = Keep::of_error(&e).within(&format!(
+                    "could not stash what {wt} holds since {} was written: ",
+                    first.display()
+                ));
+                return Ok((Outcome::Refused(why.then("; nothing removed")), clean));
+            }
         }
     }
     let before = crate::scan::freeable_wait(tree).await;
@@ -3073,7 +3142,24 @@ async fn finish_leaving(
             clean.transcripts_measured += b.measured();
         }
     }
-    Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
+    let outcome = stashed.map_or(Outcome::Retired, |(f, _)| Outcome::Stashed(f));
+    Ok((outcome, clean))
+}
+
+/// What `tree` holds that `first`, its stash, does not, saved as a patch of its own. `None`:
+/// the tree is as saved.
+fn saved_since(plan: &Plan<'_>, tree: &Path, name: &str, first: &Path) -> Result<Option<PathBuf>> {
+    let found = read(plan, tree)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let again = save_patch(tree, plan.patches, name, &found)?;
+    let read = |f: &Path| std::fs::read(f).with_context(|| format!("read {}", f.display()));
+    if again != first && read(&again)? == read(first)? {
+        std::fs::remove_file(&again).with_context(|| format!("remove {}", again.display()))?;
+        return Ok(None);
+    }
+    Ok((again != first).then_some(again))
 }
 
 /// The provable test daemons rooted in `dir` (`kill::test_daemon`): `agent-fleet` hub/host
@@ -3727,6 +3813,24 @@ pub(crate) async fn close_pane_only(
     }
 }
 
+/// The pane to ask about for `agent`: the one its presence names while it is up, else the
+/// `recorded` one. A spawn's answer keeps naming the first pane after the agent came back in
+/// another (#2851).
+fn pane_of(state: &crate::state::State, agent: &str, recorded: Option<&str>) -> Option<String> {
+    let up = state.agents.get(agent).and_then(|a| a.pane.as_deref());
+    up.or(recorded).map(str::to_string)
+}
+
+/// Closes the pane of an agent that is up, only when the multiplexer names that very agent in
+/// it. A pane id is given out again after the multiplexer restarted: it may be another agent's
+/// or a person's by now (#2851). A pane that is gone is no proof either.
+async fn close_up(agent: &str, pane: &str, sock: &Mux) -> Result<()> {
+    match close_leftover(agent, pane, sock, false).await? {
+        said if said == "pane closed" => Ok(()),
+        said => bail!("{said}"),
+    }
+}
+
 /// `agent` is down but its spawn result recorded `pane`, which may still be open at a shell —
 /// the leftover a handoff could not close (#699). herdr reuses pane ids, so only a pane
 /// `agent.get` still names for `agent` is closed: a pane another agent took, a holder it
@@ -3969,17 +4073,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         && sp.request.host == h.host
     {
         let up = h.state.agents.contains_key(&sp.request.agent);
-        // For a replaced incarnation the live presence pane answers first: the spawn
-        // result's pane is what the handoff could not close (#640).
-        let pane = match replaced {
-            Some(_) => h
-                .state
-                .agents
-                .get(&sp.request.agent)
-                .and_then(|a| a.pane.clone())
-                .or_else(|| sp.result().and_then(|r| r.pane.clone())),
-            None => sp.result().and_then(|r| r.pane.clone()),
-        };
+        let pane = sp.result().and_then(|r| r.pane.clone());
         // A borrowed reviewer answered failed that is up all the same names no pane: close
         // only the one proved to be this request's (#2437). The tree is its author's.
         let pane = match pane {
@@ -4022,6 +4116,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }
             pane => pane,
         };
+        let pane = pane_of(h.state, &sp.request.agent, pane.as_deref());
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
@@ -4062,7 +4157,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 return Ok(d);
             }
             if let Some((p, s)) = step {
-                crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                close_up(&sp.request.agent, p, s)
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
                 closed = "pane closed".into();
@@ -4359,7 +4454,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                     cleared: Cleared::default(),
                 });
             }
-            let pane = sp.result().and_then(|r| r.pane.clone());
+            let recorded = sp.result().and_then(|r| r.pane.as_deref());
+            let pane = pane_of(h.state, &sp.request.agent, recorded);
             let up = h.state.agents.contains_key(&sp.request.agent);
             let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
@@ -4414,9 +4510,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 })?;
             }
             if let Some((p, s)) = step
-                && let Err(e) =
-                    crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
-                        .await
+                && let Err(e) = close_up(&sp.request.agent, p, s).await
             {
                 bail!(
                     "refusing to retire {wt}: {agent} is up and its pane {p} did not close ({e:#}); nothing removed"
@@ -4490,7 +4584,8 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
 async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     let agent = &h.sp.request.agent;
     let superseded = superseded_up_in(h.state, h.host, wt, agent);
-    let pane = h.sp.result().and_then(|r| r.pane.clone());
+    let recorded = h.sp.result().and_then(|r| r.pane.as_deref());
+    let pane = pane_of(h.state, agent, recorded);
     let step = pane_step(
         h.state.agents.contains_key(agent),
         pane.as_deref(),
@@ -4506,7 +4601,7 @@ async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
             .map_err(|e| anyhow::anyhow!("{e:#}; nothing closed"))?;
     }
     if let Some((p, s)) = step {
-        crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+        close_up(agent, p, s)
             .await
             .with_context(|| format!("{agent}: pane {p} did not close"))?;
     }
@@ -4888,14 +4983,12 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
             u.agent
         ),
     };
-    crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
-        .await
-        .with_context(|| {
-            format!(
-                "refusing to retire {wt}: {} is up and its pane {p} did not close; nothing removed",
-                u.agent
-            )
-        })?;
+    close_up(&u.agent, p, s).await.with_context(|| {
+        format!(
+            "refusing to retire {wt}: {} is up and its pane {p} did not close; nothing removed",
+            u.agent
+        )
+    })?;
     Ok(())
 }
 
@@ -5078,14 +5171,15 @@ async fn close_then_leave(l: &Leave<'_>) -> Result<Done> {
             ));
         }
     }
-    let step = pane_step(up, l.pane, l.sock)
+    let pane = pane_of(l.state, l.agent, l.pane);
+    let step = pane_step(up, pane.as_deref(), l.sock)
         .map_err(|e| anyhow::anyhow!("{short}: {e}; nothing closed"))?;
     if let Some(d) = refused_by(l.recheck).await {
         return Ok(d);
     }
     let mut closed = "no pane to close".to_string();
     if let Some((p, s)) = step {
-        crate::mux::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+        close_up(l.agent, p, s)
             .await
             .with_context(|| format!("{short}: pane {p} did not close"))?;
         closed = "pane closed".into();
@@ -6188,7 +6282,7 @@ mod tests {
             .unwrap()
             .expect("the first cwd names it");
         assert_eq!(u.agent, id);
-        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (sock, _calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "t-4")]);
         // The lookup always finds the up agent: what a pending or landed handoff holds is
         // `try_path`'s call now — the pane still closes and the claim is left, named.
         let mut next = s.spawns["e1"].clone();
@@ -6358,7 +6452,7 @@ mod tests {
         let d = run_here(&here_with(&f, &s, &dv, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert!(d.text.contains("replaced"), "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(f.wt.exists(), "the tree is the replacement's");
         // A down predecessor's recorded pane is verified, then closed the same way: its
         // spawn result's pane may still sit at a shell (#699).
@@ -6642,7 +6736,10 @@ mod tests {
             let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
             if proved {
                 assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-                assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    ["agent.get", "agent.get", "pane.close"]
+                );
                 s.agents.remove(name);
                 s.agents.insert_away(name.into(), chrono::Utc::now());
                 assert!(s.retire_target(id, "h").is_some(), "the author retires now");
@@ -6725,7 +6822,10 @@ mod tests {
         here.rule = true;
         let d = run_here(&here).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["agent.get", "agent.get", "pane.close"]
+        );
         assert!(f.wt.exists(), "the tree is the author's");
     }
 
@@ -6798,7 +6898,7 @@ mod tests {
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert_eq!(
             *calls.lock().unwrap(),
-            ["agent.get", "agent.read", "pane.close"]
+            ["agent.get", "agent.read", "agent.get", "pane.close"]
         );
         assert!(f.wt.exists(), "the tree is the author's");
 
@@ -7050,10 +7150,10 @@ mod tests {
             old_closed: false,
             name: Default::default(),
         };
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "lead")]);
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get p1", "pane.close p1"]);
     }
 
     #[test]
@@ -7166,20 +7266,18 @@ mod tests {
         add_up(&mut s, "agent:h/s/s-1", f.wt());
         s.agents.get_mut("agent:h/s/s-1").unwrap().pane = Some("p3".into());
         // #691: the replaced pane is verified as `dv-2`'s, closed, and its workspace too.
-        let (sock, calls) = herdr_replying(
-            f.co.parent().unwrap(),
-            r#"{"id":"fleet","result":{"agent":{"name":"dv-2","workspace_id":"w9"}}}"#,
-        );
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p2", "dv-2"), ("p3", "s-1")]);
         let d = run_here(&here_with(&f, &s, &s1, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert_eq!(
             *calls.lock().unwrap(),
             [
-                "agent.get",
-                "agent.get",
-                "pane.close",
+                "agent.get p1",
+                "agent.get p2",
+                "pane.close p2",
                 "workspace.close",
-                "pane.close"
+                "agent.get p3",
+                "pane.close p3"
             ],
             "the replaced pane and workspace close with the owner's pane"
         );
@@ -7207,16 +7305,16 @@ mod tests {
         add_up(&mut s, "agent:h/s/dv-2", f.wt());
         s.agents.get_mut("agent:h/s/dv-2").unwrap().pane = Some("p2".into());
         let sp = s.spawns["e2"].clone();
-        let (sock, calls) = herdr_replying(
+        let (sock, calls) = herdr_holders(
             f.co.parent().unwrap(),
-            r#"{"id":"fleet","result":{"agent":{"name":"stranger","workspace_id":"w9"}}}"#,
+            &[("p1", "stranger"), ("p2", "dv-2")],
         );
         let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         let calls = calls.lock().unwrap();
         assert_eq!(
             *calls,
-            ["agent.get", "pane.close"],
+            ["agent.get p1", "agent.get p2", "pane.close p2"],
             "only the owner's own pane closes"
         );
     }
@@ -7266,7 +7364,10 @@ mod tests {
         add_up(&mut s, rv, f.wt());
         s.agents.get_mut(rv).unwrap().pane = Some("pr".into());
 
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (sock, calls) = herdr_holders(
+            f.co.parent().unwrap(),
+            &[("p2", "dv-2"), ("pr", "v-rv12-01234567")],
+        );
         let d = run_here(&here_with(&f, &s, &end_sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
         let rv_short = crate::agent_id::short(rv);
@@ -7335,7 +7436,7 @@ mod tests {
         let (mut s, mut sp) = spawned_in(&f, id);
         sp.request.worktree = Some(f.wt().into());
         s.spawns.insert("e1".into(), sp.clone());
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "dv")]);
         let d = run_here(&here_with(&f, &s, &sp, sock.clone(), &|| None)).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert!(d.text.contains("pane closed"), "{}", d.text);
@@ -7346,7 +7447,7 @@ mod tests {
         );
         assert!(d.text.contains(f.wt()), "{}", d.text);
         assert!(f.wt.exists(), "a tree the fleet cannot prove it made stays");
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get p1", "pane.close p1"]);
 
         let f = fx();
         let (mut s, mut sp) = spawned_in(&f, id);
@@ -7467,7 +7568,7 @@ mod tests {
         };
         let d = run_unrecorded(&u, &path, Some(&sock)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(d.text.contains("group 4000000"), "{}", d.text);
     }
 
@@ -7486,6 +7587,97 @@ mod tests {
                 sid: None,
             },
         );
+    }
+
+    /// #2851: two trees on one branch name stashed in the same second, and two kept trees'
+    /// commits under one name: each patch stays.
+    #[test]
+    fn a_patch_never_replaces_one_with_other_content() {
+        let (a, b) = (fx(), fx());
+        let dir = tempfile::tempdir().unwrap();
+        let stash = |f: &Fx, text: &str| {
+            std::fs::write(f.wt.join("a.txt"), text).unwrap();
+            let found = changes(&f.wt, "main", "feat", false).unwrap();
+            save_patch(&f.wt, dir.path(), "feat", &found).unwrap()
+        };
+        // Again where a second turned between the two.
+        let (one, two) = std::iter::repeat_with(|| (stash(&a, "first\n"), stash(&b, "second\n")))
+            .take(5)
+            .find(|(_, two)| two.to_string_lossy().ends_with("-2.patch"))
+            .expect("both in one second");
+        assert_ne!(one, two);
+        assert!(std::fs::read_to_string(&one).unwrap().contains("+first"));
+        assert!(std::fs::read_to_string(&two).unwrap().contains("+second"));
+
+        let commit = |f: &Fx, text: &str| {
+            std::fs::write(f.wt.join("a.txt"), text).unwrap();
+            sh(&f.wt, &["commit", "-qam", text.trim()]);
+            stash_commits(&f.wt, 1, dir.path(), "feat").unwrap()
+        };
+        let one = commit(&a, "third\n");
+        let two = commit(&b, "fourth\n");
+        assert_ne!(one, two);
+        assert!(std::fs::read_to_string(&one).unwrap().contains("third"));
+        // The same commits again are the file that is there.
+        assert_eq!(stash_commits(&b.wt, 1, dir.path(), "feat").unwrap(), two);
+        let mut unread = None;
+        let (_, commits) = patches_of(dir.path(), "/x", None, &["feat"], &mut unread).unwrap();
+        let mut both = [one, two];
+        both.sort();
+        assert_eq!(commits, both);
+    }
+
+    /// #2851: what a process writes after the stash, before it ends, is saved too.
+    #[tokio::test]
+    async fn what_is_written_after_the_stash_is_saved_too() {
+        for late in [true, false] {
+            let f = fx();
+            std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
+            let ready = f.co.parent().unwrap().join("ready");
+            let write = if late { "echo late > late.txt; " } else { "" };
+            let mut leftover = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!(
+                    "trap '{write}exit 0' TERM; : > {}; while :; do sleep 0.1; done",
+                    ready.display()
+                ))
+                .current_dir(&f.wt)
+                .spawn()
+                .unwrap();
+            while !ready.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // It ends as the stop would end it, after the stash was written: the hook's first
+            // step, which runs before the tree goes.
+            let pid = leftover.id() as libc::pid_t;
+            let patches = f.patches.clone();
+            let ends = std::thread::spawn(move || {
+                while std::fs::read_dir(&patches).map_or(true, |mut d| d.next().is_none()) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: a signal to the child this test started.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                leftover.wait().unwrap();
+            });
+            let (a, b) = locks(&f.co, &f.wt, WAIT).await.unwrap();
+            let (outcome, clean) = finish(&f.plan(), f.wt(), Some(Decide::Stash), &b)
+                .await
+                .unwrap();
+            drop(a);
+            ends.join().unwrap();
+            assert!(matches!(outcome, Outcome::Stashed(_)), "{outcome:?}");
+            match late {
+                true => {
+                    let later = clean.stashed_later.as_ref().expect("saved");
+                    assert!(std::fs::read_to_string(later).unwrap().contains("late"));
+                    assert!(clean.text().contains(&later.display().to_string()));
+                }
+                false => {
+                    assert_eq!(clean.stashed_later, None);
+                    assert_eq!(std::fs::read_dir(&f.patches).unwrap().count(), 1);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -8164,7 +8356,7 @@ profile = "p"
         })
         .await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[tokio::test]
@@ -8392,7 +8584,7 @@ profile = "p"
         };
         let d = run_here(&here_with(&f, &s, &sp, sock, &recheck)).await;
         assert_eq!(d.outcome, RetireOutcome::Gone, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     fn heads(
@@ -8795,6 +8987,7 @@ profile = "p"
                         "shell_pid": if pane == "p1" { Some(agent) } else { second },
                     }}),
                     "pane.read" => serde_json::json!({ "read": { "text": screen } }),
+                    "agent.get" => serde_json::json!({ "agent": { "name": "t-1" } }),
                     "pane.close" => {
                         if pane == "p2"
                             && let Some(c) = bare.lock().unwrap().take()
@@ -9063,7 +9256,7 @@ profile = "p"
             end(c);
         }
         assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(f.wt.exists());
     }
 
@@ -10268,9 +10461,117 @@ profile = "p"
         (Mux::herdr(sock), calls)
     }
 
-    /// A herdr that answers every call ok.
+    /// An `agent.get` that names `t-1`, the agent these tests retire.
+    pub(super) const NAMES_T1: &str =
+        r#"{"id":"fleet","result":{"agent":{"name":"t-1","workspace_id":"w1"}}}"#;
+
+    /// A herdr that answers every call ok, with `t-1` in whatever pane is asked about.
     pub(super) fn herdr(dir: &Path) -> (Mux, Calls) {
-        herdr_replying(dir, r#"{"id":"fleet","result":{}}"#)
+        herdr_script(dir, &[("agent.get", NAMES_T1)])
+    }
+
+    /// A herdr that names the agent of each pane by `holders`, in workspace `w9`, and logs each call with its
+    /// pane.
+    fn herdr_holders(dir: &Path, holders: &'static [(&str, &str)]) -> (Mux, Calls) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let sock = dir.join("holders.sock");
+        let _ = std::fs::remove_file(&sock);
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        let calls = Calls::default();
+        let log = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let (rd, mut wr) = c.into_split();
+                let mut lines = BufReader::new(rd).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let m = v["method"].as_str().unwrap().to_string();
+                let params = &v["params"];
+                let pane = (params["target"].as_str()).or(params["pane_id"].as_str());
+                let mut result = serde_json::json!({});
+                if m == "agent.get" {
+                    let name = holders
+                        .iter()
+                        .find(|(p, _)| pane == Some(*p))
+                        .map(|(_, n)| *n);
+                    result = serde_json::json!({ "agent": {
+                        "name": name, "pane_id": pane, "workspace_id": "w9" } });
+                }
+                let call = format!("{m} {}", pane.unwrap_or_default());
+                log.lock().unwrap().push(call.trim().to_string());
+                let reply = serde_json::json!({ "id": "fleet", "result": result });
+                let _ = wr.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        });
+        (Mux::herdr(sock), calls)
+    }
+
+    /// #2851: the multiplexer restarted, gave the pane id of `t-1`'s spawn answer to another
+    /// agent, and `t-1` came back elsewhere.
+    #[tokio::test]
+    async fn a_retire_closes_an_up_agents_pane_only_when_the_multiplexer_names_it_there() {
+        const TAKEN: &[(&str, &str)] = &[("p1", "x-9"), ("p2", "t-1")];
+        let id = "agent:h/s/t-1";
+        // Every road of `try_here`: its own tree, in place, and a tree already gone; a person's
+        // ask and the host's own rule.
+        for (in_place, gone, rule) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            // Where presence says the agent is, and the pane that may be closed.
+            for (seen, closed) in [
+                (Some("p2"), Some("p2")),
+                (Some("p1"), None),
+                // Presence names no pane: the spawn's is asked, and holds another agent.
+                (None, None),
+            ] {
+                let case = format!("in_place {in_place} gone {gone} rule {rule} seen {seen:?}");
+                let f = fx();
+                let (mut s, mut sp) = no_hook_spawn(&f);
+                sp.request.in_place = in_place;
+                s.spawns.insert("e1".into(), sp.clone());
+                let mut up = s.agents.get(id).unwrap().clone();
+                up.pane = seen.map(str::to_string);
+                s.agents.insert(id.into(), up);
+                if gone {
+                    sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+                }
+                let (sock, calls) = herdr_holders(f.co.parent().unwrap(), TAKEN);
+                let nothing = || None;
+                let mut here = here_with(&f, &s, &sp, sock, &nothing);
+                here.rule = rule;
+                let d = run_here(&here).await;
+                let mut got = calls.lock().unwrap().clone();
+                got.retain(|c| c.starts_with("pane.close"));
+                let want = closed.map(|p| format!("pane.close {p}"));
+                assert_eq!(got, Vec::from_iter(want), "{case}: {}", d.text);
+                assert_eq!(d.ok, closed.is_some(), "{case}: {}", d.text);
+                if closed.is_none() {
+                    assert!(d.text.contains("holds x-9 now"), "{case}: {}", d.text);
+                    assert_eq!(f.wt.exists(), !gone, "{case}: nothing removed");
+                }
+            }
+        }
+    }
+
+    /// The other half: with no pane in presence, the spawn's is closed when it holds the agent.
+    #[tokio::test]
+    async fn a_retire_closes_the_spawns_pane_where_presence_has_none_and_it_holds_the_agent() {
+        let f = fx();
+        let (mut s, sp) = no_hook_spawn(&f);
+        let mut up = s.agents.get("agent:h/s/t-1").unwrap().clone();
+        up.pane = None;
+        s.agents.insert("agent:h/s/t-1".into(), up);
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "t-1")]);
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert!(d.ok, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get p1", "pane.close p1"]);
     }
 
     /// `herdr_replying` with a per-method script: each `replies` entry is the reply for one
@@ -10340,7 +10641,7 @@ profile = "p"
         assert!(done.ok, "{}", done.text);
         assert!(done.text.contains("retired"), "{}", done.text);
         assert!(!f.wt.exists());
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[tokio::test]
@@ -10363,7 +10664,7 @@ profile = "p"
             done.text
         );
         assert!(f.wt.exists());
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[tokio::test]
@@ -10417,7 +10718,7 @@ profile = "p"
             "{}",
             done.text
         );
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     /// #903: a tree the fleet cannot prove it made is left — but the pane still closes and
@@ -10438,7 +10739,7 @@ profile = "p"
             done.text
         );
         assert!(f.wt.exists(), "the tree is left");
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     /// #903: the scan's `worktree.state` is fleet-made proof when its head is a sha a fleet
@@ -10811,7 +11112,11 @@ profile = "p"
             let u = unrecorded(&s, id, "h").unwrap().unwrap();
             let d = run_unrecorded(&u, &path(&f, &s, true), Some(&sock)).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-            assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["agent.get", "pane.close"],
+                "{calls:?}"
+            );
             assert!(f.wt.exists(), "the foreign tree is left, not removed");
         }
         // A person's ask over the same dirty tree still closes the pane.
@@ -10824,7 +11129,11 @@ profile = "p"
             let u = unrecorded(&s, id, "h").unwrap().unwrap();
             let d = run_unrecorded(&u, &path(&f, &s, false), Some(&sock)).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-            assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["agent.get", "pane.close"],
+                "{calls:?}"
+            );
         }
     }
 
@@ -10907,7 +11216,11 @@ profile = "p"
             let (sock, calls) = herdr(f.co.parent().unwrap());
             let d = run_here(&here(&f, &s, &sp, sock, true)).await;
             assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
-            assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["agent.get", "pane.close"],
+                "{calls:?}"
+            );
             assert!(f.wt.exists(), "the operator's tree is left");
         }
     }
@@ -10953,7 +11266,7 @@ profile = "p"
         s.spawns.insert("e1".into(), sp.clone());
         // The author's tree holds uncommitted work — mid-review fixes, say.
         f.dirty();
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "t-1-review")]);
         let d = run_here(&Here {
             state: &s,
             sp: &sp,
@@ -10975,7 +11288,11 @@ profile = "p"
             "{}",
             d.text
         );
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"], "{calls:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["agent.get p1", "pane.close p1"],
+            "{calls:?}"
+        );
         assert!(f.wt.exists(), "the author's tree is the author's");
     }
 
@@ -11044,7 +11361,7 @@ profile = "p"
             done.text
         );
         assert!(f.wt.exists());
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
         // No pane id at all: refused before any call.
         let mut s = s;
         s.agents.get_mut(id).unwrap().pane = None;
@@ -11147,7 +11464,7 @@ profile = "p"
         let d = run_here(&here(&s, sock)).await;
         assert!(d.ok, "{}", d.text);
         assert!(!f.wt.exists());
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[test]
@@ -11203,16 +11520,14 @@ profile = "p"
         let (mut s, _) = spawned_in(&f, old);
         marked_replaced(&mut s, "agent:h/s/dv-2");
         add_up(&mut s, new, f.wt());
+        s.agents.get_mut(new).unwrap().pane = Some("p2".into());
         s.first_cwd.insert(new.into(), f.wt().into());
-        let (sock, calls) = herdr_replying(
-            f.co.parent().unwrap(),
-            r#"{"id":"fleet","result":{"agent":{"name":"dv","workspace_id":"w9"}}}"#,
-        );
+        let (sock, calls) = herdr_holders(f.co.parent().unwrap(), &[("p1", "dv"), ("p2", "t-1")]);
         let d = retire_unrecorded(&f, &s, new, &sock).await;
         assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
         assert!(!f.wt.exists(), "{}", d.text);
         assert!(
-            calls.lock().unwrap().iter().any(|c| c == "pane.close"),
+            calls.lock().unwrap().iter().any(|c| c == "pane.close p2"),
             "{calls:?}"
         );
         // Not superseded: the same agent, still the current incarnation, refuses.

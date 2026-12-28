@@ -5,10 +5,19 @@
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
 
+/// The moves, and no other: `App` or `Kept` to `Board` (`show`); `Board` to `Kept` (`leave`);
+/// `Kept` to `Board` (`back`); `Kept` to `App` (`release`, when the forwarder is dropped).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Place {
+    /// The app's page, with no board behind it.
     #[default]
     App,
+    /// The app's page over a board that is kept: its forwarder and what the web view holds of it
+    /// are as they were, and `at` is where it was left.
+    Kept {
+        origin: String,
+        at: String,
+    },
     Board {
         origin: String,
     },
@@ -35,15 +44,58 @@ impl Way {
         self.turn += 1;
     }
 
-    /// To the app's page.
-    pub fn leave(&mut self) {
+    /// To the app's page, from a board that was at `at`; it is kept. Not one that was still at its
+    /// launch address: it never got the launch's cookie, so it is opened anew.
+    pub fn leave(&mut self, at: Option<String>) {
         self.cancel();
-        self.place = Place::App;
+        if let Place::Board { origin } = &self.place {
+            let root = format!("{origin}/");
+            let launching = format!("{root}__launch");
+            self.place = match at {
+                Some(at) if at.starts_with(&launching) => Place::App,
+                at => Place::Kept {
+                    at: at.filter(|at| at.starts_with(&root)).unwrap_or(root),
+                    origin: origin.clone(),
+                },
+            };
+        }
+    }
+
+    /// The kept board's forwarder is dropped: there is nothing to go back to.
+    pub fn release(&mut self) {
+        if matches!(self.place, Place::Kept { .. }) {
+            self.place = Place::App;
+        }
+    }
+
+    /// From the app's page back to the kept board, if the call still holds: where to load.
+    pub fn back(&mut self, turn: Turn) -> Option<String> {
+        if !self.holds(turn) {
+            return None;
+        }
+        let Place::Kept { origin, at } = &self.place else {
+            return None;
+        };
+        let at = at.clone();
+        self.place = Place::Board {
+            origin: origin.clone(),
+        };
+        Some(at)
+    }
+
+    /// Whether the board the call `turn` showed is still the one up, so that an answer it left
+    /// waiting may act. Not once anything else was asked, or the board was left.
+    pub fn still_up(&self, turn: Turn) -> bool {
+        turn.0 == self.turn && matches!(self.place, Place::Board { .. })
+    }
+
+    pub fn kept(&self) -> bool {
+        matches!(self.place, Place::Kept { .. })
     }
 
     /// Whether the call may still go on: it is the newest, and no board has been shown.
     pub fn holds(&self, turn: Turn) -> bool {
-        turn.0 == self.turn && self.place == Place::App
+        turn.0 == self.turn && !matches!(self.place, Place::Board { .. })
     }
 
     /// From the app's page to the board, if the call still holds.
@@ -58,7 +110,7 @@ impl Way {
     /// The origin of the board that is shown.
     pub fn board(&self) -> Option<&str> {
         match &self.place {
-            Place::App => None,
+            Place::App | Place::Kept { .. } => None,
             Place::Board { origin } => Some(origin),
         }
     }
@@ -96,6 +148,7 @@ pub async fn switch<F, E>(
     if !lock(way).holds(turn) {
         return Err(stale);
     }
+    lock(way).release();
     *open = None;
     let (made, origin) = make.await?;
     if !lock(way).show(turn, origin) {
@@ -103,7 +156,9 @@ pub async fn switch<F, E>(
     }
     let gone = go(&made);
     if gone.is_err() {
-        lock(way).leave();
+        let mut way = lock(way);
+        way.leave(None);
+        way.release();
     }
     *open = Some(made);
     gone
@@ -163,6 +218,42 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[test]
+    fn a_late_answer_acts_only_while_the_board_of_its_way_back_is_up() {
+        let mut way = Way::default();
+        let turn = way.ask();
+        assert!(way.show(turn, "http://127.0.0.1:1".into()));
+        let again = |way: &mut Way| {
+            way.leave(Some("http://127.0.0.1:1/goals".into()));
+            let turn = way.ask();
+            assert!(way.back(turn).is_some());
+            assert!(way.still_up(turn));
+            turn
+        };
+
+        // A newer call.
+        let back = again(&mut way);
+        way.ask();
+        assert!(!way.still_up(back));
+
+        // The list.
+        let back = again(&mut way);
+        way.leave(None);
+        assert!(!way.still_up(back));
+
+        // The list, then the same hub again: A, the list, A.
+        let first = again(&mut way);
+        let second = again(&mut way);
+        assert!(!way.still_up(first) && way.still_up(second));
+
+        // Another hub.
+        way.leave(None);
+        way.release();
+        let other = way.ask();
+        assert!(way.show(other, "http://127.0.0.1:2".into()));
+        assert!(!way.still_up(second) && way.still_up(other));
     }
 
     #[tokio::test]
@@ -226,5 +317,31 @@ mod tests {
         assert_eq!(one.await.unwrap(), Err("stale"));
         assert!(lock(&app.shown).is_empty());
         assert_eq!(lock(&app.way).board(), None);
+    }
+
+    #[test]
+    fn a_board_left_for_the_list_is_gone_back_to_where_it_was_until_it_is_released() {
+        let mut way = Way::default();
+        let turn = way.ask();
+        assert!(way.show(turn, "http://127.0.0.1:1".to_owned()));
+        way.leave(Some("http://127.0.0.1:1/#tasks".to_owned()));
+        assert!(way.kept() && way.board().is_none());
+        let stale = way.ask();
+        let turn = way.ask();
+        assert_eq!(way.back(stale), None);
+        assert_eq!(way.back(turn).as_deref(), Some("http://127.0.0.1:1/#tasks"));
+        assert_eq!(way.board(), Some("http://127.0.0.1:1"));
+        // From elsewhere than the board's own origin: its first page.
+        way.leave(Some("http://127.0.0.1:2/".to_owned()));
+        let turn = way.ask();
+        assert_eq!(way.back(turn).as_deref(), Some("http://127.0.0.1:1/"));
+        way.leave(None);
+        way.release();
+        let turn = way.ask();
+        assert_eq!(way.back(turn), None);
+        // Left before the launch ended: nothing to go back to.
+        assert!(way.show(turn, "http://127.0.0.1:1".to_owned()));
+        way.leave(Some("http://127.0.0.1:1/__launch?k=0".to_owned()));
+        assert!(!way.kept());
     }
 }

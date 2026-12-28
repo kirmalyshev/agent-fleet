@@ -426,7 +426,11 @@ agent-fleet repo add team/app ~/code/app --forge gitlab --url https://git.exampl
 `origin` that is not on GitHub. It writes `[forge."team/app"]`, names a token's file of its own
 under the config folder, and asks the server at once, as `doctor` does. The token is never typed
 into the fleet: it prints the command that writes the file, for your own terminal and not an
-agent's chat. An entry that is there is not written over.
+agent's chat. An entry that is there is not written over; `required_jobs` alone is added to one that
+has none.
+
+`agent-fleet setup` takes `--forge`, `--url` and `--required-job` too, asks for the first two on a
+terminal, and ends by saying what still stands between the fleet and the server.
 
 A Developer's token on GitLab merges only if the main branch lets Developers push, which opens it to
 every Developer of the project; a Maintainer's works with the usual protection, and can also change
@@ -576,7 +580,9 @@ the agent; an instance that cannot be read keeps it, and is named.
 These cover the connected repositories, the checkouts the host reports, and the one you are in.
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
-of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
+of that branch (commits added on GitHub after the last push) is finished too. After a `git fetch` that
+failed, only a PR proves a branch finished: what was last heard of `origin` is no proof that the work
+is there still. A branch with an open
 PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
 (`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
 and one line says so; the next `clean` that gets the list takes them. The same holds for a

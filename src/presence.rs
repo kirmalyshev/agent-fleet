@@ -10,14 +10,23 @@ use serde::{Deserialize, Serialize};
 use crate::event::AgentState;
 use crate::state::{Agent, State, Usage};
 
-/// Since when `old` rests or does what it does, once it is seen in `state` at `at`: `idle` and
-/// `done` are one rest (#2838), so a change between them keeps its start.
+/// `idle` and `done`: the agent stands, whichever word its program says.
+pub(crate) fn at_rest(state: AgentState) -> bool {
+    matches!(state, AgentState::Idle | AgentState::Done)
+}
+
+/// Whether a change from `old` to `new` begins a new stretch. `idle` and `done` are one rest
+/// (#2838, #2858): a change between them keeps the start, what was told of it and its ladder.
+pub(crate) fn new_stretch(old: AgentState, new: AgentState) -> bool {
+    old != new && !(at_rest(old) && at_rest(new))
+}
+
+/// Since when `old` rests or does what it does, once it is seen in `state` at `at`.
 fn since_after(old: &Agent, state: AgentState, at: DateTime<Utc>) -> DateTime<Utc> {
-    let rest = |s| matches!(s, AgentState::Idle | AgentState::Done);
-    if old.state == state || rest(old.state) && rest(state) {
-        old.since
-    } else {
+    if new_stretch(old.state, state) {
         at
+    } else {
+        old.since
     }
 }
 

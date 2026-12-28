@@ -1872,7 +1872,7 @@ mod tests {
             std::slice::from_ref(answer),
             "the same answer, not a second run's"
         );
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[tokio::test]
@@ -1921,7 +1921,7 @@ mod tests {
             "{:?}",
             view.state.retires[&id]
         );
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
     }
 
     #[tokio::test]
@@ -2123,7 +2123,7 @@ mod tests {
         let view = host.view().unwrap();
         let closed = view.state.retires[&rid].closed().map(|c| c.0);
         assert_eq!(closed, Some(RetireOutcome::Retired));
-        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
         assert!(!f.wt.exists());
     }
 
