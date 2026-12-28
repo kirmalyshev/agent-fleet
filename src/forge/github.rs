@@ -45,14 +45,15 @@ pub(super) fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
     })
 }
 
-/// `gh pr list` of every pull request whose source is `branch`, closed and merged too.
+/// `gh pr list` of every pull request whose source is `branch` of `repo` itself, closed and
+/// merged too. `--head` matches the name alone, so a fork's are left out: anybody opens one.
 pub(super) fn pulls_of_branch(
     bin: &str,
     repo: &str,
     branch: &str,
     limit: Duration,
 ) -> Result<Vec<super::BranchPull>> {
-    let fields = "number,url,headRefOid,state";
+    let fields = "number,url,headRefOid,state,isCrossRepository";
     let args = [
         "pr", "list", "-R", repo, "--head", branch, "--state", "all", "--json", fields,
     ];
@@ -60,6 +61,7 @@ pub(super) fn pulls_of_branch(
     let found: Vec<Value> = serde_json::from_str(&said).context("gh pr list: bad JSON")?;
     found
         .iter()
+        .filter(|p| p["isCrossRepository"] == false)
         .map(|p| {
             Ok(super::BranchPull {
                 number: p["number"].as_u64().context("gh listed no number")?,

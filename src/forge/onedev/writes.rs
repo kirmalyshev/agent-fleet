@@ -84,6 +84,7 @@ impl Server {
             .transpose()
     }
 
+    /// The open pull request whose source is `branch` of the repository itself.
     pub async fn open_of_branch(&self, branch: &str) -> Result<Option<Opened>> {
         let (_, user) = self.user().await?;
         let project = self.project_id(&user).await?;

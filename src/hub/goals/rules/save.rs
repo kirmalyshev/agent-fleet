@@ -253,11 +253,6 @@ fn keeps_the_machines(machine: &Path, checkout: &Path, after: &str) -> Result<()
         format!("{brief:?} {review:?} {:?} {:?}", c.profiles, c.rules)
     };
     let dir = checkout.join(".agent-fleet");
-    eprintln!(
-        "DBG {alone:?}\n{}\n{}",
-        said(machine, &before),
-        said(&dir, &cfg)
-    );
     if alone.is_some() || said(machine, &before) != said(&dir, &cfg) {
         bail!(why);
     }

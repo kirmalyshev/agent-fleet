@@ -274,3 +274,21 @@ fn a_stricter_mode_is_written_here_at_the_press_and_a_looser_one_is_not() {
         assert_eq!(said.contains(&section), written, "{mode}: {said}");
     }
 }
+
+#[test]
+fn a_forks_pull_request_of_the_same_branch_name_is_not_ours() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    let listed = r#"[{"number":9,"url":"u9","headRefOid":"b","state":"OPEN","isCrossRepository":true},
+        {"number":7,"url":"u7","headRefOid":"a","state":"CLOSED","isCrossRepository":false}]"#;
+    std::fs::write(&gh, format!("#!/bin/sh\ncat <<'END'\n{listed}\nEND\n")).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let server = GitHub {
+        gh: gh.to_str().unwrap().to_string(),
+        slug: SLUG.to_string(),
+    };
+    let found = server.pulls(BRANCH, Duration::from_secs(30)).unwrap();
+    let numbers: Vec<_> = found.iter().map(|p| (p.number, p.open)).collect();
+    assert_eq!(numbers, [(7, false)]);
+}
