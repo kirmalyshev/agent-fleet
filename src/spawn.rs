@@ -128,28 +128,6 @@ struct Done {
     branch: Option<String>,
 }
 
-/// Where to fetch `slug` from: GitHub over the transport `origin` uses (ssh or https).
-/// Where the head of a pull request of `slug` is fetched from in a checkout of `repo` whose
-/// `origin` is `origin`: the spawn of its reviewer fetches it from there, and the retire that
-/// proves that reviewer's tree asks there (#2830).
-pub(crate) fn pr_remote(origin: &str, repo: &str, slug: &str) -> String {
-    if slug.eq_ignore_ascii_case(repo) {
-        "origin".to_string()
-    } else {
-        fetch_remote(origin.trim(), slug)
-    }
-}
-
-fn fetch_remote(origin: &str, slug: &str) -> String {
-    if origin.starts_with("git@github.com:") {
-        format!("git@github.com:{slug}.git")
-    } else if origin.starts_with("ssh://git@github.com/") {
-        format!("ssh://git@github.com/{slug}.git")
-    } else {
-        format!("https://github.com/{slug}.git")
-    }
-}
-
 async fn worktree_create(
     host: &Host,
     checkout: &Path,
@@ -857,7 +835,7 @@ async fn run_spawn(
             let origin = git(&checkout, &["remote", "get-url", "origin"])
                 .await
                 .unwrap_or_default();
-            let remote = pr_remote(&origin, &r.repo, slug);
+            let remote = crate::forge::pr_remote(&origin, &r.repo, slug);
             let head = crate::forge::pr_ref(slug, *pr);
             git(&checkout, &["fetch", "-q", &remote, &head])
                 .await
@@ -3246,24 +3224,6 @@ pub(crate) mod tests {
         assert!(b.starts_with("do it\n\n"));
         assert!(b.contains("AGENT_FLEET_AGENT=w-1 AGENT_FLEET_PROJECT=proj"));
         assert_eq!(super::shellless_brief("do it", &[]), "do it");
-    }
-
-    #[test]
-    fn a_cross_repository_fetch_uses_the_transport_of_origin() {
-        use super::fetch_remote;
-        assert_eq!(
-            fetch_remote("git@github.com:o/a.git", "o/b"),
-            "git@github.com:o/b.git"
-        );
-        assert_eq!(
-            fetch_remote("ssh://git@github.com/o/a", "o/b"),
-            "ssh://git@github.com/o/b.git"
-        );
-        assert_eq!(
-            fetch_remote("https://github.com/o/a", "o/b"),
-            "https://github.com/o/b.git"
-        );
-        assert_eq!(fetch_remote("", "o/b"), "https://github.com/o/b.git");
     }
 
     #[test]

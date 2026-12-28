@@ -241,7 +241,7 @@ fn heads_reviewed_elsewhere(sp: &crate::state::Spawn, tree: &Path, sha: &str) ->
         return false;
     }
     let origin = git(tree, &["remote", "get-url", "origin"]).unwrap_or_default();
-    let remote = crate::spawn::pr_remote(&origin, &sp.request.repo, &slug);
+    let remote = crate::forge::pr_remote(&origin, &sp.request.repo, &slug);
     advertises(tree, &remote, &[&crate::forge::pr_ref(&slug, pr)], sha)
 }
 
@@ -8518,11 +8518,11 @@ profile = "p"
     #[test]
     fn a_reviewers_head_of_another_repository_is_proved_by_the_recorded_pr_alone() {
         assert_eq!(
-            crate::spawn::pr_remote("git@github.com:o/r.git", "o/r", "O/R"),
+            crate::forge::pr_remote("git@github.com:o/r.git", "o/r", "O/R"),
             "origin"
         );
         assert_eq!(
-            crate::spawn::pr_remote("git@github.com:o/r.git\n", "o/r", "other/lib"),
+            crate::forge::pr_remote("git@github.com:o/r.git\n", "o/r", "other/lib"),
             "git@github.com:other/lib.git"
         );
         let f = fx();
