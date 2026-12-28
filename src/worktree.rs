@@ -1071,6 +1071,32 @@ fn why_finished(dir: &Path, of: &Listed, base: &str, b: &str, tip: &str) -> Opti
     finished(of, b, tip, in_main, pushed, behind)
 }
 
+/// Fetches `origin`, noting a failure. True when there is one and it did not answer: what was
+/// last heard of it proves nothing is there still (#2851).
+fn fetch(dir: &Path, notes: &mut Vec<String>) -> bool {
+    if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_some() {
+        return false;
+    }
+    notes.push("fetch failed, origin may be stale".into());
+    let unheard = git(dir, &["remote", "get-url", "origin"]).is_some();
+    if unheard {
+        notes.push("no branch is deleted as pushed or in main until a fetch answers".into());
+    }
+    unheard
+}
+
+/// [`why_finished`] in a scan: with `origin` unheard only a pull request proves a branch done.
+fn why_scanned(
+    dir: &Path,
+    of: &Listed,
+    base: &str,
+    b: &str,
+    tip: &str,
+    unheard: bool,
+) -> Option<&'static str> {
+    why_finished(dir, of, base, b, tip).filter(|&r| !unheard || r == "pr")
+}
+
 /// `dev clean`'s delete for the one branch `b` of `dir`: only while it is at `tip`, finished by
 /// the same rule, not the default branch and in no worktree. The line said, or why it is kept.
 pub(crate) fn delete_if_finished(
@@ -1101,24 +1127,14 @@ async fn scan(
     groups: &Procs,
 ) -> Result<Scan> {
     let mut notes = Vec::new();
-    let fetched = git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT);
-    // What this repository last heard of `origin` proves nothing is there still.
-    let unheard = fetched.is_none() && git(dir, &["remote", "get-url", "origin"]).is_some();
-    if fetched.is_none() {
-        notes.push("fetch failed, origin may be stale".into());
-    }
-    if unheard {
-        notes.push("no branch is deleted as pushed or in main until a fetch answers".into());
-    }
+    let unheard = fetch(dir, &mut notes);
     let Judging { of, base, default } = judging(slug, dir);
     notes.extend(of.note.clone());
     let prs = &of.prs;
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };
-    let why = |b: &str, tip: &str| {
-        why_finished(dir, &of, &base, b, tip).filter(|&r| !unheard || r == "pr")
-    };
+    let why = |b: &str, tip: &str| why_scanned(dir, &of, &base, b, tip, unheard);
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
         let Judged {
@@ -2833,18 +2849,27 @@ mod tests {
         ] {
             git(&repo, args).unwrap();
         }
-        let deleted = || async {
-            let none = Procs::default();
-            let sc = scan("o/r", &repo, None, "h", &repo, None, &none).await;
-            let sc = sc.unwrap();
-            let names: Vec<String> = sc.delete.into_iter().map(|(b, ..)| b).collect();
-            (names, sc.notes.join("; "))
+        let tip = git(&repo, &["rev-parse", "done"]).unwrap();
+        let merged = Pr {
+            tip: tip.clone(),
+            branch: "done".into(),
+            state: "MERGED".into(),
+            number: 1,
         };
-        assert_eq!(deleted().await.0, ["done"]);
+        let judged = |prs: Vec<Pr>| {
+            let mut notes = Vec::new();
+            let unheard = fetch(&repo, &mut notes);
+            let (open, note) = (Open::Known(Vec::new()), None);
+            let of = Listed { prs, open, note };
+            let why = why_scanned(&repo, &of, "origin/main", "done", &tip, unheard);
+            (why, notes.join("; "))
+        };
+        assert_eq!(judged(Vec::new()).0, Some("in main"));
         std::fs::rename(&origin, dir.path().join("away.git")).unwrap();
-        let (names, notes) = deleted().await;
-        assert!(names.is_empty(), "{names:?}");
+        let (why, notes) = judged(Vec::new());
+        assert_eq!(why, None);
         assert!(notes.contains("until a fetch answers"), "{notes}");
+        assert_eq!(judged(vec![merged]).0, Some("pr"));
     }
 
     /// Every time the idle rule reads in `tree`, ten days old.

@@ -437,7 +437,7 @@ fn a_server_at_the_root_stays_on_any_doubt() {
         (
             "it started after the retire",
             |f| f.procs.0.get_mut(&10).unwrap().started = Some(hours(2)),
-            "within that agent's life",
+            "since the server started",
         ),
         (
             "the agent was not up when the retire was asked",
