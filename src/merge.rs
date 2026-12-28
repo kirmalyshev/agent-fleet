@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
+use crate::fleet_config::ReviewAsks;
 use crate::fleet_config::layers::{self, Under};
 // In `git`: what a host asks of them too.
 pub(crate) use crate::git::gate_running;
@@ -29,6 +30,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 mod gate_trees;
 mod labels;
 mod mode;
+mod readers;
 pub(crate) use mode::no_card_here;
 pub(crate) use mode::nothing_could_prove;
 mod old_runs;
@@ -391,6 +393,7 @@ fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
     let mut c: Config = keys.try_into()?;
     c.gate_inherited = inherits_the_gate(&found);
     c.under = under;
+    c.review = ReviewAsks::of(src)?;
     Ok(c)
 }
 
@@ -414,6 +417,7 @@ pub(crate) fn of_base(src: &str, machine: &Config) -> Result<Config> {
     );
     let mut c: Config = keys.try_into()?;
     c.gate_inherited = inherits_the_gate(&found);
+    c.review = machine.review.and(&ReviewAsks::of(src)?);
     Ok(c)
 }
 
@@ -2720,6 +2724,7 @@ case "$*" in
     [ -f $d/super_err ] && {{ cat $d/super_err >&2; exit 1; }}
     [ -f $d/super.toml ] && cat $d/super.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
+  "api --paginate repos/o/r/pulls/7/files --jq .[] | .filename"*) cat $d/paths 2>/dev/null; true ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
   "api repos/o/r/compare/"*.files*) cat $d/changed 2>/dev/null; true ;;
@@ -5102,6 +5107,42 @@ prefix = \"s-\"
         assert!(!f.calls().contains("pr merge"));
     }
 
+    /// #2823: `[review] readers` asks for posted reviews of that many agents; unset, none.
+    #[tokio::test]
+    async fn readers_asks_for_that_many_posted_reviews() {
+        let posted = |by: &[&str]| {
+            let mut state = verdict_state(H);
+            for (n, agent) in by.iter().enumerate() {
+                let e = serde_json::json!({"id": format!("p{n}"), "v": 1,
+                    "ts": "2026-12-01T00:00:00Z", "project": "p",
+                    "actor": {"kind": "agent", "id": agent}, "type": "review.posted",
+                    "data": {"repo": "o/r", "pr": 7, "sha": H, "findings": 0}});
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            state
+        };
+        let merged = async |toml: &str, by: &[&str]| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\n{toml}\n"));
+            f.put("paths", "src/auth/token.rs\n");
+            let (r, _) = f.run_review(H, None, None, Some(&posted(by))).await;
+            r.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        let (a, b) = ("agent:h/s/rv-a", "agent:h/s/rv-b");
+        assert_eq!(merged("", &[]).await, Ok(()));
+        let e = merged("readers = 2", &[a, a]).await.unwrap_err();
+        assert!(
+            e.contains("1 more posted review(s)") && e.contains(a),
+            "{e}"
+        );
+        assert_eq!(merged("readers = 2", &[a, b]).await, Ok(()));
+        let more = "one_more_for = [\"src/auth/*\"]";
+        assert!(merged(more, &[a]).await.is_err());
+        assert_eq!(merged(more, &[a, b]).await, Ok(()));
+        assert_eq!(merged("one_more_for = [\"web/*\"]", &[]).await, Ok(()));
+    }
+
     /// `state` with the operator's answer to a card of `rule` about o/r#7 at `head`.
     fn with_card(
         mut state: crate::state::State,
@@ -5154,6 +5195,96 @@ prefix = \"s-\"
                 "{step:?} {approve}: {:?} {said:?}",
                 r.err()
             );
+        }
+    }
+
+    /// #2823: the author and the lead who wrote READY are no readers; a post at a sha the head
+    /// is carried from is one; a lead names a second reviewer and its post counts while the
+    /// lead's READY stands.
+    #[tokio::test]
+    async fn who_counts_as_a_reader() {
+        let under = |n: u32| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\nreaders = {n}\n"));
+            f
+        };
+        let (a, b, dv) = ("agent:h/s/rv-a", "agent:h/s/rv-b", "agent:h/s/dv-7");
+        let post = |state: &mut crate::state::State, by: &str, sha: &str| {
+            let body = crate::event::Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                findings: 0,
+            });
+            apply_agent(state, by, body);
+        };
+        let name = |state: &mut crate::state::State, reviewer: &str| {
+            let body = crate::event::Known::ReviewerNamed(crate::event::ReviewerNamed {
+                repo: "o/r".into(),
+                pr: 7,
+                reviewer: reviewer.into(),
+            });
+            apply_agent(state, "agent:h/s/root", body);
+        };
+
+        let mut state = verdict_state(H);
+        apply_agent(&mut state, dv, tell(dv, "READY", &format!("o/r#7 {H}")));
+        apply_lead_verdict(&mut state, crate::event::Verdict::Ready, H);
+        let lead = verdict("o/r", 7, Some(&state)).unwrap().1.to_string();
+        post(&mut state, dv, H);
+        post(&mut state, &lead, H);
+        let f = under(1);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("read by nobody"), "{e}");
+        assert!(e.contains("--reviews o/r#7 --name rv7-reader1"), "{e}");
+
+        name(&mut state, a);
+        post(&mut state, a, H);
+        name(&mut state, b);
+        post(&mut state, b, H);
+        let f = under(2);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+
+        let f = under(1);
+        let co = pair(&f);
+        let (h, x) = approved_at_x(&f, &co, &|co| {
+            sh(co, &["merge", "-q", "--no-edit", "main"]);
+        });
+        let mut state = verdict_state(&h);
+        post(&mut state, a, &x);
+        let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{:?} {said:?}", r.err());
+    }
+
+    #[test]
+    fn a_repositorys_readers_do_not_lower_the_machines() {
+        let machine = machine_config_of("[review]\nreaders = 2\n", "o/r").unwrap();
+        let both = of_base("[review]\nreaders = 1\n", &machine).unwrap();
+        assert_eq!(both.review.readers, Some(2));
+    }
+
+    /// #2823: an answer on a merge card is not forgotten while the PR is open: 25 hours later a
+    /// no still holds the merge and a yes at the head still passes it.
+    #[tokio::test]
+    async fn a_merge_cards_answer_still_counts_25_hours_later() {
+        for approve in [false, true] {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put(
+                "fleet.toml",
+                &format!("{kept}[merge]\nmode = \"visible\"\n"),
+            );
+            let mut state = with_card(verdict_state(H), H, approve, "merge approval");
+            let later = serde_json::json!({"id": "a3", "v": 1, "ts": "2026-12-02T01:00:00Z",
+                "project": "p", "actor": {"kind": "agent", "id": "agent:h/s/lead"},
+                "type": "ask.raised", "data": {"question": "Another?"}});
+            state.apply(&serde_json::from_value(later).unwrap());
+            assert!(state.asks.contains_key("a1"), "the card is kept");
+            let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+            assert_eq!(r.is_ok(), approve, "{:?} {said:?}", r.err());
         }
     }
 

@@ -2196,6 +2196,12 @@ mod tests {
             .get_arguments()
             .filter_map(|a| Some(format!("--{}", a.get_long()?)))
             .collect();
+        // A hidden flag is not offered yet; once it shows, the guide has to name it.
+        let hidden: Vec<String> = setup
+            .get_arguments()
+            .filter(|a| a.is_hide_set())
+            .filter_map(|a| Some(format!("--{}", a.get_long()?)))
+            .collect();
         // The guide names a flag on its own too: each is one of setup's or of every command, and
         // none of setup's is left out.
         for span in guide.split('`').filter(|s| s.starts_with("--")) {
@@ -2207,7 +2213,10 @@ mod tests {
             assert!(known, "{flag} is no flag of setup");
         }
         // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
-        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
+        for flag in flags
+            .iter()
+            .filter(|f| *f != "--chat-skill" && !hidden.contains(f))
+        {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }
