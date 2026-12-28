@@ -130,6 +130,7 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
             goal: "goal:a".into(),
             url: url.into(),
             title: None,
+            role: Default::default(),
             removed: false,
         });
         l.say(LEAD, linked, None);
