@@ -52,11 +52,13 @@ function Models({rules}: {rules: Rules}) {
 
 type Line = Rules['rows'][number] & {id: string};
 
+const hasWhen = ({writes, mode}: Rules) => writes || !!mode;
+
 /** `writes` is the switch: off, the screen says what holds and offers no press. */
 function When({rules}: {rules: Rules}) {
   const {writes, mode} = rules;
   const [chosen, setChosen] = useState<string>();
-  if (!writes && !mode) return null;
+  if (!hasWhen(rules)) return null;
   const value = chosen ?? mode?.word ?? '';
   return (
     <VStack gap={2}>
@@ -163,13 +165,16 @@ export function RepoRules({project, token}: {project: string; token: string}) {
         <>
           <Asked rules={rules} />
           {/* Drawn beside the merge choice on a wide screen, and last on a phone. */}
-          {!isMobile && rules.models ? (
+          {!isMobile && rules.models && hasWhen(rules) ? (
             <Grid columns={2} gap={4} align="start">
               <When rules={rules} />
               <Models rules={rules} />
             </Grid>
           ) : (
-            <When rules={rules} />
+            <>
+              <When rules={rules} />
+              {!isMobile && <Models rules={rules} />}
+            </>
           )}
           <Who rules={rules} />
           {isMobile && <Models rules={rules} />}

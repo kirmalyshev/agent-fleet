@@ -187,6 +187,16 @@ test('the rules of a repository list the models by role, last on a phone', async
   }
 });
 
+test('with no merge choice to stand beside, the models take the whole width', () => {
+  rules = {project: 'storefront', rows: [{decision: 'What a user sees', who: 'You', source: 'Default'}], models: [{role: 'Project lead', model: 'Opus'}], writes: false};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    const value = (await tab.getByText('Opus', {exact: true}).boundingBox())!;
+    assert.ok(value.x + value.width > COMPUTER.viewport!.width * 0.75, `${value.x}`);
+    await fits(tab);
+  });
+});
+
 test('rules the hub cannot read say the hub’s reason', () => {
   rules = undefined;
   return open('#tab=goals&token=good', COMPUTER, async tab => {
