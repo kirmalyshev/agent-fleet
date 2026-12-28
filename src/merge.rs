@@ -3533,6 +3533,7 @@ esac
             crate::event::SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: name.clone(),
                 agent,
                 host: "h".into(),

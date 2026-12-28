@@ -607,6 +607,7 @@ mod tests {
             crate::event::SpawnRequested {
                 class: None,
                 estimate: None,
+                role: None,
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),

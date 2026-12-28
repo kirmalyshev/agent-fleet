@@ -3605,6 +3605,7 @@ pub(crate) mod tests {
         let req = |_id: &str| SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "a".into(),
             agent: "agent:h/s/a".into(),
@@ -3908,6 +3909,7 @@ profile = "devin"
         SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "dv-7".into(),
             agent: "agent:h/s/dv-7".into(),

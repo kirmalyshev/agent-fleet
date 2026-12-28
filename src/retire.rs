@@ -11048,6 +11048,7 @@ profile = "p"
                 crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     expect: None,
                     name: "t-1".into(),
                     agent: agent.clone(),
@@ -11121,6 +11122,7 @@ profile = "p"
                     crate::event::SpawnRequested {
                         class: None,
                         estimate: None,
+                        role: None,
                         expect: None,
                         name: "t-rv7-01234567".into(),
                         agent: agent.clone(),
@@ -11187,6 +11189,7 @@ profile = "p"
                 crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     expect: None,
                     name: name.into(),
                     agent: agent.clone(),
@@ -11337,6 +11340,7 @@ profile = "p"
         let req = |wt: Option<String>| crate::event::SpawnRequested {
             class: None,
             estimate: None,
+            role: None,
             expect: None,
             name: "dv-9".into(),
             agent: "agent:h/s/dv-9".into(),
@@ -11459,6 +11463,7 @@ profile = "p"
                     crate::event::SpawnRequested {
                         class: None,
                         estimate: None,
+                        role: None,
                         expect: None,
                         name: "dv-9".into(),
                         agent: "agent:h/s/dv-9".into(),
@@ -11513,6 +11518,7 @@ profile = "p"
                 crate::event::SpawnRequested {
                     class: None,
                     estimate: None,
+                    role: None,
                     expect: None,
                     name: "dv-9".into(),
                     agent: "agent:h/s/dv-9".into(),

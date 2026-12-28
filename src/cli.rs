@@ -785,8 +785,8 @@ pub(crate) enum Cmd {
         /// Skip the rules and use this profile.
         #[arg(long)]
         profile: Option<String>,
-        /// What the agent is started as, for `[roles]` [default: by its level; with `--reviews`
-        /// reader].
+        /// The role whose model it takes, with `[classes]` in fleet.toml; its level and its
+        /// brief stay as they are [default: by its level; with `--reviews` reader].
         #[arg(long, value_enum)]
         role: Option<crate::fleet_config::Role>,
         /// How hard an implementer's work is: with `[classes]`, the class of its model

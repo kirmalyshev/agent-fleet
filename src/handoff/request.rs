@@ -443,6 +443,7 @@ pub fn handoff_request(
     Ok(SpawnRequested {
         class: None,
         estimate: None,
+        role: None,
         expect: old.expect,
         name: name.clone(),
         agent,
