@@ -18,7 +18,8 @@ import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {FirstSteps} from '../FirstSteps.tsx';
 import {GOAL_PATHS, hasGoals, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
-import {ago, brief, day, goalAddress, headed, matches, plural, route, short} from '../goalsView.ts';
+import {ago, brief, day, goalAddress, headed, matches, plural, route, rulesAddress, short} from '../goalsView.ts';
+import {RepoRules} from './Rules.tsx';
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
 import {openStartNew, TitleStart} from '../StartNew.tsx';
@@ -717,6 +718,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
           project={goal.project}
           end={
             <HStack gap={2}>
+              {goal.rules && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Rules" href={rulesAddress(goal.project)} />}
               {(goal.phase === 'open' || goal.phase === 'closing') && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Reword" onClick={() => setReword(true)} />}
               {goal.versions > 1 && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="History" href={`${goalAddress(id)}/history`} />}
               <ChangeGoal goal={goal} projects={board.goals!.projects.map(p => p.name)} token={token} />
@@ -799,6 +801,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
+  if (to.page === 'rules') return <RepoRules key={to.project} project={to.project} token={token} />;
   if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
   if (to.page === 'notes') return <NotesPage token={token} />;
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;

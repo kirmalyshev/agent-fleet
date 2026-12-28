@@ -118,6 +118,9 @@ pub struct Hub {
     instance: Option<String>,
     /// The machine's `[tells] quiet_to_leads`, read when the hub starts.
     quiet_tells: bool,
+    /// The machine's settings folder, and what was last read there for the Rules screens.
+    machine_dir: Option<PathBuf>,
+    rules_read: goals::rules::Readings,
     /// The decisions of the log (#2191); `None` while they are being read.
     book: book::ReadingBook,
     /// Commits what the writes leave waiting (#2649); `None`: each write commits itself.
@@ -411,6 +414,8 @@ impl Hub {
             pane_tokens: None,
             instance: None,
             quiet_tells: false,
+            machine_dir: None,
+            rules_read: Default::default(),
             pane_message_field: false,
         })
     }
@@ -2671,6 +2676,7 @@ pub async fn serve(
         Err(e) => eprintln!("agent-fleet hub: [prices]: {e:#}; going by the repository's"),
     }
     hub.quiet_tells = crate::fleet_config::tells_quiet(config_dir.as_deref());
+    hub.machine_dir = config_dir.clone();
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2915,6 +2921,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/rules", get(goals::rules::get_rules))
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))

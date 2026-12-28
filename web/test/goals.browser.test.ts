@@ -9,8 +9,10 @@ import {fakeHub, overflow, widen} from './harness.ts';
 
 let board: Board = withGoals();
 let page: unknown = goalPage();
+let rules: unknown;
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
+  if (path === '/board/goals/rules') return rules;
   if (path === '/board/goals/goal') return query?.get('id') === CHECKOUT ? page : undefined;
   if (path === '/board/panes') return {panes: [{agent: agent('checkout-lead'), role: 'domain-lead', domain: 'storefront', host: 'studio', life: '1', state: 'working'}]};
 });
@@ -140,6 +142,28 @@ test('a question between the leads says where it stands', () => {
     await tab.getByRole('button', {name: 'Answer it yourself'}).first().click();
     await tab.getByText('Goes to checkout-lead, who asked. shop-lead is told, so the question is closed for it.').waitFor();
     await fits(tab);
+  });
+});
+
+test('the rules of a repository offer no press while the switch is off, and each of them with it on', () => {
+  const rows = [{decision: 'Money, new keys and access', who: 'You', source: 'Built in'}, {decision: 'What a user sees', who: 'You', source: 'Repository'}];
+  rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, asked: 'leads', rows, writes: false};
+  return open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+    await tab.getByRole('heading', {name: 'Rules of storefront'}).waitFor();
+    for (const words of ['The repository asks for “Leads decide”.', 'Ask me about what a user sees', 'Set in: Your settings', 'cannot be changed']) await tab.getByText(words).first().waitFor();
+    assert.equal(await tab.getByRole('radio', {checked: true}).count(), 1);
+    assert.equal(await tab.getByRole('radio').first().isDisabled(), true);
+    assert.equal(await tab.getByRole('button', {name: /^(Change|Save|Allow it|Keep mine)$/}).count(), 0);
+    await fits(tab);
+    rules = {project: 'storefront', rows, writes: false};
+    await tab.clock.runFor(11_000);
+    await tab.getByRole('heading', {name: 'When a pull request is ready'}).waitFor({state: 'detached'});
+    rules = {project: 'storefront', asked: 'leads', rows, writes: true};
+    await tab.clock.runFor(11_000);
+    for (const name of ['Change', 'Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
+    assert.equal(await tab.getByRole('radio', {checked: true}).count(), 0);
+    assert.equal(await tab.getByRole('radio').count(), 4);
   });
 });
 

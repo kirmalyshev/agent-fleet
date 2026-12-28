@@ -24,6 +24,7 @@ use crate::tell::MailState;
 
 pub(super) mod decisions;
 pub(super) mod press;
+pub(super) mod rules;
 
 #[derive(Serialize)]
 pub(super) struct GoalsBoard {
@@ -650,6 +651,9 @@ pub(super) struct GoalPage {
     closing: Option<PageClosing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<PageChange>,
+    /// Whether there is a Rules screen: the project's repository is connected on the hub.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    rules: bool,
     #[serde(rename = "forYou")]
     for_you: Vec<ForYou>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1253,6 +1257,7 @@ pub(super) fn page(
         between,
         decided: decided_by_leads,
         writes: crate::writers::WRITERS_ON,
+        rules: false,
         decisions_all: decided.as_ref().map(|d| d.1),
         decisions: decided.map(|d| d.0),
     })
@@ -1350,6 +1355,8 @@ impl Hub {
     pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
         let mut page = page(&self.state, id, self.book.get(), now)?;
         page.decisions_failed = self.book.failure();
+        let dir = self.machine_dir.as_deref();
+        page.rules = dir.is_some_and(|d| rules::connected(d, &page.project).is_some());
         Some(page)
     }
 }

@@ -1,10 +1,11 @@
 // The Goals tab's own reading of its address and of times. No DOM here.
 
 /** What `#goals/<card>` shows. */
-export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string} | {page: 'notes'};
+export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string} | {page: 'notes'} | {page: 'rules'; project: string};
 export function route(card: string | null): Route {
   if (card === 'leads') return {page: 'leads'};
   if (card === 'notes') return {page: 'notes'};
+  if (card?.startsWith('rules/')) return {page: 'rules', project: card.slice('rules/'.length)};
   if (card?.startsWith('none/')) return {page: 'none', project: card.slice('none/'.length)};
   if (card?.startsWith('decisions/')) return {page: 'decisions', project: card.slice('decisions/'.length)};
   if (!card?.startsWith('goal:')) return {page: 'projects'};
@@ -14,6 +15,8 @@ export function route(card: string | null): Route {
 export const goalAddress = (id: string) => `#goals/${id}`;
 /** The address of a project's work with no goal. */
 export const noGoalAddress = (project: string) => `#goals/none/${encodeURIComponent(project)}`;
+/** The address of the rules of a project's repository. */
+export const rulesAddress = (project: string) => `#goals/rules/${encodeURIComponent(project)}`;
 export const short = (agent: string) => agent.split('/').pop() ?? agent;
 
 /** A time in its largest unit: `25m`, `5h`, `2d`. */

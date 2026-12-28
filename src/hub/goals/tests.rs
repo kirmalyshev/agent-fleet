@@ -132,7 +132,6 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
             title: None,
             role: Default::default(),
             removed: false,
-            role: Default::default(),
         });
         l.say(LEAD, linked, None);
     }
