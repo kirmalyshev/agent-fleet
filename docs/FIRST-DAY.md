@@ -19,9 +19,35 @@ This page is for somebody who already works with Claude Code. You do not need to
 | Who | What they do |
 |---|---|
 | **You** | Set the goal, answer questions, accept the result |
-| **Coordinator** | The one you talk to. It splits the goal into tasks and decides who gets each |
-| **Lead** | Runs one line of work, such as the website, and checks what its agents made. You do not need one for a couple of small tasks |
+| **Coordinator** | The one you talk to. It splits the work into goals and tasks and decides who gets each |
+| **Lead** | Carries one goal, such as a new page, to its end: starts agents, answers them, has each change read. A repository may also have one standing lead for all its work. You do not need a lead for a couple of small tasks |
 | **Agent** | Does one task, in Claude Code or another coding program. It may use subagents of its own |
+
+A goal is what should be true in the end, in your words.
+
+## The way of a change
+
+1. An agent makes the change on a branch of its own: a copy of the work that leaves the main one
+   as it is.
+2. It opens a pull request: the change, shown on GitHub, before it goes in.
+3. The change is checked: by the repository's tests, and by a lead or another agent who reads it.
+4. It is merged: added to the main copy. The fleet merges only where the repository has a check
+   that runs by itself. Without one it does not merge, also with your yes
+   ([how to add one](GUIDE.md#give-a-repository-a-check)).
+
+## What comes to you
+
+A question a lead can settle stays with the leads: how the code is built, the size of a change,
+cleanup, starting agents. These come to you:
+
+- money, new keys and access;
+- anything published in your name;
+- customer data, and changes on the live system;
+- making a protection weaker;
+- losing work that exists nowhere else;
+- a new goal, and the end of one;
+- what your users see and what to build, unless your own rules leave it to the leads;
+- a merge or a release to your users, unless the repository's rules say who does it.
 
 ## What to prepare
 
@@ -60,18 +86,37 @@ decide. For example:
 > design. Show me the text and the page before anything is merged or published. Ask me and wait.
 
 Say the last two sentences whenever you want to see the work first. Without them, the fleet may
-merge a change into your repository after an agent's review, without asking you. If merging
-publishes your site, that puts it online.
+merge a change into your repository after an agent's review, without asking you, unless the
+repository's settings ask for your yes. If merging publishes your site, that puts it online.
 
 ### 4. Answer in the Inbox
 
 When a question needs you, it appears in **Inbox**. It often comes with answers to pick from and
 a recommendation. You do not have to watch the agents work.
 
+The leads also ask each other. A goal's page on the board shows those questions, and you can step
+in. Its **Rules** button shows who decides what for that project. The screen only shows; it
+changes nothing.
+
 ### 5. Accept the result, then give a second task
 
 Say "publish it", or say what to fix. Then give the coordinator a second task and see how the two
 run side by side.
+
+## Ask for improvements
+
+Say to the coordinator:
+
+> Look through my repository and propose improvements.
+
+Nothing of this starts by itself. The look changes nothing in your project. It is paid by your own
+subscription to Claude, Codex or another AI program.
+
+## Rules of your own
+
+Is there something the agents must always do, or never do? Write it in plain words into
+`rules.md`, the fleet's file for your own rules, in its settings folder. The program that set the
+fleet up can do this for you. Agents started from then on get it.
 
 ## An example: a site, posts and a new market
 
