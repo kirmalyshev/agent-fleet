@@ -137,6 +137,8 @@ pub(super) async fn hold(
     proven: &mut HashSet<String>,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
+    // The other thing a repository adds to the proofs, asked at the same places.
+    super::readers::hold(a, cfg, state, base, head, proven, say).await?;
     let (repo, n) = (a.repo, a.pr);
     let Some(mode) = held_to(a, cfg, head).await? else {
         return Ok(());

@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
+use crate::fleet_config::ReviewAsks;
 use crate::fleet_config::layers::{self, Under};
 // In `git`: what a host asks of them too.
 pub(crate) use crate::git::gate_running;
@@ -29,6 +30,7 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 mod gate_trees;
 mod labels;
 mod mode;
+mod readers;
 pub(crate) use mode::no_card_here;
 #[allow(unused_imports)] // `onboard` asks it (#2823).
 pub(crate) use mode::nothing_could_prove;
@@ -392,6 +394,7 @@ fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
     let mut c: Config = keys.try_into()?;
     c.gate_inherited = inherits_the_gate(&found);
     c.under = under;
+    c.review = ReviewAsks::of(src)?;
     Ok(c)
 }
 
@@ -415,6 +418,7 @@ pub(crate) fn of_base(src: &str, machine: &Config) -> Result<Config> {
     );
     let mut c: Config = keys.try_into()?;
     c.gate_inherited = inherits_the_gate(&found);
+    c.review = machine.review.and(&ReviewAsks::of(src)?);
     Ok(c)
 }
 
@@ -2721,6 +2725,7 @@ case "$*" in
     [ -f $d/super_err ] && {{ cat $d/super_err >&2; exit 1; }}
     [ -f $d/super.toml ] && cat $d/super.toml || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
+  "api --paginate repos/o/r/pulls/7/files --jq .[] | .filename"*) cat $d/paths 2>/dev/null; true ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
   "api repos/o/r/compare/"*.files*) cat $d/changed 2>/dev/null; true ;;
@@ -5101,6 +5106,42 @@ prefix = \"s-\"
             .await;
         assert!(r.is_err());
         assert!(!f.calls().contains("pr merge"));
+    }
+
+    /// #2823: `[review] readers` asks for posted reviews of that many agents; unset, none.
+    #[tokio::test]
+    async fn readers_asks_for_that_many_posted_reviews() {
+        let posted = |by: &[&str]| {
+            let mut state = verdict_state(H);
+            for (n, agent) in by.iter().enumerate() {
+                let e = serde_json::json!({"id": format!("p{n}"), "v": 1,
+                    "ts": "2026-12-01T00:00:00Z", "project": "p",
+                    "actor": {"kind": "agent", "id": agent}, "type": "review.posted",
+                    "data": {"repo": "o/r", "pr": 7, "sha": H, "findings": 0}});
+                state.apply(&serde_json::from_value(e).unwrap());
+            }
+            state
+        };
+        let merged = async |toml: &str, by: &[&str]| {
+            let f = Fake::new();
+            let kept = std::fs::read_to_string(f.dir.path().join("fleet.toml")).unwrap();
+            f.put("fleet.toml", &format!("{kept}[review]\n{toml}\n"));
+            f.put("paths", "src/auth/token.rs\n");
+            let (r, _) = f.run_review(H, None, None, Some(&posted(by))).await;
+            r.map(|_| ()).map_err(|e| format!("{e:#}"))
+        };
+        let (a, b) = ("agent:h/s/rv-a", "agent:h/s/rv-b");
+        assert_eq!(merged("", &[]).await, Ok(()));
+        let e = merged("readers = 2", &[a, a]).await.unwrap_err();
+        assert!(
+            e.contains("1 more posted review(s)") && e.contains(a),
+            "{e}"
+        );
+        assert_eq!(merged("readers = 2", &[a, b]).await, Ok(()));
+        let more = "one_more_for = [\"src/auth/*\"]";
+        assert!(merged(more, &[a]).await.is_err());
+        assert_eq!(merged(more, &[a, b]).await, Ok(()));
+        assert_eq!(merged("one_more_for = [\"web/*\"]", &[]).await, Ok(()));
     }
 
     /// `state` with the operator's answer to a card of `rule` about o/r#7 at `head`.

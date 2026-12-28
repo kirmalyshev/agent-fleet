@@ -1815,6 +1815,21 @@ A standing reviewer handed a new sha reads only the delta (`review.handoff`). A 
 cold for a PR that has a recorded review (`review.posted`) at another sha is told the same: read
 `git diff <that sha> <sha>`, or the whole where that sha is no ancestor.
 
+## What a repository adds to the check
+
+`[review]` in `fleet.toml`, read now and written by nothing yet. The machine's file and the base
+branch's both count, so a repository only adds: the larger number, both lists, both files. A PR
+never changes the rules of its own check.
+
+- `also = "<file>"`: added to the reviewer's brief, whichever brief is used.
+- `readers = N`: `agent-fleet merge` asks, on top of the lead's `READY`, for posted reviews
+  (`review.posted`) of N agents, none the PR's author nor the lead who wrote the `READY`, at the
+  head or at a sha the head is carried from. The refusal says how many are missing and who has
+  read. The fleet still starts one reviewer; the others are started by hand
+  (`agent-fleet spawn <repo> --reviews <n>`). `--skip-review` waives it as it does the review.
+- `one_more_for = ["<glob>", ...]`: one reader more where the PR changes such a path (`*` is any
+  run of characters).
+
 ## Who says yes to a merge
 
 `[merge] mode` in `fleet.toml`, per key like the rest of `[merge]`, read from the PR's base

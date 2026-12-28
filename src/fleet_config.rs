@@ -304,6 +304,9 @@ pub struct MergeConfig {
     /// older binary refuses the whole `[merge]` with it.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Filled from `[review]` of the same files, not a key of `[merge]`.
+    #[serde(skip)]
+    pub review: ReviewAsks,
 }
 
 /// Who says yes to a merge, the looser first: a stricter one compares greater.
@@ -508,6 +511,51 @@ pub struct ReviewLimits {
     /// subagents is released at READY (`review::release`).
     #[serde(default)]
     pub release: Release,
+    /// Read for [`ReviewAsks`] (#2823); nothing writes them yet.
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub also: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub readers: Option<usize>,
+    #[serde(default)]
+    #[allow(dead_code)] // read as `ReviewAsks`
+    pub one_more_for: Vec<String>,
+}
+
+/// What `[review]` adds to the check of a PR (#2823). The machine's file and the base branch's
+/// both count: a repository only adds.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReviewAsks {
+    /// A file added to the reviewer's brief.
+    pub also: Option<String>,
+    /// How many agents' posted reviews a merge asks for. Absent: none beyond today's.
+    pub readers: Option<usize>,
+    /// Paths (`*` globs) a PR touches to ask for one reader more.
+    #[serde(default)]
+    pub one_more_for: Vec<String>,
+}
+
+impl ReviewAsks {
+    /// The `[review]` of a fleet.toml's text; other keys of the table are not its concern.
+    pub fn of(src: &str) -> anyhow::Result<Self> {
+        let mut file: toml::Table = src.parse()?;
+        let Some(table) = file.remove("review") else {
+            return Ok(Self::default());
+        };
+        Ok(table.try_into()?)
+    }
+
+    /// Both together: the larger number and both lists.
+    pub fn and(&self, other: &Self) -> Self {
+        let mut one_more_for = self.one_more_for.clone();
+        one_more_for.extend(other.one_more_for.iter().cloned());
+        Self {
+            also: None,
+            readers: self.readers.max(other.readers),
+            one_more_for,
+        }
+    }
 }
 
 /// `[review] release`: what happens to the implementer's seat at READY.
