@@ -836,7 +836,9 @@ impl Hub {
     }
 
     /// The answer a lead gave was the person's to give: `decision.claimed` on it, and a tell to
-    /// the lead who decided and to the project lead. It undoes nothing by itself. `on` is
+    /// the lead who decided and to the project lead, the coordinator where both are gone. It is
+    /// a `DECIDE`: it stops work, so it rings at once, and no merge brake reads it. It undoes
+    /// nothing by itself. `on` is
     /// [`crate::writers::WRITERS_ON`].
     fn press_claim(
         &mut self,
@@ -865,12 +867,27 @@ impl Hub {
              bring them the choice as a card.",
             a.ask.question
         );
-        let mut to = vec![by];
-        to.extend(self.state.project_lead(&project).filter(|l| *l != to[0]));
+        let lead = self.state.project_lead(&project).filter(|l| *l != by);
+        let mut to: Vec<String> = [Some(by.as_str()), lead.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|a| self.state.agent_gone(a, now).is_none())
+            .map(str::to_string)
+            .collect();
+        if to.is_empty() {
+            to.push(crate::event::COORDINATOR.into());
+        }
         let claimed = Known::DecisionClaimed(Default::default());
         let mut events = vec![checked(event(&project, now, claimed, Some(&re)))?];
         for to in &to {
-            let tell = fyi(to.clone(), press, text.clone());
+            let tell = Known::MsgSent(MsgSent {
+                to: to.clone(),
+                kind: "DECIDE".into(),
+                reference: format!("{PRESS_REF}{press}"),
+                text: text.clone(),
+                closes: Vec::new(),
+                group: None,
+            });
             events.push(checked(event(&project, now, tell, None))?);
         }
         self.append_all(events)?;
