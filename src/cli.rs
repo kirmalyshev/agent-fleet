@@ -1141,6 +1141,10 @@ pub(crate) enum Cmd {
         /// With `--tokens`: input as new input, cache write and cache read.
         #[arg(long, requires = "tokens")]
         parts: bool,
+        /// Tells and tokens per merged pull request, day by day over the whole UTC days before
+        /// today: the last `--since` days, `7d` by default. Tokens are kept 90 days.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "tokens", "wakes"])]
+        per_pr: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
