@@ -710,13 +710,12 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     )
     .task(&task);
     let agent_id = agent.clone();
-    let reader = reviews
-        .is_some()
-        .then_some(crate::fleet_config::Role::Reader);
+    // At every spawn, so that no later change of a level or of a project's lead moves a count.
+    let by_level = crate::fleet_config::Role::of(d.level, reviews.is_some());
     let (recorded_class, recorded_estimate, recorded_role) = spawn::recorded(
         d.class,
         *estimate,
-        role.or(reader),
+        Some(role.unwrap_or(by_level)),
         crate::writers::WRITERS_ON,
     );
     let req = SpawnRequested {

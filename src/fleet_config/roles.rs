@@ -110,6 +110,18 @@ impl FleetConfig {
             || self.classes.values().any(|l| has(l, from) && has(l, to))
     }
 
+    /// The class a successor on `profile` records, where its predecessor's was `old`: that one
+    /// while the profile is of it, else the profile's own, or none.
+    pub fn successors_class(&self, old: Option<&str>, profile: &str) -> Option<String> {
+        let of: Vec<String> = (self.classes.iter())
+            .filter(|(_, l)| l.iter().any(|n| n == profile))
+            .map(|(c, _)| word(c))
+            .collect();
+        (of.iter().find(|c| old == Some(c.as_str())))
+            .or(of.first())
+            .cloned()
+    }
+
     /// What a repository's file, `ours`, may not say over the machine's, `theirs`: `[classes]` is
     /// the machine's alone, and a reader's class is never set lower than the machine has it.
     pub(super) fn keep_machines(&mut self, ours: &str, theirs: Option<&str>) {
@@ -229,6 +241,20 @@ mod tests {
         assert_eq!(strong.default_reviewer(), Some("reviewer"));
         let cheap = with("[classes]\nstrong = [\"big\"]\ncheap = [\"reviewer\"]\n");
         assert_eq!(cheap.default_reviewer(), None);
+    }
+
+    #[test]
+    fn a_successor_records_the_class_of_the_profile_it_takes() {
+        let cfg = FleetConfig::parse(
+            "brief = \"b.md\"\n[profiles.big]\nkind = \"claude\"\n[profiles.mid]\nkind = \"claude\"\n[profiles.odd]\nkind = \"claude\"\n[[rules]]\nprofile = \"big\"\n\
+             [classes]\nstrong = [\"big\"]\nmedium = [\"mid\", \"big\"]\n",
+        )
+        .unwrap();
+        let after = |old, to| cfg.successors_class(old, to);
+        assert_eq!(after(Some("medium"), "big").as_deref(), Some("medium"));
+        assert_eq!(after(Some("strong"), "mid").as_deref(), Some("medium"));
+        assert_eq!(after(Some("strong"), "odd"), None);
+        assert_eq!(after(None, "mid").as_deref(), Some("medium"));
     }
 
     /// The table the operator approved.
