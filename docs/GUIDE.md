@@ -608,6 +608,29 @@ keeps. A tree with uncommitted or unpushed work is never removed: `dev ls` and t
 with its size and the reason. A process whose files cannot be read (the fleet's own daemons,
 `ssh-agent`) keeps a tree only when its command line names it; the removal then logs those pids.
 
+### Give a repository a check
+
+`agent-fleet merge` merges a pull request only when something proved its head: the checks that the
+repository requires on GitHub, or a gate of its own. A repository with neither gets no merge from
+the fleet, also with your yes. Add one of the two:
+
+- **A required check on GitHub.** The repository needs a workflow that runs its tests on pull
+  requests. Then, on GitHub: Settings, Rules, Rulesets, New branch ruleset. Set it to active, take
+  the default branch as its target, turn on "Require status checks to pass" and add the job by its
+  name. GitHub offers this for public repositories, and for private ones on a paid plan.
+- **A gate of its own**, a script in the repository that builds and tests; one that fails stops the
+  merge. It runs from the default branch, in a separate copy of it, and gets the commit to judge as
+  `$1`: it merges that commit there and runs the tests. Name it in the `fleet.toml` of the machine
+  that merges:
+
+  ```toml
+  [merge.repos."owner/repo"]
+  gate = "scripts/merge-gate.sh"
+  ```
+
+A repository with merge settings of its own needs the `gate` among them: one that stands only under
+the machine's `[merge]` runs there too, but does not stand for the missing checks.
+
 ### A repository's own scripts
 
 A connected repository can hand the fleet its own scripts by their place, with no

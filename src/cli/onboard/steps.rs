@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::chat::{self, Offer};
+use super::closing;
 mod migrate;
 
 use super::last_words;
@@ -2459,6 +2460,9 @@ async fn steps(
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
     journal.begin()?;
+    if new {
+        run::note_first_end(&ctx.paths.dir, true)?;
+    }
     journal.agreed(&answers.agreed)?;
     // A step that needs a yes has asked for it above.
     journal.reached(Step::Agreed)?;
@@ -2541,6 +2545,13 @@ async fn steps(
     };
     let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
     say_limits(ctx);
+    if let Some(line) = closing::unproven(dir, &slug).await {
+        say(line);
+    }
+    let first_end = run::first_end_due(&ctx.paths.dir)?;
+    if first_end {
+        say(closing::own_rules(dir));
+    }
     if chat::seated(&ctx.paths.dir) {
         println!("{}", chat::SEATED);
     }
@@ -2579,6 +2590,10 @@ async fn steps(
     );
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
+    }
+    if first_end {
+        println!("\n{}", closing::IMPROVEMENTS);
+        run::note_first_end(&ctx.paths.dir, false)?;
     }
     // Last: a test that does not pass leaves nothing else unsaid or undone.
     let repos = fleet_config::registered(dir)?;

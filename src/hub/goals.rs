@@ -34,6 +34,8 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
+    /// The goals that wait for the person's yes, a card each in the Inbox.
+    proposed: Vec<Fresh>,
     /// The ones the person has not seen on the goals page.
     noted: Vec<decisions::NotedLine>,
     /// How many "All notes" lists.
@@ -380,6 +382,7 @@ pub(super) fn board(
     };
     let mut waiting = Vec::new();
     let mut fresh = Vec::new();
+    let mut asked_for = Vec::new();
     // Ended goals too: a question of a finished task of one is still under it, and the Inbox
     // counts it.
     for (id, g) in &state.goals {
@@ -414,8 +417,9 @@ pub(super) fn board(
                 since: w.since,
             });
         }
-        if !proposed && !g.words.persons {
-            fresh.push(Fresh {
+        if proposed || !g.words.persons {
+            let list = if proposed { &mut asked_for } else { &mut fresh };
+            list.push(Fresh {
                 id: id.clone(),
                 project: g.project.clone(),
                 text: g.words.text.clone(),
@@ -427,6 +431,7 @@ pub(super) fn board(
         }
     }
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
+    asked_for.sort_by_key(|f| std::cmp::Reverse(f.at));
     let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
     GoalsBoard {
         decisions_failed: None,
@@ -438,6 +443,7 @@ pub(super) fn board(
         counts,
         waiting,
         fresh,
+        proposed: asked_for,
         noted_all: noted.len(),
         noted,
     }
@@ -599,6 +605,12 @@ pub(super) struct GoalPage {
     counts: PageCounts,
     others: Vec<Other>,
     tasks: Vec<PageTask>,
+    /// The goal's own links (#2823), web addresses only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    links: Vec<crate::state::Link>,
+    /// Whether the page offers "Add a link": [`crate::writers::WRITERS_ON`].
+    #[serde(rename = "canLink", skip_serializing_if = "std::ops::Not::not")]
+    can_link: bool,
     /// Both absent while the decision book is being read.
     #[serde(skip_serializing_if = "Option::is_none")]
     decisions: Option<Vec<decisions::Decision>>,
@@ -1007,6 +1019,8 @@ pub(super) fn page(
         counts,
         others: others.collect(),
         tasks,
+        links: g.links.clone(),
+        can_link: crate::writers::WRITERS_ON,
         decisions_all: decided.as_ref().map(|d| d.1),
         decisions: decided.map(|d| d.0),
     })

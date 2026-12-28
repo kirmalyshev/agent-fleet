@@ -31,6 +31,8 @@ export type GoalsBoard = {
   waiting: InboxWait[];
   /** "New goals, written by a lead". */
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
+  /** The proposed goals, newest first: a card each. Absent from an older hub. */
+  proposed?: GoalsBoard['fresh'];
   /** "What you told your leads": the ones the person has not seen, newest first. */
   noted: Note[];
   /** How many "All notes" lists. */
@@ -160,6 +162,10 @@ export type GoalPage = {
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
   /** Grouped and ordered by the hub. */
   tasks: GoalTask[];
+  /** The goal's own links, the first added first; absent when it has none. */
+  links?: {url: string; title?: string; role?: 'source' | 'related'}[];
+  /** The hub writes links: "Add a link" shows. */
+  canLink?: boolean;
   /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
    *  while the hub still reads its decision book. */
   decisions?: Decision[];
