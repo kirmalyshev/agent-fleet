@@ -221,6 +221,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub t3code: Option<T3Config>,
+    /// `[decide]`: `user_sees`, `deploy`, `test_server`, `code` = `"you"` or `"lead"` (#2823).
+    /// Read, with no effect yet: any word and any other key load.
+    #[allow(dead_code)] // nothing decides by it in this release
+    #[serde(default)]
+    pub decide: BTreeMap<String, toml::Value>,
     /// `[checks]`: the compiled-in check presets this project turns on (`ios_on`).
     #[serde(default)]
     pub checks: Checks,
@@ -1425,7 +1430,13 @@ pub fn load_in(dir: &Path, machine: Option<&Path>) -> Result<(FleetConfig, PathB
     }
     let file = dir.join("fleet.toml");
     let src = std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
-    let machine = machine.filter(|m| *m != dir && m.join("fleet.toml").exists());
+    // The machine's own file, where the checkout has none: its `[classes]` and `[roles]` are the
+    // machine's word, not a repository's (#2823).
+    if machine.is_some_and(|m| m == dir) {
+        let cfg = FleetConfig::parse(&src).with_context(|| file.display().to_string())?;
+        return Ok((cfg, dir));
+    }
+    let machine = machine.filter(|m| m.join("fleet.toml").exists());
     if let Some(m) = machine
         && is_addition(&src)
     {

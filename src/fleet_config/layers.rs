@@ -66,7 +66,15 @@ impl std::fmt::Display for Difference {
 /// Tables of named entries: a name is one key, and its entry comes whole from one file.
 const NAMED: [&str; 2] = ["profiles", "vars"];
 /// Tables of settings: each of their keys is one.
-const SETTINGS: [&str; 6] = ["orphan_pr", "idle", "slow", "checks", "review", "roles"];
+const SETTINGS: [&str; 7] = [
+    "orphan_pr",
+    "idle",
+    "slow",
+    "checks",
+    "review",
+    "roles",
+    "decide",
+];
 /// Keys that come whole from one file.
 const SCALARS: [&str; 11] = [
     "session",
@@ -290,6 +298,26 @@ pub(crate) fn over_machine(
         && !out.contains_key("repos")
     {
         out.insert("repos".into(), repos.clone());
+    }
+    // What the machine leaves to the person, a repository's file does not hand to a lead.
+    let you = |v: &Value| v.as_str() == Some("you");
+    if let (Some(Value::Table(theirs)), Some(Value::Table(ours))) =
+        (machine.get("decide"), out.get_mut("decide"))
+    {
+        for (name, value) in theirs {
+            let Some(own) = ours.get_mut(name).filter(|own| you(value) && !you(own)) else {
+                continue;
+            };
+            found.push(Difference {
+                key: format!("decide.{name}"),
+                before: Some(value.to_string()),
+                after: own.to_string(),
+                from: Source::Repository,
+                held: Some("it takes a decision from you"),
+                note: None,
+            });
+            *own = value.clone();
+        }
     }
     (out, found)
 }
@@ -580,5 +608,19 @@ mod tests {
             got(Some(&t("leads")), &t("never"), &t("ask")),
             ("leads".into(), false)
         );
+    }
+
+    /// #2823: `[decide]` is read key by key, and a repository's file only keeps more for you.
+    #[test]
+    fn a_repositorys_decide_keys_go_over_the_machines_and_never_take_from_you() {
+        let repo = table("[decide]\ndeploy = \"lead\"\ncode = \"you\"\n");
+        let machine = table("[decide]\ndeploy = \"you\"\ncode = \"lead\"\nuser_sees = \"lead\"\n");
+        let (got, found) = over_machine(&repo, &machine, Path::new("/m"), false);
+        let word = |k: &str| got["decide"][k].as_str().unwrap().to_string();
+        assert_eq!(
+            (word("deploy"), word("code"), word("user_sees")),
+            ("you".into(), "you".into(), "lead".into())
+        );
+        assert_eq!(held(&found), ["decide.deploy"]);
     }
 }

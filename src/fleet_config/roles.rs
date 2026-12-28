@@ -186,6 +186,63 @@ pub fn word(x: impl std::fmt::Debug) -> String {
 mod tests {
     use super::*;
 
+    /// The machine's `[classes]`, `[roles]` and `[decide]` reach a repository however its configuration is
+    /// put together: with no file of its own (the usual fleet after `init`), with one that only
+    /// adds rules, and with a whole one.
+    #[test]
+    fn the_machines_classes_and_roles_reach_every_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("m");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n\
+             [classes]\nstrong = [\"p\"]\nmedium = [\"p\"]\n[roles]\nreader = \"medium\"\n\
+             [review]\nalso = \"a.md\"\nreaders = 2\none_more_for = [\"src/*\"]\n[merge]\nmode = \"ask\"\n\
+             [decide]\ndeploy = \"you\"\ncode = \"lead\"\n",
+        )
+        .unwrap();
+        let whole =
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n";
+        let own = [
+            ("none", None),
+            ("adds", Some("ready = \"make\"\n")),
+            ("rules", Some("[[rules]]\nprofile = \"p\"\n")),
+            ("whole", Some(whole)),
+        ];
+        for (name, own) in own {
+            let checkout = dir.path().join(name);
+            std::fs::create_dir_all(checkout.join(".agent-fleet")).unwrap();
+            if let Some(src) = own {
+                std::fs::write(checkout.join(".agent-fleet/fleet.toml"), src).unwrap();
+            }
+            let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(&machine)).unwrap();
+            assert_eq!(cfg.of_class(Class::Strong), ["p"], "{name}");
+            let models = cfg.models();
+            let reader = models.iter().find(|m| m.role == Role::Reader).unwrap();
+            assert_eq!(
+                (reader.class, reader.set_in),
+                (Class::Medium, SetIn::Machine),
+                "{name}"
+            );
+            let asks = &cfg.review;
+            assert_eq!(
+                (asks.also.as_deref(), asks.readers, asks.one_more_for.len()),
+                (Some("a.md"), Some(2), 1),
+                "{name}"
+            );
+            let word = |key: &str| cfg.decide.get(key).and_then(toml::Value::as_str);
+            assert_eq!(
+                (word("deploy"), word("code")),
+                (Some("you"), Some("lead")),
+                "{name}"
+            );
+            // A merge reads the machine's word by itself, under the repository's.
+            let merge = crate::merge::machine_config(Some(&machine), "o/r").unwrap();
+            assert_eq!(merge.mode.as_deref(), Some("ask"), "{name}");
+        }
+    }
+
     #[test]
     fn a_repository_neither_names_classes_nor_lowers_the_reader() {
         let file = |extra: &str| {
