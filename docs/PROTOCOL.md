@@ -1864,8 +1864,9 @@ none away. Read now, written by nothing yet: an older binary refuses a `[merge]`
 - A merge card is an ask to the operator with `--rule "merge approval"` (any case) and
   `--ref owner/repo#n`. The yes is the operator's approved (`approve`) answer to one, not an
   agent's, whose question names the full 40-hex head. It holds over clean merges of
-  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it. The answer to a merge card, and a withdrawal with the operator's words, stay while
-  the PR is open (`ask, 30 days where the hub does not know it.answered`).
+  the base, by the proof a `READY` is carried by; a change of the PR's own lines ends it.
+  The answer to a merge card, and a withdrawal with the operator's words, stay while the PR is
+  open (`ask.answered`), 30 days where the hub does not know it.
 - A merge card withdrawn with the operator's words from the chat (`ask.withdrawn`'s `answer`)
   marks the change under `visible` and is never a yes: what is said in chat decides nothing, the
   press on the board does. One withdrawn with no answer leaves no mark: the lead took back its
