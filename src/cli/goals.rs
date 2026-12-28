@@ -471,6 +471,17 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         let of = (changes.clone(), corrects.clone());
         return decide(ctx, note, said, of, *new_project).await;
     }
+    if let GoalCmd::Link {
+        goal,
+        url,
+        title,
+        source,
+        remove,
+    } = cmd
+    {
+        let link = writes::NewLink::of(url, title.as_deref(), *source, *remove);
+        return writes::goal_link(ctx, &goal_id(goal), link).await;
+    }
     if let GoalCmd::Check {
         goal,
         version,
@@ -634,7 +645,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalWaitAdded(wait))
         }
-        GoalCmd::Before { .. } | GoalCmd::Check { .. } => unreachable!("written above"),
+        GoalCmd::Before { .. } | GoalCmd::Check { .. } | GoalCmd::Link { .. } => {
+            unreachable!("written above")
+        }
         GoalCmd::Waited { wait } => {
             let goal = (state.goals.iter())
                 .find(|(_, g)| g.waits.contains_key(wait))

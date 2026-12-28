@@ -1622,6 +1622,22 @@ pub(crate) enum GoalCmd {
     },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
+    /// Add a link to a goal, or with --remove take one away. Any agent.
+    #[command(hide = !crate::writers::WRITERS_ON)]
+    Link {
+        goal: String,
+        url: String,
+        /// What it is (at most 100 characters).
+        #[arg(long)]
+        title: Option<String>,
+        /// Where the work came from; without it the link is only related. Given again, a
+        /// link takes this title and role.
+        #[arg(long)]
+        source: bool,
+        /// Take the link away.
+        #[arg(long, conflicts_with_all = ["title", "source"])]
+        remove: bool,
+    },
     /// Say a proposed goal is fit for the person's yes: the lead of its project, not its own.
     #[command(hide = !crate::writers::WRITERS_ON)]
     Check {

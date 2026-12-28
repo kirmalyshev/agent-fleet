@@ -7,9 +7,11 @@ use chrono::{DateTime, Utc};
 use crate::cli::ctx::Ctx;
 use crate::cli::goals::{connected_repos, projects, too_long};
 use crate::decide;
-use crate::event::{Actor, ActorKind, Envelope, GoalChecked, Known, ProjectLead};
+use crate::event::{
+    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
+};
 use crate::presence::Life;
-use crate::state::{GoalPhase, State, is_lead_level};
+use crate::state::{GoalPhase, Link, MAX_LINKS, State, is_lead_level, web_address};
 use crate::writers;
 
 /// The writer and the state a command is checked against. Not spooled: what cannot be checked
@@ -236,6 +238,70 @@ fn by_row(
     Ok((Some(name.into()), Some(why)))
 }
 
+/// One `link` as it was typed.
+pub(crate) struct NewLink {
+    url: String,
+    title: Option<String>,
+    role: LinkRole,
+    removed: bool,
+}
+
+impl NewLink {
+    pub(crate) fn of(url: &str, title: Option<&str>, source: bool, removed: bool) -> Self {
+        Self {
+            url: url.into(),
+            title: title.map(Into::into),
+            role: match source {
+                true => LinkRole::Source,
+                false => LinkRole::Related,
+            },
+            removed,
+        }
+    }
+}
+
+/// Any agent links: the event says who. What the fold leaves as it is, the command refuses.
+fn may_link(me: &Actor, what: &str, links: &[Link], link: &NewLink) -> Result<()> {
+    if me.kind != ActorKind::Agent {
+        bail!("only an agent of the fleet writes a link");
+    }
+    let url = &link.url;
+    let held = links.iter().any(|l| l.url == *url);
+    match () {
+        _ if link.removed && !held => bail!("{what} has no link {url}"),
+        _ if link.removed => Ok(()),
+        _ if !web_address(url) => bail!("a link is an http:// or https:// address, not `{url}`"),
+        _ if !held && links.len() >= MAX_LINKS => {
+            bail!("{what} has {MAX_LINKS} links already: take one away first")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn goal_linked(state: &State, me: &Actor, goal: &str, link: NewLink) -> Result<GoalLinked> {
+    let Some(g) = state.goals.get(goal) else {
+        bail!("no {goal}");
+    };
+    may_link(me, goal, &g.links, &link)?;
+    Ok(GoalLinked {
+        goal: goal.into(),
+        url: link.url,
+        title: link.title,
+        role: link.role,
+        removed: link.removed,
+    })
+}
+
+pub(crate) async fn goal_link(ctx: &Ctx, goal: &str, link: NewLink) -> Result<()> {
+    writers::require("a goal's link")?;
+    let (me, state) = read(ctx).await?;
+    let body = goal_linked(&state, &me, goal, link)?;
+    let project = state.goals[goal].project.clone();
+    send(ctx, Envelope::new(me, project, Known::GoalLinked(body))).await?;
+    println!("goal.linked {goal}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +471,39 @@ mod tests {
             (a.rule.as_deref(), a.why.as_deref()),
             (Some("cleanup"), Some("ours"))
         );
+    }
+
+    fn link(url: &str, removed: bool) -> NewLink {
+        NewLink::of(url, None, false, removed)
+    }
+
+    #[test]
+    fn any_agent_links_a_goal_and_the_command_refuses_what_the_fold_leaves() {
+        let mut s = fleet();
+        let add = |s: &mut State, url: &str, removed| {
+            let body = goal_linked(s, &agent(WORKER), "goal:a", link(url, removed))?;
+            says(s, WORKER, Known::GoalLinked(body));
+            Ok::<_, anyhow::Error>(s.goals["goal:a"].links.len())
+        };
+        assert_eq!(add(&mut s, "https://a.example/0", false).unwrap(), 1);
+        assert_eq!(add(&mut s, "https://a.example/0", true).unwrap(), 0);
+        assert!(why(add(&mut s, "https://a.example/0", true)).contains("has no link"));
+        assert!(why(add(&mut s, "a.example", false)).contains("http:// or https://"));
+        for n in 0..MAX_LINKS {
+            add(&mut s, &format!("https://a.example/{n}"), false).unwrap();
+        }
+        assert!(why(add(&mut s, "https://a.example/more", false)).contains("links already"));
+        // One it holds takes a new title and role.
+        assert_eq!(
+            add(&mut s, "https://a.example/0", false).unwrap(),
+            MAX_LINKS
+        );
+        let none = goal_linked(
+            &s,
+            &agent(WORKER),
+            "goal:x",
+            link("https://a.example", false),
+        );
+        assert_eq!(none.unwrap_err().to_string(), "no goal:x");
     }
 }
