@@ -1346,7 +1346,8 @@ job's owner and the root coordinator `HIGH LOAD`, with what it measured and the 
 once per job. It stops nothing. macOS and Linux alike.
 
 When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
-minutes, then reviewers, then the order of your goals and tasks, then age. The same order picks
+minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
+check the job that has waited longest has a turn, so that checks back to back starve nobody. The same order picks
 among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
 and `agent-fleet task before` change it, for the coordinator or you
 ([PROTOCOL](PROTOCOL.md#the-one-order)).
