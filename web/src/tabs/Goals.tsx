@@ -32,10 +32,12 @@ import {OneHistory} from './History.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
+import {ExtLink} from '../ExtLink.tsx';
+import {webUrl} from '../inbox.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
-import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
+import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TALL, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {Mark} from '../StateMark.tsx';
 import type {TabProps} from './tab.ts';
@@ -514,6 +516,42 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
   );
 }
 
+const ROLES = [['source', 'Source', 'blue'], ['related', 'Related', 'default']] as const;
+
+/** A row for each role that has links. Only a web address is a link, whatever the fold took. */
+function Links({links, canLink}: {links: GoalPage['links']; canLink?: boolean}) {
+  const {isMobile} = useAppShellMobile();
+  const shown = links?.filter(l => webUrl(l.url)) ?? [];
+  if (!shown.length && !canLink) return null;
+  const rows = ROLES.map(([role, label, color]) => ({role, label, color, of: shown.filter(l => (l.role ?? 'related') === role)})).filter(r => r.of.length);
+  return (
+    <Section
+      title={`Links ${shown.length}`}
+      // TODO(second pull request): the press, once its window is drawn.
+      end={canLink && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Add a link" />}>
+      {rows.length > 0 && (
+        <Card padding={0}>
+          <List hasDividers density="balanced">
+            {rows.map(r => (
+              <ListItem
+                key={r.role}
+                label={
+                  <HStack gap={3} vAlign="center" wrap="wrap">
+                    <Token size="sm" color={r.color} label={r.label} />
+                    {r.of.map(l => (
+                      <Text key={l.url} wordBreak="break-word"><ExtLink href={l.url} style={isMobile ? TALL : undefined}>{l.title || l.url}</ExtLink></Text>
+                    ))}
+                  </HStack>
+                }
+              />
+            ))}
+          </List>
+        </Card>
+      )}
+    </Section>
+  );
+}
+
 /** What waits for somebody else than the person: shown, with nothing to press. */
 function WaitsForOthers({others}: {others: GoalPage['others']}) {
   if (!others.length) return null;
@@ -672,6 +710,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       </VStack>
       <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} />
       <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} />
+      <Links links={goal.links} canLink={goal.canLink} />
       <Facts goal={goal} now={now} />
       <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}

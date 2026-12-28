@@ -146,6 +146,7 @@ mod wakes;
 mod watch;
 mod whose;
 mod worktree;
+mod writers;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
