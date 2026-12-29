@@ -755,6 +755,8 @@ pub(super) struct Newest {
     pub value: &'static str,
     /// None where the file said it already.
     pub pull: Option<(u64, String)>,
+    /// The commit the yes is at.
+    pub head: String,
     pub at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -793,7 +795,11 @@ pub(super) fn newest_saves(log: &[Event], slug: &str) -> Vec<Newest> {
                     let number = (a.reference.as_deref())
                         .and_then(|r| r.rsplit_once("#pr"))
                         .and_then(|(_, n)| n.parse().ok());
-                    raised.insert(e.id.as_str(), (key, value, number.zip(a.context.clone())));
+                    // As [`record`] writes it: "… at <head>. Saved on …".
+                    let head = (a.question.rsplit_once(" at "))
+                        .and_then(|(_, rest)| Some(rest.split_once('.')?.0.to_string()));
+                    let pull = number.zip(a.context.clone());
+                    raised.insert(e.id.as_str(), (key, value, pull, head.unwrap_or_default()));
                 }
             }
             Known::AskAnswered(a)
@@ -801,8 +807,10 @@ pub(super) fn newest_saves(log: &[Event], slug: &str) -> Vec<Newest> {
                     && e.actor.id == crate::event::BOARD_ACTOR
                     && a.approve =>
             {
-                if let Some((key, value, pull)) = e.re.as_deref().and_then(|re| raised.get(re)) {
-                    let (key, value, pull) = (*key, *value, pull.clone());
+                if let Some((key, value, pull, head)) =
+                    e.re.as_deref().and_then(|re| raised.get(re))
+                {
+                    let (key, value, pull, head) = (*key, *value, pull.clone(), head.clone());
                     let at = e.ts;
                     newest.insert(
                         key,
@@ -810,6 +818,7 @@ pub(super) fn newest_saves(log: &[Event], slug: &str) -> Vec<Newest> {
                             key,
                             value,
                             pull,
+                            head,
                             at,
                         },
                     );

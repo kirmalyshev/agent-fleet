@@ -32,9 +32,9 @@ const KEPT: Duration = Duration::from_secs(60);
 /// sees an open one within that.
 const UNSEEN: TimeDelta = TimeDelta::minutes(10);
 
-/// How long after its merge a pull request is still said to wait, where the default branch does
-/// not say its value by then.
-const MERGED: TimeDelta = TimeDelta::hours(1);
+/// How long a pull request's end is said: a closed one, and a merged one whose value the default
+/// branch does not say.
+const SAID: TimeDelta = TimeDelta::hours(1);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Rules {
@@ -89,15 +89,28 @@ struct Line {
     waits: Option<Waits>,
 }
 
-/// A pull request a Save opened. What the log knows of it is all that is asked: the forge is
-/// not.
+/// A pull request a Save opened, and what the page says of it. What the log knows of it is all
+/// that is asked: the forge is not.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Waits {
     number: u64,
     url: String,
+    /// What the Save asked for: a mode's word, or `you` or `lead`.
+    value: &'static str,
+    /// `open`, `moved` (its head is no longer the one of the yes), `closed` or `merged`.
+    is: &'static str,
+    /// The mode in force does not let the fleet merge: the person does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mine: bool,
+    /// A stricter mode, written to this computer at the press: it holds already.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    holds: bool,
     /// As [`crate::state::State::verdict_key`] writes it.
     #[serde(skip)]
     pr: String,
+    /// The commit the person said yes to.
+    #[serde(skip)]
+    head: String,
     #[serde(skip)]
     pressed: DateTime<Utc>,
     /// The repository's file on the default branch, as this reading had it, says what was saved.
@@ -106,10 +119,10 @@ struct Waits {
 }
 
 /// How the log has a pull request.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Forge {
-    Open,
-    Closed,
+    Open { head: Option<String> },
+    Closed(DateTime<Utc>),
     Merged(DateTime<Utc>),
     Unknown,
 }
@@ -124,24 +137,30 @@ fn has_pull(state: &crate::state::State, pr: &str) -> Forge {
     if let Some(e) = ended.filter(|e| !e.closed) {
         return Forge::Merged(e.at);
     }
-    match state.pr_states.get(pr).map(|o| (o.state.state, o.at)) {
-        Some((PrPhase::Open | PrPhase::Draft, _)) => Forge::Open,
-        Some((PrPhase::Closed, _)) => Forge::Closed,
-        Some((PrPhase::Merged, at)) => Forge::Merged(at),
-        None if ended.is_some() => Forge::Closed,
-        None => Forge::Unknown,
+    let Some(seen) = state.pr_states.get(pr) else {
+        return ended.map_or(Forge::Unknown, |e| Forge::Closed(e.at));
+    };
+    match seen.state.state {
+        PrPhase::Open | PrPhase::Draft => Forge::Open {
+            head: seen.state.head.clone(),
+        },
+        PrPhase::Closed => Forge::Closed(seen.at),
+        PrPhase::Merged => Forge::Merged(seen.at),
     }
 }
 
 impl Waits {
-    /// A merged one waits until the file says its value, so the row never shows the old word
-    /// with nothing under it.
-    fn stands(&self, state: &crate::state::State, now: DateTime<Utc>) -> bool {
+    /// What the page says of it now; `None`: nothing more. A merged one is said until the file
+    /// says its value, so the row never shows the old word with nothing under it.
+    fn says(&self, state: &crate::state::State, now: DateTime<Utc>) -> Option<&'static str> {
         match has_pull(state, &self.pr) {
-            Forge::Open => true,
-            Forge::Closed => false,
-            Forge::Merged(at) => !self.in_file && now - at < MERGED,
-            Forge::Unknown => now - self.pressed < UNSEEN,
+            Forge::Open { head } => Some(match head {
+                Some(h) if !crate::pr_lifecycle::same_sha(&h, &self.head) => "moved",
+                _ => "open",
+            }),
+            Forge::Closed(at) => (now - at < SAID).then_some("closed"),
+            Forge::Merged(at) => (!self.in_file && now - at < SAID).then_some("merged"),
+            Forge::Unknown => (now - self.pressed < UNSEEN).then_some("open"),
         }
     }
 }
@@ -166,6 +185,11 @@ fn waiting(log: &[Event], slug: &str) -> Vec<Waiting> {
                 waits: Waits {
                     number,
                     url,
+                    value: s.value,
+                    is: "open",
+                    mine: false,
+                    holds: false,
+                    head: s.head,
                     pr: crate::state::State::verdict_key(slug, number),
                     pressed: s.at,
                     in_file: false,
@@ -203,7 +227,7 @@ fn read_waiting(
     }
     mark_in_file(&mut all, machine, slug, checkout);
     if (all.iter()).any(|w| !w.waits.in_file && merged(&w.waits.pr)) {
-        // A fetch that fails leaves the line; [`MERGED`] ends it.
+        // A fetch that fails leaves the line; [`SAID`] ends it.
         if save::fetch(checkout).is_ok() {
             mark_in_file(&mut all, machine, slug, checkout);
         }
@@ -214,7 +238,10 @@ fn read_waiting(
 impl Rules {
     /// Puts each of `waiting` under its row, or under the mode.
     fn give(&mut self, waiting: Vec<Waiting>) {
-        for w in waiting {
+        let held = self.mode.as_ref().map(|m| m.word);
+        for mut w in waiting {
+            w.waits.mine = held == Some("never");
+            w.waits.holds = w.key.is_none() && held == Some(w.value) && !w.waits.in_file;
             match w.key {
                 None => self.waits = Some(w.waits),
                 Some(key) => {
@@ -228,10 +255,13 @@ impl Rules {
 
     /// Drops what waits no more: asked at each answer, not only at each reading.
     fn keep_waiting(&mut self, state: &crate::state::State, now: DateTime<Utc>) {
-        let stands = |w: &Waits| w.stands(state, now);
-        self.waits = self.waits.take().filter(stands);
+        let now_says = |mut w: Waits| {
+            w.is = w.says(state, now)?;
+            Some(w)
+        };
+        self.waits = self.waits.take().and_then(now_says);
         for row in &mut self.rows {
-            row.waits = row.waits.take().filter(stands);
+            row.waits = row.waits.take().and_then(now_says);
         }
     }
 }

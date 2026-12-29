@@ -337,8 +337,19 @@ export type Proposals = {
   writes?: boolean;
 };
 
-/** A pull request a Save opened, while the hub says it waits. */
-export type Waits = {number: number; url: string};
+/** A pull request a Save opened, while the hub has something to say of it. */
+export type Waits = {
+  number: number;
+  url: string;
+  /** What the Save asked for: a mode's word, or `you` or `lead`. */
+  value: string;
+  /** `moved`: its head is no longer the one of the yes. */
+  is: 'open' | 'moved' | 'closed' | 'merged';
+  /** The person merges it: the fleet does not. */
+  mine?: boolean;
+  /** A stricter mode, which holds on the fleet's computer already. */
+  holds?: boolean;
+};
 
 /** `GET /board/goals/rules`. */
 export type Rules = {

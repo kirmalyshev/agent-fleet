@@ -679,7 +679,18 @@ fn presses(h: &Hub) -> Vec<Event> {
 
 /// `h` with the fleet's last look at `SLUG#number`.
 fn seen(h: &mut Hub, number: u64, phase: &str, at: chrono::DateTime<chrono::Utc>) {
-    let said = serde_json::json!({"repo": SLUG, "pr": number, "state": phase});
+    seen_at(h, number, phase, at, None);
+}
+
+/// [`seen`] at `head`.
+fn seen_at(
+    h: &mut Hub,
+    number: u64,
+    phase: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    head: Option<&str>,
+) {
+    let said = serde_json::json!({"repo": SLUG, "pr": number, "state": phase, "head": head});
     let state = crate::state::PrObserved {
         state: serde_json::from_value(said).unwrap(),
         by: "host:h".into(),
@@ -715,12 +726,11 @@ fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row
     let shown = |h: &Hub, later: i64| {
         let now = chrono::Utc::now() + chrono::TimeDelta::minutes(later);
         let all = read(h).into_iter();
-        all.filter(|w| w.waits.stands(&h.state, now))
-            .map(|w| (w.key, w.waits.number))
+        all.filter_map(|w| Some((w.key, w.waits.number, w.waits.says(&h.state, now)?)))
             .collect::<Vec<_>>()
     };
     // The row's older pull request has no line.
-    let both = vec![(None, 8), (Some("user_sees"), 9)];
+    let both = vec![(None, 8, "open"), (Some("user_sees"), 9, "open")];
     assert_eq!(shown(&h, 0), both);
     // The log does not know them yet: ten minutes, then nothing.
     assert_eq!(shown(&h, 9), both);
@@ -729,14 +739,22 @@ fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row
     seen(&mut h, 8, "open", now);
     seen(&mut h, 9, "open", now);
     assert_eq!(shown(&h, 60 * 24), both);
+    // A head other than the one of the yes waits for the yes again.
+    seen_at(&mut h, 9, "open", now, Some(&"d".repeat(40)));
+    assert_eq!(shown(&h, 0)[1], (Some("user_sees"), 9, "moved"));
+    seen_at(&mut h, 9, "open", now, Some(&"c".repeat(40)));
+    assert_eq!(shown(&h, 0), both);
+
+    // Closed: said for an hour.
     seen(&mut h, 8, "closed", now);
-    assert_eq!(shown(&h, 0), [(Some("user_sees"), 9)]);
+    assert_eq!(shown(&h, 0)[0], (None, 8, "closed"));
+    assert_eq!(shown(&h, 61), [(Some("user_sees"), 9, "open")]);
 
     // Merged on the server, which the checkout has not fetched: the fetch that finds nothing
     // new leaves the line.
     seen(&mut h, 9, "merged", now);
-    assert_eq!(shown(&h, 0), [(Some("user_sees"), 9)]);
-    // The line goes at the latest an hour after.
+    assert_eq!(shown(&h, 0)[1], (Some("user_sees"), 9, "merged"));
+    // Both lines go at the latest an hour after.
     assert!(shown(&h, 61).is_empty());
     let seed = f.dir.path().join("seed");
     std::fs::write(seed.join(FILE), "[decide]\nuser_sees = \"lead\"\n").unwrap();
@@ -744,7 +762,7 @@ fn a_saves_pull_request_waits_by_what_the_log_knows_and_only_the_newest_of_a_row
     let origin = f.dir.path().join("origin");
     git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
     // The reading fetches, sees the value, and the line goes with the old word.
-    assert!(shown(&h, 0).is_empty());
+    assert_eq!(shown(&h, 0), [(None, 8, "closed")]);
     let at = git(&co, &["show", &format!("origin/main:{FILE}")]);
     assert!(at.contains("user_sees"), "{at}");
 }

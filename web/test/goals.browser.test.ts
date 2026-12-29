@@ -177,7 +177,7 @@ test('the rules of a repository offer no press while the switch is off, and each
     await fits(tab);
     rules = {project: 'storefront', rows, writes: false};
     await tab.clock.runFor(11_000);
-    await tab.getByRole('heading', {name: 'When a pull request is ready'}).waitFor({state: 'detached'});
+    await tab.getByRole('heading', {name: 'Who says yes to a merge'}).waitFor({state: 'detached'});
     rules = {project: 'storefront', asked: 'leads', rows, writes: true};
     await tab.clock.runFor(11_000);
     for (const name of ['Save', 'Allow it', 'Keep mine']) await tab.getByRole('button', {name, exact: true}).waitFor();
@@ -198,7 +198,7 @@ test('the rules of a repository list the models by role, last on a phone', async
       assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
       const top = async (name: string) => (await tab.getByRole('heading', {name}).boundingBox())!.y;
       if (options === PHONE) assert.ok((await top('Models')) > (await top('Who decides what')));
-      else assert.equal(await top('Models'), await top('When a pull request is ready'));
+      else assert.equal(await top('Models'), await top('Who says yes to a merge'));
       await fits(tab);
     });
   }
@@ -288,15 +288,15 @@ test('“This was mine to decide” is offered where the hub says it takes, and 
 
 for (const options of WIDTHS) {
   const {width} = options.viewport;
-  test(`what a Save opened waits where it was pressed, at ${width} px`, () => {
-    const waits = (number: number) => ({number, url: `https://example.com/o/storefront/pull/${number}`});
+  test(`what became of a Save is said where it was pressed, at ${width} px`, () => {
+    const pr = (number: number, value: string, more: object = {}) => ({number, url: `https://example.com/o/storefront/pull/${number}`, value, is: 'open', ...more});
     const row = {decision: 'Deploy, rollout', key: 'deploy', who: 'You', source: 'Repository, waits for your yes', noPull: true};
     const other = {decision: 'What a user sees', key: 'user_sees', who: 'You', source: 'Default'};
     rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, rows: [row, other], projectLead: {agent: agent('shop-lead')}, writes: true};
     return open('#tab=goals&token=good', options, async tab => {
       await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
       await tab.getByText('Repository, waits for your yes').waitFor();
-      assert.equal(await tab.getByText(/waits$/).count(), 0);
+      assert.equal(await tab.getByText(/pull request #/i).count(), 0);
       // The one Save is under the choice it writes, and off until the choice differs from what holds.
       const save = tab.getByRole('button', {name: 'Save', exact: true});
       const y = async (at: {boundingBox(): Promise<{y: number} | null>}) => (await at.boundingBox())!.y;
@@ -308,17 +308,29 @@ for (const options of WIDTHS) {
       await tab.getByRole('radio', {name: /^Ask me every time/}).click();
       assert.equal(await save.isDisabled(), true);
 
-      rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, waits: waits(8), rows: [row, {...other, waits: waits(9)}], writes: true};
-      await tab.clock.runFor(11_000);
-      for (const n of [8, 9]) {
-        const link = tab.getByRole('link', {name: new RegExp(`^Pull request #${n}`)});
-        await link.waitFor();
-        assert.equal(await link.getAttribute('href'), waits(n).url);
-      }
-      const [mode, seen] = [8, 9].map(n => tab.getByRole('link', {name: new RegExp(`^Pull request #${n}`)}));
+      const says = async (mode: object | undefined, seen: object, words: string[]) => {
+        rules = {project: 'storefront', mode: {word: 'ask', from: 'yours'}, waits: mode, rows: [row, {...other, waits: seen}], writes: true};
+        await tab.clock.runFor(11_000);
+        for (const text of words) await tab.getByText(text).first().waitFor();
+        await fits(tab);
+      };
+      await says(pr(8, 'leads'), pr(9, 'lead'), [
+        'Saved. The new rule holds once pull request #8(opens in new tab) merges. Nothing for you to do.',
+        'Saved. The goal lead decides once pull request #9(opens in new tab) merges. Nothing for you to do.',
+      ]);
+      const [mode, seen] = [8, 9].map(n => tab.getByRole('link', {name: new RegExp(`^pull request #${n}`)}));
+      assert.equal(await seen.getAttribute('href'), pr(9, 'lead').url);
       assert.ok((await y(mode)) > (await y(save)) && (await y(mode)) < (await y(tab.getByRole('heading', {name: 'Who decides what'}))));
       assert.ok((await y(seen)) > (await y(tab.getByText('What a user sees', {exact: true}))));
-      await fits(tab);
+      await says(pr(8, 'never', {holds: true, mine: true}), pr(9, 'you', {mine: true}), [
+        'Saved. It holds now; pull request #8(opens in new tab) puts it in the repository once you merge it.',
+        'Saved. You decide again once you merge pull request #9(opens in new tab). It waits for you.',
+      ]);
+      await says(pr(8, 'leads', {is: 'closed'}), pr(9, 'lead', {is: 'moved'}), [
+        'Pull request #8(opens in new tab) was closed. Nothing changed; choose it and press Save again.',
+        'Pull request #9(opens in new tab) changed after your yes. It waits for your yes again: press Change to save again.',
+      ]);
+      await says(undefined, pr(9, 'lead', {is: 'merged'}), ['Pull request #9(opens in new tab) is merged. It holds in a minute.']);
     });
   });
 }

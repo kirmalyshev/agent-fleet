@@ -115,10 +115,10 @@ function When({rules, token, value, onChange}: {rules: Rules; token: string; val
   if (!hasWhen(rules)) return null;
   return (
     <VStack gap={2}>
-      <Heading level={2}>When a pull request is ready</Heading>
+      <Heading level={2}>Who says yes to a merge</Heading>
       <Card padding={4}>
         <VStack gap={2}>
-          <RadioList label="When a pull request is ready" isLabelHidden value={value} onChange={onChange} isDisabled={!writes}>
+          <RadioList label="Who says yes to a merge" isLabelHidden value={value} onChange={onChange} isDisabled={!writes}>
             {CHOICES.map(([word, label, description]) => <RadioListItem key={word} value={word} label={label} description={description} />)}
           </RadioList>
           {!writes && mode && <Text type="supporting" color="secondary">{`Set in: ${mode.from === 'repository' ? 'Repository' : 'Your settings'}`}</Text>}
@@ -131,13 +131,50 @@ function When({rules, token, value, onChange}: {rules: Rules; token: string; val
 
 type Press = {at: 'idle'} | {at: 'sending' | 'done'; mode: string} | {at: 'failed'; mode: string; error: string};
 
-/** The pull request a Save opened, where the press was. */
-function Waiting({waits}: {waits?: Waits}) {
+/** What became of a Save, where it was pressed. `mode`: the merge mode's, not a row's. */
+function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
   if (!waits) return null;
+  const {is, value, mine, holds} = waits;
+  const link = (word: string) => <ExtLink href={waits.url}>{`${word} #${waits.number}`}</ExtLink>;
+  const [pr, Pr] = [link('pull request'), link('Pull request')];
+  const then = mode ? 'The new rule holds' : value === 'you' ? 'You decide again' : 'The goal lead decides';
+  const again = mode ? 'choose it and press Save again' : 'press Change to save again';
+  const isGood = is === 'open' || is === 'merged';
   return (
     <Text display="block">
-      <ExtLink href={waits.url}>{`Pull request #${waits.number}`}</ExtLink>
-      {' waits'}
+      {isGood && <span aria-hidden="true" style={{color: 'var(--color-success)'}}>● </span>}
+      {is === 'moved' && (
+        <>
+          {Pr}
+          {` changed after your yes. It waits for your yes again${holds ? '.' : `: ${again}.`}`}
+        </>
+      )}
+      {is === 'closed' && (
+        <>
+          {Pr}
+          {holds ? ' was closed. The rule still holds here; the repository’s file does not say it.' : ` was closed. Nothing changed; ${again}.`}
+        </>
+      )}
+      {is === 'merged' && (
+        <>
+          {Pr}
+          {' is merged. It holds in a minute.'}
+        </>
+      )}
+      {is === 'open' && holds && (
+        <>
+          {'Saved. It holds now; '}
+          {pr}
+          {mine ? ' puts it in the repository once you merge it.' : ' puts it in the repository. Nothing for you to do.'}
+        </>
+      )}
+      {is === 'open' && !holds && (
+        <>
+          {`Saved. ${then} once ${mine ? 'you merge ' : ''}`}
+          {pr}
+          {mine ? '. It waits for you.' : ' merges. Nothing for you to do.'}
+        </>
+      )}
     </Text>
   );
 }
@@ -166,7 +203,7 @@ function Save({rules, token, mode}: {rules: Rules; token: string; mode: string})
       <HStack><Button variant="primary" size={isMobile ? 'lg' : 'md'} label="Save" isDisabled={isOff} onClick={() => void send(mode)} /></HStack>
       <Text type="supporting" color="secondary">{`Opens a pull request in ${rules.project}. Saving is your yes to it.`}</Text>
       {press.at === 'failed' && <NotSaved error={press.error} onRetry={() => void send(press.mode)} />}
-      <Waiting waits={rules.waits} />
+      <Saved waits={rules.waits} mode />
     </VStack>
   );
 }
@@ -263,7 +300,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
     {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => (
       <VStack gap={0.5}>
         <Text wordBreak="break-word">{r.decision}</Text>
-        <Waiting waits={r.waits} />
+        <Saved waits={r.waits} />
       </VStack>
     )},
     {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
@@ -285,7 +322,7 @@ function Who({rules, token}: {rules: Rules; token: string}) {
                   <Text color="secondary">{r.source}</Text>
                   {act(r)}
                 </HStack>
-                <Waiting waits={r.waits} />
+                <Saved waits={r.waits} />
               </VStack>
             </Card>
           ))}
