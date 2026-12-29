@@ -522,9 +522,14 @@ fn another_port_is_refused_while_the_host_still_talks_to_the_old_one() {
             .ok()
             .map(drop)
     });
+    let moved = format!(
+        "Or move the fleet to port {new}. End the host first: press ctrl-c where it runs (if setup \
+         started it, in the pane `fleet host`). Then run:\n  agent-fleet setup --port {new}"
+    );
     refused(
         &home,
         &[
+            &moved,
             "Start that hub again:",
             &format!("uses the hub at http://127.0.0.1:{old}"),
             &format!("setup --port {old}"),

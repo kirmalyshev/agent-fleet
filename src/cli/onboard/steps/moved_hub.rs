@@ -95,6 +95,15 @@ fn command(list: &str) -> String {
     }
 }
 
+/// The port the fleet may be moved to from the host's `hub`: only where both hubs are of this
+/// computer and nothing is a service. A host of a hub elsewhere would be told to start a fleet
+/// of its own here. `log_here`: this instance's log is here, so a local address is no tunnel.
+fn movable(hub: &str, target: &str, a_service: bool, log_here: bool) -> Option<u16> {
+    let here = |list: &str| urls(list).all(local);
+    let may = !a_service && log_here && here(hub) && here(target);
+    urls(target).find_map(port).filter(|_| may)
+}
+
 /// How the person ends `role`'s program.
 fn end(ctx: &Ctx, role: &str) -> String {
     match super::service(role, &ctx.cli.instance) {
@@ -120,7 +129,20 @@ fn words(ctx: &Ctx, stop: &Stop, target: &str) -> String {
                     end(ctx, "hub")
                 ),
                 None if *up => format!("That hub runs. Go on with it:\n  {run}"),
-                None => format!("Start that hub again:\n  {run}"),
+                None => {
+                    let service = |role| super::service(role, &ctx.cli.instance).is_some();
+                    let a_service = service("host") || service("hub");
+                    let log_here = ctx.paths.hub_db().exists();
+                    let or = movable(hub, target, a_service, log_here).map(|port| {
+                        format!(
+                            "\n\nOr move the fleet to port {port}. End the host first: {}. Then \
+                             run:\n  {}",
+                            end(ctx, "host"),
+                            command(target)
+                        )
+                    });
+                    format!("Start that hub again:\n  {run}{}", or.unwrap_or_default())
+                }
             };
             let keeps = "It keeps that hub until it is started again.";
             (format!("{HOST} and uses the hub at {hub}. {keeps}"), todo)
@@ -213,6 +235,20 @@ mod tests {
             up,
             second: second.map(at),
         })
+    }
+
+    #[test]
+    fn a_move_is_offered_only_where_all_is_here() {
+        let (old, new) = (at(1), at(2));
+        assert_eq!(movable(&old, &new, false, true), Some(2));
+        assert_eq!(movable("http://localhost:1", &new, false, true), Some(2));
+        for hub in ["http://far:1", "http://127.0.0.1:1,http://far:1"] {
+            assert_eq!(movable(hub, &new, false, true), None, "{hub}");
+        }
+        assert_eq!(movable(&old, "http://far:2", false, true), None);
+        assert_eq!(movable(&old, &new, true, true), None);
+        // A local address with no log here: a tunnel to a hub elsewhere.
+        assert_eq!(movable(&old, &new, false, false), None);
     }
 
     #[test]
