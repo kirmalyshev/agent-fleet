@@ -111,6 +111,9 @@ Where does it run, and who pays?
                                                       project
 ```
 
+If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
+GitHub.
+
 Then ask the person for a yes. Tell them, in your own plain words:
 
 - setup starts programs on this computer that keep running after you are done;
