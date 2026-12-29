@@ -40,6 +40,9 @@ pub(crate) struct Rules {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     models: Vec<Start>,
     writes: bool,
+    /// Who is named to lead the project; read at every ask, so never stale.
+    #[serde(rename = "projectLead", skip_serializing_if = "Option::is_none")]
+    project_lead: Option<super::Lead>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -206,7 +209,15 @@ fn read(
         rows,
         models: models(machine, checkout),
         writes: crate::writers::WRITERS_ON,
+        project_lead: None,
     })
+}
+
+/// `rules` with who leads the project now.
+fn answered(hub: &Shared, mut rules: Rules) -> Response {
+    let hub = hub.lock().unwrap();
+    rules.project_lead = super::project_lead(&hub.state, &rules.project, chrono::Utc::now());
+    axum::Json(rules).into_response()
 }
 
 #[derive(Deserialize)]
@@ -394,12 +405,15 @@ pub(crate) async fn get_rules(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
+    let shared_hub = hub.clone();
     let (machine, written) = {
         let hub = hub.lock().unwrap();
         if let Some((at, rules)) = hub.rules_read.by_project.get(&q.project)
             && at.elapsed() < KEPT
         {
-            return axum::Json(rules.clone()).into_response();
+            let rules = rules.clone();
+            drop(hub);
+            return answered(&shared_hub, rules);
         }
         (hub.machine_dir.clone(), hub.rules_read.written)
     };
@@ -414,12 +428,13 @@ pub(crate) async fn get_rules(
     .await;
     match read {
         Ok(Some(Ok(rules))) => {
-            let mut hub = hub.lock().unwrap();
-            if hub.rules_read.written == written {
+            let mut held = hub.lock().unwrap();
+            if held.rules_read.written == written {
                 let kept = (Instant::now(), rules.clone());
-                hub.rules_read.by_project.insert(q.project, kept);
+                held.rules_read.by_project.insert(q.project, kept);
             }
-            axum::Json(rules).into_response()
+            drop(held);
+            answered(&hub, rules)
         }
         Ok(None) => error(
             StatusCode::NOT_FOUND,

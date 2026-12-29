@@ -14,8 +14,9 @@ import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/T
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {GOAL_PATHS, postRule, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
-import {NotSaved} from './GoalActs.tsx';
-import {Crumb} from './goalParts.tsx';
+import {short} from '../goalsView.ts';
+import {Failed, Foot, NotSaved, usePress, Window} from './GoalActs.tsx';
+import {Crumb, Dim} from './goalParts.tsx';
 
 const CHOICES = [
   ['ask', 'Ask me every time', 'Your yes for each one'],
@@ -166,7 +167,52 @@ function Who({rules}: {rules: Rules}) {
   );
 }
 
-export function RepoRules({project, token}: {project: string; token: string}) {
+/** "Who leads": the lead it has, the leads that are up, or nobody. */
+function WhoLeads({rules, leads, token, onClose}: {rules: Rules; leads: string[]; token: string; onClose: () => void}) {
+  const now = rules.projectLead?.agent ?? '';
+  const [lead, setLead] = useState(now);
+  const press = usePress(token);
+  const save = () =>
+    void press.send({do: 'lead', project: rules.project, lead: lead || undefined}, () => {
+      askSoon(GOAL_PATHS.rules(rules.project), token);
+      onClose();
+    });
+  const title = `Who leads ${rules.project}`;
+  return (
+    <Window title={title} onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Save" onPress={save} /></>}>
+      {/* Room for the focus ring of the first and the last. */}
+      <div style={{padding: 'var(--spacing-1)'}}>
+        <RadioList label={title} isLabelHidden value={lead} onChange={setLead}>
+          {[...(now ? [now] : []), ...leads.filter(a => a !== now)].map(a => <RadioListItem key={a} value={a} label={short(a)} />)}
+          <RadioListItem value="" label="Nobody" description="Questions go to the coordinator" />
+        </RadioList>
+      </div>
+    </Window>
+  );
+}
+
+function ProjectLead({rules, leads, token}: {rules: Rules; leads: string[]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
+  const lead = rules.projectLead;
+  return (
+    <VStack gap={2}>
+      <Heading level={2}>Project lead</Heading>
+      <Card padding={4}>
+        <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
+          <VStack gap={0.5}>
+            <Text type="code" weight="semibold" color={lead ? undefined : 'secondary'}>{lead ? short(lead.agent) : 'Nobody'}</Text>
+            <Dim>{lead ? 'Answers its leads’ questions and checks new goals before your yes.' : 'Questions go to the coordinator.'}</Dim>
+          </VStack>
+          <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label={lead ? 'Change' : 'Name a lead'} onClick={() => setOpen(true)} />
+        </HStack>
+      </Card>
+      {isOpen && <WhoLeads rules={rules} leads={leads} token={token} onClose={() => setOpen(false)} />}
+    </VStack>
+  );
+}
+
+export function RepoRules({project, token, leads}: {project: string; token: string; /** The leads that are up. */ leads: string[]}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.rules(project);
   const rules = useAsked<Rules>(path, token, 10000);
@@ -206,6 +252,7 @@ export function RepoRules({project, token}: {project: string; token: string}) {
             </>
           )}
           <Who rules={rules} />
+          {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
           {isMobile && <Models rules={rules} />}
           {rules.writes && <Save rules={rules} token={token} mode={value} />}
         </>

@@ -178,7 +178,7 @@ test('the rules of a repository list the models by role, last on a phone', async
     rules = {project: 'storefront', mode: {word: 'visible', from: 'yours'}, rows, models, writes};
     await open('#tab=goals&token=good', options, async tab => {
       await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
-      for (const words of ['Models', 'Project lead', 'Opus', 'The lead picks by the task']) await tab.getByText(words, {exact: true}).waitFor();
+      for (const words of ['Models', 'Project lead', 'Opus', 'The lead picks by the task']) await tab.getByText(words, {exact: true}).first().waitFor();
       // "Change" is drawn, its window is not.
       assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
       const top = async (name: string) => (await tab.getByRole('heading', {name}).boundingBox())!.y;
@@ -507,6 +507,57 @@ for (const options of WIDTHS) {
         await map.getByRole('link', {name: /^storefront ?, led by/}).waitFor({state: 'detached'});
         await map.getByRole('button', {name: /^stock-lead/}).getByText('No goal').waitFor();
       }
+    });
+  });
+}
+
+/** The bodies of the presses the page sends from here on. */
+async function presses(tab: Page) {
+  const sent: Record<string, unknown>[] = [];
+  await tab.route('**/board/goals', route => {
+    const {press, ...body} = route.request().postDataJSON() as Record<string, unknown>;
+    sent.push(body);
+    return route.fulfill({json: {now: new Date().toISOString()}});
+  });
+  return sent;
+}
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`who leads a project, at ${width} px: the card, its window, and the press`, () => {
+    board = withGoals();
+    board.goals!.leads = [agent('checkout-lead'), agent('search-lead')];
+    rules = {project: 'storefront', rows: [], writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent = await presses(tab);
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByText('Questions go to the coordinator.').waitFor();
+      await tab.getByRole('button', {name: 'Name a lead'}).click();
+      const window = tab.getByRole('dialog', {name: 'Who leads storefront'});
+      await window.getByRole('radio', {name: 'Nobody', checked: true}).waitFor();
+      await window.getByRole('radio', {name: 'search-lead'}).click();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent, [{do: 'lead', project: 'storefront', lead: agent('search-lead')}]);
+      await fits(tab);
+    });
+  });
+
+  test(`the order of projects, at ${width} px: moved in its window, saved as it stands there`, () => {
+    board = withGoals();
+    board.goals!.writes = true;
+    board.goals!.order = ['storefront', 'search', 'shop-app'];
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent = await presses(tab);
+      await tab.getByRole('button', {name: 'Order of projects'}).click();
+      const window = tab.getByRole('dialog', {name: 'Order of projects'});
+      await window.getByText('What waits for a turn goes by this order. Running work is not stopped.').waitFor();
+      assert.equal(await window.getByRole('button', {name: 'Move storefront up'}).isDisabled(), true);
+      await window.getByRole('button', {name: 'Move search up'}).click();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent, [{do: 'order', projects: ['search', 'storefront', 'shop-app']}]);
+      await fits(tab);
     });
   });
 }

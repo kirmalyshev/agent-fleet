@@ -16,6 +16,8 @@ export type GoalsBoard = {
   rows: GoalRow[];
   /** In the order of the page's sections. */
   projects: GoalProject[];
+  /** Their names as the order of projects stands. Absent from an older hub. */
+  order?: string[];
   /** "By lead", in order: goals with nobody (no `lead`, or a gone one), then the leads. Every
    *  id of `rows` stands in exactly one group: that view draws the groups and nothing else. */
   byLead: {lead?: Lead; goals: string[]; noGoalSince?: string}[];
@@ -292,6 +294,10 @@ export type GoalPress = {press: string} & (
   /** No `lead`: the coordinator chooses. */
   | {do: 'give'; goal: string; lead?: string}
   | {do: 'move'; goal: string; project: string}
+  /** "Who leads": no `lead` is "Nobody". */
+  | {do: 'lead'; project: string; lead?: string}
+  /** "Order of projects", every name of `order`, as the window left them. */
+  | {do: 'order'; projects: string[]}
   /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
    *  answer (#1269), and the goal stays proposed until then. */
   | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string; hold?: boolean}
@@ -327,6 +333,8 @@ export type Rules = {
   /** Absent without `[classes]` on the hub's machine. */
   models?: {role: string; model: string}[];
   writes: boolean;
+  /** Who is named to lead the project. */
+  projectLead?: Lead;
 };
 
 /** "Allow it" and "Keep mine": `mode` is written for this repository. `null`: done. */

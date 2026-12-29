@@ -30,6 +30,8 @@ pub(super) mod rules;
 pub(super) struct GoalsBoard {
     rows: Vec<Row>,
     projects: Vec<Project>,
+    /// Their names as the order of projects stands, for the window that changes it.
+    order: Vec<String>,
     #[serde(rename = "byLead")]
     by_lead: Vec<ByLead>,
     leads: Vec<String>,
@@ -64,7 +66,7 @@ struct BoardCounts {
     nobody: usize,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 struct Lead {
     agent: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -507,7 +509,10 @@ pub(super) fn board(
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
     asked_for.sort_by_key(|f| std::cmp::Reverse(f.at));
     let noted = book.map_or_else(Vec::new, |b| decisions::noted(state, b));
+    let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
+    let order = state.projects_standing(&names);
     GoalsBoard {
+        order,
         decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
         leads: leads(state, now),

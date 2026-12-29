@@ -31,6 +31,7 @@ import {ProjectFoot} from './ProjectFoot.tsx';
 import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
 import {GoalsMap} from './GoalsMap.tsx';
+import {OrderOfProjects} from './ProjectOrder.tsx';
 import {BetweenLeads, DecidedByLeads, Steps} from './GoalLeads.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
@@ -347,12 +348,13 @@ function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board:
   return (
     <Page title="Goals" summary={summary(goals)} filter={filter} onFilter={onFilter}>
       <NewNotes goals={goals} token={token} />
-      <HStack>
+      <HStack gap={2} hAlign="between" wrap="wrap">
         <SegmentedControl label="Show the goals" size={isMobile ? 'lg' : 'md'} style={isMobile ? {minHeight: 44} : undefined} value={shown} onChange={v => void (location.hash = v === 'projects' ? 'goals' : `goals/${v}`)}>
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="projects" label="By project" />
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="leads" label="By lead" />
           {goals.writes && <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="map" label="Map" />}
         </SegmentedControl>
+        {goals.writes && (goals.order?.length ?? 0) > 1 && <OrderOfProjects order={goals.order!} token={token} />}
       </HStack>
       {shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
     </Page>
@@ -800,7 +802,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
-  if (to.page === 'rules') return <RepoRules key={to.project} project={to.project} token={token} />;
+  if (to.page === 'rules') return <RepoRules key={to.project} project={to.project} token={token} leads={goals.leads} />;
   if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
   if (to.page === 'notes') return <NotesPage token={token} />;
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;

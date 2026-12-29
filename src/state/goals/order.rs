@@ -178,6 +178,36 @@ impl State {
         self.order_move(&e.actor, e.task.as_deref(), k)?.err()
     }
 
+    /// The projects in the order they stand: the placed ones, then the rest of `page`.
+    pub(crate) fn projects_standing(&self, page: &[String]) -> Vec<String> {
+        let all: Vec<&str> = page.iter().map(String::as_str).collect();
+        let standing = standing(&self.project_order, &all);
+        standing.into_iter().map(str::to_string).collect()
+    }
+
+    /// The moves that make the projects stand as `wanted`, one `project.ordered` each: every one
+    /// "last of the placed", which moves as few as can be. `wanted` names what
+    /// [`State::projects_standing`] of `page` does, each once.
+    pub(crate) fn project_moves(&self, page: &[String], wanted: &[String]) -> Vec<String> {
+        if self.projects_standing(page) == wanted {
+            return Vec::new();
+        }
+        let placed = |x: &String| self.project_order.iter().any(|p| p.id == *x);
+        let kept = (self.project_order.iter().zip(wanted))
+            .take_while(|(p, w)| p.id == **w)
+            .count();
+        // The tail nobody has to place: unplaced ones that already stand in the page's order.
+        let at = |x: &String| page.iter().position(|p| p == x);
+        let mut tail = wanted.len();
+        while tail > kept
+            && !placed(&wanted[tail - 1])
+            && (tail == wanted.len() || at(&wanted[tail - 1]) < at(&wanted[tail]))
+        {
+            tail -= 1;
+        }
+        wanted[kept..tail].to_vec()
+    }
+
     /// The order of the projects with `d` done. The state has no list of them, so what can be
     /// placed is what is placed and the two named here.
     pub(crate) fn project_move(

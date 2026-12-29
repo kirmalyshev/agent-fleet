@@ -78,6 +78,15 @@ pub(in crate::hub) struct GoalPress {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case")]
 enum Action {
+    /// "Who leads": no `lead` is "Nobody".
+    Lead {
+        project: String,
+        lead: Option<String>,
+    },
+    /// "Order of projects", as the window left it.
+    Order {
+        projects: Vec<String>,
+    },
     Accept {
         goal: String,
         version: u32,
@@ -208,7 +217,9 @@ impl Action {
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
             | Self::Reopen { goal } => Some(goal),
-            Self::Task { .. }
+            Self::Lead { .. }
+            | Self::Order { .. }
+            | Self::Task { .. }
             | Self::Given { .. }
             | Self::Strike { .. }
             | Self::Undo { .. }
@@ -391,6 +402,12 @@ impl Hub {
 
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
+            Action::Lead { project, lead } => {
+                return self.press_lead(project, lead.as_deref(), now, crate::writers::WRITERS_ON);
+            }
+            Action::Order { projects } => {
+                return self.press_order(projects, now, crate::writers::WRITERS_ON);
+            }
             Action::Task { task, goal } => {
                 return self.press_task(task, goal.as_deref(), &p.press, now);
             }
@@ -632,7 +649,9 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::TakeBack { .. }
+            Action::Lead { .. }
+            | Action::Order { .. }
+            | Action::TakeBack { .. }
             | Action::Task { .. }
             | Action::Given { .. }
             | Action::Strike { .. }
@@ -892,6 +911,76 @@ impl Hub {
         }
         self.append_all(events)?;
         Ok(told(now, to))
+    }
+
+    /// The names of the projects the goals page shows.
+    fn page_projects(&self, now: DateTime<Utc>) -> Vec<String> {
+        let board = super::board(&self.state, &Default::default(), None, now);
+        board.projects.into_iter().map(|p| p.name).collect()
+    }
+
+    /// Writes `lead.project` as the person. Only the signed-in board reaches it: a command writes
+    /// through `/events`, which takes no person's event.
+    fn press_lead(
+        &mut self,
+        project: &str,
+        lead: Option<&str>,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        let project = project_named(project)?;
+        let connected = (self.machine_dir.as_deref())
+            .is_some_and(|dir| super::rules::connected(dir, project).is_some());
+        if !connected && !self.page_projects(now).iter().any(|p| p == project) {
+            return Err(conflict("the hub has no such project"));
+        }
+        let lead = lead.map(|l| self.state.running_now(l));
+        if let Some(lead) = &lead {
+            (self.state.refuses_project_lead(lead, now)).map_err(|why| conflict(&why))?;
+        }
+        if self.state.project_lead(project) != lead {
+            let named = Known::ProjectLead(crate::event::ProjectLead {
+                project: project.into(),
+                lead,
+            });
+            self.append_all(vec![checked(event(project, now, named, None))?])?;
+        }
+        Ok(json!({ "now": now }))
+    }
+
+    /// Writes `project.ordered` as the person, as few as make the order the window showed.
+    fn press_order(
+        &mut self,
+        wanted: &[String],
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        let page = self.page_projects(now);
+        let mut was = self.state.projects_standing(&page);
+        let mut named = wanted.to_vec();
+        was.sort();
+        named.sort();
+        if was != named {
+            return Err(conflict("the projects changed; look again"));
+        }
+        let mut events = Vec::new();
+        for project in self.state.project_moves(&page, wanted) {
+            let last = Known::ProjectOrdered(crate::event::ProjectOrdered {
+                project: project.clone(),
+                before: None,
+            });
+            events.push(checked(event(&project, now, last, None))?);
+        }
+        if !events.is_empty() {
+            self.append_all(events)?;
+        }
+        Ok(json!({ "now": now }))
     }
 
     fn press_tell(

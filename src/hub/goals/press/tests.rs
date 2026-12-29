@@ -967,3 +967,117 @@ fn a_decider_who_is_gone_is_passed_over_and_the_coordinator_hears_last() {
         assert_eq!(got["told"], json!([told]), "{lead:?}");
     }
 }
+
+fn persons(h: &Hub) -> Vec<String> {
+    let all = h
+        .store
+        .of_types(&["lead.project", "project.ordered"], 0, "", 100);
+    let all = all.unwrap();
+    assert!(
+        all.iter()
+            .all(|(_, e)| e.actor.id == crate::event::BOARD_ACTOR)
+    );
+    all.into_iter()
+        .map(|(_, e)| serde_json::to_value(e).unwrap()["data"].to_string())
+        .collect()
+}
+
+#[test]
+fn the_person_names_who_leads_a_project_and_nobody_again() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let off = h.press_lead("project:p", Some(LEAD), now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    for (project, lead, refused) in [
+        ("project:p", "agent:h/s/worker", "has no lead's role"),
+        ("project:p", "agent:h/s/ghost", "the hub knows no agent"),
+        ("other", LEAD, "the hub has no such project"),
+    ] {
+        let got = why(h.press_lead(project, Some(lead), now(), true));
+        assert!(got.contains(refused), "{got}");
+    }
+    assert!(persons(&h).is_empty(), "a refused press writes nothing");
+    h.press_lead("project:p", Some(LEAD), now(), true).unwrap();
+    assert_eq!(h.state.project_lead("project:p").as_deref(), Some(LEAD));
+    h.press_lead("project:p", Some(LEAD), now(), true).unwrap();
+    assert_eq!(persons(&h).len(), 1, "it is so already");
+    h.press_lead("project:p", None, now(), true).unwrap();
+    assert_eq!(h.state.project_lead("project:p"), None);
+    assert_eq!(persons(&h).len(), 2);
+}
+
+#[test]
+fn the_persons_order_of_projects_is_written_as_few_moves_as_make_it() {
+    let mut h = hub();
+    for project in ["a", "b", "c"] {
+        let body = Known::GoalCreated(GoalCreated {
+            goal: format!("goal:{project}"),
+            project: project.into(),
+            text: "A".into(),
+            known: None,
+            proposed: true,
+        });
+        says(&mut h, ROOT, body);
+    }
+    let shown = |h: &Hub| board(&h.state, &Default::default(), None, now()).order;
+    let was = shown(&h);
+    let named = |order: &[usize]| order.iter().map(|i| was[*i].clone()).collect::<Vec<_>>();
+    let off = h.press_order(&named(&[1, 0, 2]), now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let fewer = h.press_order(&named(&[1, 0]), now(), true);
+    assert_eq!(why(fewer), "the projects changed; look again");
+    h.press_order(&named(&[0, 1, 2]), now(), true).unwrap();
+    assert!(persons(&h).is_empty(), "nothing moved");
+    h.press_order(&named(&[1, 0, 2]), now(), true).unwrap();
+    assert_eq!(shown(&h), named(&[1, 0, 2]));
+    // The other two stand as the page has them: nobody has to place them.
+    assert_eq!(persons(&h).len(), 1);
+    for order in [[2, 1, 0], [0, 2, 1], [1, 2, 0]] {
+        h.press_order(&named(&order), now(), true).unwrap();
+        assert_eq!(shown(&h), named(&order));
+    }
+}
+
+/// Written as the person only from a signed-in board: a command of an agent writes through
+/// `/events`, which takes no person's event, and the board takes no other token.
+#[tokio::test]
+async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("hub-tokens");
+    std::fs::write(&table, "host:a hosttok\nagent:a agenttok\n").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let tokens = crate::hub::Tokens::load("tok".into(), &table).unwrap();
+    let app = crate::hub::scoped_router(hub(), tokens);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    for (kind, data) in [
+        ("lead.project", json!({"project": "p", "lead": LEAD})),
+        ("project.ordered", json!({"project": "p"})),
+    ] {
+        let mut e = json!({"id": crate::event::new_id(), "v": 1, "ts": now(), "type": kind,
+            "actor": {"kind": "human", "id": crate::event::BOARD_ACTOR},
+            "project": "p", "data": data});
+        // The shared token too: the hub's own computer has it.
+        for token in ["tok", "hosttok", "agenttok"] {
+            e["id"] = json!(crate::event::new_id());
+            let sent = http.post(format!("{base}/events")).bearer_auth(token);
+            let got = sent.json(&e).send().await.unwrap().status();
+            assert_eq!(got, 403, "{kind} with {token}");
+        }
+    }
+    for press in [
+        json!({"press": "p1", "do": "lead", "project": "p", "lead": LEAD}),
+        json!({"press": "p2", "do": "order", "projects": ["p"]}),
+    ] {
+        let post = || http.post(format!("{base}/board/goals")).json(&press);
+        assert_eq!(post().send().await.unwrap().status(), 401, "no sign-in");
+        let wrong = post().bearer_auth("wrong").send().await.unwrap();
+        assert_eq!(wrong.status(), 401);
+        for token in ["hosttok", "agenttok"] {
+            let got = post().bearer_auth(token).send().await.unwrap().status();
+            assert_eq!(got, 403, "{token}");
+        }
+    }
+}

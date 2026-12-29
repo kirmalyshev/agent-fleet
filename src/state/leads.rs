@@ -884,6 +884,27 @@ impl State {
         }
     }
 
+    /// Why `id` cannot be named to lead a project; the command and the board ask the same.
+    pub(crate) fn refuses_project_lead(&self, id: &str, now: DateTime<Utc>) -> Result<(), String> {
+        use crate::presence::Life;
+        match self.life(id, now) {
+            Life::Gone { .. } | Life::Retired => {
+                return Err(format!("{id} is gone: name an agent that runs"));
+            }
+            Life::Unknown if !self.agents.contains_key(id) => {
+                return Err(format!("the hub knows no agent {id}"));
+            }
+            _ => {}
+        }
+        if !(self.roles.get(id)).is_some_and(|r| is_lead_level(r.level)) {
+            return Err(format!(
+                "{id} has no lead's role: `agent-fleet role {id} domain-lead --lead <agent>` \
+                 gives it one"
+            ));
+        }
+        Ok(())
+    }
+
     /// The fold of the events only the leads read. `fold_one` calls it for these variants only;
     /// only the host a set or a slot is of may write them.
     pub(super) fn fold_leads(&mut self, e: &Event, k: &Known) {

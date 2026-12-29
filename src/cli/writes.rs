@@ -13,7 +13,6 @@ use crate::event::{
     Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
     ProjectOrdered, ProposalAccepted, ProposalDeclined, ProposalEnded, ProposalMade, TaskLinked,
 };
-use crate::presence::Life;
 use crate::state::{
     GoalPhase, Link, MAX_LINKS, ProposalMove, State, WorkProposal, WorkProposalState,
     is_lead_level, web_address,
@@ -67,19 +66,9 @@ fn lead_named(
     may_name_leads(state, me)?;
     known_project(state, repos, project)?;
     let id = state.running_now(agent);
-    match state.life(&id, now) {
-        Life::Gone { .. } | Life::Retired => bail!("{id} is gone: name an agent that runs"),
-        Life::Unknown if !state.agents.contains_key(&id) => {
-            bail!("the hub knows no agent {id}")
-        }
-        _ => {}
-    }
-    if !(state.roles.get(&id)).is_some_and(|r| is_lead_level(r.level)) {
-        bail!(
-            "{id} has no lead's role: `agent-fleet role {id} domain-lead --lead <agent>` gives \
-             it one"
-        );
-    }
+    state
+        .refuses_project_lead(&id, now)
+        .map_err(anyhow::Error::msg)?;
     if state.project_lead(project).as_ref() == Some(&id) {
         return Ok(None);
     }
