@@ -54,7 +54,7 @@ function ModelsWindow({rules, token, onClose}: {rules: Rules; token: string; onC
             <Button label="Cancel" variant="ghost" onClick={onClose} />
             <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
           </HStack>
-          <Note>Set in: Your settings</Note>
+          <Note>Set in: Your settings, for all projects on the fleet’s computer</Note>
         </>
       }>
       {(rules.models ?? []).map(m => {
@@ -187,15 +187,12 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
 }
 
 /** Who decides one row, as a pull request of the repository. */
-/** The rows a lead decides where no file says otherwise. */
-const LEADS_BY_DEFAULT = ['test_server', 'code'];
-
 function RowWindow({row, project, token, onClose}: {row: Line; project: string; token: string; onClose: () => void}) {
   const was = row.who === 'You' ? 'you' : 'lead';
   const [who, setWho] = useState<'you' | 'lead'>(was);
   // Never ticked for the person.
   const [isUnkept, setUnkept] = useState(false);
-  const takes = !!row.kept && who === 'lead';
+  const takes = !!row.elsewhere && who === 'lead';
   const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
   const save = async () => {
     if (who === was) return onClose();
@@ -216,22 +213,24 @@ function RowWindow({row, project, token, onClose}: {row: Line; project: string; 
             <Button label="Cancel" variant="ghost" onClick={onClose} />
             <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending || (takes && !isUnkept)} onClick={() => void save()} />
           </HStack>
-          <Note>{`Opens a pull request in ${project}. Saving is your yes to it.`}</Note>
+          <Note>{row.noPull && who === 'lead' ? `No pull request: ${project} says so already. Saving is your yes to it.` : `Opens a pull request in ${project}. Saving is your yes to it.`}</Note>
         </>
       }>
       <RadioList label="Who decides" value={who} onChange={v => setWho(v as 'you' | 'lead')}>
         <RadioListItem value="you" label="You" description="It comes to you as a question" />
         <RadioListItem value="lead" label="Goal lead" description="The lead decides, and writes down why" />
       </RadioList>
-      {row.kept && (
+      {row.elsewhere && (
         <VStack gap={1}>
-          <Text display="block">Your settings on this computer keep this one yours.</Text>
-          <CheckboxInput
-            label="Stop keeping it yours, for all projects on this computer"
-            description={LEADS_BY_DEFAULT.includes(row.key!) ? 'In every other project that does not say otherwise, the lead decides from this Save on.' : 'Other projects still ask you, unless you gave it away there too.'}
-            value={isUnkept}
-            onChange={setUnkept}
-          />
+          <Text display="block">Your settings on the fleet’s computer keep this one yours.</Text>
+          {takes && (
+            <CheckboxInput
+              label="Stop keeping it yours, for all projects on the fleet’s computer"
+              description={row.elsewhere === 'Goal lead' ? 'In every other project that does not say otherwise, the lead decides from this Save on.' : 'Other projects still ask you, unless you gave it away there too.'}
+              value={isUnkept}
+              onChange={setUnkept}
+            />
+          )}
         </VStack>
       )}
     </Window>

@@ -245,6 +245,11 @@ pub fn unknown_words(src: &str) -> Option<String> {
 }
 
 impl Said {
+    /// Whether the repository's file gives `row` to the lead.
+    pub fn repo_gives(&self, row: &Row) -> bool {
+        (row.key).is_some_and(|key| word(&self.repo, key) == Some("lead"))
+    }
+
     /// Whether this computer's file keeps `row` the person's: "you", or on a row of theirs a
     /// word nobody reads.
     pub fn machine_keeps(&self, row: &Row) -> bool {

@@ -345,7 +345,7 @@ export type Rules = {
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
   /** `key`: what its Save writes; absent where nobody can change the row. */
-  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository'; kept?: boolean}[];
+  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository'; elsewhere?: string; noPull?: boolean}[];
   /** Absent without `[classes]` on the hub's machine. */
   /** `key`: as `[roles]` writes the role; absent where it has no class to set. */
   models?: {role: string; model: string; key?: string; repo?: {file: string; link?: string}}[];

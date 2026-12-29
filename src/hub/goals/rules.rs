@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod save;
 
 use super::super::{Scope, Shared, error, operator_only, reject};
+use crate::decide::Who;
 use crate::event::Event;
 use crate::fleet_config::{Class, FleetConfig, MergeMode, Role, SetIn};
 use crate::store::Store;
@@ -64,9 +65,13 @@ struct Line {
     key: Option<&'static str>,
     who: &'static str,
     source: &'static str,
-    /// This computer's settings keep the row the person's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    kept: bool,
+    /// The hub computer's settings keep the row the person's: who decides it, once that line is
+    /// gone, where no file says anything of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elsewhere: Option<&'static str>,
+    /// Giving it to the lead opens no pull request: the repository's file says so already.
+    #[serde(rename = "noPull", skip_serializing_if = "std::ops::Not::not")]
+    no_pull: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -412,7 +417,8 @@ fn who_rows(
             key: row.key,
             who: who.words(),
             source: source.words(),
-            kept: said.machine_keeps(row),
+            elsewhere: said.machine_keeps(row).then(|| row.who.words()),
+            no_pull: (row.who == Who::Person || said.machine_keeps(row)) && said.repo_gives(row),
         })
         .collect()
 }
