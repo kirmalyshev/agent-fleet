@@ -386,6 +386,25 @@ test('at 1200 px “Last moved” is in sight, and a goal without a lead has the
     await tab.getByRole('dialog', {name: 'Who answers for this goal?'}).waitFor();
   }));
 
+test('the give window says who gets the goal, and a lead that has it already closes it (#2881)', () =>
+  open('#tab=goals&token=good', {viewport: {width: 1200, height: 800}}, async tab => {
+    await tab.route('**/board/goals', route => route.fulfill({status: 409, json: {error: `${route.request().postDataJSON().lead} has goal:returns already`}}));
+    await tab.getByRole('button', {name: 'Give to a lead'}).first().click({timeout: 6000});
+    const window = tab.getByRole('dialog');
+    await window.getByText('The coordinator picks a lead, or starts a new one.').waitFor({timeout: 6000});
+    assert.equal(await window.getByText(/confirmed/).count(), 0);
+    await window.getByRole('combobox', {name: 'Lead'}).click({timeout: 6000});
+    const chosen = tab.getByRole('option').nth(1);
+    const name = (await chosen.innerText()).trim();
+    await chosen.click({timeout: 6000});
+    await window.getByText(`${name} gets the goal, its tasks and its decisions.`).waitFor({timeout: 6000});
+    await window.getByRole('button', {name: 'Give', exact: true}).click({timeout: 6000});
+    await window.getByText(`Not given: ${name} leads this goal already.`).waitFor({timeout: 6000});
+    assert.equal(await window.getByRole('button', {name: 'Try again'}).count(), 0);
+    await window.getByRole('button', {name: 'Close', exact: true}).last().click({timeout: 6000});
+    await window.waitFor({state: 'hidden'});
+  }, /409/));
+
 test('narrower than the table, what does not move is said under the goal', () =>
   open('#tab=goals&token=good', {viewport: {width: 1000, height: 800}}, async tab => {
     await tab.getByText('Has not moved for 6 days').waitFor();

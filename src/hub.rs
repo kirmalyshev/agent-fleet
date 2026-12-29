@@ -9103,8 +9103,6 @@ console.log("ok");
         assert_eq!(said.avoidable, None);
     }
 
-    /// #2881: a card sent back approves nothing, whatever the post says, and its asker is told
-    /// what to do without getting past what stays the operator's.
     fn agent_up(h: &mut Hub, agent: &str) {
         let host = event::Actor {
             kind: ActorKind::Host,
@@ -9120,6 +9118,8 @@ console.log("ok");
         h.state.apply(&Envelope::new(host, "p", up).into_event());
     }
 
+    /// #2881: a card sent back approves nothing, whatever the post says, and its asker is told
+    /// what to do without getting past what stays the operator's.
     #[test]
     fn a_card_sent_back_is_no_yes() {
         let mut h = hub();

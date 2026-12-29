@@ -1,3 +1,4 @@
+import {isAnsweredAlready} from '../answers.ts';
 import {FleetAlarm} from '../Alerts.tsx';
 import {Divider} from '@astryxdesign/core/Divider';
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode} from 'react';
@@ -649,7 +650,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
             <ForGoal item={item} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
-          {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
+          {isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
           <Context text={ask.context} question={ask.question} hasKey />
           {shots.length > 0 && (
@@ -676,6 +677,8 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
           ) : (
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
+          {/* Where the press was, on a computer: a tall card's top is out of sight. */}
+          {!isPhone && mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
           {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
           <WhyYou item={item} />
         </VStack>
@@ -686,24 +689,57 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
 
 /** A press the hub did not take: the choice is kept, to send again or drop. */
 export function FailedPress({item, mine, actions}: {item: Item; mine: Answer; actions: Actions}) {
+  const isDone = !!mine.final && isAnsweredAlready(mine.error ?? '');
+  // The card goes to "Answered" with what the hub holds: show it there.
+  const show = () => {
+    answers.discard(item.id);
+    requestAnimationFrame(() => cardElement(item.id)?.scrollIntoView({block: 'center'}));
+  };
   return (
     <Banner
+      data-refusal=""
       status="error"
-      title={`Not saved: ${mine.error}`}
+      title={isDone ? 'Not sent: this question was answered already.' : `Not saved: ${mine.error}`}
       description={
         <>
           <SentFiles text={mine.answer} />
-          {`Your choice is kept: “${plain(mine.answer)}”`}
+          {`${isDone ? 'Your choice was' : 'Your choice is kept:'} “${plain(mine.answer)}”`}
         </>
       }
       endContent={
         <HStack gap={2} wrap="wrap">
-          <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />
-          <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+          {isDone ? (
+            <Button label="Show the answer" variant="primary" onClick={show} />
+          ) : (
+            <>
+              {!mine.final && <Button label="Try again" variant="primary" onClick={() => actions.retry(item)} />}
+              <Button label="Discard" variant="ghost" onClick={() => answers.discard(item.id)} />
+            </>
+          )}
         </HStack>
       }
     />
   );
+}
+
+/** A refused press on a computer (#2881): its card takes the mark back from the next one, with the
+ *  refusal in view. Not while the person has words in another field. */
+function useRefused(mine: Readonly<Record<string, Answer>>) {
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    for (const [ask, answer] of Object.entries(mine)) {
+      const key = `${ask} ${answer.attempt}`;
+      if (answer.phase !== 'failed' || seen.current.has(key)) continue;
+      const card = cardElement(ask);
+      if (!card) continue;
+      seen.current.add(key);
+      const typing = document.activeElement;
+      if (typing instanceof HTMLTextAreaElement && typing.value && !card.contains(typing)) continue;
+      card.focus({preventScroll: true, focusVisible: true} as FocusOptions);
+      markMoved();
+      card.querySelector('[data-refusal]')?.scrollIntoView({block: 'center'});
+    }
+  }, [mine]);
 }
 
 /** What a press does, in the Inbox and on a Kanban card. `onPressed` runs once the card folds. */
@@ -843,6 +879,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const actions = useActions(setFrom);
 
   useCardGuards();
+  useRefused(mine);
 
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);

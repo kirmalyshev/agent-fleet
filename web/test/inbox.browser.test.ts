@@ -357,7 +357,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       await option(page, 'first', 'Yearly first').click();
       const failed = card(page, 'first').getByText('Not saved: The hub is unreachable.');
       await failed.waitFor();
-      assert.ok((await failed.boundingBox())!.y < (await option(page, 'first', 'Yearly first').boundingBox())!.y);
+      assert.ok((await failed.boundingBox())!.y > (await option(page, 'first', 'Yearly first').boundingBox())!.y, 'at the foot, by the press');
       await page.reload();
       await card(page, 'first').getByText(/Your choice is kept: .*Yearly first/).waitFor();
       hub.unreachable = false;
@@ -935,6 +935,41 @@ for (const width of [1200, 390]) {
       {width},
     ));
 }
+
+// A refusal is said where the press was, and its card keeps the mark (#2881).
+for (const [how, press] of [
+  ['an option', async (page: Page) => option(page, 'first', 'Yearly first').click()],
+  ['own words', async (page: Page) => (await card(page, 'first').getByRole('textbox').fill('my words'), card(page, 'first').getByRole('button', {name: 'Send my words'}).click())],
+  ['the send back', async (page: Page) => card(page, 'first').getByRole('button', {name: /^Send it back/}).click()],
+] as const) {
+  test(`a refused press of ${how} is shown at the foot of its card, which stays marked (#2881)`, () =>
+    open(async (page, hub) => {
+      hub.change(items => {
+        items[0].send_back = 'agent:studio/acme/coordinator';
+      });
+      await page.route('**/board/answer', route => route.fulfill({status: 409, json: {error: 'ask:1 is already answered ("b"); an implementer\'s ask takes one answer'}}));
+      await card(page, 'first').getByRole('button', {name: /^Send it back/}).waitFor({timeout: 10_000});
+      await settle(page);
+      await press(page);
+      const refused = card(page, 'first').getByText('Not sent: this question was answered already.');
+      await refused.waitFor({timeout: 10_000});
+      await page.waitForFunction(() => (document.activeElement as HTMLElement | null)?.dataset.card === 'first');
+      const box = (await refused.boundingBox())!;
+      assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize()!.height, `in sight, at ${box.y}`);
+      assert.equal(await page.getByRole('button', {name: 'Try again'}).count(), 0, 'the same press cannot succeed');
+      await card(page, 'first').getByRole('button', {name: 'Show the answer'}).click();
+      await refused.waitFor({state: 'detached'});
+    }));
+}
+
+test('any other refusal is said in the hub’s words (#2881)', () =>
+  open(async page => {
+    await page.route('**/board/answer', route => route.fulfill({status: 409, json: {error: 'ask:1 is passed on; answer the card ask:2'}}));
+    await settle(page);
+    await option(page, 'first', 'Yearly first').click();
+    await card(page, 'first').getByText('Not saved: ask:1 is passed on; answer the card ask:2').waitFor({timeout: 10_000});
+    assert.equal(await page.getByRole('button', {name: 'Try again'}).count(), 0);
+  }));
 
 suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
   const BACK = 'Send it back: pricing-lead decides';

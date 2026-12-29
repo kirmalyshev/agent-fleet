@@ -2,7 +2,7 @@
 // presses survive a reload.
 import {useSyncExternalStore} from 'react';
 import {MAX_FILES, composed, moved, type Attached, type Move} from './attach.ts';
-import {answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
+import {Refusal, answerStore, type Answer, type Press, type Reply, type Undone} from './answers.ts';
 import {TOKEN, TEAMS, load, save} from './storage.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 import {askBoard} from './useBoard.ts';
@@ -54,7 +54,7 @@ async function call(path: string, body: object): Promise<{status: number; said: 
     .finally(() => setTimeout(askBoard, 5));
   return {status: reply.status, said: (await reply.json().catch(() => ({}))) as Said};
 }
-const refusal = (status: number, said: Said) => new Error(said.error || `The hub answered ${status}.`);
+const refusal = (status: number, said: Said) => new ([400, 403, 404, 409].includes(status) ? Refusal : Error)(said.error || `The hub answered ${status}.`);
 
 /** A task for the fleet: the hub takes one press once, and picks who gets it. */
 async function give({press, answer}: Press): Promise<Reply> {

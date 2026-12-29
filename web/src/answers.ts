@@ -20,6 +20,8 @@ export type Undone = {kind: 'undone'} | {kind: 'late'; answer?: string};
 
 export type Phase = 'saving' | 'saved' | 'sent' | 'failed' | 'withdrawing' | 'withdrawn' | 'late';
 export type Answer = Press & {phase: Phase; attempt: number; held?: string; until?: string; error?: string; isOthers?: boolean;
+  /** The hub refused the press itself: sending the same one again cannot succeed. */
+  final?: boolean;
   /** When the hub last answered about it: a board asked for later than this has seen it. */
   heardAt?: number};
 
@@ -58,6 +60,13 @@ export type Deps = {
   kept?: Record<string, Answer>;
   now?: () => number;
 };
+
+/** A press the hub read and refused: the message is its reason. */
+export class Refusal extends Error {}
+
+/** The hub's reason says that the question has its answer. */
+export const isAnsweredAlready = (reason: string) =>
+  /^\S+ is already (answered|answered \(".*"\).*)$/s.test(reason) || reason.startsWith('the held answer changed since the card loaded');
 
 const UNCONFIRMED = 'The page closed before the hub confirmed it.';
 const said = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -109,7 +118,7 @@ export function answerStore({post, undo, keep, kept = {}, now = Date.now}: Deps)
           else make(press.ask, 'held', {...reply.pending, avoidable: reply.pending.avoidable ?? undefined, approve: false, isOthers: reply.pending.answer !== press.answer}, attempt);
         },
         (error: unknown) => {
-          if (born === generation) make(press.ask, 'fail', {error: said(error)}, attempt);
+          if (born === generation) make(press.ask, 'fail', {error: said(error), final: error instanceof Refusal}, attempt);
         },
       );
       return true;

@@ -61,10 +61,15 @@ export function usePress(token: string) {
 export type Press = ReturnType<typeof usePress>;
 
 /** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
-export function Failed({press, again = true}: {press: Press; again?: boolean}) {
+export function Failed({press, again = true, onClose}: {press: Press; again?: boolean; onClose?: () => void}) {
   const {isMobile} = useAppShellMobile();
   if (press.state.at !== 'failed') return null;
   const {error, newest} = press.state;
+  // The hub's reason for a give that is done already (`has_already`).
+  const has = /^(agent:\S+) has goal:\S+ already( and asks to close it\b.*)?$/.exec(error);
+  if (has && onClose) {
+    return <Banner status="error" title={`Not given: ${short(has[1]!)} leads this goal already.`} endContent={<Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Close" onClick={onClose} />} />;
+  }
   return (
     <Banner
       status="error"
@@ -176,10 +181,10 @@ export function Give({goal, leads, token, onClose}: {goal: Pick<GoalPage, 'id' |
   const press = usePress(token);
   const others = leads.filter(agent => agent !== goal.lead?.agent);
   return (
-    <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
+    <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} onClose={onClose} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
       <Selector label="Lead" value={lead} onChange={setLead} options={[{value: ANY, label: 'The coordinator chooses'}, ...others.map(agent => ({value: agent, label: short(agent)}))]} />
-      <Note>{`The coordinator may also start a new lead. The new one gets the goal, its tasks and its decisions. The board says that this lead has not confirmed version ${goal.words.version} until it does.`}</Note>
+      <Note>{lead === ANY ? 'The coordinator picks a lead, or starts a new one.' : `${short(lead)} gets the goal, its tasks and its decisions.`}</Note>
     </Window>
   );
 }
