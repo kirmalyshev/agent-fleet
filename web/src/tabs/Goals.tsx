@@ -41,7 +41,7 @@ import {webUrl} from '../inbox.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
-import {agentsOf, Crumb, Dim, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
+import {agentsOf, Crumb, Dim, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, TaskRow, Title, Words, Yellow, type Paneof, useAtHeading} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {TabProps} from './tab.ts';
 
@@ -57,7 +57,7 @@ const AgentName = ({agent, to, isGone, isStrong}: {agent: string; to: string | n
 /** The tag of a lead that is gone; how long, where the hub knows. */
 const gone = (lead: Lead, now: number) => (lead.goneSince ? `Gone for ${brief(lead.goneSince, now)}` : 'Gone');
 const asksToAccept = (row: GoalRow) => isProposed(row) && !row.notAGoal;
-const Proposed = () => <Token size="sm" label="Proposed" />;
+const Proposed = () => <Token size="sm" label="New goal" />;
 const Nobody = ({isQuiet}: {isQuiet: boolean}) => (isQuiet ? <Dim>Nobody yet</Dim> : <Tagged label="Nobody yet" />);
 
 /** What a row says of the lead's words: one line, the older version first. */
@@ -119,7 +119,7 @@ function PhoneGoal({row, lead, now, skew, isLeadNamed = true}: {row: GoalRow; le
     return (
       <ListItem
         align="first-line"
-        startContent={<Shape state="proposed" label="proposed" />}
+        startContent={<Shape state="proposed" label="new goal" />}
         label={<Text display="block" color="secondary" maxLines={2} textWrap="wrap" wordBreak="break-word">{row.text}</Text>}
         description={<NotAGoalLine id={row.id} {...not} skew={skew} />}
       />
@@ -313,7 +313,7 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
 
 function summary({counts: c}: GoalsBoard): string {
   return `${[
-    c.proposed ? `${plural(c.goals, 'goal')} and ${c.proposed} proposed` : plural(c.goals, 'goal'),
+    c.proposed ? `${plural(c.goals, 'goal')} and ${plural(c.proposed, 'new goal')}` : plural(c.goals, 'goal'),
     c.waits ? `${plural(c.waits, 'thing')} wait${c.waits === 1 ? 's' : ''} for you` : '',
     c.still ? `${c.still} ${c.still === 1 ? 'does' : 'do'} not move` : '',
     c.nobody ? `nobody answers for ${c.nobody}` : '',
@@ -792,6 +792,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
   }, [goals, askedAt]);
   const now = Date.now() + skew;
   const to = route(card);
+  useAtHeading(to.page === 'projects' ? to.at : undefined);
   if (!goals) {
     return (
       <VStack gap={6}>

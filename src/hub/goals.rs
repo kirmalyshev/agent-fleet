@@ -42,6 +42,8 @@ pub(super) struct GoalsBoard {
     fresh: Vec<Fresh>,
     /// Questions the coordinator was reminded of and still has not answered.
     unanswered: Vec<Unanswered>,
+    /// The work agents propose, outside the Inbox's number.
+    suggested: proposals::Suggested,
     /// The goals that wait for the person's yes, a card each in the Inbox.
     proposed: Vec<Fresh>,
     /// The ones the person has not seen on the goals page.
@@ -533,6 +535,7 @@ pub(super) fn board(
         fresh,
         proposed: asked_for,
         unanswered: unanswered(state, now),
+        suggested: proposals::suggested(state),
         noted_all: noted.len(),
         noted,
         writes: crate::writers::WRITERS_ON,

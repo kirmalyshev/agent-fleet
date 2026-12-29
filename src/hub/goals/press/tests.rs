@@ -1235,76 +1235,174 @@ fn the_person_takes_or_turns_down_a_proposal_once() {
         json!(2),
         "a project with proposals alone shows"
     );
-    let off = h.press_proposal("one", true, "p0", now(), false);
-    assert_eq!(why(off), "this release does not write that yet");
-    let got = h.press_proposal("one", true, "p1", now(), true).unwrap();
-    assert_eq!(got["told"], json!([LEAD]));
-    h.press_proposal("two", false, "p2", now(), true).unwrap();
-    let heard = |h: &Hub, press: &str| {
-        let mail = h.state.mail.values();
-        mail.filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
-            .map(|m| (m.msg.kind.clone(), m.msg.to.clone(), m.msg.text.clone()))
-            .collect::<Vec<_>>()
+    let start = |h: &mut Hub, name: &str, press: &str, on| {
+        h.press_start(name, (None, None), press, now(), on)
     };
+    let off = start(&mut h, "one", "p0", false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let got = start(&mut h, "one", "p1", true).unwrap();
+    assert_eq!(got["goal"], json!("goal:cache-the-pages"));
+    assert_eq!(got["told"], json!([crate::event::COORDINATOR, LEAD]));
+    h.press_no("two", "p2", now(), true).unwrap();
     assert_eq!(
         heard(&h, "p1"),
-        [(
-            "FYI".to_string(),
-            LEAD.to_string(),
-            "the operator accepted your proposal one \"Cache the pages\": make it a goal or a \
-             task, nothing starts by itself"
-                .to_string()
-        )]
+        [
+            (
+                crate::event::COORDINATOR.to_string(),
+                "the operator started proposal one as goal:cache-the-pages in p: \"Cache \
+                 the pages\". It is accepted: give it a lead, and ask for no further yes."
+                    .to_string()
+            ),
+            (
+                LEAD.to_string(),
+                "the operator started your proposal one as goal:cache-the-pages in p. The \
+                 coordinator gives it a lead."
+                    .to_string()
+            )
+        ]
     );
     assert_eq!(
-        heard(&h, "p2")[0].2,
-        "the operator declined your proposal two \"Cache the pages\""
+        heard(&h, "p2"),
+        [(
+            LEAD.to_string(),
+            "the operator declined your proposal two \"Cache the pages\"".to_string()
+        )]
     );
-    let all = h
-        .store
-        .of_types(&["proposal.accepted", "proposal.declined"], 0, "", 10);
-    let all = all.unwrap();
-    assert_eq!(all.len(), 2);
-    assert!(
-        all.iter()
-            .all(|(_, e)| e.actor.id == crate::event::BOARD_ACTOR)
+    // The goal has the person's yes: it is no goal that still waits for one.
+    assert_eq!(
+        *h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Open
     );
     assert!(matches!(
-        h.state.proposals["one"].state,
-        WorkProposalState::Accepted { .. }
+        &h.state.proposals["one"].state,
+        WorkProposalState::Accepted { goal: Some(g), .. } if g == "goal:cache-the-pages"
     ));
     assert!(matches!(
         h.state.proposals["two"].state,
         WorkProposalState::Declined { .. }
     ));
-    let again = h.press_proposal("one", false, "p3", now(), true);
-    assert_eq!(why(again), "this proposal is decided already");
-    let unknown = h.press_proposal("three", true, "p4", now(), true);
-    assert_eq!(why(unknown), "there is no such proposal");
+
+    // Another screen presses it again: the same goal, and nothing more is written.
+    let again = start(&mut h, "one", "p3", true).unwrap();
+    assert_eq!(again["goal"], json!("goal:cache-the-pages"));
+    assert_eq!(h.state.goals.len(), 1);
+    let no = h.press_no("one", "p4", now(), true);
+    assert_eq!(
+        why(no),
+        "this proposal is decided already: see \"Decided\" in its project"
+    );
+    let declined = start(&mut h, "two", "p5", true);
+    assert_eq!(
+        why(declined),
+        "this proposal is decided already: see \"Decided\" in its project"
+    );
+    let unknown = start(&mut h, "three", "p6", true);
+    assert_eq!(why(unknown), "there is no such proposal: reload the page");
 }
 
-/// The one who proposed it is gone: the coordinator hears, and whose it was.
-#[test]
-fn a_gone_proposers_answer_goes_to_the_coordinator() {
+fn heard(h: &Hub, press: &str) -> Vec<(String, String)> {
+    let mail = h.state.mail.values();
+    let mut heard: Vec<_> = mail
+        .filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
+        .map(|m| (m.msg.to.clone(), m.msg.text.clone()))
+        .collect();
+    heard.sort_by_key(|(to, _)| to != crate::event::COORDINATOR);
+    heard
+}
+
+/// A hub with the proposal `one` of `LEAD`.
+fn proposed(text: &str) -> Hub {
     let mut h = hub();
     let made = Known::ProposalMade(crate::event::ProposalMade {
         proposal: "one".into(),
         project: "p".into(),
-        text: "x".repeat(300),
+        text: text.into(),
         gain: None,
         cost: None,
     });
     says(&mut h, LEAD, made);
+    h
+}
+
+#[test]
+fn a_start_takes_the_persons_words_and_writes_nothing_where_they_cannot_be_a_goals() {
+    let mut h = proposed("Cache the pages");
+    let empty = h.press_start("one", (Some("  "), None), "p1", now(), true);
+    assert_eq!(why(empty), "a goal needs words: write what should be true");
+    let long = "x".repeat(100_000);
+    let long = h.press_start("one", (Some(&long), None), "p2", now(), true);
+    assert_eq!(
+        why(long),
+        "these words are too long for a goal: shorten them"
+    );
+    assert!(h.state.goals.is_empty());
+    assert_eq!(h.state.proposals["one"].state, WorkProposalState::Made);
+    let words = (Some(" Pages open at once "), Some("Under a second"));
+    let got = h.press_start("one", words, "p3", now(), true).unwrap();
+    let goal = &h.state.goals[got["goal"].as_str().unwrap()];
+    assert_eq!(goal.words.text, "Pages open at once");
+    assert_eq!(goal.words.known.as_deref(), Some("Under a second"));
+    assert_eq!(goal.project, "p");
+}
+
+#[test]
+fn a_start_is_undone_only_while_nobody_has_the_goal() {
+    let mut h = proposed("Cache the pages");
+    let not = h.press_unstart("one", "p0", now(), true);
+    assert_eq!(why(not), "this proposal was not started as a goal");
+    h.press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
+    let off = h.press_unstart("one", "p2", now(), false);
+    assert_eq!(why(off), "this release does not write that yet");
+    let got = h.press_unstart("one", "p3", now(), true).unwrap();
+    assert_eq!(got["goal"], json!("goal:cache-the-pages"));
+    assert!(matches!(
+        h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Dropped { .. }
+    ));
+    assert!(
+        heard(&h, "p3")[0]
+            .1
+            .contains("the goal is dropped, give it to nobody")
+    );
+    let again = h.press_unstart("one", "p4", now(), true).unwrap();
+    assert_eq!(again["duplicate"], json!(true));
+
+    let mut h = proposed("Cache the pages");
+    h.press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
+    let given = Known::GoalGiven(GoalGiven {
+        goal: "goal:cache-the-pages".into(),
+        lead: LEAD.into(),
+    });
+    says(&mut h, ROOT, given);
+    let held = h.press_unstart("one", "p2", now(), true);
+    let said = why(held);
+    assert!(
+        said.ends_with("has the goal already: open the goal and give it up there"),
+        "{said}"
+    );
+    assert_eq!(
+        *h.state.goals["goal:cache-the-pages"].phase(),
+        GoalPhase::Open
+    );
+}
+
+/// The one who proposed it is gone: only the coordinator hears.
+#[test]
+fn a_gone_proposers_answer_goes_to_the_coordinator() {
+    let mut h = proposed(&"x".repeat(300));
     h.state.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
-    let got = h.press_proposal("one", true, "p1", now(), true).unwrap();
+    let got = h
+        .press_start("one", (None, None), "p1", now(), true)
+        .unwrap();
     assert_eq!(got["told"], json!([crate::event::COORDINATOR]));
-    let mail = h.state.mail.values();
-    let said: Vec<_> = (mail.filter(|m| m.msg.reference == format!("{PRESS_REF}p1")))
-        .map(|m| m.msg.text.clone())
-        .collect();
-    let start = "the operator accepted agent:h/s/ghost's proposal one \"xxx";
-    assert!(said[0].starts_with(start), "{said:?}");
-    assert!(said[0].contains("x…\": make it"), "{said:?}");
+    assert!(heard(&h, "p1")[0].1.contains("x…\""));
+    let mut h = proposed(&"x".repeat(300));
+    h.state.proposals.get_mut("one").unwrap().by = "agent:h/s/ghost".into();
+    h.press_no("one", "p1", now(), true).unwrap();
+    let start = "the operator declined agent:h/s/ghost's proposal one \"xxx";
+    assert!(heard(&h, "p1")[0].1.starts_with(start));
 }
 
 #[test]

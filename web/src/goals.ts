@@ -35,6 +35,9 @@ export type GoalsBoard = {
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string; /** The project lead's check of these words. */ checked?: {by: string; words?: string}}[];
   /** Questions the coordinator was reminded of and has not answered, the oldest first. */
   unanswered?: {id: string; by: string; to: string; question: string; since: string}[];
+  /** The work agents propose that waits, outside the Inbox's number: the newest three and how
+   *  many more each project has. Absent from an older hub. */
+  suggested?: {newest: {name: string; project: string; text: string; gain?: string; cost?: string; by: string; at: string}[]; more?: {project: string; n: number}[]};
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
   /** The hub shows and writes what is new of #2823: "Map" shows. */
@@ -284,6 +287,8 @@ export const MAX_CHARS = {text: 500, known: 500, why: 500, what: 500, left: 500,
 export type GoalDone = {now: string; duplicate?: boolean; said?: 'coordinator'; held?: string;
   /** Of a strike: the id "Undo" names. */
   strike?: string; until?: string;
+  /** Of a start or its undo: the goal. */
+  goal?: string;
   /** Of a press on a decision, or of `tell`: whom the hub told. */
   told?: string[]};
 
@@ -303,8 +308,10 @@ export type GoalPress = {press: string} & (
   | {do: 'order'; projects: string[]}
   /** "Add a link"; `source`: where the goal comes from. */
   | {do: 'link'; goal: string; url: string; title?: string; source?: true}
-  /** "Accept" and "Decline" on a proposal of work. */
-  | {do: 'proposal'; proposal: string; accept: boolean}
+  /** "Start it as a goal" (`accept`, with the words as the person left them) and "No". */
+  | {do: 'proposal'; proposal: string; accept: boolean; text?: string; known?: string}
+  /** "Undo" of a start, while no lead has the goal. */
+  | {do: 'unstart'; proposal: string}
   /** `hold` with `dropped`: "Not a goal", on a proposed one. The hub keeps it for Undo, as an
    *  answer (#1269), and the goal stays proposed until then. */
   | {do: 'close'; goal: string; outcome: 'reached' | 'dropped'; proposal?: string; hold?: boolean}
@@ -333,7 +340,8 @@ export type GoalRefusal = {error: string; now: string; newest?: Words};
 export type Proposals = {
   project: string;
   /** `says`: why it was declined, or what came of it. */
-  proposals: {name: string; text: string; gain?: string; cost?: string; by: string; at: string; state: 'made' | 'accepted' | 'declined' | 'ended'; says?: string}[];
+  /** `goal`: the one it was started as. */
+  proposals: {name: string; text: string; gain?: string; cost?: string; by: string; at: string; state: 'made' | 'accepted' | 'declined' | 'ended'; says?: string; goal?: string}[];
   writes?: boolean;
 };
 

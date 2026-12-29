@@ -29,7 +29,9 @@ use crate::event::{
     over_goal_limit,
 };
 use crate::state::decisions::{Book, Entry, Kind, Standing, because};
-use crate::state::{AskState, Goal, GoalPhase, MAX_LINKS, State, WorkProposalState, web_address};
+use crate::state::{
+    AskState, Goal, GoalPhase, MAX_LINKS, State, WorkProposal, WorkProposalState, web_address,
+};
 
 /// How many presses are remembered, so a retried one is taken once.
 const PRESSES_KEPT: usize = 512;
@@ -87,10 +89,17 @@ enum Action {
         #[serde(default)]
         source: bool,
     },
-    /// "Accept" and "Decline" on a proposal of work.
+    /// "Start it as a goal" and "No" on a proposal of work.
     Proposal {
         proposal: String,
         accept: bool,
+        /// The goal's words as the person left them; absent: the proposal's.
+        text: Option<String>,
+        known: Option<String>,
+    },
+    /// "Undo" of a start, while nobody has taken the goal up.
+    Unstart {
+        proposal: String,
     },
     /// "Who leads": no `lead` is "Nobody".
     Lead {
@@ -235,6 +244,7 @@ impl Action {
             | Self::Reopen { goal } => Some(goal),
             Self::Link { .. }
             | Self::Proposal { .. }
+            | Self::Unstart { .. }
             | Self::Lead { .. }
             | Self::Order { .. }
             | Self::Task { .. }
@@ -303,6 +313,15 @@ fn stale(g: &Goal) -> Refused {
         why: Reject::Conflict("the words of this goal changed since the page showed them".into()),
         newest: Some(newest),
     }
+}
+
+/// Words of any length were proposed; a tell keeps the start of them.
+fn start_of(words: &str) -> String {
+    let mut start: String = words.chars().take(200).collect();
+    if start.len() < words.len() {
+        start.push('…');
+    }
+    start
 }
 
 /// What the tell of a press on a decision says to one who reads it; `own`: they wrote it.
@@ -429,9 +448,23 @@ impl Hub {
                 let on = crate::writers::WRITERS_ON;
                 return self.press_link(goal, url, title.as_deref(), *source, now, on);
             }
-            Action::Proposal { proposal, accept } => {
+            Action::Proposal {
+                proposal,
+                accept,
+                text,
+                known,
+            } => {
                 let on = crate::writers::WRITERS_ON;
-                return self.press_proposal(proposal, *accept, &p.press, now, on);
+                return if *accept {
+                    let words = (text.as_deref(), known.as_deref());
+                    self.press_start(proposal, words, &p.press, now, on)
+                } else {
+                    self.press_no(proposal, &p.press, now, on)
+                };
+            }
+            Action::Unstart { proposal } => {
+                let on = crate::writers::WRITERS_ON;
+                return self.press_unstart(proposal, &p.press, now, on);
             }
             Action::Lead { project, lead } => {
                 let on = crate::writers::WRITERS_ON;
@@ -684,6 +717,7 @@ impl Hub {
             }
             Action::Link { .. }
             | Action::Proposal { .. }
+            | Action::Unstart { .. }
             | Action::Lead { .. }
             | Action::Order { .. }
             | Action::TakeBack { .. }
@@ -1004,47 +1038,201 @@ impl Hub {
         Ok(json!({ "now": now }))
     }
 
-    /// Writes `proposal.accepted` or `proposal.declined` as the person. Accepting starts nothing.
-    fn press_proposal(
+    /// The proposal `name`, where the switch is on.
+    fn proposal_of(&self, name: &str, on: bool) -> Result<&WorkProposal, Refused> {
+        if !on {
+            return Err(conflict("this release does not write that yet"));
+        }
+        (self.state.proposals.get(name))
+            .ok_or_else(|| conflict("there is no such proposal: reload the page"))
+    }
+
+    /// Who hears of a press on a proposal that `by` made: they, by the name they run under, or
+    /// nobody where they are gone.
+    fn proposer(&self, by: &str, now: DateTime<Utc>) -> Option<String> {
+        Some(self.state.running_now(by)).filter(|a| self.state.agent_gone(a, now).is_none())
+    }
+
+    /// "No": `proposal.declined` as the person, and a tell to who proposed it.
+    fn press_no(
         &mut self,
         name: &str,
-        accept: bool,
         press: &str,
         now: DateTime<Utc>,
         on: bool,
     ) -> Result<Value, Refused> {
-        if !on {
-            return Err(conflict("this release does not write that yet"));
-        }
-        let Some(p) = self.state.proposals.get(name) else {
-            return Err(conflict("there is no such proposal"));
-        };
+        let p = self.proposal_of(name, on)?;
         if p.state != WorkProposalState::Made {
-            return Err(conflict("this proposal is decided already"));
+            return Err(conflict(
+                "this proposal is decided already: see \"Decided\" in its project",
+            ));
         }
         let project = p.project.clone();
-        let proposal = name.to_string();
-        let body = if accept {
-            Known::ProposalAccepted(crate::event::ProposalAccepted {
-                proposal,
-                goal: None,
-                task: None,
-            })
-        } else {
-            Known::ProposalDeclined(crate::event::ProposalDeclined {
-                proposal,
-                why: None,
-            })
-        };
+        let body = Known::ProposalDeclined(crate::event::ProposalDeclined {
+            proposal: name.into(),
+            why: None,
+        });
         let mut events = vec![checked(event(&project, now, body, None))?];
         let mut to = Vec::new();
-        if let Some((agent, text)) = self.state.proposal_tell(name, accept, "the operator", now) {
+        if let Some((agent, text)) = self.state.proposal_tell(name, false, "the operator", now) {
             let tell = fyi(agent.clone(), press, text);
             events.push(checked(event(&project, now, tell, None))?);
             to.push(agent);
         }
         self.append_all(events)?;
         Ok(told(now, to))
+    }
+
+    /// "Start it as a goal": the goal, with the person's yes, and the acceptance that names it,
+    /// both or neither. A second press, from any screen, is answered with the same goal.
+    fn press_start(
+        &mut self,
+        name: &str,
+        (text, known): (Option<&str>, Option<&str>),
+        press: &str,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        let p = self.proposal_of(name, on)?;
+        match &p.state {
+            WorkProposalState::Made => {}
+            WorkProposalState::Accepted { goal: Some(g), .. } => {
+                return Ok(json!({ "now": now, "goal": g, "duplicate": true }));
+            }
+            _ => {
+                return Err(conflict(
+                    "this proposal is decided already: see \"Decided\" in its project",
+                ));
+            }
+        }
+        let text = text.unwrap_or(&p.text).trim();
+        if text.is_empty() {
+            return Err(conflict("a goal needs words: write what should be true"));
+        }
+        let (project, by) = (p.project.clone(), p.by.clone());
+        let goal = self.free_goal_id(text);
+        let created = Known::GoalCreated(GoalCreated {
+            goal: goal.clone(),
+            project: project.clone(),
+            text: text.into(),
+            known: (known.map(str::trim).filter(|k| !k.is_empty())).map(str::to_string),
+            proposed: false,
+        });
+        if over_goal_limit(&created).is_some() {
+            return Err(conflict(
+                "these words are too long for a goal: shorten them",
+            ));
+        }
+        if let Some(why) = self.state.refuses_goal(&created) {
+            return Err(Reject::Conflict(why).into());
+        }
+        let accepted = Known::ProposalAccepted(crate::event::ProposalAccepted {
+            proposal: name.into(),
+            goal: Some(goal.clone()),
+            task: None,
+        });
+        let mut events = vec![
+            checked(event(&project, now, created, None))?,
+            checked(event(&project, now, accepted, None))?,
+        ];
+        // The coordinator hands it out; who proposed it hears the answer. One tell each.
+        let coordinator = self.state.coordinator().map(str::to_string);
+        let proposer = self
+            .proposer(&by, now)
+            .filter(|a| coordinator.as_ref() != Some(a));
+        let mut told_to = Vec::new();
+        let hands = format!(
+            "the operator started proposal {name} as {goal} in {project}: \"{}\". It is accepted: \
+             give it a lead, and ask for no further yes.",
+            start_of(text)
+        );
+        let mut tells = vec![(crate::event::COORDINATOR.to_string(), hands)];
+        if let Some(agent) = proposer {
+            let heard = format!(
+                "the operator started your proposal {name} as {goal} in {project}. The \
+                 coordinator gives it a lead."
+            );
+            tells.push((agent, heard));
+        }
+        for (to, said) in tells {
+            events.push(checked(event(
+                &project,
+                now,
+                fyi(to.clone(), press, said),
+                None,
+            ))?);
+            told_to.push(to);
+        }
+        self.append_all(events)?;
+        let mut answer = told(now, told_to);
+        answer["goal"] = json!(goal);
+        Ok(answer)
+    }
+
+    /// "Undo" of a start: the goal is dropped, while no lead has it and no task is under it.
+    /// The proposal stays accepted: the table has no way back.
+    fn press_unstart(
+        &mut self,
+        name: &str,
+        press: &str,
+        now: DateTime<Utc>,
+        on: bool,
+    ) -> Result<Value, Refused> {
+        let p = self.proposal_of(name, on)?;
+        let WorkProposalState::Accepted { goal: Some(id), .. } = &p.state else {
+            return Err(conflict("this proposal was not started as a goal"));
+        };
+        let (id, by) = (id.clone(), p.by.clone());
+        let Some(g) = self.state.goals.get(&id) else {
+            return Err(conflict("the goal is gone: reload the page"));
+        };
+        if matches!(g.phase(), GoalPhase::Dropped { .. }) {
+            return Ok(json!({ "now": now, "goal": id, "duplicate": true }));
+        }
+        if let Some(lead) = g.answers().lead() {
+            return Err(conflict(&format!(
+                "{lead} has the goal already: open the goal and give it up there"
+            )));
+        }
+        if (self.state.tasks.values())
+            .any(|t| !t.state().is_terminal() && self.state.goal_of(t) == Some(id.as_str()))
+        {
+            return Err(conflict(
+                "work is under the goal already: open the goal and give it up there",
+            ));
+        }
+        let project = g.project.clone();
+        let dropped = Known::GoalClosed(GoalClosed {
+            goal: id.clone(),
+            outcome: GoalOutcome::Dropped,
+            why: None,
+        });
+        if let Some(why) = self.state.refuses_goal(&dropped) {
+            return Err(Reject::Conflict(why).into());
+        }
+        let mut events = vec![checked(event(&project, now, dropped, None))?];
+        let coordinator = self.state.coordinator().map(str::to_string);
+        let proposer = self
+            .proposer(&by, now)
+            .filter(|a| coordinator.as_ref() != Some(a));
+        let said = format!(
+            "the operator undid the start of {id}: the goal is dropped, give it to nobody. \
+             Proposal {name} stays decided."
+        );
+        let mut told_to = Vec::new();
+        for to in std::iter::once(crate::event::COORDINATOR.to_string()).chain(proposer) {
+            events.push(checked(event(
+                &project,
+                now,
+                fyi(to.clone(), press, said.clone()),
+                None,
+            ))?);
+            told_to.push(to);
+        }
+        self.append_all(events)?;
+        let mut answer = told(now, told_to);
+        answer["goal"] = json!(id);
+        Ok(answer)
     }
 
     /// The names of the projects the goals page shows.

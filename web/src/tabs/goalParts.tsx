@@ -1,3 +1,4 @@
+import {useEffect} from 'react';
 // What the Goals tab's pages draw alike (#2166).
 import type {ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
@@ -20,8 +21,16 @@ type Agents = Record<string, {state?: string; since?: string}>;
 export const agentsOf = (board: Board) => board.state.agents as Agents;
 export type Paneof = (agent: string) => string | null;
 
-export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'proposed', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
+export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'new goal', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
 export const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
+/** Puts the heading that says `name` at the top, once it is drawn. */
+export function useAtHeading(name?: string) {
+  useEffect(() => {
+    if (!name) return;
+    const drawn = requestAnimationFrame(() => [...document.querySelectorAll('h2, h3, h4, h5, [role=heading]')].find(h => h.textContent === name)?.scrollIntoView());
+    return () => cancelAnimationFrame(drawn);
+  }, [name]);
+}
 export const markedAs = (row: GoalRow) => (isProposed(row) ? ('proposed' as const) : row.mark);
 
 /** Every mark as wide as the others: the working one is smaller, and the text beside it would jump. */

@@ -46,8 +46,8 @@ for (const options of WIDTHS) {
   test(`by project and by lead at ${width} px: every goal, its lead and what is wrong`, () =>
     open('#tab=goals&token=good', options, async tab => {
       await widen(tab);
-      await tab.getByText('12 goals and 2 proposed, 5 things wait for you, 1 does not move, nobody answers for 2.').waitFor();
-      for (const words of [WORDS, 'works to version 2, version 3 is current', 'Nobody yet', 'Gone for 6h', '4 tasks not looked at since version 2', 'Proposed', 'Accept it?']) await tab.getByText(words).first().waitFor();
+      await tab.getByText('12 goals and 2 new goals, 5 things wait for you, 1 does not move, nobody answers for 2.').waitFor();
+      for (const words of [WORDS, 'works to version 2, version 3 is current', 'Nobody yet', 'Gone for 6h', '4 tasks not looked at since version 2', 'Accept it?']) await tab.getByText(words).first().waitFor();
       await fits(tab);
       await tab.getByRole('radio', {name: 'By lead'}).click();
       await tab.getByText('No goal, started 3h ago').waitFor();
@@ -668,6 +668,19 @@ async function presses(tab: Page) {
   return sent;
 }
 
+/** The hub's answers to the presses on proposals; a first "Undo" finds a lead on the goal. */
+async function decides(tab: Page) {
+  const sent: Record<string, unknown>[] = [];
+  let undone = 0;
+  await tab.route('**/board/goals', route => {
+    const {press, ...body} = route.request().postDataJSON() as Record<string, unknown>;
+    sent.push(body);
+    if (body.do === 'unstart' && !undone++) return route.fulfill({status: 409, json: {error: 'search-lead has the goal already: open the goal and give it up there'}});
+    return route.fulfill({json: {now: new Date().toISOString(), goal: 'goal:cache', told: [agent('release-lead')]}});
+  });
+  return sent;
+}
+
 for (const options of WIDTHS) {
   const {width} = options.viewport;
   test(`who leads a project, at ${width} px: the card, its window, and the press`, () => {
@@ -741,7 +754,7 @@ for (const options of WIDTHS) {
 
 for (const options of WIDTHS) {
   const {width} = options.viewport;
-  test(`proposals at ${width} px: the line under a project, its page, and the two presses`, () => {
+  test(`proposals at ${width} px: the line under a project, its page, a start, its undo and a no`, () => {
     board = withGoals();
     board.goals!.writes = true;
     board.goals!.projects[1].proposals = 2;
@@ -750,24 +763,76 @@ for (const options of WIDTHS) {
     proposals = {project: 'search', writes: true, proposals: [
       {name: 'a', text: 'Cache the pages at the edge', state: 'made', ...one},
       {name: 'b', text: 'Run the slow tests only on what changed', state: 'made', ...one},
-      {name: 'c', text: 'One shared list of tax rates', state: 'accepted', ...one},
+      {name: 'c', text: 'One shared list of tax rates', state: 'accepted', goal: CHECKOUT, ...one},
       {name: 'd', text: 'Build the app once', state: 'ended', says: 'A release takes 12 minutes', ...one},
       {name: 'e', text: 'Move search away', state: 'declined', says: 'Costs more than it saves', ...one},
     ]};
     return open('#tab=goals&token=good', options, async tab => {
-      const sent = await presses(tab);
+      const sent = await decides(tab);
       await tab.getByRole('link', {name: '2 proposals wait for a decision'}).click();
       await tab.getByRole('heading', {name: 'Proposals of search'}).waitFor();
       for (const words of ['Waits for a decision 2', 'Decided 3', 'No outcome yet', 'A release takes 12 minutes', 'Costs more than it saves']) await tab.getByText(words).first().waitFor();
-      await tab.getByText('release-lead, 2 h ago').first().waitFor();
+      assert.equal(await tab.getByRole('link', {name: 'One shared list of tax rates'}).getAttribute('href'), `#goals/${CHECKOUT}`);
+      assert.equal(await tab.getByRole('link', {name: 'search', exact: true}).first().getAttribute('href'), '#goals/of/search');
       await fits(tab);
-      await tab.getByRole('button', {name: 'Accept'}).first().click();
-      await tab.getByRole('button', {name: 'Decline'}).nth(1).click();
-      await tab.waitForTimeout(300);
-      assert.deepEqual(sent, [{do: 'proposal', proposal: 'a', accept: true}, {do: 'proposal', proposal: 'b', accept: false}]);
+      await tab.getByRole('button', {name: 'Start it as a goal'}).first().click();
+      const window = tab.getByRole('dialog', {name: 'Start it as a goal'});
+      const words = window.getByRole('textbox', {name: 'What should be true in the end'});
+      assert.equal(await words.inputValue(), 'Cache the pages at the edge');
+      await words.fill('Pages open at once.');
+      await window.getByRole('button', {name: 'Start', exact: true}).click();
+      await tab.getByText('Started. The coordinator picks a lead.').waitFor();
+      assert.equal(await tab.getByRole('link', {name: 'Cache the pages at the edge'}).getAttribute('href'), '#goals/goal:cache');
+      // A lead took it meanwhile: the refusal is on the card, with the way on.
+      await tab.getByRole('button', {name: 'Undo'}).click();
+      await tab.getByText('Not saved: search-lead has the goal already: open the goal and give it up there').waitFor();
+      assert.equal(await tab.getByRole('link', {name: 'Open the goal'}).getAttribute('href'), '#goals/goal:cache');
+      await tab.getByRole('button', {name: 'Undo'}).click();
+      await tab.getByText('The goal is dropped. The proposal stays under Decided.').waitFor();
+      await tab.getByRole('button', {name: 'No', exact: true}).click();
+      await tab.getByText('Not started. release-lead is told.').waitFor();
+      await fits(tab);
+      assert.deepEqual(sent, [
+        {do: 'proposal', proposal: 'a', accept: true, text: 'Pages open at once.'},
+        {do: 'unstart', proposal: 'a'},
+        {do: 'unstart', proposal: 'a'},
+        {do: 'proposal', proposal: 'b', accept: false},
+      ]);
+    }, /409/);
+  });
+
+  test(`what agents propose at ${width} px: at the end of the Inbox, the newest three and how many more`, () => {
+    board = withGoals();
+    board.goals!.writes = true;
+    const at = new Date(Date.now() - 2 * 3600e3).toISOString();
+    const of = (name: string, text: string) => ({name, text, project: 'search', by: agent('release-lead'), at, gain: 'A change is ready sooner', cost: 'One day'});
+    board.goals!.suggested = {newest: [of('a', 'Cache the pages at the edge'), of('b', 'Run the slow tests only on what changed')], more: [{project: 'search', n: 4}]};
+    return open('#tab=inbox&token=good', options, async tab => {
+      const sent = await decides(tab);
+      await tab.getByRole('heading', {name: 'Proposed by agents 6'}).waitFor();
+      await tab.getByText('no hurry').waitFor();
+      assert.equal(await tab.getByRole('link', {name: '4 more in search'}).getAttribute('href'), '#goals/proposals/search');
+      await fits(tab);
+      await tab.getByRole('button', {name: 'No', exact: true}).first().click();
+      await tab.getByText('Not started. release-lead is told.').waitFor();
+      // The hub lists it no more; the card says what became of it where it was pressed.
+      board = {...board, goals: {...board.goals!, suggested: {newest: [of('b', 'Run the slow tests only on what changed')]}}};
+      await tab.clock.fastForward(10_000);
+      await tab.getByRole('heading', {name: 'Proposed by agents 1'}).waitFor();
+      await tab.getByText('Not started. release-lead is told.').waitFor();
+      assert.deepEqual(sent, [{do: 'proposal', proposal: 'a', accept: false}]);
     });
   });
 }
+
+test('a project named on a card opens the goals at its heading', () =>
+  open('#tab=goals&token=good', {viewport: {width: 1200, height: 500}}, async tab => {
+    await widen(tab);
+    await tab.evaluate(() => void (location.hash = 'goals/of/search'));
+    const heading = tab.getByRole('heading', {name: 'search', exact: true});
+    await tab.waitForFunction(() => [...document.querySelectorAll('h2, h3, h4, h5, [role=heading]')].some(h => h.textContent === 'search' && h.getBoundingClientRect().top < 100));
+    assert.ok((await heading.boundingBox())!.y < 100);
+  }));
 
 test('what a lead decided says who, by which rule and why on one line', () => {
   page = {...goalPage(), decided: [{id: 'l1', words: 'Read the shared tax table.', by: agent('checkout-lead'), at: new Date().toISOString(), rule: 'code design', why: 'One table is read already.'}]};

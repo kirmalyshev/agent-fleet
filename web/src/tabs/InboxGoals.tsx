@@ -167,7 +167,7 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
       {proposed > 0 && (
         <Card padding={0}>
           <List density="balanced">
-            <ListItem href="#goals" label={proposed === 1 ? '1 proposed goal waits for your yes' : `${proposed} proposed goals wait for your yes`} endContent={<Icon icon={ChevronRight} />} />
+            <ListItem href="#goals" label={proposed === 1 ? '1 new goal waits for your yes' : `${proposed} new goals wait for your yes`} endContent={<Icon icon={ChevronRight} />} />
           </List>
         </Card>
       )}

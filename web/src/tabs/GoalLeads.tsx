@@ -24,7 +24,7 @@ import {Dim, Section, Words} from './goalParts.tsx';
 import {Answered, FailedPress, OnTheWay, sendFromField, useActions, useBoardTruth} from './Inbox.tsx';
 
 type Step = NonNullable<GoalPage['steps']>[number];
-const NAMES: Record<Step['is'], string> = {proposed: 'Proposed', checked: 'Checked', yes: 'Your yes', open: 'Open', close: 'Your yes to close'};
+const NAMES: Record<Step['is'], string> = {proposed: 'New goal', checked: 'Checked', yes: 'Your yes', open: 'Open', close: 'Your yes to close'};
 const HUES: Record<Step['mark'], string> = {done: 'var(--color-success)', now: 'var(--color-text-primary)', later: 'var(--color-border)'};
 
 /** What stands under a step's name. */
