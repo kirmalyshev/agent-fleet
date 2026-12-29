@@ -54,7 +54,16 @@ failed=0
 if [ -n "$others" ]; then
     wait "$others" || failed=1
     echo "--- the tests of tests/ ---"
-    if wait "$stamps"; then cat "$stamped"; else cat "$log"; fi
+    # `tail` can end with its process gone and the last line unread (#1563). So the whole lines of
+    # the stamped log are printed, then those the log has beyond them. The time such a line gets is
+    # the one it was added here, not the one it was written.
+    # shellcheck disable=SC2016
+    wait "$stamps" && perl -MPOSIX=strftime -e '
+        ($stamped, $log) = @ARGV;
+        open S, "<", $stamped or die; while (<S>) { if (/\n\z/) { print; $n++ } }
+        open L, "<", $log or die;
+        while (<L>) { next if ++$i <= $n; chomp; print strftime("%H:%M:%SZ ", gmtime), "$_\n" }
+    ' "$stamped" "$log" || cat "$log"
 fi
 if [ -n "$(ls -A "$left")" ]; then
     level=error
