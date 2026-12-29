@@ -36,13 +36,17 @@ Where does it run, and who pays?
                                                       project
 ```
 
+Is your project not on GitHub? It stays where it is: on your GitLab or OneDev server, or only in
+git.
+
 ## 1. Copy this
 
-Put your repository in place of `OWNER/NAME` and paste the text into your program: Claude Code,
-Codex, Cursor or any other that can run commands on your machine.
+Put your repository in place of `OWNER/NAME`, or its web address if it is not on GitHub, and paste
+the text into your program: Claude Code, Codex, Cursor or any other that can run commands on your
+machine.
 
 ```text
-Set up agent-fleet for me on this machine, for my GitHub repository OWNER/NAME.
+Set up agent-fleet for me on this machine, for my repository OWNER/NAME.
 Read https://raw.githubusercontent.com/kirmalyshev/agent-fleet/main/docs/START.md
 and do the part "Steps for the agent", in order. Ask me first where it says to ask.
 At the end, open the board for me, signed in. Then tell me how my questions reach me.
@@ -53,10 +57,10 @@ and to set the fleet up. If Claude Code has not been told to trust your project'
 stops before it starts anything and says what you type. With Claude as the coordinator and the T3
 Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal.
 After a yes for T3 Code, approve there what the new chat asks, right after the start. At the end,
-with your yes, it tests the fleet with one small task on your agent program's plan: an agent reads
-your project and says in one sentence what it is. Setup also tells you when the fleet could merge
-nothing in your repository, because no check there runs by itself. When it is done, tell the
-coordinator what you want: on the board, or in its chat if you chose T3 Code.
+with your yes, it tests the fleet with one small task on your own subscription to the AI program:
+an agent reads your project and says in one sentence what it is. Setup also tells you when the
+fleet could merge nothing in your repository, because no check there runs by itself. When it is
+done, tell the coordinator what you want: on the board, or in its chat if you chose T3 Code.
 [Your first day](FIRST-DAY.md) shows what to say.
 
 **Using Codex?** Its sandbox holds back the network and most folders. In an ordinary `codex` window
@@ -94,7 +98,7 @@ into a program on the **new** machine. Put in your repository, and how you reach
 the hub runs:
 
 ```text
-Add this machine to my fleet, for my GitHub repository OWNER/NAME.
+Add this machine to my fleet, for my repository OWNER/NAME.
 The hub runs on another machine, which I reach with ssh as USER@HOST.
 Read https://raw.githubusercontent.com/kirmalyshev/agent-fleet/main/docs/START.md
 and do the part "Steps for the agent: a second machine", in order. Ask me first where it says to ask.
@@ -202,8 +206,8 @@ herdr session list
   them after a yes. `cargo` comes from https://rustup.rs.
 - [Prerequisites](GUIDE.md#prerequisites) says what each is for. herdr's own guide for you is
   https://herdr.dev/agent-guide.md.
-- `gh` is not signed in: ask the person to run `gh auth login`. You can go on without it, but the
-  fleet cannot read issues or open pull requests until then.
+- `gh` is not signed in, and the project is on GitHub: ask the person to run `gh auth login`. You
+  can go on without it, but the fleet cannot read issues or open pull requests until then.
 - None of the agent programs is there: the fleet has nothing to start. Ask which one they have an
   account for.
 

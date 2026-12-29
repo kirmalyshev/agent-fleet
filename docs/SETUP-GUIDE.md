@@ -15,7 +15,7 @@ use it:
 - **agent**: an AI program that does a piece of work by itself;
 - **coordinator**: the agent the person talks to. It gives the work to other agents;
 - **board**: a web page on this computer that shows the agents and their questions;
-- **repository**: their project on GitHub;
+- **repository**: their project with its history, kept on GitHub or elsewhere;
 - **terminal**: the window where commands are typed;
 - **herdr**: a program that keeps many terminal windows running. The agents work in those windows.
 
