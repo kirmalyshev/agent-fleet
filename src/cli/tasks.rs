@@ -1164,19 +1164,8 @@ where
                 bail!("{}", without_rule(std::env::args().skip(1)));
             }
             if let Some(rule) = rule.as_deref().filter(|_| addressee.is_none()) {
-                // With no state the repository is not known: nothing is handed over.
-                let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
-                let repos = machine.as_deref().map(crate::fleet_config::registered);
-                let repos = repos.and_then(Result::ok).unwrap_or_default();
-                let me = match &state {
-                    Ok(_) => Some(ctx.me().await?.id),
-                    Err(_) => None,
-                };
-                let at = state.as_ref().ok().zip(me.as_deref());
-                let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
-                let client = ctx.client()?;
                 let on = crate::writers::WRITERS_ON;
-                let answers = crate::decide::asked(&client, machine.as_deref(), at, on).await;
+                let answers = answers_for(ctx, state.as_ref().ok(), on).await;
                 if let Some(row) = answers.leads_row(rule) {
                     bail!("{}", crate::decide::refusal(row));
                 }
@@ -1355,6 +1344,25 @@ fn with_fact(context: Option<&str>, fact: Option<&str>) -> Option<String> {
         (None, Some(fact)) => Some(format!("New fact: {fact}")),
         (Some(context), Some(fact)) => Some(format!("New fact: {fact}\n{context}")),
     }
+}
+
+/// Who decides what for the asker's repository. Nothing that is missing stops an ask: with no
+/// hub, token or name every row is as it stands or as this computer's file keeps it. `on`: as
+/// [`crate::decide::said`] has it; off, nothing is read.
+async fn answers_for(ctx: &Ctx, state: Option<&State>, on: bool) -> crate::decide::Answers {
+    let Some(client) = on.then(|| ctx.client().ok()).flatten() else {
+        return Default::default();
+    };
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let repos = machine.as_deref().map(crate::fleet_config::registered);
+    let repos = repos.and_then(Result::ok).unwrap_or_default();
+    let me = match state {
+        Some(_) => ctx.me().await.ok().map(|m| m.id),
+        None => None,
+    };
+    let at = state.zip(me.as_deref());
+    let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
+    crate::decide::asked(&client, machine.as_deref(), at, on).await
 }
 
 /// Shows what was asked and answered before on `task` and in like words, and with `card`, for a
