@@ -135,7 +135,7 @@ type Press = {at: 'idle'} | {at: 'sending' | 'done'; mode: string} | {at: 'faile
 function Waiting({waits}: {waits?: Waits}) {
   if (!waits) return null;
   return (
-    <Text type="supporting" display="block">
+    <Text display="block">
       <ExtLink href={waits.url}>{`Pull request #${waits.number}`}</ExtLink>
       {' waits'}
     </Text>
