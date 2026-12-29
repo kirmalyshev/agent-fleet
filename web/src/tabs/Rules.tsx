@@ -3,6 +3,7 @@ import {Fragment, useEffect, useRef, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
+import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Divider} from '@astryxdesign/core/Divider';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Grid} from '@astryxdesign/core/Grid';
@@ -15,6 +16,7 @@ import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/T
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {GOAL_PATHS, postModels, postRule, postWho, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
+import {ExtLink} from '../ExtLink.tsx';
 import {short} from '../goalsView.ts';
 import {Failed, Foot, Note, NotSaved, usePress, Window} from './GoalActs.tsx';
 import {Crumb, Dim} from './goalParts.tsx';
@@ -55,7 +57,21 @@ function ModelsWindow({rules, token, onClose}: {rules: Rules; token: string; onC
           <Note>Set in: Your settings</Note>
         </>
       }>
-      {settable.map(r => <Selector key={r.key} label={r.role} value={chosen[r.key] ?? r.was} onChange={v => setChosen({...chosen, [r.key]: v})} options={choices.map(c => ({value: c.class, label: c.model}))} />)}
+      {(rules.models ?? []).map(m => {
+        const r = settable.find(s => s.key === m.key);
+        if (r) return <Selector key={m.role} label={r.role} value={chosen[r.key] ?? r.was} onChange={v => setChosen({...chosen, [r.key]: v})} options={choices.map(c => ({value: c.class, label: c.model}))} />;
+        if (!m.repo) return null;
+        return (
+          <VStack key={m.role} gap={0.5}>
+            <HStack gap={2} hAlign="between" wrap="wrap">
+              <Text>{m.role}</Text>
+              <Text weight="semibold">{m.model}</Text>
+            </HStack>
+            <Dim>Set in: Repository</Dim>
+            {m.repo.link ? <ExtLink href={m.repo.link}>{m.repo.file}</ExtLink> : <Dim>{m.repo.file}</Dim>}
+          </VStack>
+        );
+      })}
       {rules.models?.some(m => m.role === 'Implementer') && <Note>Implementer: the lead picks by the task.</Note>}
     </Window>
   );
@@ -171,14 +187,20 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
 }
 
 /** Who decides one row, as a pull request of the repository. */
+/** The rows a lead decides where no file says otherwise. */
+const LEADS_BY_DEFAULT = ['test_server', 'code'];
+
 function RowWindow({row, project, token, onClose}: {row: Line; project: string; token: string; onClose: () => void}) {
   const was = row.who === 'You' ? 'you' : 'lead';
   const [who, setWho] = useState<'you' | 'lead'>(was);
+  // Never ticked for the person.
+  const [isUnkept, setUnkept] = useState(false);
+  const takes = !!row.kept && who === 'lead';
   const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
   const save = async () => {
     if (who === was) return onClose();
     setPress({isSending: true});
-    const error = await postWho(token, project, row.key!, who);
+    const error = await postWho(token, project, row.key!, who, takes);
     if (error !== null) return setPress({error});
     askSoon(GOAL_PATHS.rules(project), token);
     onClose();
@@ -192,7 +214,7 @@ function RowWindow({row, project, token, onClose}: {row: Line; project: string; 
           {press.error !== undefined && <NotSaved error={press.error} />}
           <HStack gap={2} hAlign="end" wrap="wrap">
             <Button label="Cancel" variant="ghost" onClick={onClose} />
-            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
+            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending || (takes && !isUnkept)} onClick={() => void save()} />
           </HStack>
           <Note>{`Opens a pull request in ${project}. Saving is your yes to it.`}</Note>
         </>
@@ -201,6 +223,17 @@ function RowWindow({row, project, token, onClose}: {row: Line; project: string; 
         <RadioListItem value="you" label="You" description="It comes to you as a question" />
         <RadioListItem value="lead" label="Goal lead" description="The lead decides, and writes down why" />
       </RadioList>
+      {row.kept && (
+        <VStack gap={1}>
+          <Text display="block">Your settings on this computer keep this one yours.</Text>
+          <CheckboxInput
+            label="Stop keeping it yours, for all projects on this computer"
+            description={LEADS_BY_DEFAULT.includes(row.key!) ? 'In every other project that does not say otherwise, the lead decides from this Save on.' : 'Other projects still ask you, unless you gave it away there too.'}
+            value={isUnkept}
+            onChange={setUnkept}
+          />
+        </VStack>
+      )}
     </Window>
   );
 }

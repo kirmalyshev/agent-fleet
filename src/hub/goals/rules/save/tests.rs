@@ -233,6 +233,7 @@ fn the_press_is_recorded_once_as_the_persons_yes_at_the_head() {
             Change::Mode("never"),
             &pull,
             &head,
+            false,
             "p1"
         )
         .unwrap()
@@ -245,6 +246,7 @@ fn the_press_is_recorded_once_as_the_persons_yes_at_the_head() {
             Change::Mode("never"),
             &pull,
             &head,
+            false,
             "p2"
         )
         .unwrap()
@@ -340,6 +342,7 @@ fn the_newest_press_on_the_rules_page_is_what_the_log_says() {
             Change::Mode("leads"),
             &pull,
             &head,
+            false,
             "p1"
         )
         .unwrap()
@@ -357,6 +360,7 @@ fn the_newest_press_on_the_rules_page_is_what_the_log_says() {
             Change::Mode("visible"),
             &pull,
             &next,
+            false,
             "p2"
         )
         .unwrap()
@@ -397,7 +401,7 @@ fn a_rows_save_pushes_its_one_key_and_the_press_is_its_yes() {
     assert!(kept.unwrap_err().to_string().contains("says that already"));
 
     let mut h = Hub::new(Store::memory().unwrap()).unwrap();
-    assert!(record(&mut h, "shop", SLUG, change, &pull, &head, "p1").unwrap());
+    assert!(record(&mut h, "shop", SLUG, change, &pull, &head, false, "p1").unwrap());
     let types = ["ask.raised", "ask.answered"];
     let log = h.store.of_types(&types, 0, "", usize::MAX).unwrap();
     let log: Vec<_> = log.into_iter().map(|(_, e)| e).collect();
@@ -421,6 +425,7 @@ fn a_save_is_of_the_mode_or_of_one_row_and_never_over_your_own_you() {
             mode: mode.map(String::from),
             key: key.map(String::from),
             who: who.map(String::from),
+            unkeep: false,
         };
         change_of(&saved, dir.path())
             .map(|c| format!("{} {} {}", c.table(), c.key(), c.value()))
@@ -514,7 +519,19 @@ fn a_row_taken_back_is_told_to_every_standing_lead_of_the_repository() {
         open: true,
     };
     let change = Change::Decide(row("code"), Who::Person);
-    assert!(record(&mut h, "shop", SLUG, change, &pull, &"a".repeat(40), "p1").unwrap());
+    assert!(
+        record(
+            &mut h,
+            "shop",
+            SLUG,
+            change,
+            &pull,
+            &"a".repeat(40),
+            false,
+            "p1"
+        )
+        .unwrap()
+    );
     let mut heard: Vec<_> = (h.state.mail.values()).map(|m| m.msg.to.clone()).collect();
     heard.sort();
     // No project lead: the coordinator's tell is the press's own.
@@ -546,9 +563,15 @@ fn a_yes_to_what_the_file_says_already_needs_no_pull_request() {
         Change::Decide(row("user_sees"), Who::Person),
         Change::Mode("leads"),
     ] {
-        assert_eq!(said_already(&d, &co, change).unwrap(), None, "{change:?}");
+        assert_eq!(
+            said_already(&d, &co, change, false).unwrap(),
+            None,
+            "{change:?}"
+        );
     }
-    let (branch, commit) = said_already(&d, &co, lead("user_sees")).unwrap().unwrap();
+    let (branch, commit) = said_already(&d, &co, lead("user_sees"), false)
+        .unwrap()
+        .unwrap();
     assert_eq!(branch, "main");
     assert_eq!(f.origin(&["rev-parse", "main"]).trim(), commit);
 
@@ -563,7 +586,7 @@ fn a_yes_to_what_the_file_says_already_needs_no_pull_request() {
     };
     assert!(!who(&h));
     let at = (branch.as_str(), commit.as_str());
-    record_said(&mut h, "shop", SLUG, lead("user_sees"), at, "p1").unwrap();
+    record_said(&mut h, "shop", SLUG, lead("user_sees"), at, false, "p1").unwrap();
     assert!(who(&h));
     let asks: Vec<_> = h.state.asks.values().collect();
     let [AskState::Answered(a)] = asks.as_slice() else {
@@ -572,4 +595,76 @@ fn a_yes_to_what_the_file_says_already_needs_no_pull_request() {
     assert!(a.approve && a.ask.reference.is_none());
     assert!(a.ask.question.contains(&commit), "{}", a.ask.question);
     assert_eq!(f.origin(&["branch", "--list", "agent-fleet/*"]), "");
+}
+
+#[test]
+fn only_the_line_that_keeps_the_row_leaves_your_file() {
+    let src = "# mine\r\n[decide]\r\nuser_sees = \"you\" # why\r\ndeploy = \"you\"\r\n\r\n[merge]\r\nmode = \"ask\"";
+    assert_eq!(
+        without_key(src, "user_sees").unwrap(),
+        "# mine\r\n[decide]\r\ndeploy = \"you\"\r\n\r\n[merge]\r\nmode = \"ask\""
+    );
+    // A line that cannot be taken out alone is left, and said.
+    for src in [
+        "decide = { deploy = \"you\", code = \"you\" }\n",
+        "decide.deploy = \"you\"\n",
+    ] {
+        let why = without_key(src, "deploy").unwrap_err().to_string();
+        assert!(why.contains("remove it by hand"), "{why}");
+    }
+}
+
+/// What holds once the line is gone: the person's yes is still what hands their rows over.
+#[test]
+fn with_your_line_gone_your_rows_stay_yours_until_your_yes_and_the_leads_go_to_the_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fleet.toml");
+    let yours =
+        "[decide]\nuser_sees = \"you\"\ndeploy = \"you\"\ntest_server = \"you\"\ncode = \"you\"\n";
+    std::fs::write(&file, yours).unwrap();
+    for key in ["user_sees", "deploy", "test_server", "code"] {
+        take_line(dir.path(), key).unwrap();
+    }
+    // A repository that says "lead" with no recorded yes, and one that says nothing.
+    let lead = Fleet::new(Some("[decide]\nuser_sees = \"lead\"\ndeploy = \"lead\"\n"));
+    let silent = Fleet::new(None);
+    for co in [lead.checkout(), silent.checkout()] {
+        let said = crate::decide::said(Some(dir.path()), Some(&co), true);
+        for (row, who, _) in crate::decide::answers(&said, &|_| false).rows() {
+            match row.key {
+                Some("user_sees" | "deploy") => assert_eq!(who, Who::Person, "{}", row.decision),
+                Some(_) => assert_eq!(who, Who::GoalLead, "{}", row.decision),
+                None => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn with_the_tick_a_row_your_settings_keep_can_be_saved_and_an_unread_file_is_not_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fleet.toml");
+    let change = |unkeep| {
+        let saved = Saved {
+            project: "shop".into(),
+            mode: None,
+            key: Some("deploy".into()),
+            who: Some("lead".into()),
+            unkeep,
+        };
+        change_of(&saved, dir.path())
+            .map(|c| c.value().to_string())
+            .map_err(|e| e.to_string())
+    };
+    std::fs::write(&file, "[decide]\ndeploy = \"you\"\n").unwrap();
+    assert!(change(false).unwrap_err().contains("keep this one yours"));
+    assert_eq!(change(true).unwrap(), "lead");
+    std::fs::write(&file, "[a]\ntoken = \"sk-secret\n").unwrap();
+    let why = change(true).unwrap_err();
+    assert!(why.starts_with("fleet.toml cannot be read: "), "{why}");
+    assert!(why.contains("line 2, column"), "{why}");
+    assert!(
+        !why.contains("sk-secret") && !why.contains("token"),
+        "{why}"
+    );
 }

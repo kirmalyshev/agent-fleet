@@ -558,6 +558,33 @@ for (const options of WIDTHS) {
     });
   });
 
+  test(`a row your settings keep, at ${width} px: said on opening, and Save only with the tick`, () => {
+    board = withGoals();
+    const row = {decision: 'Deploy, rollout', key: 'deploy', who: 'You', source: 'Your settings', kept: true};
+    rules = {project: 'storefront', rows: [row], writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent: unknown[] = [];
+      await tab.route('**/board/goals/rules/save', route => {
+        sent.push(route.request().postDataJSON());
+        return route.fulfill({json: {}});
+      });
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByRole('button', {name: 'Change', exact: true}).click();
+      const window = tab.getByRole('dialog', {name: 'Deploy, rollout'});
+      await window.getByText('Your settings on this computer keep this one yours.').waitFor();
+      await window.getByText('Other projects still ask you, unless you gave it away there too.').waitFor();
+      const tick = window.getByRole('checkbox', {name: 'Stop keeping it yours, for all projects on this computer'});
+      assert.equal(await tick.isChecked(), false);
+      await window.getByRole('radio', {name: /^Goal lead/}).check();
+      assert.equal(await window.getByRole('button', {name: 'Save'}).isDisabled(), true);
+      await tick.check();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent, [{project: 'storefront', key: 'deploy', who: 'lead', unkeep: true}]);
+      await fits(tab);
+    });
+  });
+
   test(`the order of projects, at ${width} px: moved in its window, saved as it stands there`, () => {
     board = withGoals();
     board.goals!.writes = true;

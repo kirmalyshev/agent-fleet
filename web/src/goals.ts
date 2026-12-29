@@ -345,10 +345,10 @@ export type Rules = {
   /** The repository's own mode, looser than yours, so not taken. */
   asked?: 'ask' | 'visible' | 'leads' | 'never';
   /** `key`: what its Save writes; absent where nobody can change the row. */
-  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository'}[];
+  rows: {decision: string; key?: string; who: string; source: 'Built in' | 'Default' | 'Your settings' | 'Repository'; kept?: boolean}[];
   /** Absent without `[classes]` on the hub's machine. */
   /** `key`: as `[roles]` writes the role; absent where it has no class to set. */
-  models?: {role: string; model: string; key?: string}[];
+  models?: {role: string; model: string; key?: string; repo?: {file: string; link?: string}}[];
   /** What a role can be set to. */
   choices?: {class: string; model: string}[];
   writes: boolean;
@@ -363,7 +363,7 @@ export function postRule(token: string, project: string, mode: string, save?: tr
 }
 
 /** A row's window's "Save": a pull request, as the merge mode's Save. `null`: done. */
-export const postWho = (token: string, project: string, key: string, who: 'you' | 'lead') => postSetting(token, '/board/goals/rules/save', {project, key, who}, 310_000);
+export const postWho = (token: string, project: string, key: string, who: 'you' | 'lead', unkeep = false) => postSetting(token, '/board/goals/rules/save', {project, key, who, ...(unkeep && {unkeep})}, 310_000);
 
 /** The models window's "Save": the class of each role that changed. `null`: done. */
 export const postModels = (token: string, project: string, roles: Record<string, string>) => postSetting(token, '/board/goals/rules/models', {project, roles}, 30_000);

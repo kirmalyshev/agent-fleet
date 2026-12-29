@@ -64,15 +64,40 @@ struct Line {
     key: Option<&'static str>,
     who: &'static str,
     source: &'static str,
+    /// This computer's settings keep the row the person's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Start {
     role: &'static str,
     model: String,
-    /// As `[roles]` writes the role; none where the role has no class to set.
+    /// As `[roles]` writes the role; none where the role has no class to set here.
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'static str>,
+    /// The repository's own file sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<RepoSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct RepoSet {
+    file: &'static str,
+    /// The file on the default branch, on GitHub; none for another forge or none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<String>,
+}
+
+/// Where `slug`'s own file is read on its forge.
+fn repo_file(slug: &str, checkout: &Path) -> RepoSet {
+    let file = save::FILE;
+    let link = crate::forge::require_github(slug).ok().and_then(|()| {
+        let head = crate::worktree::git(checkout, &["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+        let branch = head.trim().strip_prefix("origin/")?.to_string();
+        Some(format!("https://github.com/{slug}/blob/{branch}/{file}"))
+    });
+    RepoSet { file, link }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -130,7 +155,7 @@ fn named(cfg: &FleetConfig, profiles: &[String]) -> Option<String> {
 /// The roles of the drawn list, as a spawn in `checkout` reads them, and what they can be set
 /// to; a file it cannot read shows none. An implementer's class is the lead's estimate, so no
 /// model is named for it.
-fn models(machine: &Path, checkout: &Path) -> (Vec<Start>, Vec<Choice>) {
+fn models(machine: &Path, slug: &str, checkout: &Path) -> (Vec<Start>, Vec<Choice>) {
     let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, Some(machine)) else {
         return Default::default();
     };
@@ -146,10 +171,12 @@ fn models(machine: &Path, checkout: &Path) -> (Vec<Start>, Vec<Choice>) {
     ];
     let rows = (rows.into_iter())
         .filter_map(|(role, model)| {
+            let theirs = key(role).is_some() && cfg.repo_roles.contains(&role);
             Some(Start {
                 role: labelled(role),
                 model: model?,
-                key: key(role),
+                key: key(role).filter(|_| !theirs),
+                repo: theirs.then(|| repo_file(slug, checkout)),
             })
         })
         .collect();
@@ -222,6 +249,30 @@ fn takes_effect(checkout: &Path, text: &str, set: &[(Role, Class)]) -> Result<()
     Ok(())
 }
 
+/// Whether the machine's fleet.toml reads, and why not: the place and the kind, never a line
+/// of the file, which may hold a secret.
+fn readable(machine: &Path) -> Result<()> {
+    let src = match std::fs::read_to_string(machine.join("fleet.toml")) {
+        Ok(src) => src,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("fleet.toml cannot be read: {}", e.kind()),
+    };
+    let Err(e) = src.parse::<toml::Table>() else {
+        return Ok(());
+    };
+    let at = e.span().map(|span| {
+        let before = &src.as_bytes()[..span.start.min(src.len())];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = before.iter().rev().take_while(|&&b| b != b'\n').count() + 1;
+        format!(" at line {line}, column {column}")
+    });
+    let kind = e.message().lines().collect::<Vec<_>>().join(", ");
+    bail!(
+        "fleet.toml cannot be read: {kind}{}",
+        at.unwrap_or_default()
+    )
+}
+
 /// "Save" of the models window: each role of `set` gets its class in the machine's file.
 fn set_models(
     machine: &Path,
@@ -234,7 +285,10 @@ fn set_models(
     }
     let (_, checkout) = connected(machine, project)
         .ok_or_else(|| anyhow!("no repository of {project} is connected on the hub"))?;
-    let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine))?;
+    readable(machine)?;
+    // What else does not load is not quoted here: its words may be the file's.
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine))
+        .map_err(|_| anyhow!("fleet.toml does not load: `agent-fleet doctor` says why"))?;
     let mut saved = Vec::new();
     for (key, class) in set {
         let (role, _) = (SET_HERE.iter().find(|(_, k)| k == key))
@@ -358,6 +412,7 @@ fn who_rows(
             key: row.key,
             who: who.words(),
             source: source.words(),
+            kept: said.machine_keeps(row),
         })
         .collect()
 }
@@ -389,7 +444,7 @@ fn read(
         .filter(|a| held.is_some_and(|held| *a < held))
         .map(word)
         .filter(|a| !modes.own || yes(a));
-    let (models, choices) = models(machine, checkout);
+    let (models, choices) = models(machine, slug, checkout);
     Ok(Rules {
         project: project.into(),
         mode,
@@ -807,7 +862,19 @@ mod tests {
         assert!(refused(save("goal-lead", "cheap", true)).contains("no model of that class"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), yours);
         save("goal-lead", "strong", true).unwrap();
-        let (rows, choices) = models(dir.path(), &checkout);
+        // What the repository's own file sets is shown with where to read it, and not offered.
+        let theirs = checkout.join(".agent-fleet/fleet.toml");
+        std::fs::write(&theirs, "[roles]\ngoal-lead = \"medium\"\n").unwrap();
+        let (rows, _) = models(dir.path(), "o/r", &checkout);
+        let set = rows.iter().find(|r| r.role == "Goal lead").unwrap();
+        assert_eq!(set.key, None);
+        assert_eq!(set.repo.as_ref().unwrap().file, ".agent-fleet/fleet.toml");
+        assert!(
+            rows.iter()
+                .all(|r| r.role == "Goal lead" || r.repo.is_none())
+        );
+        std::fs::remove_file(&theirs).unwrap();
+        let (rows, choices) = models(dir.path(), "o/r", &checkout);
         let goal = rows.iter().find(|r| r.key == Some("goal-lead")).unwrap();
         assert_eq!(goal.model, "Opus");
         let offered: Vec<_> = choices

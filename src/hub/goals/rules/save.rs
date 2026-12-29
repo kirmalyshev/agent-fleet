@@ -23,7 +23,7 @@ use serde::Deserialize;
 use super::super::super::{
     PRESS_REF, Scope, Shared, board_operator, checked, error, operator_only, reject,
 };
-use super::{Others, asks_in_log, connected, runs_elsewhere, with_mode};
+use super::{Others, asks_in_log, connected, readable, runs_elsewhere, with_mode};
 use crate::decide::{Row, Who};
 use crate::event::Level;
 use crate::event::{
@@ -41,7 +41,7 @@ const FIRST_VERSION: Option<&str> = None;
 const LIMIT: Duration = Duration::from_secs(300);
 
 const BRANCH: &str = "agent-fleet/merge-mode";
-const FILE: &str = ".agent-fleet/fleet.toml";
+pub(super) const FILE: &str = ".agent-fleet/fleet.toml";
 const RULE: &str = crate::decide::PRESS_RULE;
 
 /// What one Save changes in the repository's file.
@@ -554,8 +554,12 @@ fn label(mode: &str) -> &'static str {
     }
 }
 
+const LINE_GOES: &str =
+    " With it, their settings on the hub's computer keep it theirs no longer, for any project.";
+
 /// The person's yes to `pull` at `head`: a question of rule "merge approval" that they
 /// answered, and one tell to who carries the pull request. `false`: recorded already.
+#[allow(clippy::too_many_arguments)]
 fn record(
     hub: &mut super::super::super::Hub,
     project: &str,
@@ -563,6 +567,7 @@ fn record(
     change: Change,
     pull: &Pull,
     head: &str,
+    taken: bool,
     press: &str,
 ) -> Result<bool> {
     let (number, url) = (pull.number, pull.url.as_str());
@@ -593,10 +598,11 @@ fn record(
         false => String::new(),
     };
     let text = format!(
-        "The person opened {url} with Save on the board's Rules page: {}.{open} Their yes to \
+        "The person opened {url} with Save on the board's Rules page: {}.{open}{} Their yes to \
          that setting is recorded at {head}. Its checks and a reader are still owed: carry it \
          to the merge.",
-        change.told(slug)
+        change.told(slug),
+        if taken { LINE_GOES } else { "" }
     );
     let also = back.then(|| {
         let said = format!(
@@ -613,8 +619,14 @@ fn record(
 /// The default branch and its commit, where the file there says `change` already and only the
 /// person's yes puts it in force: a row of theirs given to the goal lead. Read as a Save reads
 /// it, freshly fetched.
-fn said_already(d: &Deadline, checkout: &Path, change: Change) -> Result<Option<(String, String)>> {
-    if !matches!(change, Change::Decide(row, Who::GoalLead) if row.who == Who::Person) {
+fn said_already(
+    d: &Deadline,
+    checkout: &Path,
+    change: Change,
+    // The line of this computer goes: then a lead's row the file gives away needs none either.
+    take: bool,
+) -> Result<Option<(String, String)>> {
+    if !matches!(change, Change::Decide(row, Who::GoalLead) if row.who == Who::Person || take) {
         return Ok(None);
     }
     let base = base(d, checkout)?;
@@ -636,6 +648,7 @@ fn record_said(
     slug: &str,
     change: Change,
     (branch, commit): (&str, &str),
+    taken: bool,
     press: &str,
 ) -> Result<()> {
     let question = format!(
@@ -644,8 +657,9 @@ fn record_said(
     );
     let text = format!(
         "The person said yes on the board's Rules page to what {slug}'s file on {branch} says \
-         already: {}.",
-        change.told(slug)
+         already: {}.{}",
+        change.told(slug),
+        if taken { LINE_GOES } else { "" }
     );
     pressed(hub, project, slug, None, question, true, press, text, None)
 }
@@ -843,6 +857,37 @@ pub(crate) struct Saved {
     /// A row's Save: its key of `[decide]`, and `you` or `lead`.
     key: Option<String>,
     who: Option<String>,
+    /// The person's tick: take this computer's line that keeps the row theirs.
+    #[serde(default)]
+    unkeep: bool,
+}
+
+/// `src` without `key`'s line of `[decide]`, every other byte kept. The result is read again
+/// and must say exactly that, or nothing is changed.
+fn without_key(src: &str, key: &str) -> Result<String> {
+    let by_hand = "cannot take the line out of fleet.toml; remove it by hand";
+    let mut want: toml::Table = src.parse()?;
+    let decide = want.get_mut("decide").and_then(toml::Value::as_table_mut);
+    decide.and_then(|t| t.remove(key)).context(by_hand)?;
+    let mut lines: Vec<&str> = src.split_inclusive('\n').collect();
+    let is_header = crate::setup::is_header;
+    let h = lines.iter().position(|l| is_header(l, Some("decide")));
+    let h = h.context(by_hand)?;
+    let at = (h + 1..lines.len())
+        .take_while(|&i| !is_header(lines[i], None))
+        .find(|&i| crate::setup::key_of(lines[i]).as_deref() == Some(key));
+    lines.remove(at.context(by_hand)?);
+    let out = lines.concat();
+    if out.parse::<toml::Table>().ok().as_ref() != Some(&want) {
+        bail!(by_hand);
+    }
+    Ok(out)
+}
+
+/// The last step of a Save with the tick: any step before it that fails leaves the row theirs.
+fn take_line(machine: &Path, key: &str) -> Result<()> {
+    crate::setup::edit_machine(machine, |src| without_key(src, key))
+        .context("your yes is recorded, your settings still keep this one yours; press Save again")
 }
 
 /// The one change `saved` asks for. "lead" over this computer's "you" would change nothing, so
@@ -860,14 +905,12 @@ fn change_of<'a>(saved: &'a Saved, machine: &Path) -> Result<Change<'a>> {
                 "lead" => Who::GoalLead,
                 _ => bail!("{who} is neither you nor lead"),
             };
-            let mine = crate::decide::said(Some(machine), None, true).machine;
-            let kept = mine.context("your settings file cannot be read")?;
-            // On a row of the person's, a word nobody reads keeps it theirs too.
-            let keeps = kept.get(key).is_some_and(|w| {
-                let said = w.as_str();
-                said == Some("you") || row.who == Who::Person && said != Some("lead")
-            });
-            if who == Who::GoalLead && keeps {
+            readable(machine)?;
+            let mine = crate::decide::said(Some(machine), None, true);
+            if mine.machine.is_none() {
+                bail!("fleet.toml cannot be read: [decide] is no table");
+            }
+            if who == Who::GoalLead && mine.machine_keeps(row) && !saved.unkeep {
                 bail!("your settings keep this one yours. Change it there");
             }
             Ok(Change::Decide(row, who))
@@ -916,6 +959,19 @@ pub(crate) async fn post_save(
         let on = FIRST_VERSION.filter(|_| crate::writers::WRITERS_ON);
         let first = on.context("this release does not write merge rules yet")?;
         let change = change_of(&b, &seen.machine)?;
+        // The row whose line leaves this computer's file, on the person's tick.
+        let take = match change {
+            Change::Decide(row, Who::GoalLead) if b.unkeep => {
+                let mine = crate::decide::said(Some(&seen.machine), None, true);
+                mine.machine_keeps(row).then_some(row)
+            }
+            _ => None,
+        };
+        if let Some(row) = take {
+            // Before anything is pushed: a line that cannot be taken out stops the press here.
+            let src = std::fs::read_to_string(seen.machine.join("fleet.toml"))?;
+            without_key(&src, row.key.unwrap_or_default())?;
+        }
         let (slug, checkout) = connected(&seen.machine, &b.project)
             .ok_or_else(|| anyhow!("no repository of {} is connected on the hub", b.project))?;
         let behind = older(&seen.hosts, &slug, crate::cmdline::COMMIT);
@@ -926,7 +982,7 @@ pub(crate) async fn post_save(
             );
         }
         let d = Deadline(Instant::now() + LIMIT);
-        if let Some((branch, commit)) = said_already(&d, &checkout, change)? {
+        if let Some((branch, commit)) = said_already(&d, &checkout, change, take.is_some())? {
             // Said once: a second press after it has nothing to add.
             let yes = asks_in_log(&shared).is_ok_and(|log| match change {
                 Change::Decide(row, _) => crate::decide::saved_lead(&log, &slug, row),
@@ -936,9 +992,22 @@ pub(crate) async fn post_save(
             if !yes {
                 let press = crate::event::new_id();
                 let at = (branch.as_str(), commit.as_str());
-                record_said(&mut hub, &b.project, &slug, change, at, &press)?;
+                record_said(
+                    &mut hub,
+                    &b.project,
+                    &slug,
+                    change,
+                    at,
+                    take.is_some(),
+                    &press,
+                )?;
             }
-            hub.rules_read.forget(&b.project);
+            drop(hub);
+            if let Some(row) = take {
+                take_line(&seen.machine, row.key.unwrap_or_default())?;
+                shared.lock().unwrap().rules_read.forget_all();
+            }
+            shared.lock().unwrap().rules_read.forget(&b.project);
             return Ok(());
         }
         let gh = crate::forge::program();
@@ -967,21 +1036,28 @@ pub(crate) async fn post_save(
         let press = crate::event::new_id();
         let new = {
             let mut hub = shared.lock().unwrap();
-            record(&mut hub, &b.project, &slug, change, &pull, &head, &press).with_context(
-                || {
-                    format!(
-                        "the pull request is open ({}), your yes is not recorded; press Save \
+            let taken = take.is_some();
+            let done = record(
+                &mut hub, &b.project, &slug, change, &pull, &head, taken, &press,
+            );
+            done.with_context(|| {
+                format!(
+                    "the pull request is open ({}), your yes is not recorded; press Save \
                          again to record it",
-                        pull.url
-                    )
-                },
-            )?
+                    pull.url
+                )
+            })?
         };
         if let Change::Mode(mode) = change {
             stricter_here(&seen, &slug, &checkout, mode)?;
         }
         shared.lock().unwrap().rules_read.forget(&b.project);
-        if !new {
+        if let Some(row) = take {
+            take_line(&seen.machine, row.key.unwrap_or_default())
+                .with_context(|| format!("the pull request is open ({})", pull.url))?;
+            // It stands for every project of this computer.
+            shared.lock().unwrap().rules_read.forget_all();
+        } else if !new {
             bail!("a pull request for this is open already: {}", pull.url);
         }
         Ok(())

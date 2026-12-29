@@ -245,6 +245,15 @@ pub fn unknown_words(src: &str) -> Option<String> {
 }
 
 impl Said {
+    /// Whether this computer's file keeps `row` the person's: "you", or on a row of theirs a
+    /// word nobody reads.
+    pub fn machine_keeps(&self, row: &Row) -> bool {
+        row.key.is_some_and(|key| {
+            word(&self.machine, key) == Some("you")
+                || row.who == Who::Person && unread(&self.machine, key)
+        })
+    }
+
     /// Whether the repository hands a row over that only the person's yes would hand over.
     pub fn waits_for_yes(&self) -> bool {
         rows().iter().any(|r| {
