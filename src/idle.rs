@@ -678,7 +678,8 @@ pub(crate) async fn tell_whose(host: &Host, state: &State, told: &mut HashSet<St
         let repos = machine.map(crate::fleet_config::registered);
         let repos = repos.and_then(Result::ok).unwrap_or_default();
         let at = crate::broadcast::checkout_of(state, &msg.to, &repos);
-        let answers = crate::decide::asked(&host.client, machine, at).await;
+        let on = crate::writers::WRITERS_ON;
+        let answers = crate::decide::asked(&host.client, machine, at, on).await;
         msg.text = crate::decide::whose_it_is(state.is_root(&msg.to), &answers);
         let mut env = host.presence(Known::MsgSent(msg));
         env.id.clone_from(&id);

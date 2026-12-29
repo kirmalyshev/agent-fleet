@@ -352,3 +352,43 @@ fn steps_are_read_from_orders_commands_and_what_waits() {
         assert!(steps(no).is_empty(), "{no}: {:?}", steps(no));
     }
 }
+
+#[tokio::test]
+async fn the_turn_is_refused_also_where_the_log_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |at: &std::path::Path, args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(at)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        assert!(
+            git.args(args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    };
+    let (origin, co) = (dir.path().join("origin"), dir.path().join("co"));
+    std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+    git(&origin, &["init", "-q", "-b", "main"]);
+    let theirs = "[decide]\nuser_sees = \"lead\"\n";
+    std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+    git(&origin, &["add", "-A"]);
+    git(&origin, &["commit", "-q", "-m", "rules"]);
+    git(dir.path(), &["clone", "-q", "origin", "co"]);
+    // It takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    let paths = Paths {
+        dir: dir.path().into(),
+    };
+    let client = crate::client::Client::new(&url, "t".into(), paths.spool());
+    let began = std::time::Instant::now();
+    let left = Duration::from_millis(300);
+    let at = Some(("o/shop", co.as_path()));
+    let got = reason_within(left, &client, Some(dir.path()), at, false, true).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    let (persons, _) = got.split_once("All else").unwrap();
+    assert!(persons.contains("what a user sees"), "{got}");
+}

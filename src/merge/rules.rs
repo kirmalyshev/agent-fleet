@@ -95,7 +95,8 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
         );
     }
     out.extend(mode_findings(checkouts, machine));
-    out.extend(decide_findings(checkouts, machine));
+    let on = crate::writers::WRITERS_ON;
+    out.extend(decide_findings(checkouts, machine, on));
     out
 }
 
@@ -151,25 +152,33 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
     })
 }
 
-/// Until the release turns it on (#2823), `[decide]` is read and nothing acts on it: who sets
-/// it is told so.
-fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
-    if crate::writers::WRITERS_ON {
-        return Vec::new();
-    }
-    let sets = |src: String| {
-        src.parse::<toml::Table>()
-            .is_ok_and(|t| t.contains_key("decide"))
+/// `[decide]` (#2823). Until the release turns it on, nothing acts on it and who sets it is
+/// told so; after, a word or key that no row reads is named.
+fn decide_findings(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: &Path,
+    on: bool,
+) -> Vec<Finding> {
+    let said = |src: String| match on {
+        true => crate::decide::unknown_words(&src),
+        false => {
+            let sets = src
+                .parse::<toml::Table>()
+                .is_ok_and(|t| t.contains_key("decide"));
+            let why =
+                "[decide] has no effect in this release: who decides what stays as it is today";
+            sets.then(|| why.to_string())
+        }
     };
-    let said = "[decide] has no effect in this release: who decides what stays as it is today";
-    let wide = std::fs::read_to_string(machine.join("fleet.toml")).is_ok_and(sets);
-    let mut out: Vec<Finding> = (wide.then(|| finding("fleet-rules", "decide", said.into())))
+    let wide = std::fs::read_to_string(machine.join("fleet.toml")).ok();
+    let mut out: Vec<Finding> = (wide.and_then(said))
+        .map(|why| finding("fleet-rules", "decide", why))
         .into_iter()
         .collect();
-    let theirs = checkouts
-        .iter()
-        .filter(|(_, dir)| on_base(dir).is_some_and(sets));
-    out.extend(theirs.map(|(repo, _)| finding("fleet-rules", repo, said.into())));
+    out.extend(checkouts.iter().filter_map(|(repo, dir)| {
+        let why = on_base(dir).and_then(said)?;
+        Some(finding("fleet-rules", repo, why))
+    }));
     out
 }
 
@@ -222,10 +231,13 @@ mod tests {
     #[test]
     fn a_decide_table_is_said_to_have_no_effect() {
         let d = tempfile::tempdir().unwrap();
-        assert!(super::decide_findings(&Default::default(), d.path()).is_empty());
+        let of = |on| super::decide_findings(&Default::default(), d.path(), on);
+        assert!(of(false).is_empty() && of(true).is_empty());
         std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = 7\n").unwrap();
-        let found = super::decide_findings(&Default::default(), d.path());
-        assert!(found[0].detail.contains("has no effect"), "{found:?}");
+        assert!(of(false)[0].detail.contains("has no effect"));
+        assert!(of(true)[0].detail.contains("neither"));
+        std::fs::write(d.path().join("fleet.toml"), "[decide]\ndeploy = \"lead\"\n").unwrap();
+        assert!(of(true).is_empty());
     }
 
     use super::*;

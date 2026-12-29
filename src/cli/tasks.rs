@@ -1174,13 +1174,11 @@ where
                 };
                 let at = state.as_ref().ok().zip(me.as_deref());
                 let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
-                let answers = crate::decide::asked(&ctx.client()?, machine.as_deref(), at).await;
+                let client = ctx.client()?;
+                let on = crate::writers::WRITERS_ON;
+                let answers = crate::decide::asked(&client, machine.as_deref(), at, on).await;
                 if let Some(row) = answers.leads_row(rule) {
-                    bail!(
-                        "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
-                        row.decision,
-                        crate::decide::Who::GoalLead.words().to_lowercase()
-                    );
+                    bail!("{}", crate::decide::refusal(row));
                 }
             }
             let length = question.chars().count();

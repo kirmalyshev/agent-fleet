@@ -1,7 +1,8 @@
 //! Who decides what (#2823): one table, the rows of the board's Rules screen. The `ask`
 //! refusals, the check at the end of a turn, the words that come with a question, the screen and
 //! the chat's rules for closing a card all ask it, and [`answers`] alone reads `[decide]`.
-//! "you" from either file always wins. "lead" hands a row of the person's over only by their own
+//! "you" from either file always wins, and so, on a row of the person's, does a word that is
+//! neither "you" nor "lead". "lead" hands a row of the person's over only by their own
 //! yes: the machine's file, or Save's on the Rules screen to what the repository's default
 //! branch says. Where that cannot be known, the row is today's. It changes who is asked and
 //! gives no permission: no guard, check or merge mode reads it.
@@ -212,6 +213,37 @@ fn word<'a>(table: &'a Option<Table>, key: &str) -> Option<&'a str> {
     table.as_ref()?.get(key)?.as_str()
 }
 
+fn is_word(value: &toml::Value) -> bool {
+    matches!(value.as_str(), Some("you" | "lead"))
+}
+
+/// Whether `table` says something of `key` that is neither word.
+fn unread(table: &Option<Table>, key: &str) -> bool {
+    let value = table.as_ref().and_then(|t| t.get(key));
+    value.is_some_and(|v| !is_word(v))
+}
+
+/// What the `[decide]` of the fleet.toml `src` says that no row reads, and what becomes of it.
+pub fn unknown_words(src: &str) -> Option<String> {
+    let decide = src.parse::<Table>().ok()?.remove("decide")?;
+    let Some(decide) = decide.as_table() else {
+        return Some("[decide] is not a table: nothing of it counts".into());
+    };
+    let of = |(key, value): (&String, &toml::Value)| {
+        let Some(row) = rows().iter().find(|r| r.key == Some(key.as_str())) else {
+            return Some(format!("[decide] {key} is no key: it says nothing"));
+        };
+        let becomes = match row.who {
+            Who::Person => "the row is the person's",
+            Who::GoalLead => "it says nothing",
+        };
+        let why = format!("[decide] {key} = {value} is neither \"you\" nor \"lead\": {becomes}");
+        (!is_word(value)).then_some(why)
+    };
+    let said: Vec<String> = decide.iter().filter_map(of).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
 impl Said {
     /// Whether the repository hands a row over that only the person's yes would hand over.
     pub fn waits_for_yes(&self) -> bool {
@@ -232,6 +264,13 @@ impl Said {
             return (Who::Person, Source::Machine);
         }
         if repo == Some("you") {
+            return (Who::Person, Source::Repository);
+        }
+        // It may have been meant as "you".
+        if row.who == Who::Person && unread(&self.machine, key) {
+            return (Who::Person, Source::Machine);
+        }
+        if row.who == Who::Person && unread(&self.repo, key) {
             return (Who::Person, Source::Repository);
         }
         // Both files known: the one that is not could say "you".
@@ -285,6 +324,22 @@ impl Answers {
     }
 }
 
+/// What `ask` says where the rule it was given names a lead's `row`. A row handed over shares
+/// its rule with things that are never handed over, so those are named.
+pub fn refusal(row: &Row) -> String {
+    let still = match row.who {
+        Who::Person => {
+            ". What touches production, customer data, money or access, or is a new goal, is still the operator's: ask it with --rule \"my lead cannot decide this\""
+        }
+        Who::GoalLead => "",
+    };
+    format!(
+        "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"{still}",
+        row.decision,
+        Who::GoalLead.words().to_lowercase()
+    )
+}
+
 /// How the question of Save's press on `row` begins; the word it was saved as follows.
 pub fn press_begins(slug: &str, row: &Row) -> String {
     format!("Change who decides \"{}\" in {slug} to ", row.decision)
@@ -299,7 +354,11 @@ pub fn newest_press_is_yes(log: &[Event], press: impl Fn(&str) -> Option<bool>) 
     for e in log {
         let Body::Known(body) = &e.body else { continue };
         match body {
-            Known::AskRaised(a) if a.rule.as_deref() == Some(PRESS_RULE) => {
+            // Only the hub writes a press's question, as the host: an agent's card with the
+            // same words, answered yes, is no Save.
+            Known::AskRaised(a)
+                if e.actor.kind == ActorKind::Host && a.rule.as_deref() == Some(PRESS_RULE) =>
+            {
                 if let Some(wanted) = press(&a.question) {
                     presses.insert(e.id.as_str(), wanted);
                 }
@@ -356,7 +415,8 @@ pub fn said(machine: Option<&Path>, checkout: Option<&Path>, on: bool) -> Said {
         let git = |args: &[&str]| crate::worktree::git(dir, args);
         let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
         let file = ".agent-fleet/fleet.toml";
-        if git(&["ls-tree", &base, "--", file])?.is_empty() {
+        // The path from the root, as `show` takes it, also where the checkout is below it.
+        if git(&["ls-tree", "--full-tree", &base, "--", file])?.is_empty() {
             return Some(Table::new());
         }
         decide_of(&git(&["show", &format!("{base}:{file}")])?)
@@ -368,17 +428,19 @@ pub fn said(machine: Option<&Path>, checkout: Option<&Path>, on: bool) -> Said {
 const LOG_LIMIT: Duration = Duration::from_secs(2);
 
 /// [`answers`] for one that is not the hub: the files of this computer, and the hub's log where
-/// the person's yes is what counts. A log that does not come hands nothing over.
+/// the person's yes is what counts. A log that does not come hands nothing over. `on`: as
+/// [`said`] has it.
 pub async fn asked(
     client: &Client,
     machine: Option<&Path>,
     repo: Option<(&str, &Path)>,
+    on: bool,
 ) -> Answers {
-    let said = said(
-        machine,
-        repo.map(|(_, checkout)| checkout),
-        crate::writers::WRITERS_ON,
-    );
+    // Git blocks: on a thread of its own, so that a caller's time limit can cut the wait.
+    let machine = machine.map(Path::to_path_buf);
+    let checkout = repo.map(|(_, checkout)| checkout.to_path_buf());
+    let read = move || said(machine.as_deref(), checkout.as_deref(), on);
+    let said = tokio::task::spawn_blocking(read).await.unwrap_or_default();
     let log = match said.waits_for_yes() {
         true => {
             let types = ["ask.raised", "ask.answered"];
@@ -425,10 +487,13 @@ pub fn whose_it_is(root: bool, answers: &Answers) -> String {
     } else {
         "a merge, a deploy or a rollout"
     };
+    let leads = match leads.join("; ") {
+        rows if rows.is_empty() => rows,
+        rows => format!(" ({rows})"),
+    };
     format!(
-        "The operator decides only: {}; and {merge}, unless the repository's rules say who does it. All else ({}) is a lead's: decide it, do it and say what you decided. Not sure: {unsure}{} never the operator.",
+        "The operator decides only: {}; and {merge}, unless the repository's rules say who does it. All else{leads} is a lead's: decide it, do it and say what you decided. Not sure: {unsure}{} never the operator.",
         decisions_of(answers, Who::Person).join("; "),
-        leads.join("; "),
         if root { "" } else { "," },
     )
 }
@@ -547,11 +612,27 @@ mod tests {
                 // A file that cannot be known could say "you".
                 (l, None, true),
                 (None, l, true),
-                // A word that is neither.
-                (Some("deploy = \"leads\"\nuser_sees = 1"), none, true),
             ] {
                 let got = who(machine, repo, yes, key);
                 assert_eq!(got, (Who::Person, Source::Default), "{machine:?} {repo:?}");
+            }
+        }
+        // A word that is neither, in either file, over the other's "lead".
+        for key in ["user_sees", "deploy"] {
+            let lead = format!("{key} = \"lead\"");
+            for said in ["\"You\"", "\"yuo\"", "1", "true"] {
+                let odd = format!("{key} = {said}");
+                let (l, o) = (Some(lead.as_str()), Some(odd.as_str()));
+                assert_eq!(
+                    who(l, o, true, key),
+                    (Who::Person, Source::Repository),
+                    "{odd}"
+                );
+                assert_eq!(
+                    who(o, l, true, key),
+                    (Who::Person, Source::Machine),
+                    "{odd}"
+                );
             }
         }
         for key in ["test_server", "code"] {
@@ -588,6 +669,15 @@ mod tests {
         assert!(answers.leads_row("product choice").is_some());
         assert!(answers.leads_row("deploy or shared environment").is_some());
         assert!(answers.leads_row("cleanup").is_none());
+        for row in rows().iter().filter(|r| r.key.is_some()) {
+            let said = refusal(row);
+            let handed = row.who == Who::Person;
+            assert_eq!(
+                said.contains("my lead cannot decide this"),
+                handed,
+                "{said}"
+            );
+        }
         // A merge is asked by the merge mode, and a lead can always pass a question up.
         for rule in ["merge approval", "my lead cannot decide this", "money"] {
             assert!(answers.leads_row(rule).is_none(), "{rule}");
@@ -597,6 +687,33 @@ mod tests {
         assert!(persons.contains("code design") && !persons.contains("what a user sees"));
         assert!(persons.contains("and a merge, unless"), "{persons}");
         assert!(rest.contains("what a user sees") && rest.contains("deploy, rollout"));
+        let said = Said {
+            machine: table("code = \"you\"\ntest_server = \"you\""),
+            repo: table(""),
+        };
+        let none = super::answers(&said, &|_| false);
+        let text = whose_it_is(false, &none);
+        assert!(
+            text.contains("All else is a lead's") && !text.contains("()"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_word_or_key_no_row_reads_is_named() {
+        let known = "[decide]\ncode = \"you\"\ndeploy = \"lead\"";
+        assert_eq!(unknown_words(known), None);
+        let odd = "[decide]\ncode = \"yuo\"\ndeploy = 7\nmoney = \"you\"";
+        let said = unknown_words(odd).unwrap();
+        assert!(
+            said.contains("code = \"yuo\"") && said.contains("it says nothing"),
+            "{said}"
+        );
+        assert!(
+            said.contains("deploy = 7") && said.contains("the person's"),
+            "{said}"
+        );
+        assert!(said.contains("money is no key"), "{said}");
     }
 
     /// The log of one Save of `word` for `row`, answered by the person or by an agent.
@@ -644,6 +761,11 @@ mod tests {
         assert!(!saved_lead(&log, "o/shop", deploy) && !saved_lead(&log, "o/other", sees));
         log.extend(press("o/shop", sees, "Goal lead", false));
         assert!(saved_lead(&log, "o/shop", sees));
+        // An agent's card with a press's words, answered yes by the person.
+        let mut card = press("o/shop", deploy, "Goal lead", true);
+        card[0].actor.kind = ActorKind::Agent;
+        card[0].actor.id = "agent:h/s/a".into();
+        assert!(!saved_lead(&card, "o/shop", deploy));
         log.extend(press("o/shop", sees, "You", true));
         assert!(!saved_lead(&log, "o/shop", sees));
         assert!(!saved_lead(

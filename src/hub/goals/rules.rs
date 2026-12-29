@@ -329,19 +329,13 @@ fn saved_yes(hub: &Shared, slug: &str, mode: &str) -> bool {
 }
 
 /// The rows of who decides what for `slug`, as its agents on this computer are told them.
-/// `elsewhere`: it is worked on by another computer too, whose own settings are not known here,
-/// so nothing this computer's file alone hands over is shown as handed over.
 fn who_rows(
     machine: &Path,
     checkout: &Path,
     on: bool,
-    elsewhere: bool,
     lead_yes: &dyn Fn(&crate::decide::Row) -> bool,
 ) -> Vec<Line> {
-    let mut said = crate::decide::said(Some(machine), Some(checkout), on);
-    if elsewhere && let Some(mine) = &mut said.machine {
-        mine.retain(|_, word| word.as_str() == Some("you"));
-    }
+    let said = crate::decide::said(Some(machine), Some(checkout), on);
     (crate::decide::answers(&said, lead_yes).rows())
         .map(|(row, who, source)| Line {
             decision: row.decision,
@@ -591,7 +585,7 @@ pub(crate) async fn get_rules(
         return reject(r);
     }
     let shared_hub = hub.clone();
-    let (machine, written, others) = {
+    let (machine, written) = {
         let hub = hub.lock().unwrap();
         if let Some((at, rules)) = hub.rules_read.by_project.get(&q.project)
             && at.elapsed() < KEPT
@@ -600,11 +594,7 @@ pub(crate) async fn get_rules(
             drop(hub);
             return answered(&shared_hub, rules);
         }
-        let others: Others = (hub.state.hosts.iter())
-            .filter(|(name, _)| !crate::hub::panes::is_here(&hub.local, name))
-            .map(|(name, h)| (name.clone(), h.repos.clone()))
-            .collect();
-        (hub.machine_dir.clone(), hub.rules_read.written, others)
+        (hub.machine_dir.clone(), hub.rules_read.written)
     };
     let project = q.project.clone();
     let shared = hub.clone();
@@ -612,13 +602,11 @@ pub(crate) async fn get_rules(
         let dir = machine?;
         let (slug, checkout) = connected(&dir, &project)?;
         let yes = |mode: &str| saved_yes(&shared, &slug, mode);
-        let elsewhere =
-            (others.iter()).any(|(_, repos)| repos.iter().any(|r| r.eq_ignore_ascii_case(&slug)));
         let on = crate::writers::WRITERS_ON;
         let lead_yes = |row: &crate::decide::Row| {
             asks_in_log(&shared).is_ok_and(|log| crate::decide::saved_lead(&log, &slug, row))
         };
-        let rows = who_rows(&dir, &checkout, on, elsewhere, &lead_yes);
+        let rows = who_rows(&dir, &checkout, on, &lead_yes);
         Some(read(&dir, &project, &slug, &checkout, &yes, rows))
     })
     .await;
@@ -687,7 +675,7 @@ mod tests {
         let yours = format!("{yours}\n[repos]\n\"o/shop\" = {:?}\n", checkout);
         std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
         let (slug, co) = connected(dir.path(), "shop").unwrap();
-        let rows = who_rows(dir.path(), &co, false, false, &|_| false);
+        let rows = who_rows(dir.path(), &co, false, &|_| false);
         read(dir.path(), "shop", &slug, &co, yes, rows).unwrap()
     }
 
@@ -740,24 +728,28 @@ mod tests {
             "[decide]\ndeploy = \"lead\"\n",
         )
         .unwrap();
-        let said = |on, elsewhere, yes: bool| {
-            let rows = who_rows(dir.path(), &co, on, elsewhere, &|_| yes);
+        // A checkout registered below the root reads the root's file.
+        let below = co.join("sub");
+        std::fs::create_dir_all(&below).unwrap();
+        let said_at = |at: &Path, on, yes: bool| {
+            let rows = who_rows(dir.path(), at, on, &|_| yes);
             let of = |d: &str| rows.iter().find(|l| l.decision.starts_with(d)).unwrap();
             ["What a user", "Deploy", "Code"].map(|d| (of(d).who, of(d).source))
         };
+        let said = |on, yes| said_at(&co, on, yes);
+        assert_eq!(said_at(&below, true, false), said(true, false));
         let (you, lead) = ("You", "Goal lead");
         assert_eq!(
-            said(true, false, false),
+            said(true, false),
             [
                 (you, "Default"),
                 (lead, "Your settings"),
                 (you, "Repository")
             ]
         );
-        assert_eq!(said(true, false, true)[0], (lead, "Repository"));
-        assert_eq!(said(true, true, false)[1], (you, "Default"));
+        assert_eq!(said(true, true)[0], (lead, "Repository"));
         assert_eq!(
-            said(false, false, true),
+            said(false, true),
             [(you, "Default"), (you, "Default"), (lead, "Default")]
         );
     }
