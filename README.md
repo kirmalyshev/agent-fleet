@@ -19,11 +19,13 @@ say.
 |---|---|
 | **You** | Set goals and judge results. |
 | **Coordinator** | Hands out tasks and watches the fleet. |
-| **Lead** | Runs one area of work, including its merges. |
+| **Lead** | Carries one goal, or looks after one repository: answers its agents and sees its changes merged. |
 | **Agents** | Do one task each and report. |
 
-An area of work that never ends, such as watching error reports, gets a
-[standing lead](docs/GUIDE.md#standing-leads) that is restarted if it disappears.
+The leads bring these to you: money, access, anything published in your name, risk to data or to
+your work, and, unless your own rules leave it to them, what your users see
+([the whole list](docs/FIRST-DAY.md#what-comes-to-you)). The fleet can also look through your
+repository and propose improvements, when you ask the coordinator.
 
 ## What you see
 
@@ -71,8 +73,7 @@ and opens the board. After a restart of the machine, run it again.
 Update it with `brew upgrade agent-fleet`. Anywhere else, or to follow `main` with automatic
 updates, [build it from source](docs/START.md#step-2-install).
 
-To have the whole fleet set up for you, paste the text from [Start with the fleet](docs/START.md) into Claude Code, Codex or another agent
-program. The same page has a table of what works with which program, and
+[Start with the fleet](docs/START.md) has a table of what works with which program, and
 [the steps](docs/START.md#steps-for-the-agent) one by one, if you want to do them yourself.
 
 Does a fleet already run, here or on a server? [Use it from Cursor or any other program](docs/USE.md).
@@ -114,7 +115,8 @@ running after you log out, [run it as a service](docs/GUIDE.md#run-the-hub-and-h
 - Rules in [`fleet.toml`](docs/GUIDE.md#how-a-task-is-routed) pick each task's agent and machine.
 - A task has one owner.
 - A worktree is a task's own checkout and branch.
-- A pull request is merged only at the approved commit, after the checks pass.
+- A pull request is merged only at the approved commit, after the checks pass. A repository with no
+  check that runs by itself gets [no merge](docs/GUIDE.md#give-a-repository-a-check).
 - `agent-fleet tell` records delivery and retries a message that did not arrive.
 - The host tells the lead when an agent stops, and why.
 - `retire` removes the worktree and stops if it holds uncommitted changes.

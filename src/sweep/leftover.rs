@@ -59,14 +59,16 @@ fn a_tools_folder(name: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
     });
-    // `tempfile`'s default.
-    let temporary = name
-        .strip_prefix(".tmp")
-        .is_some_and(|r| r.len() == 6 && r.chars().all(|c| c.is_ascii_alphanumeric()));
     numbered
-        || temporary
+        || a_tempfile_name(name)
         || NAMES.contains(&name)
         || PATTERNS.iter().any(|p| super::glob_match(p, name))
+}
+
+/// `tempfile`'s default: `.tmp` and six letters or digits.
+fn a_tempfile_name(name: &str) -> bool {
+    name.strip_prefix(".tmp")
+        .is_some_and(|r| r.len() == 6 && r.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// How many files under `dir` are the agent's own, and their bytes: every one outside
@@ -351,7 +353,7 @@ pub(super) fn a_tests_name(repo: &Path, dir: &Path) -> bool {
         .components()
         .any(|c| {
             let c = c.as_os_str().to_string_lossy();
-            c.starts_with("af-sweep-") || c.starts_with(".tmp")
+            c.starts_with("af-sweep-") || a_tempfile_name(&c)
         })
 }
 
@@ -1118,5 +1120,15 @@ mod tests {
         assert!(free.exists(), "the clock jumped");
         f.run(idle(), true).await;
         assert!(!free.exists());
+    }
+
+    /// #2567: a folder is a test's by its name only as `tempfile` makes it.
+    #[test]
+    fn a_folder_that_only_begins_like_a_temp_one_is_no_tests() {
+        let root = Path::new("/s");
+        assert!(a_tests_name(&root.join(".tmpAb12Cd/co"), root));
+        for not in [".tmpnotes/co", ".tmp/co", ".tmpAbc/co"] {
+            assert!(!a_tests_name(&root.join(not), root), "{not}");
+        }
     }
 }

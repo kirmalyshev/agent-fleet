@@ -439,6 +439,11 @@ pub(crate) mod groups {
     }
 }
 
+/// Not asked here: the device alone tells a mount.
+pub fn mount_id(_: BorrowedFd<'_>) -> Option<u64> {
+    None
+}
+
 /// macOS opens no folder without the right to read it, so the change is by name inside the open
 /// parent, which follows no link.
 pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {

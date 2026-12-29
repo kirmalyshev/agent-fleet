@@ -102,38 +102,72 @@ pub fn export_line(dir: &Path) -> String {
 
 /// Removes `dir` and everything in it; a missing one is already removed. A folder inside that
 /// this user locked (a tool's sandbox does) is given its owner's rights back and goes too (#2288).
+/// Nothing mounted is entered, `dir` itself included (#2567): what is mounted stays, the folders
+/// around it too, and the error names it. It goes once it is unmounted. A link goes as a link.
 pub fn remove(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
+    match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // SAFETY: no arguments, never fails.
-            remove_as(dir, unsafe { libc::geteuid() })
-        }
-        r => r,
+        Err(e) => Err(e),
+        Ok(m) if m.is_symlink() => std::fs::remove_file(dir),
+        // SAFETY: no arguments, never fails.
+        Ok(_) => remove_as(dir, unsafe { libc::geteuid() }),
     }
 }
 
 /// `remove`, changing the rights of `owner`'s folders only. The error names the folder that
 /// stopped it.
 fn remove_as(dir: &Path, owner: u32) -> std::io::Result<()> {
+    remove_by(dir, owner, &crate::platform::mount_id)
+}
+
+/// The mount id of an open folder, as `platform::mount_id` answers.
+type MountOf<'a> = &'a dyn Fn(BorrowedFd<'_>) -> Option<u64>;
+
+/// The device and, where the system says, the mount of an open folder.
+type Place = (u64, Option<u64>);
+
+fn place(fd: BorrowedFd<'_>, mount: MountOf<'_>) -> rustix::io::Result<(rustix::fs::Stat, Place)> {
+    let stat = rustix::fs::fstat(fd)?;
+    // The device's type differs between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    let dev = stat.st_dev as u64;
+    Ok((stat, (dev, mount(fd))))
+}
+
+/// Another device, or another mount where both are known.
+fn mounted(above: Place, here: Place) -> bool {
+    above.0 != here.0 || above.1.zip(here.1).is_some_and(|(a, h)| a != h)
+}
+
+fn remove_by(dir: &Path, owner: u32, mount: MountOf<'_>) -> std::io::Result<()> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let parent = rustix::fs::open(parent, flags, Mode::empty())?;
+    let (_, above) = place(parent.as_fd(), mount)?;
     let name = CString::new(name.as_bytes())?;
-    clear(parent.as_fd(), &name, dir, None, owner)
+    clear(parent.as_fd(), &name, dir, above, owner, mount)
+}
+
+/// What went meanwhile needs no removing.
+fn or_gone(done: rustix::io::Result<()>) -> rustix::io::Result<()> {
+    match done {
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        r => r,
+    }
 }
 
 /// Removes the folder `name` of the open folder `parent`, at `path`. Everything is done on open
 /// folders and follows no link, so nothing outside is reached whatever is swapped meanwhile.
-/// `above` is the parent's stat below the folder first asked for: no mount is entered.
+/// `above` is where the parent is: no mount is entered.
 fn clear(
     parent: BorrowedFd<'_>,
     name: &CStr,
     path: &Path,
-    above: Option<&rustix::fs::Stat>,
+    above: Place,
     owner: u32,
+    mount: MountOf<'_>,
 ) -> std::io::Result<()> {
     let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
     let os = |e: rustix::io::Errno| at(e.into());
@@ -145,10 +179,13 @@ fn clear(
             open()
         }
         r => r,
-    }
-    .map_err(os)?;
-    let stat = rustix::fs::fstat(&fd).map_err(os)?;
-    if above.is_some_and(|a| a.st_dev != stat.st_dev) {
+    };
+    let fd = match fd {
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        r => r.map_err(os)?,
+    };
+    let (stat, here) = place(fd.as_fd(), mount).map_err(os)?;
+    if mounted(above, here) {
         return Err(at(std::io::Error::other(
             "another filesystem is mounted here",
         )));
@@ -170,15 +207,16 @@ fn clear(
         let child = match rustix::fs::statat(&fd, &n, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(c) if FileType::from_raw_mode(c.st_mode).is_dir() => {
                 let child = path.join(OsStr::from_bytes(n.to_bytes()));
-                clear(fd.as_fd(), &n, &child, Some(&stat), owner)
+                clear(fd.as_fd(), &n, &child, here, owner, mount)
             }
-            Ok(_) => rustix::fs::unlinkat(&fd, &n, AtFlags::empty()).map_err(os),
+            Ok(_) => or_gone(rustix::fs::unlinkat(&fd, &n, AtFlags::empty())).map_err(os),
+            Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(e) => Err(os(e)),
         };
         done = done.and(child);
     }
     done?;
-    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(os)
+    or_gone(rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)).map_err(os)
 }
 
 /// `remove`, a failure logged: the caller's step (a retire, a closed pane) is done regardless.
@@ -471,6 +509,30 @@ mod tests {
             let (dir, _) = scratch_with_a_locked_folder(t.path(), locked);
             remove(&dir).unwrap();
             assert!(!dir.exists(), "{locked:o}");
+        }
+    }
+
+    /// #2567: a mounted folder is not entered, whether it is inside or the dir itself. A test
+    /// cannot mount, so the mount id is said for one folder.
+    #[test]
+    fn what_is_mounted_is_not_removed() {
+        for root in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join("scratch");
+            let mounted = if root { dir.clone() } else { dir.join("a/mnt") };
+            std::fs::create_dir_all(&mounted).unwrap();
+            std::fs::write(mounted.join("theirs"), "x").unwrap();
+            std::fs::write(dir.join("a.txt"), "x").unwrap();
+            let ino = std::fs::metadata(&mounted).unwrap().ino();
+            let mount = |fd: BorrowedFd<'_>| {
+                let here = rustix::fs::fstat(fd).ok()?.st_ino;
+                Some(if here == ino { 2 } else { 1 })
+            };
+            let owner = std::fs::metadata(t.path()).unwrap().uid();
+            let why = remove_by(&dir, owner, &mount).unwrap_err().to_string();
+            assert!(why.contains("mounted here"), "{why}");
+            assert!(why.contains(mounted.to_str().unwrap()), "{why}");
+            assert!(mounted.join("theirs").exists(), "root: {root}");
         }
     }
 

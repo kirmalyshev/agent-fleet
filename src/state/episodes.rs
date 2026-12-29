@@ -1407,7 +1407,8 @@ pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
 /// Why `kind` cannot start on `host` for lack of quota or login. Most kinds are blocked only by
 /// their generic exhausted state. One with `Floors` (agy) is stricter because its account is
 /// shared per host and its CLI tells us each bucket: no fresh login/quota row, a logged-out
-/// probe, or a bucket under its floor all refuse the spawn.
+/// probe, a bucket under its floor, or a missing one (unless its floor `may_be_absent`) all
+/// refuse the spawn.
 pub(crate) fn quota_block_reason(
     state: &State,
     host: &str,
@@ -1455,7 +1456,15 @@ pub(crate) fn quota_block_reason(
     }
     floors.windows.iter().find_map(|floor| {
         let Some(w) = q.windows.iter().find(|w| w.name == floor.window) else {
-            return Some(format!("{kind} quota report has no {} bucket", floor.label));
+            let Some(group) = floor.may_be_absent else {
+                return Some(format!("{kind} quota report has no {} bucket", floor.label));
+            };
+            let known = |name: &str| floors.windows.iter().any(|f| f.window == name);
+            return q
+                .windows
+                .iter()
+                .find(|w| w.name.starts_with(group) && !known(&w.name))
+                .map(|w| format!("{kind} quota report has an unknown bucket: {}", w.name));
         };
         let left = 100.0 - w.used_pct;
         let near = |within| w.resets_at.is_some_and(|reset| reset - now <= within);

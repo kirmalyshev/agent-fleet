@@ -144,7 +144,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, class?, estimate? and role? (the kind of work, how hard the requester judged it, and the role the agent was started in; read, no writer yet, #2823), level?, lead?, worktree?, in_place?, replaces?, takes_name? (the new agent takes the name of the one it `replaces`; #1356), expect? ({seconds, source}), mcp? (MCP servers to keep, by exact name; #1271), why. The new agent's lead is `lead`, else who asked; a root coordinator has none unless `lead` names one | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
 | | `agent.adopted` | agent, repo, profile, worktree?, branch?, lead? — an agent somebody started by hand joins the fleet (#1382). It folds as an answered spawn (`State.spawns`, `adopted: true`), so its `READY`, one sent before it too, starts a reader and every check sees its work; `lead` gives it a role when it has none that names one. The hub refuses (409) it for an agent that is not up or has a spawn record that did not fail, for a `worktree` that is a main checkout or another live agent's, for a `lead` that is no lead or not the one its role names, and from an agent that is neither itself, on its lead chain, that `lead` nor the root. The fleet never retires or hands off an adopted agent on its own (its lead gets the `HANDOFF?`), and never removes its worktree: that is no tree the fleet made, so once the agent is gone the adoption proves no process left in it an orphan; `ps` and the board mark it `adopted`. Nothing writes it yet: readers ship first | | agent, host |
-| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr; its worktree from the request, else the one tree this start marked, else the request branch's; `branch` from that fresh tree when it is on another than the requested one, and none when it cannot be read), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. What the running host process itself ran and has no answer for is adopted only once it is 15 minutes old, when nothing of it can still be on its way. A request with an up agent and no start of any run is adopted the same way, and its agent must also have come up after the request, be in the pane it reports, inside the tree the request gives, and be named by no later request; it is answered 15 minutes after the request. An adoption a retire holds is answered failed after 15 minutes of waiting, one the hub refuses at once. `retire` of a reviewer in its author's tree whose spawn was answered failed closes its pane only on the same proof of pane and tree (#2437). A reviewer that came up before that request is proved another way: the newest earlier spawn of its id answered ok names the pane it reports, nothing (a retire, a handoff) has ended that incarnation since, no other agent reports that pane, and the multiplexer shows it there, in the author's tree. On this way alone the pane also stays when the agent is working, its input box holds unsent text or is not on the screen, a background shell of it runs, or the screen cannot be read. The tree is never touched; a refusal says that a person looks at the pane and closes it, and the cleanup does the rest. With no agent up, and only once the start is older than the longest spawn step — the ready hook's 15-minute cap, with margin; a younger one could still be a live overlapping host process inside it, nothing stopping two host processes running at once — it is handed back what the cut-off attempt took, through the same undo a spawn that failed in process uses and never anything not proved the attempt's own: the pane only when the mux shows it named for the agent with no agent running in it (a live agent is adoption's or the operator's), the workspace only the one the spawn's label names or, on a proved fresh tree, the mux's window on that tree, and the tree and branch only for the one tree whose spawn marker names the agent and was written since the start, with the branch that tree is on (no start recorded, or two such trees, proves none) and no up agent works inside, under the ordinary uncommitted-work guards — a handoff's branch is the replaced agent's work and is never deleted, a borrowed or in-place tree never touched. What cannot be proved stays, the answer naming it, and the request is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run. A host that dies after its ok answer and before the role and task writes leaves them to its next process, which fills, once, what is missing for spawns answered in the 10 minutes before it started (a handoff: the role only, #1225). | re = the request | host |
+| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr; its worktree from the request, else the one tree this start marked, else the request branch's; `branch` from that fresh tree when it is on another than the requested one, and none when it cannot be read), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. What the running host process itself ran and has no answer for is adopted only once it is 15 minutes old, when nothing of it can still be on its way. A request with an up agent and no start of any run is adopted the same way, and its agent must also have come up after the request, be in the pane it reports, inside the tree the request gives, and be named by no later request; it is answered 15 minutes after the request. An adoption a retire holds is answered failed after 15 minutes of waiting, one the hub refuses at once. `retire` of a reviewer in its author's tree whose spawn was answered failed closes its pane only on the same proof of pane and tree (#2437). A reviewer that came up before that request is proved another way: the newest earlier spawn of its id answered ok names the pane it reports, nothing (a retire, a handoff) has ended that incarnation since, no other agent reports that pane, and the multiplexer shows it there, in the author's tree. On this way alone the pane also stays when the agent is working, its input box holds unsent text or is not on the screen, a background shell of it runs, or the screen cannot be read. The tree is never touched; a refusal says that a person looks at the pane and closes it, and the cleanup does the rest. With no agent up, and only once the start is older than the longest spawn step — the ready hook's 15-minute cap, with margin; a younger one could still be a live overlapping host process inside it, nothing stopping two host processes running at once — it is handed back what the cut-off attempt took, through the same undo a spawn that failed in process uses and never anything not proved the attempt's own: the pane only when the mux shows it named for the agent with no agent running in it (a live agent is adoption's or the operator's) and its shell began at the start or after it (2 s of slack for a coarse clock, #2851), the workspace only the one the spawn's label names, with every pane's shell born since then (a multiplexer that tells no shell pid keeps both), or, on a proved fresh tree, the mux's window on that tree, and the tree and branch only for the one tree whose spawn marker names the agent and was written since the start, with the branch that tree is on (no start recorded, or two such trees, proves none) and no up agent works inside, under the ordinary uncommitted-work guards — a handoff's branch is the replaced agent's work and is never deleted, a borrowed or in-place tree never touched. What cannot be proved stays, the answer naming it, and the request is answered `host restarted`, never run again (an unfolded reject answer is retried as `spawn.result` says); one no process started is run. A host that dies after its ok answer and before the role and task writes leaves them to its next process, which fills, once, what is missing for spawns answered in the 10 minutes before it started (a handoff: the role only, #1225). | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error?, branch? — `branch` is the one the spawn used when not the requested one; readers prefer it to the request's; `None` when it is the requested one and on a failed answer (#1219). folds only from the host the request names, for the agent it names, except that a failed answer from any other host folds when the named host's last `host.health` is older than the request and more than 3 minutes older than the answer (the host is down and cannot answer; its own later ok still corrects it to up; a live host writes it for an unstarted request whose host has sent no health since before the request and for 10 minutes, #109); the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands. A failed answer is one recorded attempt in the host process's memory: its first send rings `SPAWN-FAILED` whether or not the answer is written, and while no result for the request folds the host re-sends it after 1 min, then 2, 4, 8 and every 15 min after that, ending after the 8th send with one log line. A capped reject leaves the request open; the cap is seen only in the host log. A hub verdict that refuses the answer itself is logged once and ends that request's retries. A restart loses the attempt count and ring marker, so a restarted process may ring once again; `spawn_next` still refuses a duplicate answer | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
 | | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused. The retry runs in the host's session | re = the `spawn.queued` | host |
@@ -523,8 +523,9 @@ Antigravity CLI) it runs a 20-second `agy -p "/usage" --output-format json` prob
 minutes, with stdin closed so a logged-out CLI cannot wait for an authentication code and with
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
 agy's rows are normalized to
-`gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`; epoch reset times mean the
-bucket has not started and are omitted. An authentication failure is a report with no windows and
+`gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`, those the report has (an
+account may have no 5-hour bucket); a bucket of another window keeps its name. Epoch reset times
+mean the bucket has not started and are omitted. An authentication failure is a report with no windows and
 `exhausted: true`. Unlike the file/cache reads, a successful agy probe is published even when its
 numbers are unchanged: its `read_at` is the probe time and is the freshness fact spawn routing
 uses. `read_at` stamps the data itself, not the scan, so the views can say how stale the numbers
@@ -724,7 +725,13 @@ are of the project the goal is in now.
   way to close it: `agent-fleet retire <old> --pane-only`, which only an agent a handoff
   replaced may take — its host closes the pane and nothing else; a downed agent's recorded
   pane is closed only on a positive name match (herdr reuses pane ids) — a pane another agent
-  took, an unnamed holder, and an `agent_not_found` answer leave it open and say so. The
+  took, an unnamed holder, and an `agent_not_found` answer leave it open and say so. A retire
+  asks the same of the pane of an agent that is up, and refuses, with nothing removed, where
+  the answer is not that agent (#2851): the pane asked is the one its presence names, else the
+  spawn answer's. A pane id is given out again after the multiplexer restarted: tmux starts at
+  `%0`, and herdr 0.9.5 gives the id of a workspace closed before the restart to the next one,
+  and starts at `w1:p1` when its session file is gone. The refusal ends when presence names the
+  agent's pane again, or a person closes it. The
   replaced incarnation holds the tree
   no longer either way: it went to the replacement, so its own `retire` closes only its pane,
   and the `retire` of the chain's last agent closes it with its own before the tree
@@ -1121,7 +1128,7 @@ deaf-agent `STALLED` is what tells the lead. herdr's state lags a dialog, and it
 or `done` with one still up (#823): so before any ring the host reads the screen, and while it
 shows a selection dialog (in its last 25 lines, the last `❯` or `›` line is a numbered option, the
 cursor, or a line starts with the footer `Enter to select` or `Esc to cancel`; an agent's prose
-question or numbered list is not one, nor a past prompt, which has the input line below it) or cannot be read, nothing is typed and the tell stays pending. Nor is anything typed while it shows a Devin or Codex limit notice, unless the limit recorded for it is past its reset: herdr's `done` can replace `blocked` until the next screen pass (#1605). The time a ring has been held starts over once the screen reads clear or the agent is seen `working` (#1223). A busy `claude` agent is the one exception. It queues input
+question or numbered list is not one, nor a past prompt, which has the input line below it) or cannot be read, nothing is typed and the tell stays pending. Nor is anything typed while it shows a Devin or Codex limit notice, unless the limit recorded for it is past its reset: herdr's `done` can replace `blocked` until the next screen pass (#1605). The screen is read for a dialog again under the typing lock, right before the typing: one may open while the lock is waited for, and the input-box read finds no box in it (#2851). The time a ring has been held starts over once the screen reads clear or the agent is seen `working` (#1223). A busy `claude` agent is the one exception. It queues input
 typed mid-turn, so it is rung at once (its pane re-read as `working`) and `msg.delivered` is
 written once the doorbell's event id shows on its screen 2 s later. It is never rung while its
 screen shows a selection dialog: the tell stays pending, since an Enter there would answer the
@@ -2178,7 +2185,7 @@ session: a restart does not re-report (a re-up of the same pane and program keep
 the new session), an unwritten push retries on the next pass, same-short-name agents on different
 hosts never suppress each other, and a late push, escalation, classification, or delivery from an
 older session or episode is refused. Working (except a deaf non-queuing pane's ring blip while its
-unread tell stands), another state change, or `agent.stuck` clear resets the ladder to `none` with
+unread tell stands), another state change (none between `idle` and `done`, #2858), or `agent.stuck` clear resets the ladder to `none` with
 a floor timestamp (so a late `agent.stuck` from before the reset cannot resurrect it); a new
 incarnation or `agent.down` drops the row. Each finding's detail says who was told, or that nobody
 was.
@@ -2342,7 +2349,7 @@ as `false`. An agent not `working` for `stale_min` gets its lead one
 `msg.sent` from the host: `IDLE <agent> <for>: <last report or task> — nothing to do; the cleanup takes it once its task is closed` (where
   the cleanup is off, or would not take it: the command that asks the person's yes), or
 `HELD <agent>: <reason>` when its open task is held. An `IDLE` is rung once per idle stretch: it
-comes again only after the agent works or changes state. While the agent is parked on a rate
+comes again only after the agent works or changes state (`idle` and `done` are one, #2858). While the agent is parked on a rate
 limit or an exhausted quota that has not reset, it gets no `IDLE`, its task no `SLOW` and it no
 `STALLED`; the ladder resumes once the reset passes. Parked means its own stop episode names the
 limit (a reset it does not name is 5 min for a rate limit, 30 min for a quota after the stop; none
@@ -3486,8 +3493,9 @@ signals stay; a retire ends the retiring agent's own keeps, as for its other pro
 
 A multiplexer (`tmux`, `screen`, `zellij`, `abduco`, `dtach`) is otherwise spared by its name,
 everywhere. One exception, in a later pass of the host and never inside a retire: a `tmux` server
-reparented and standing in the scratch of an agent the hub's state says a retire removed, with
-none of its name up, goes with what runs under it when all of this holds. The kernel says the
+reparented and standing in the scratch of an agent the hub's state says a retire removed, one
+asked after the server started (the record of an earlier life of the name says nothing of this
+server, #2851), with none of its name up and none due back, goes with what runs under it when all of this holds. The kernel says the
 socket it listens on lies in that scratch and nothing is connected to it, and no other `tmux`
 process is on it by its arguments and environment (those only say no). Each process under it is a
 waiting shell, a program whose file lies in that scratch, or a program the kernel says is a
@@ -3827,7 +3835,9 @@ life began, answered `yes` by a press, and named by no retire that is open or re
 that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). A
 standing lead still needs `--replace-lead`. Deleting unsaved work is a person's own command: an
 agent's `--decide=delete` is refused, of an agent or of a tree, with a card or `by_agents` or not;
-it has `stash`, which loses nothing. `retire
+it has `stash`, which loses nothing: the tree is read again after the last process left in it
+ended, and what was written since the patch goes into a second one, named beside it; a patch is
+never written over one that holds anything else (#2851). `retire
 --worktree` of the tree an agent is up or away in is refused too. A person's command is one whose
 standard input is a terminal and whose parents can be read up to the first one with no agent
 program among them; whatever cannot be read counts as an agent, so a person in a pane whose
@@ -4366,8 +4376,10 @@ the old host, so a profile pinned elsewhere cannot take the handoff.
 Quota means more than "not already at zero" for agy, because the account is shared by every agy
 on the host. An agy spawn is refused when the host has no fresh quota/login report (10 min), the
 probe says the CLI is logged out, the Gemini 5-hour bucket has under 50% remaining with its reset
-more than 30 min away, or the Gemini weekly bucket has under 15% remaining. The Claude/GPT buckets
-in the same report do not gate a Gemini agy spawn. Every agy spawn is launched with
+more than 30 min away, or the Gemini weekly bucket is missing or has under 15% remaining. A report
+with no Gemini 5-hour bucket is judged by the week alone, unless it has a Gemini bucket of a
+window the fleet does not know (it may be that one, renamed). The Claude/GPT buckets in the same
+report do not gate a Gemini agy spawn. Every agy spawn is launched with
 `--log-file <host data dir>/agy/<agent>.log`; a profile may not choose another path, because
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.
@@ -4733,6 +4745,13 @@ for processes rooted in the tree to leave before the script runs: a closed pane'
 took and answers `ok=false`. The host reads each request again immediately before `spawn.started`:
 one answered meanwhile, claimed by another run or whose agent came up is left alone; one older than
 15 min is answered `expired`, never run; as for `host restarted`, an unfolded reject answer is retried as `spawn.result` says.
+
+On tmux and Orca `agent.prompt` types only while an agent program runs under the pane's shell,
+as the Panes tab asks it: a program that has just ended leaves a shell that would run the text
+(#2851). Else nothing is typed (`agent_not_ready`), and a ring is tried again later. Orca names
+the shell of a terminal it made, or has one in `diagnostics memory`; with neither nothing is
+typed. herdr 0.9.5 refuses by itself: `agent_not_ready` just after the program ends, then
+`agent_not_found`, as for a pane that never ran one.
 
 `agent-fleet handoff <agent> [--to <profile>] [--note TEXT] [--set KEY=VALUE]...` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.

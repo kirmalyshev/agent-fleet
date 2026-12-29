@@ -322,6 +322,17 @@ fn prove(
     Ok(them)
 }
 
+/// Whether the record says `agent`'s removal was asked after `started`, when its server did:
+/// the record of an earlier life of the name says nothing of a later one's server (#2851).
+fn removed_since(state: &State, agent: &str, started: Option<DateTime<Utc>>) -> bool {
+    // A start time is told to the second.
+    started.is_some_and(|at| {
+        state
+            .retires_of(agent)
+            .any(|r| r.removed() && at + TimeDelta::seconds(1) <= r.since)
+    })
+}
+
 /// The tmux servers of an agent of this host and session with none of its name up: those standing
 /// in its scratch under a `base`, and those at `/` whose socket is in it. With each, whether the
 /// hub's record says a retire removed the agent, and whether it stands at `/`.
@@ -362,7 +373,10 @@ fn servers(
         let named = state.renamed.get(&agent).unwrap_or(&agent);
         if agent.starts_with(prefix) && !state.agents.keys().any(|a| short(a) == name || a == named)
         {
-            let retired = state.retire_removed(&agent) || state.retire_removed(named);
+            let due_back = state.agents.returning(&agent) || state.agents.returning(named);
+            let retired = !due_back
+                && (removed_since(state, &agent, p.started)
+                    || removed_since(state, named, p.started));
             out.push((pid, agent, retired, at_root));
         }
     }
@@ -417,7 +431,11 @@ fn judge(
     for (server, agent, retired, root) in servers(state, &fleet.prefix, &bases, procs, look) {
         let proved = match ScratchDir::of(base, &agent) {
             // The hub drops a retire `SPAWN_KEPT` after its request: from then on, said only.
-            _ if !retired => Err("the hub's state holds no retire of it".into()),
+            _ if !retired => Err(
+                "the hub's state holds no retire of it since the server started, or it is due \
+                 back"
+                    .into(),
+            ),
             Some(dir) => {
                 let stands = match root {
                     true => Stands::AtRoot(lives(state, &agent)),

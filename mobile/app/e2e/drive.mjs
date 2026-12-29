@@ -468,12 +468,28 @@ await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
     held = 4500;
     hubs('remove', 'a', 'e2e');
     const since = Date.now();
-    await click('#back');
+    // Two held answers: from then on the refusal may be heard, and a press tries nothing.
+    const late = () => Date.now() - since >= 2 * held;
+    const tooLate = found => `the test was late: ${Date.now() - since} ms after the way back, the refusal may have come before the strip was pressed${found}`;
+    const early = () => assert.ok(!late(), tooLate(''));
+    // The press answers first, the navigation begins 250 ms later: a driver command that sees it
+    // begin waits for the board's load, which the relay holds back until past the refusal.
+    await page(`const b = document.querySelector('#back'); if (!b) throw new Error('no #back to press'); setTimeout(() => b.click(), 250);`);
+    console.log(`step 11: the press on #back answered after ${Date.now() - since} ms`);
     await driver.switchContext('NATIVE_APP');
+    console.log(`step 11: the next driver command answered ${Date.now() - since} ms after the press`);
     try {
-      const strip = await driver.$(STRIP);
-      await strip.waitForDisplayed({timeout: 5000});
-      await strip.click();
+      early();
+      try {
+        const strip = await driver.$(STRIP);
+        await strip.waitForDisplayed({timeout: 5000});
+        await strip.click();
+      } catch (e) {
+        // In good time, a strip that is missing is the app's fault and keeps its own words.
+        if (!late()) throw e;
+        throw new Error(tooLate(`: ${e.message}`), {cause: e});
+      }
+      early();
       // A page that did not say is asked about.
       const go = await driver.$(isIos ? button('== "Go"') : 'android=new UiSelector().textMatches("(?i)go")');
       if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();

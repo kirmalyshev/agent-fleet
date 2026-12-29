@@ -3,6 +3,39 @@
 You use one AI coding program, or several. Here that program sets up agent-fleet for you. Does a
 fleet already run? Read [Use a fleet that already runs](USE.md).
 
+What you get, in two pictures:
+
+```text
+Who is who, and whom do I talk to?
+
++-------------+     +-------------+     +-------------+     +-------------+
+| You         |     | Coordinator |     | Leads       |     | Agents      |
+| say what    |     | shares the  |     | each leads  |     | do the      |
+| you want    | <-> | work out;   | <-> | one piece   | <-> | work, each  |
+|             |     | you talk to |     | of work     |     | in its own  |
+|             |     | it          |     |             |     | copy        |
++-------------+     +-------------+     +-------------+     +-------------+
+
+A question that only you can answer comes to your Inbox.
+In a small fleet there may be no leads: then the coordinator does the leads'
+part.
+```
+
+```text
+Where does it run, and who pays?
+
+  Your computer            More computers, if you   Outside
+                           like
+  ----------------------   ----------------------   ----------------------
+  - the hub keeps the      - each has a host and    - your own subscription
+    records                  agents of its own        to Claude, Codex or
+  - the host starts the                               another AI program
+    agents                                            pays for the agents'
+  - the board shows it                                work
+    all, in your browser                            - GitHub keeps your
+                                                      project
+```
+
 ## 1. Copy this
 
 Put your repository in place of `OWNER/NAME` and paste the text into your program: Claude Code,
@@ -21,9 +54,10 @@ stops before it starts anything and says what you type. With Claude as the coord
 Code desktop app open, it also asks where you talk to the coordinator: in T3 Code or in a terminal.
 After a yes for T3 Code, approve there what the new chat asks, right after the start. At the end,
 with your yes, it tests the fleet with one small task on your agent program's plan: an agent reads
-your project and says in one sentence what it is. When it is done, tell the coordinator what you
-want: on the board, or in its chat if you chose T3 Code. [Your first day](FIRST-DAY.md) shows what
-to say.
+your project and says in one sentence what it is. Setup also tells you when the fleet could merge
+nothing in your repository, because no check there runs by itself. When it is done, tell the
+coordinator what you want: on the board, or in its chat if you chose T3 Code.
+[Your first day](FIRST-DAY.md) shows what to say.
 
 **Using Codex?** Its sandbox holds back the network and most folders. In an ordinary `codex` window
 it asks you each time. `codex exec` never asks, so there it cannot even read this page. If you do not
@@ -115,8 +149,9 @@ Your program has a "no" under worker? Read [Any other program](#any-other-progra
 - **Your program does not run in herdr or tmux.** That is fine for the setup. The fleet starts its
   own agents in herdr. It lists your own session as running outside the fleet and cannot message it.
 - **Two programs side by side.** `agent-fleet init` writes a profile for each one it finds, and the
-  rules in `fleet.toml` share the work out. Installed one later?
-  [Compare your file with a new one](GUIDE.md#install). For one task:
+  rules in `fleet.toml` share the work out. Installed one later? `init` never overwrites your file:
+  run `AGENT_FLEET_CONFIG_DIR=$(mktemp -d) agent-fleet init` and copy that program's profile from
+  the new `fleet.toml` into yours. For one task:
   `agent-fleet spawn OWNER/NAME#123 --profile codex`.
 - **A program paid by an API key.** Set up the fleet first, then
   [add a profile with the key](GUIDE.md#pay-with-an-api-key). Works for `claude` and `codex`.
@@ -258,7 +293,7 @@ other in its place, in quotes. All of this is for the default instance.
 ### B. Install
 
 Do [step 2](#step-2-install) here, then `agent-fleet init`. It writes this machine's own `fleet.toml`, with the
-programs found here. If `agent-fleet --version` differs much from the first machine's, tell the
+programs found here, and an empty `rules.md` for rules of your own. If `agent-fleet --version` differs much from the first machine's, tell the
 person. Do not start a hub here.
 
 ### C. Reach the hub

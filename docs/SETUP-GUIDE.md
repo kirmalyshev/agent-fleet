@@ -19,6 +19,25 @@ use it:
 - **terminal**: the window where commands are typed;
 - **herdr**: a program that keeps many terminal windows running. The agents work in those windows.
 
+Show this to the person as it stands, in a block that keeps the spaces. If your chat cannot, say
+it in your own words.
+
+```text
+Who is who, and whom do I talk to?
+
++-------------+     +-------------+     +-------------+     +-------------+
+| You         |     | Coordinator |     | Leads       |     | Agents      |
+| say what    |     | shares the  |     | each leads  |     | do the      |
+| you want    | <-> | work out;   | <-> | one piece   | <-> | work, each  |
+|             |     | you talk to |     | of work     |     | in its own  |
+|             |     | it          |     |             |     | copy        |
++-------------+     +-------------+     +-------------+     +-------------+
+
+A question that only you can answer comes to your Inbox.
+In a small fleet there may be no leads: then the coordinator does the leads'
+part.
+```
+
 ## Rules
 
 - **Ask, then wait for the answer**, before you install a program, before anything with `sudo`,
@@ -73,6 +92,27 @@ it. Find them yourself where you can. No copy yet: ask which folder to put it in
 On Linux, read
 [To have it start with the computer](#to-have-it-start-with-the-computer) before you go on: that
 question goes with this yes.
+
+Show this to the person as it stands, in a block that keeps the spaces. If your chat cannot, say
+it in your own words.
+
+```text
+Where does it run, and who pays?
+
+  Your computer            More computers, if you   Outside
+                           like
+  ----------------------   ----------------------   ----------------------
+  - the hub keeps the      - each has a host and    - your own subscription
+    records                  agents of its own        to Claude, Codex or
+  - the host starts the                               another AI program
+    agents                                            pays for the agents'
+  - the board shows it                                work
+    all, in your browser                            - GitHub keeps your
+                                                      project
+```
+
+If the project is not on GitHub, say where it is kept instead: the last item of the drawing is for
+GitHub.
 
 Then ask the person for a yes. Tell them, in your own plain words:
 

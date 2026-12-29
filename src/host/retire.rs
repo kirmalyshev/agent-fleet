@@ -1099,7 +1099,8 @@ impl Host {
                 }
             }
         }
-        let probe = match scan::open_in(tree).await {
+        let ask = self.dead_probe.get().copied();
+        let probe = match ask.unwrap_or(crate::sweep::real_probe)(tree).await {
             Ok(p) => p,
             Err(e) => {
                 self.keep_retired_tree(rep, tree, repo, claim, Some(ahead), Keep::unproven(e))
@@ -3270,7 +3271,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        // Minutes, not hours: only an unreadable process started since the tree keeps it.
+        // The runner's own unreadable processes are not this test's: one would keep the tree
+        // (#2875). `an_unreadable_process_keeps_a_dead_agents_tree` holds that rule.
+        host.dead_probe
+            .set(crate::sweep::holders_only_probe)
+            .unwrap();
         let old = chrono::Utc::now() - chrono::Duration::minutes(3);
         let failed = |name: &str, repo: &str, error: &str| {
             let agent = format!("agent:h/s/{name}");
@@ -3395,20 +3400,11 @@ mod tests {
         unsafe {
             libc::kill(sh1 as i32, libc::SIGKILL);
         }
-        // As in the dead-tree test above: a same-uid process nothing could be read of keeps
-        // the tree only when it started after the spawn asked.
-        let procs = scan::Procs::read();
-        let ambient = scan::open_in(&root)
-            .await
-            .map(|p| p.unseen)
-            .unwrap_or_default();
         for wt in [&wt2, &wt3, &wt4, &wt5] {
             assert!(wt.exists(), "{}: {by_lead:?}", wt.display());
         }
-        if crate::sweep::unseen_after(&procs, &ambient, old) == 0 {
-            assert!(!wt1.exists(), "{by_lead:?}");
-            assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
-        }
+        assert!(!wt1.exists(), "{by_lead:?}");
+        assert_eq!(*fake.closed.lock().unwrap(), ["w9"]);
     }
 
     /// #1452: a real retire of a dead Devin agent's tree runs `devin rm` for its session.
@@ -4516,6 +4512,31 @@ mod tests {
         std::fs::write(gd.join(scan::SPAWN_MARK), agent).unwrap();
         let kept = pass().await;
         assert!(went(&wt, &kept), "its maker's own: {kept:?}");
+    }
+
+    /// #438: a process of this user nothing could be read of, not proved older than the tree,
+    /// keeps it. The process is made up: pid `u32::MAX` is in no process table.
+    #[tokio::test]
+    async fn an_unreadable_process_keeps_a_dead_agents_tree() {
+        fn unreadable(
+            _: &Path,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<scan::Probe, String>> + Send + '_>>
+        {
+            Box::pin(async {
+                Ok(scan::Probe {
+                    holders: vec![],
+                    unseen: vec![u32::MAX],
+                })
+            })
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+        host.dead_probe.set(unreadable).unwrap();
+        let t = down_agents_tree(&host, &root, "gone", "pane closed", 25);
+        let kept = dead_pass(&host, std::slice::from_ref(&t), false).await;
+        assert!(t.1.exists(), "{kept:?}");
+        assert_eq!(kept, ["unproven: 1 unreadable process of this uid"]);
     }
 
     #[tokio::test]
