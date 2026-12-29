@@ -1068,6 +1068,17 @@ pub fn report(wt: &Path, changes: &[Change], decide_cmd: &str) -> String {
 /// cannot carry: work inside a submodule, an untracked nested repository, an untracked file git
 /// cannot diff, a patch that does not apply. A stash that leaves work out is a delete.
 pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Result<PathBuf> {
+    save_patch_at(wt, dir, name, changes, chrono::Local::now)
+}
+
+/// `save_patch` with the clock that names the file: a test gives two saves one second (#2875).
+fn save_patch_at(
+    wt: &Path,
+    dir: &Path,
+    name: &str,
+    changes: &[Change],
+    now: impl FnOnce() -> chrono::DateTime<chrono::Local>,
+) -> Result<PathBuf> {
     if let Some(c) = changes.iter().find(|c| is_gitlink(wt, &c.path)) {
         let what = format!("{} holds work inside the submodule", c.path);
         return Err(Keep::work(format!("{what}, which a {}", Phrase::CannotPatch)).into());
@@ -1105,7 +1116,7 @@ pub fn save_patch(wt: &Path, dir: &Path, name: &str, changes: &[Change]) -> Resu
         bail!("the patch came out empty");
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = now().format("%Y%m%d-%H%M%S");
     if let Some(line) = tree_line(&crate::scan::real(&wt.to_string_lossy())) {
         patch.splice(0..0, line.into_bytes());
     }
@@ -7595,16 +7606,14 @@ mod tests {
     fn a_patch_never_replaces_one_with_other_content() {
         let (a, b) = (fx(), fx());
         let dir = tempfile::tempdir().unwrap();
+        let at = chrono::Local::now();
         let stash = |f: &Fx, text: &str| {
             std::fs::write(f.wt.join("a.txt"), text).unwrap();
             let found = changes(&f.wt, "main", "feat", false).unwrap();
-            save_patch(&f.wt, dir.path(), "feat", &found).unwrap()
+            save_patch_at(&f.wt, dir.path(), "feat", &found, || at).unwrap()
         };
-        // Again where a second turned between the two.
-        let (one, two) = std::iter::repeat_with(|| (stash(&a, "first\n"), stash(&b, "second\n")))
-            .take(5)
-            .find(|(_, two)| two.to_string_lossy().ends_with("-2.patch"))
-            .expect("both in one second");
+        let (one, two) = (stash(&a, "first\n"), stash(&b, "second\n"));
+        assert!(two.to_string_lossy().ends_with("-2.patch"), "{two:?}");
         assert_ne!(one, two);
         assert!(std::fs::read_to_string(&one).unwrap().contains("+first"));
         assert!(std::fs::read_to_string(&two).unwrap().contains("+second"));

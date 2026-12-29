@@ -68,6 +68,21 @@ about programs, add a field to `Program`; the build then asks every program in c
 too, and the careful answer in `src/program/file.rs`. A field the reducer reads is asked of
 `Program::in_code` alone, and no file sets it.
 
+### Its limits
+
+Plans differ, so record what the program reports before the fleet takes anything for granted
+(#2876). For the program, say:
+
+1. **Which windows** it reports, by name and length, and where they are read (`account.quota`).
+2. **What a plan without one of them reports**: the window left out, a zero, a field gone. "Not
+   said" is never 0 and never full.
+3. **A real report as a test case** in `tests/fixtures/quota/`, with the program's version and the
+   date in its `README.md`, and nothing that names a person or an account. More than one plan
+   where there is one. A report put together by hand is marked as rebuilt.
+
+"Not known" is an allowed answer: `quota: Quota::Unread`, and `agent-fleet doctor` then says of
+its profiles that their limits are not known.
+
 ## A provider of API keys
 
 1. Copy `src/provider/openrouter.rs` to `src/provider/<name>.rs`: the site its keys are for, where

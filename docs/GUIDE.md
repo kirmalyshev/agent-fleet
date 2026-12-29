@@ -48,6 +48,9 @@ agent-fleet doctor                     # what needs a look: stuck or hung agents
 agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
+`doctor` also says which profiles could not start an agent now and why, what would start instead,
+whose limits are not known, and when a program's limit windows changed.
+
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
 an empty quota), agent-fleet reads its screen, names the cause and sends a message to the agent's
 lead, or to the agent you made coordinator. agent-fleet types each message into the recipient's
@@ -108,7 +111,8 @@ services first.
 sonnet, haiku, codex, agy and opus profiles chained by fallback, a `label:<profile>` rule pinning
 each program, research and review routed to opus, and implementation to the least-loaded of the
 implementers — reduced to the programs found on `PATH` (a mention of a missing one resolves down
-the fallback chain), and a comment on every key. If `omp` (Oh My Pi) is on `PATH`, `init` adds a
+the fallback chain), and a comment on every key. It also writes `rules.md`, the file for
+[your own rules](#your-own-rules-and-the-programs). If `omp` (Oh My Pi) is on `PATH`, `init` adds a
 separate `omp` profile. It is the default only when no other supported program is found.
 Otherwise use `agent-fleet spawn owner/repo#123 --profile omp`; installing OMP does not change
 the other profiles' routing or fallbacks. The target host's herdr must support `agent.start`
@@ -117,7 +121,8 @@ is not a working default, and whether Orca detects it is untested. Cursor's CLI,
 `cursor-agent`, gets a `cursor` profile in the same way ([Cursor agents](#cursor-agents)). It never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
-into each other's panes. Edit the two files if you want other rules.
+into each other's panes. Edit `fleet.toml` for other settings, and write other rules into
+`rules.md`.
 
 `agent-fleet setup` does `init` and the rest
 ([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
@@ -372,9 +377,7 @@ agent-fleet repo rm owner/repo
 `repo add` records the checkout in the machine's `fleet.toml` (`[repos]`). It refuses a directory
 that is not a git checkout and a checkout whose `origin` is another repository. The host re-reads
 the list at each spawn and scan, so no restart is needed. It lists the repository's own terminal-driving
-skills (`.claude/skills`, `.codex/skills`) the same way. A repository with its own
-`.agent-fleet/fleet.toml` uses that file instead of the machine's rules, unless it holds only
-`ready`, `retire`, `[sweep]` and `[heavy]`: those add to the machine's file. `repo add` also writes the
+skills (`.claude/skills`, `.codex/skills`) the same way. `repo add` also writes the
 machine's `coordinator.md` if the config dir has none. `repo rm` also ends the repository's
 open tasks `canceled` — the record is out of that machine's sight — unless another live host
 still serves it; run it as the coordinator so its identity may end every one of them.
@@ -384,6 +387,46 @@ still serves it; run it as the coordinator so its identity may end every one of 
 connected checkout here, or the current checkout when it is that repository. `--repo` flags are
 the host's alone, so a target not connected on the machine you spawn from routes by the current
 checkout's file, and `spawn` says so.
+
+### A repository's own settings
+
+A repository may have its own `.agent-fleet/fleet.toml`. It is read over the machine's file, key
+by key: what the repository's file has counts, and what it leaves out comes from the machine's.
+So the file can be short. With this in the machine's file:
+
+```toml
+brief = "brief.md"
+max_load_per_core = 2.0
+
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+
+[[rules]]
+profile = "sonnet"
+```
+
+and this in the repository's:
+
+```toml
+max_load_per_core = 1.0
+```
+
+a spawn for that repository has the machine's brief, profile and rule, and its own limit of 1.0.
+
+Two things go another way. The machine's `[merge.repos."owner/repo"]` section goes over both
+files. And a value that would loosen a check or a protection is not taken: another `gate` over
+one that is set, say. `doctor` names such a value, and `agent-fleet repo rules` prints every value
+that this reading changed in your connected repositories, and from which file it now comes. It
+changes nothing ([PROTOCOL](PROTOCOL.md#fleettoml-per-key) has the whole rule).
+
+A repository with merge settings of its own needs the `gate` among them: one that stands only under
+the machine's `[merge]` runs there too, but does not stand for missing
+[required checks](#give-a-repository-a-check).
+
+A file that leaves lines out needs this version or a newer one on every machine that reads it.
+Version 0.1.10 and older take nothing from the machine's file for such a repository: see
+[before you go back](#before-you-go-back-to-an-older-version).
 
 ### A repository with no forge
 
@@ -483,9 +526,8 @@ last moment does not land, and the merge says so. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;
-- the `[merge] gate` of the base branch's fleet.toml runs on that commit. A repository's own file
-  that holds `[merge]` is a whole fleet.toml, not an addition to the machine's: it needs `brief`,
-  else `spawn` refuses it;
+- the `[merge] gate` runs on that commit: the one the base branch's fleet.toml names, else the
+  machine's;
 - a submodule pin the merge moves needs `--allow-pin-rewind=<reason>`; `[merge] label_checks` refuse.
 
 `required_jobs` is your word: OneDev keeps the required jobs in its branch protection, which only an
@@ -729,8 +771,8 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
-skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
-`[heavy]` replaces the machine's whole file for spawns there. Once a day,
+skipped). A committed `fleet.toml` with other keys is read over the machine's file,
+[key by key](#a-repositorys-own-settings). Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —
@@ -1062,6 +1104,40 @@ systemctl --user stop af-update-hold   # release: the next check updates
 On macOS, run the same `flock … sleep infinity` in a session that stays open (`flock` comes
 from Homebrew's `flock` formula), and end it to release.
 
+### Before you go back to an older version
+
+An older program does not know what a newer one let you write. Before you go back to 0.1.10 or
+older:
+
+- Run `agent-fleet rules --undo --all` if you ever ran `rules --take`
+  ([your own rules](#your-own-rules-and-the-programs)).
+- Make every repository's `fleet.toml` that [leaves lines out](#a-repositorys-own-settings) whole
+  again. 0.1.10 takes nothing from the machine's file for such a repository: without its `brief`
+  line it refuses the file, without profiles and rules of its own it has nothing to start an agent
+  with.
+- Take these out of the machine's `fleet.toml` and every repository's, if you wrote them: `[merge]
+  mode` (also under `[merge.repos]`), `[review] also`, `readers` and `one_more_for`, `[tells]
+  quiet_to_leads`, `[coordinator] force_lead_handover`, `[classes]`, `[roles]`, `[decide]`.
+  0.1.10 refuses a file that has any of them.
+
+If one stays in the machine's file, no agent starts: `spawn` refuses, and its error names the
+setting. With `[merge] mode` no merge goes through either. With `[tells] quiet_to_leads` or
+`[coordinator] force_lead_handover` the older host does not even start, and its hub runs on
+defaults, without phones.
+
+Once the older version is installed, and before you start its coordinator: the newer program
+renewed `coordinator.md` in the settings folder, if you never edited it. The new text has the
+coordinator start agents with `--estimate`, which 0.1.10 does not know, so it refuses those
+starts. If the file contains `--estimate`, move it aside and let the older version write its own:
+
+```sh
+mv coordinator.md coordinator.md.newer   # in the settings folder
+agent-fleet init                         # writes only the files that are missing
+```
+
+If you edited the file and put that passage in yourself, take only the passage out. `brief.md` can
+stay.
+
 When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
 a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
 new hub even for a task it already owns. The hub refolds the log on startup and keeps pre-attempt
@@ -1280,6 +1356,13 @@ also watches the machine: when for a minute the 1-minute load stays over 3 a cor
 short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
 job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
 once per job. It stops nothing. macOS and Linux alike.
+
+When several jobs wait for the heavy queue, a merge check goes first, then whatever has waited 30
+minutes, then reviewers, then the order of your goals and tasks, then age. Right after a merge
+check the job that has waited longest has a turn, so that checks back to back starve nobody. The same order picks
+among queued spawns and offers of work. `agent-fleet priority` prints it; `agent-fleet goal before`
+and `agent-fleet task before` change it, for the coordinator or you
+([PROTOCOL](PROTOCOL.md#the-one-order)).
 
 ## On battery
 
@@ -1514,7 +1597,8 @@ show each tell twice.
 
 Tell the fleet who coordinates. A hub has one coordinator, over every connected repository.
 `agent-fleet init` writes the generic coordinator agent (`agents/coordinator.md` in this repository)
-as `coordinator.md` in the config dir; edit that copy to change it for the machine.
+as `coordinator.md` in the config dir. To change it for the machine, write your rules into
+[`rules.md`](#your-own-rules-and-the-programs) beside it; it follows the text in the prompt.
 The rule that a question to the operator is a card is added to the coordinator prompt and to a
 spawned lead's brief when the file behind it does not state it.
 `agent-fleet coordinator` prints it followed by a "Connected repositories" section: for each
@@ -1706,7 +1790,10 @@ sets `[coordinator] rotate_at_tokens` (default 150000), the host watches the con
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
 It also tells it after 3 automatic compactions in one session, once its turn is over. The
 domain-leads are asked to hand themselves over by the same two rules, one at a time; their default
-is 250000. A value set in the machine's fleet.toml counts for both, and a repository's own
+is 250000. (`[coordinator] force_lead_handover` would have a host hand over a lead that does not do
+it itself. It is off, and was tried on throwaway fleets only, never on a fleet at work: leave it
+off until a release says otherwise.) A value set
+in the machine's fleet.toml counts for both, and a repository's own
 `.agent-fleet/fleet.toml` may set the key for its leads, which then wins over the machine's. A
 file that holds only that key adds to the machine's; a binary from before refuses it, so add it
 once every host runs one that knows it. Implementers are never asked by size. `agent-fleet
@@ -2099,6 +2186,14 @@ work seen for it leaves a day after it was read. The × on a line clears it at o
 browser; the work goes on, and an older one may come into the three that are shown. One not delivered in 10 minutes says so. With no coordinator up the
 prompt says so and keeps your text.
 
+A goal's page shows its way (proposed, your yes, open, closed), the questions its leads answer
+among themselves (**Answer it yourself** steps in), and, for a repository connected on the hub's
+machine, **Rules**. That page, "Rules of <repository>", shows who decides what and, where `[merge]
+mode` is set, who says yes to a merge and where that is set; a yellow box says when the repository
+asks for a softer rule than yours. The page only shows; it changes nothing. Once
+[`[classes]`](#a-model-by-the-size-of-the-work) is set, it also lists the model that the project
+lead, a goal lead and a reviewer start on; an implementer's the lead picks by the task.
+
 A new fleet's Inbox also lists **First steps**: this machine reports, a repository is connected,
 the coordinator is up, the first agent has been started. The first open step shows the command for it.
 A step stays ticked once the log has it, and the list is gone for good when all four are.
@@ -2128,7 +2223,9 @@ live status; light or dark is the button on the page's title line, beside Start 
 its own look: neutral
 greys, the system font and larger controls.
 
-The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question), "Working"
+The Inbox on a phone is a list: the tasks you sent, then "Needs you" (a row per question, per
+proposed goal, and one for each question the coordinator was reminded of and has not answered),
+"Working"
 (three agents and a link to the rest) and "Stuck". A row opens its question on a screen of its own,
 at the card's address `#inbox/<id>`, with the same list of options at the bottom, each row a finger high,
 and under it a field for a note or your own answer. After an answer the list says
@@ -2147,7 +2244,7 @@ Flags or environment:
 | `AGENT_FLEET_AGENT` | `--as` | Who is writing, `agent:<host>/<session>/<name>`. Derived inside an agent's herdr pane; set by the spawn in an Orca pane. |
 | `AGENT_FLEET_PROJECT` | `--project` | Project for events that name none (default `default`). |
 | `AGENT_FLEET_HOST` | `--host-name` | This machine's name in ids (default the hostname). |
-| `AGENT_FLEET_CONFIG_DIR` | | Where the instance's `fleet.toml` and `brief.md` live. |
+| `AGENT_FLEET_CONFIG_DIR` | | Where the instance's `fleet.toml`, `brief.md` and `rules.md` live. |
 | `AGENT_FLEET_GH` | | The `gh` binary to run. |
 | `AGENT_FLEET_DEV_SHARED` | | Where `dev` publishes each user's slots (default `/var/tmp/agent-fleet-dev`). |
 
@@ -2458,8 +2555,9 @@ raised, a message was delivered) is a typed event. The state is computed from th
 ## How a task is routed
 
 `agent-fleet spawn owner/repo#123` picks the profile and host from the rules in `fleet.toml`
-(the machine's file, or the repository's own `.agent-fleet/fleet.toml`, read from the base
-branch, so a PR cannot change the rules that route it).
+(the machine's file, with the repository's own `.agent-fleet/fleet.toml` read over it,
+[key by key](#a-repositorys-own-settings)). The repository's file is read from the base branch,
+so a PR cannot change the rules that route it.
 
 ![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](images/routing.gif)
 
@@ -2488,6 +2586,29 @@ branch, so a PR cannot change the rules that route it).
 - A profile that no rule names is only started by hand: `agent-fleet spawn … --profile codex`.
 - `--dry-run` shows the choice and why, without starting anything. `agent-fleet stats` shows how
   each profile has done, from the events the hub already logs: speed, quality, predictability.
+
+### A model by the size of the work
+
+This is off until you write `[classes]` into the machine's `fleet.toml` yourself: nothing writes it
+for you, and version 0.1.10 and older refuse a file that has it. Each class names profiles:
+
+```toml
+[classes]
+strong = ["opus"]
+medium = ["sonnet"]
+cheap = ["haiku"]
+```
+
+Then an agent's role says which class it takes, and the rule's choice is cut to it. The
+coordinator, the lead of a repository, a reader of a plan or a pull request and an analysis take
+`strong`; the lead of one goal takes `medium`. An implementer takes the class of
+`spawn --estimate`: `small` is cheap, `ordinary` (also with none given) medium, `hard` strong.
+`--estimate` needs `--reason "<why>"`, and `spawn --role` names a role where the level does not
+say it. `[roles]`, also in a repository's file, gives a role another class; a repository's file
+never lowers a reader's. A fallback, and a handoff on an empty quota, stay in the class. A reader
+is taken from the reader's class, another profile than the author's first, and the author's own
+only where it alone is left. `--profile` still names
+any profile, and then needs `--reason` too.
 
 ## The life of a task
 
@@ -2535,7 +2656,11 @@ branch, so a PR cannot change the rules that route it).
    named with one of the two commands above.
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
-   step 3.
+   step 3. Two settings you write into `fleet.toml` yourself ask for more, and version 0.1.10 and
+   older refuse a file that has either: `[review] readers = 2` wants posted reviews of that many
+   agents ([PROTOCOL](PROTOCOL.md#what-a-repository-adds-to-the-check)), and `[merge] mode` can ask
+   for your yes, or keep the fleet from merging at all
+   ([PROTOCOL](PROTOCOL.md#who-says-yes-to-a-merge)).
 6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
    By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
    yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
@@ -2642,6 +2767,12 @@ only when `/exit` is sent, so such an agent is said to be restarted and would th
 | `domain-lead`, `implementation-lead` | Own a part of the work and the agents under it | |
 | `implementer` | One issue: code, tests, PR; reports to its lead in one line | |
 
+Each agent is also given a text for its role: the implementer's, the goal lead's (a domain or
+implementation lead with a goal), the project lead's (the lead of a whole repository, declared as
+a [standing lead](#standing-leads)) or the coordinator's. `agent-fleet rules --show <role>` prints
+one. The fleet can also look through a repository and propose improvements. Nothing starts by
+itself: ask the coordinator when you want it.
+
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
@@ -2650,8 +2781,17 @@ tell to a lead or the coordinator, raise a question for its addressee, not a car
 answers it (`agent-fleet ask answer <id> "<text>"`) or passes it on to the operator in its own name
 (`--passes <id>` on its card), and the operator's answer reaches both. With the lead gone it waits
 on the coordinator, and with no coordinator either, on the operator. One left unanswered rings the
-addressee again, then the coordinator (`host --waiting-min`). A `BLOCKED` tell raises a blocker its
-recipient owns, as before.
+addressee again, then the coordinator (`host --waiting-min`), and that time runs from when they got
+it, not while they work. A `BLOCKED` tell raises a blocker its recipient owns, as before. A question
+that falls under a rule that is a lead's to decide (code design, the size of a pull request,
+cleanup, starting agents, the test environment) is refused as a card: the lead decides it.
+
+A lead that many agents report to is interrupted often. With `[tells] quiet_to_leads = true` in
+`fleet.toml` (off unless you set it), a domain or implementation lead is not rung at once for an
+agent's `INFO`, `FYI`, `NOTE` or `ACK`: all that wait ring once, 15 minutes after the oldest at
+the latest. The board's Doorbells page then says so under "Undelivered". Set it on every machine,
+the hub's too; version 0.1.10 and older refuse a file that
+has it ([PROTOCOL](PROTOCOL.md#quiet-tells-to-a-lead)).
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
 the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and
@@ -2694,7 +2834,9 @@ an older one refuses the whole fleet.toml.
 When a domain or implementation lead has been free for 30 minutes (nothing waits for it, and it is
 under its limit of reports, as `leads` says) and its repositories hold a task nobody has, the
 coordinator's host asks the coordinator once whether to give it, naming the task and why that one:
-one on an open goal first, then one that matches the lead's domain or areas, then the newest. It
+one on an open goal first, the lead's own goals before others', in [the order of goals and
+tasks](PROTOCOL.md#the-one-order); of work on no goal, what matches the lead's domain or areas,
+then the newest. It
 asks again only after something has waited on that lead and it is free again. While no host has
 room it asks nothing, and the question stays for when one has. A task counts as
 nobody's when it is `submitted`, or `working` with an owner that is down for an hour or retired;
@@ -2711,6 +2853,9 @@ moved for 14 days is offered to no lead: `doctor` counts those as `old-tasks`, t
 | pane | A herdr terminal pane; one agent lives in each |
 | worktree | A git working copy in its own directory, so agents do not collide |
 | brief | The start instruction typed into an agent: the project's rules, its task, how to report |
+| role text | What the program says to a role, after the brief; your `rules.md` and the repository's follow it |
+| project lead | The standing lead of one repository: its goals, the order of its work, its open pull requests |
+| goal lead | A lead that carries one goal to its end: cuts it into tasks and starts implementers |
 | doorbell | A message typed into the recipient's prompt, then confirmed with `msg.delivered` |
 | VERDICT | A `review.verdict` event for the PR (`agent-fleet verdict`), `ready` at the head's full sha; the `VERDICT:` comment it posts is the trail only — the gate reads the event, and prints its writer |
 | gate | A check that must pass before `merge` |
@@ -2739,10 +2884,11 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `self-update` | Every host that is up pulls `main` in the clone its binary was built from, rebuilds and restarts when the pulled commits change the binary, and prints the commit each one then runs. A dirty clone or one not on `main` refuses. A host with a merge under way is skipped, and named |
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
-| `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
+| `init` | Write this machine's fleet.toml, brief.md, coordinator.md and rules.md (yours, for your own rules) into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
 | `setup` | From the installed program to a working board: writes the settings, starts the hub and the host in panes, connects a repository, starts the coordinator and opens the board. Does only what is not done yet, so run it again after a restart. Never installs or signs in; without a terminal it asks nothing. `--guide` prints the steps for the agent that does this for a person; `--check` only looks; `--remove` takes away what it started |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
-| `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then your `rules.md`, then each connected repository with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
+| `rules` | The rules of this fleet's agents: which copies in the settings folder were edited. `--show` prints the finished text a role starts with. Only `--take` and `--undo` change anything, for a person or the coordinator |
+| `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rules` shows what reading fleet.toml per key changes, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
@@ -2766,7 +2912,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
 | `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's; a person at a terminal of their own, all |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
-| `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
+| `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only. `--role` and `--estimate` pick the model where `[classes]` is set |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback; a domain lead whose profile has none keeps its own), then close the replaced agent's pane and workspace |
 | `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an agent that the cleanup would take as it is |
@@ -2778,7 +2924,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `verdict` | Give a PR's verdict: `agent-fleet verdict <owner/repo>#<pr> READY|CHANGES <full sha>` writes `review.verdict` — the verdict evidence `merge` reads — and, only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail. The fold counts it from the PR's host-spawned reviewer, a lead or root when a `READY` tell names the PR's author, the reviewer `agent-fleet reviewer` named, or the legacy `reviewer` profile a lead or root spawned for that PR and sha; the author's own is refused, naming its writer (the implementer's or, when no worker announced the PR, that of the lead that did), while a CHANGES is a veto anyone may write. In a herdr pane the writer is the pane's agent; a `--as` that disagrees is refused |
 | `reviewer` | Name the reviewer of a PR: `agent-fleet reviewer <owner/repo>#<pr> <agent>` writes `review.named`. A lead or the root only, never the PR's author or yourself. It holds for every later head of the PR until it ends: that agent's `review-posted` settles the review owed and its verdict counts. A later naming replaces it. Run it only once the hub runs a build that knows the event: an older hub refuses it |
 | `review-posted` | Record the independent reviewer's posted review: `agent-fleet review-posted <owner/repo>#<pr> <full sha> <findings>` writes `review.posted`, the durable review evidence `merge` reads. The PR comment is the human-readable trail; only the reviewer the PR lifecycle names for that sha, or the one `agent-fleet reviewer` named, counts. The hub does not authenticate the writer per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` |
-| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
+| `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. Each `[merge]` key the base branch's `.agent-fleet/fleet.toml` leaves out, or all of them with no such file, comes from the merging host's machine fleet.toml (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084); `[merge.repos."owner/repo"]` there goes over both for one repository, #1062, except where it would loosen the merge ([per key](PROTOCOL.md#fleettoml-per-key)). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
 | `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |
@@ -2786,10 +2932,12 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
 | `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score`, `assess --correct <task> --kind <kind>` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `spawn` shows it in two lines, with the usual time as a proposed `--expect` where none was given, waits for it no longer than a second, and keeps it, with `--kind <fix\|feature\|text-look\|research\|data\|operation>` when given; `--correct <task> --kind <kind>` gives a task its kind later, the last one counting. `--score` takes a kept advice as it was given, and sets the given kinds against the rules. `--db <hub.db>` reads a log file instead of asking the hub. |
-| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
+| `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--per-pr` prints the tells and tokens per merged pull request, day by day. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look, printed with what was not checked first, then each finding that may need an act, and large kinds (duplicate pairs, temp folders, waiting orphan PRs, holds) as one line with a count; `--json` has every finding: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |
+| `migrate` | One-shot: end every open task the record already decided, and count what stays. A dry run until `--apply`; for the root coordinator |
 | `bench` | Load-test a throwaway in-process hub: post latency, throughput, follower lag, 409 races |
+| `priority` | The one order the queues go by: the open tasks of goals, the first first, and what waits now. Changed with `goal before` and `task before` |
 | `state` | The folded state |
 | `ui` | The board in the browser (live, every status), or with --text here. Over ssh: the line that opens it on your own computer |
 | `pair` | Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one phone. Only in a terminal of your own |

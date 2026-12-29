@@ -172,6 +172,33 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
     }
 }
 
+/// The text drawings of `setup --guide` stand in the public texts as SETUP-GUIDE.md has them.
+#[test]
+fn the_text_drawings_are_the_setup_guides() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let read = |page: &str| std::fs::read_to_string(docs.join(page)).unwrap();
+    let guide = read("SETUP-GUIDE.md");
+    let block = |title: &str| {
+        let from = guide
+            .find(&format!("```text\n{title}\n"))
+            .unwrap_or_else(|| panic!("SETUP-GUIDE.md has no drawing {title:?}"));
+        let end = from + guide[from..].find("\n```\n").unwrap();
+        guide[from..end + "\n```\n".len()].to_string()
+    };
+    let who = block("Who is who, and whom do I talk to?");
+    let place = block("Where does it run, and who pays?");
+    for (page, drawing) in [
+        ("START.md", &who),
+        ("START.md", &place),
+        ("FIRST-DAY.md", &who),
+    ] {
+        assert!(
+            read(page).contains(drawing),
+            "docs/{page} differs from SETUP-GUIDE.md:\n{drawing}"
+        );
+    }
+}
+
 /// The anchors of `text`'s headings, code blocks skipped.
 fn anchors(text: &str) -> Vec<String> {
     let mut in_code = false;

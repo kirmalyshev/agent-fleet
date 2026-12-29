@@ -523,8 +523,9 @@ Antigravity CLI) it runs a 20-second `agy -p "/usage" --output-format json` prob
 minutes, with stdin closed so a logged-out CLI cannot wait for an authentication code and with
 `--log-file` pointed at the null device so the probe itself does not fill agy's log directory.
 agy's rows are normalized to
-`gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`; epoch reset times mean the
-bucket has not started and are omitted. An authentication failure is a report with no windows and
+`gemini 5h`, `gemini week`, `claude/gpt 5h` and `claude/gpt week`, those the report has (an
+account may have no 5-hour bucket); a bucket of another window keeps its name. Epoch reset times
+mean the bucket has not started and are omitted. An authentication failure is a report with no windows and
 `exhausted: true`. Unlike the file/cache reads, a successful agy probe is published even when its
 numbers are unchanged: its `read_at` is the probe time and is the freshness fact spawn routing
 uses. `read_at` stamps the data itself, not the scan, so the views can say how stale the numbers
@@ -536,6 +537,34 @@ whose reset is still ahead), **out by flag** (else, an `exhausted` read at most 
 **stale** (an older `exhausted` read, not believed) or **ok**. `exhausted_since` is the start of
 the current outage: a report that finds the account out keeps it only if the previous row was
 still out when that report was read, so a reset no report saw starts a new outage.
+
+**A change of windows.** Plans differ and vendors change them, so the fold keeps in `windows`, for
+each quota key, the set of window names its reports have (`key@` balances have none). A differing
+set is a change once it has stood 1 h with no report against it, by the clock: most programs report
+only when a number moves. A first report is no change, nor is a window that comes and goes within
+the hour, nor a report with no windows (a sign-out, a failed read).
+
+```mermaid
+stateDiagram-v2
+    [*] --> settled: first report with windows
+    settled --> differing: a report with another set
+    differing --> settled: a report with the old set, or with none, within 1 h
+    differing --> changed: 1 h passes with no report against it
+    changed --> settled: the next report settles the new set
+```
+
+The key's host tells the coordinator once, as `FYI`, while the change is under 24 h old; the id is
+made of the key and the time the new set was first reported, so no later report or restart adds
+another. `agent-fleet doctor` says it for 7 days (`limits-changed`); the board, the TUI and
+`status` do not show it.
+
+`agent-fleet doctor` also says, for each profile of each connected repository, why a spawn of it
+would be refused now (`profile`), judged on the host it is pinned to, else this one: quota and
+login as reported, agents that never started, and, on this machine, a program the fleet does not
+know or an `env_file` it cannot use. With it goes what would start instead by `fallback`. A full
+`cap` is not said. What holds a whole host is said once. Profiles of whose limits there is no
+report are named as not known (`profile-limits`). `doctor` runs no program for this, so whether a
+program is installed or signed in is not known to it.
 
 agy checkpoints its own context, so there is no context-full footer to
 read, and `agy` is a native binary, so `ps` shows `agy`.
@@ -4386,8 +4415,10 @@ the old host, so a profile pinned elsewhere cannot take the handoff.
 Quota means more than "not already at zero" for agy, because the account is shared by every agy
 on the host. An agy spawn is refused when the host has no fresh quota/login report (10 min), the
 probe says the CLI is logged out, the Gemini 5-hour bucket has under 50% remaining with its reset
-more than 30 min away, or the Gemini weekly bucket has under 15% remaining. The Claude/GPT buckets
-in the same report do not gate a Gemini agy spawn. Every agy spawn is launched with
+more than 30 min away, or the Gemini weekly bucket is missing or has under 15% remaining. A report
+with no Gemini 5-hour bucket is judged by the week alone, unless it has a Gemini bucket of a
+window the fleet does not know (it may be that one, renamed). The Claude/GPT buckets in the same
+report do not gate a Gemini agy spawn. Every agy spawn is launched with
 `--log-file <host data dir>/agy/<agent>.log`; a profile may not choose another path, because
 the host can watch only the log it assigns. The host reads that file for the program's own
 `Individual quota reached` line.

@@ -8861,6 +8861,27 @@
             }
           ]
         },
+        "Changed": {
+          "properties": {
+            "at": {
+              "description": "When the new set was first reported.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "from": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "from",
+            "at"
+          ],
+          "type": "object"
+        },
         "Checked": {
           "properties": {
             "at": {
@@ -9138,6 +9159,26 @@
             "pid",
             "agent",
             "started",
+            "since"
+          ],
+          "type": "object"
+        },
+        "Differs": {
+          "properties": {
+            "names": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "names",
             "since"
           ],
           "type": "object"
@@ -16655,6 +16696,45 @@
             }
           ]
         },
+        "Windows": {
+          "description": "The windows of one quota key (`<host>:<kind>`).",
+          "properties": {
+            "changed": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Changed"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The last change a report settled; `settled` is what it changed to."
+            },
+            "differs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Differs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A later set that is not yet, or no report has settled."
+            },
+            "settled": {
+              "description": "The set the key's reports are taken to have.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "settled"
+          ],
+          "type": "object"
+        },
         "Withdrawn": {
           "description": "An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the\nrecord alone — who wrote it and why.",
           "properties": {
@@ -17801,6 +17881,13 @@
           },
           "default": {},
           "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.",
+          "type": "object"
+        },
+        "windows": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Windows"
+          },
+          "description": "Which windows the reports of each `quotas` key have had (#2876).",
           "type": "object"
         },
         "withdrawn": {
