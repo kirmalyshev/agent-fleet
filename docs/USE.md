@@ -37,7 +37,8 @@ A NEW TASK FOR THE COORDINATOR
 Repeat the task to me first. After my yes:
 agent-fleet --as agent:$(hostname)/default/me tell coordinator GO <owner/repo> 'From the person, through their editor: <the task>'
 Keep the single quotes, and write the task without an apostrophe or a single quote in it. It prints
-an id. The coordinator cannot write back to you, so look for yourself when I ask how far it is:
+an id. Nothing comes back to you from a task sent this way, so look for yourself when I ask how
+far it is:
 agent-fleet ps
 agent-fleet ui --text
 agent-fleet state --json | jq '.mail["<id>"]'
@@ -64,6 +65,10 @@ The board shows the same things, and it is where you answer.
 A task you type into the board reaches the coordinator as your own words. One that your program
 sends reaches it as a message from an agent.
 
+The coordinator hands the work to leads and agents. A lead carries one goal, or looks after one
+repository, and answers its agents' questions; on the board, a goal's page shows the questions the
+leads answer among themselves.
+
 ## Good to know
 
 - `ssh` must log in without a question, with a key, because your program cannot type a password.
@@ -75,6 +80,10 @@ sends reaches it as a message from an agent.
   `asks` from `agent-fleet state --json`.
 - Several fleets on one machine: `agent-fleet instances` lists them. Add `--instance <name>` right
   after `agent-fleet`.
+- **Questions and the report back in your chat.** The fleet has two more commands for that,
+  `hand-in` and `follow`, and a skill that tells a chat how to use them: `agent-fleet setup
+  --chat-skill` writes it for the programs on that machine. It is on trial, and the text above
+  does not use it.
 - Your program is not one of the fleet's agents. [Any other program](START.md#any-other-program)
   says what it does not get.
 

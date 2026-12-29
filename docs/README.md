@@ -14,8 +14,9 @@
 - [EXTENDING.md](EXTENDING.md): how to add an agent program, a provider, a platform, an event
   type, a host pass or a tracked number.
 - [STATE-MACHINES.md](STATE-MACHINES.md): how to hold state that has three or more states.
-- [fleet.example.toml](fleet.example.toml) and [brief.example.md](brief.example.md): the
-  templates `agent-fleet init` writes, with every key and rule explained.
+- [fleet.example.toml](fleet.example.toml) and [brief.example.md](brief.example.md): what
+  `agent-fleet init` writes as `fleet.toml`, yours to edit, with every key explained, and as
+  `brief.md`, the program's text, renewed with it. Your own rules go into `rules.md`.
 
 Start with the [README](../README.md). [CONTRIBUTING.md](../CONTRIBUTING.md) and
 [SECURITY.md](../SECURITY.md) are at the repository root.
