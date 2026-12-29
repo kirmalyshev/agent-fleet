@@ -75,6 +75,7 @@ mod succession;
 mod sweeps;
 mod tasks;
 mod tokens;
+mod windows;
 pub(crate) use asks::*;
 pub(crate) use episodes::*;
 pub(crate) use mail::*;
@@ -92,6 +93,7 @@ pub use tokens::TokenEntry;
 #[cfg(test)]
 pub use tokens::{Above, Billing, OffList};
 pub use tokens::{TOKEN_DAYS, TokenCount};
+pub use windows::Windows;
 
 /// The hub runs another program than the host of its own machine (#2507).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -130,6 +132,9 @@ pub struct State {
     /// Usage quotas of the agent program accounts by `<host>:<kind>`.
     #[serde(default)]
     pub quotas: BTreeMap<String, Quota>,
+    /// Which windows the reports of each `quotas` key have had (#2876).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub windows: BTreeMap<String, Windows>,
     pub tasks: BTreeMap<String, Task>,
     /// Open blockers by the id of their `blocker.raised`.
     pub blockers: BTreeMap<String, Blocker>,
@@ -1593,6 +1598,7 @@ impl State {
                 sp.adopted && up.contains(&sp.request.agent)
             }),
             quotas: self.quotas.clone(),
+            windows: self.windows.clone(),
             tasks,
             // The page calls a task blocked by what it gets here (#2714).
             blockers: cloned_entries(&self.blockers, |_, b| !self.blocker_answered(&b.by, b)),
@@ -2478,6 +2484,12 @@ impl State {
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
+                    // A balance of an API key has no windows of a plan (#2876).
+                    if !d.kind.starts_with("key@")
+                        && let Some(w) = Windows::next(self.windows.get(&key), d)
+                    {
+                        self.windows.insert(key.clone(), w);
+                    }
                     self.quotas.insert(key, q);
                 }
             }

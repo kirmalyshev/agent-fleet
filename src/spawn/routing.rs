@@ -234,6 +234,27 @@ pub(crate) fn quota_gate(
     probing.then(|| format!("{reason}; one probe spawn is running"))
 }
 
+/// Why `profile` cannot start on `host` for its own sake: its account's quota or login, or agents
+/// of it that never started. `decide` walks past it; `doctor` says it (#2876).
+pub(crate) fn profile_refused(
+    cfg: &FleetConfig,
+    state: &State,
+    host: &str,
+    profile: &str,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let kind = quota_kind(cfg.profiles.get(profile)?);
+    quota_gate(cfg, state, host, &kind, now).or_else(|| state.profile_held(host, profile, now))
+}
+
+/// Why no agent of any profile can start on `host` now: down, no multiplexer, or over a limit.
+pub(crate) fn host_refused(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
+    match host_down(state, host, Utc::now()).or_else(|| no_start(state, host)) {
+        Some(why) => vec![why],
+        None => host_pressure(cfg, state, host),
+    }
+}
+
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
 /// one reroutes to a fresh-reporting allowed host under the limits where this profile's quota
 /// account is not out. Missing measurements never condemn the preferred host (the fleet may be
@@ -243,7 +264,6 @@ fn choose_host(
     state: &State,
     repo: &str,
     profile: &str,
-    kind: &str,
     rule: &HostRule,
     why: &mut Vec<String>,
 ) -> Result<String> {
@@ -255,10 +275,7 @@ fn choose_host(
         .is_none()
         .then(|| no_start(state, &preferred))
         .flatten();
-    let preferred_pressure = match down.as_ref().or(cannot.as_ref()) {
-        Some(d) => vec![d.clone()],
-        None => host_pressure(cfg, state, &preferred),
-    };
+    let preferred_pressure = host_refused(cfg, state, &preferred);
     if preferred_pressure.is_empty() && matches!(rule, HostRule::Strict(_)) {
         return Ok(preferred);
     }
@@ -319,9 +336,7 @@ fn choose_host(
             continue;
         }
         let now = Utc::now();
-        if let Some(reason) = quota_gate(cfg, state, host, kind, now)
-            .or_else(|| state.profile_held(host, profile, now))
-        {
+        if let Some(reason) = profile_refused(cfg, state, host, profile, now) {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
@@ -565,8 +580,7 @@ pub fn decide(
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
         let now = Utc::now();
-        quota_gate(cfg, state, &host, &quota_kind(&cfg.profiles[profile]), now)
-            .or_else(|| state.profile_held(&host, profile, now))
+        profile_refused(cfg, state, &host, profile, now)
     };
     // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
     // order breaks ties. Load counts this repo's agents and pending requests on every host,
@@ -604,7 +618,6 @@ pub fn decide(
                 state,
                 &issue.repo,
                 &profile,
-                &quota_kind(&cfg.profiles[&profile]),
                 &rule_for(&profile),
                 &mut why,
             )?;
@@ -672,7 +685,6 @@ pub fn decide(
         state,
         &issue.repo,
         &profile,
-        &quota_kind(&cfg.profiles[&profile]),
         &rule_for(&profile),
         &mut why,
     )?;

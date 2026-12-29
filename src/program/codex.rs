@@ -517,6 +517,27 @@ mod tests {
         assert_eq!((l.state, l.until), (AgentState::Blocked, None));
     }
 
+    /// The reports in tests/fixtures/quota (#2876): three plans, three sets of windows.
+    #[test]
+    fn codex_reads_the_windows_of_each_kept_report() {
+        let names = |log: &str| {
+            let q = quota("h", log).unwrap();
+            q.windows.into_iter().map(|w| w.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(include_str!("../../tests/fixtures/quota/codex-plus.jsonl")),
+            ["5h", "week"]
+        );
+        assert_eq!(
+            names(include_str!("../../tests/fixtures/quota/codex-team.jsonl")),
+            ["week"]
+        );
+        assert_eq!(
+            names(include_str!("../../tests/fixtures/quota/codex-free.jsonl")),
+            ["43200m"]
+        );
+    }
+
     #[test]
     fn codex_reads_the_last_token_count() {
         let line = |payload: Value| {

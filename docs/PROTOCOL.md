@@ -538,6 +538,33 @@ whose reset is still ahead), **out by flag** (else, an `exhausted` read at most 
 the current outage: a report that finds the account out keeps it only if the previous row was
 still out when that report was read, so a reset no report saw starts a new outage.
 
+**A change of windows.** Plans differ and vendors change them, so the fold keeps in `windows`, for
+each quota key, the set of window names its reports have (`key@` balances have none). A differing
+set is a change once it has stood 1 h with no report against it, by the clock: most programs report
+only when a number moves. A first report is no change, nor is a window that comes and goes within
+the hour, nor a report with no windows (a sign-out, a failed read).
+
+```mermaid
+stateDiagram-v2
+    [*] --> settled: first report with windows
+    settled --> differing: a report with another set
+    differing --> settled: a report with the old set, or with none, within 1 h
+    differing --> changed: 1 h passes with no report against it
+    changed --> settled: the next report settles the new set
+```
+
+The key's host tells the coordinator once, as `FYI`, while the change is under 24 h old; the id is
+made of the key and the time the new set was first reported, so no later report or restart adds
+another. `doctor` says it for 7 days (`limits-changed`).
+
+`agent-fleet doctor` also says, for each profile of each connected repository, why a spawn of it
+would be refused now (`profile`), judged on the host it is pinned to, else this one: quota and
+login as reported, agents that never started, and, on this machine, a program the fleet does not
+know or an `env_file` it cannot use. With it goes what would start instead by `fallback`. A full
+`cap` is not said. What holds a whole host is said once. Profiles of whose limits there is no
+report are named as not known (`profile-limits`). `doctor` runs no program for this, so whether a
+program is installed or signed in is not known to it.
+
 agy checkpoints its own context, so there is no context-full footer to
 read, and `agy` is a native binary, so `ps` shows `agy`.
 
