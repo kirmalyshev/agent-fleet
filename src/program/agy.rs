@@ -82,12 +82,15 @@ pub(super) const AGY: Program = Program {
                     label: "Gemini 5-hour",
                     min_left: 50.0,
                     near_reset: Some(chrono::Duration::minutes(30)),
+                    // An account may report its week alone (#2874).
+                    may_be_absent: Some("gemini "),
                 },
                 Floor {
                     window: "gemini week",
                     label: "Gemini weekly",
                     min_left: 15.0,
                     near_reset: None,
+                    may_be_absent: None,
                 },
             ],
         }),
@@ -269,12 +272,14 @@ fn quota(host: &str, output: &str, read_at: DateTime<Utc>) -> Option<AgentQuota>
             let bucket = fields.next()?;
             let remaining: f64 = fields.next()?.trim_end_matches('%').parse().ok()?;
             let resets_at = fields.next().and_then(ts_str).filter(|t| t.timestamp() > 0);
+            // A bucket of another name is kept under it: dropped, a renamed 5-hour bucket
+            // would read as an absent one, which the gate lets pass.
             let window = if bucket.contains("Weekly") {
                 "week"
             } else if bucket.contains("Five Hour") {
                 "5h"
             } else {
-                continue;
+                bucket
             };
             windows.push(QuotaWindow {
                 name: window_name(group, window),
@@ -396,6 +401,85 @@ mod tests {
                 ("gemini 5h", 0, false),
                 ("claude/gpt 5h", 100, true)
             ]
+        );
+    }
+
+    /// The report of #2874, read by `quota()` and asked at the gate a spawn asks: one Gemini
+    /// bucket, the week.
+    #[test]
+    fn an_account_with_no_5_hour_bucket_starts_by_its_week_alone() {
+        let now = Utc::now();
+        let far = (now + chrono::Duration::hours(3)).to_rfc3339();
+        let bucket = |window: &str, left: f64| json!({"window": window, "remaining_fraction": left, "reset_time": far});
+        let report = |buckets: Vec<Value>| {
+            json!({"status": "SUCCESS", "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": buckets}
+            ]}}})
+            .to_string()
+        };
+        let gate = |output: &str, read_at: DateTime<Utc>| {
+            let mut s = crate::state::State::default();
+            if let Some(q) = quota("h", output, read_at) {
+                let q = crate::state::Quota {
+                    windows: q.windows,
+                    plan: q.plan,
+                    exhausted: q.exhausted,
+                    read_at,
+                    ts: read_at,
+                    exhausted_since: None,
+                };
+                s.quotas.insert("h:agy".into(), q);
+            }
+            crate::state::quota_block_reason(&s, "h", "agy", now)
+        };
+        let of = |buckets| gate(&report(buckets), now);
+        let refused = |got: Option<String>, why: &str| assert_eq!(got.as_deref(), Some(why));
+
+        assert_eq!(of(vec![bucket("weekly", 1.0)]), None);
+        assert_eq!(of(vec![bucket("weekly", 0.15)]), None);
+        refused(
+            of(vec![bucket("weekly", 0.14)]),
+            "agy Gemini weekly quota has 14% left",
+        );
+        refused(
+            gate(
+                &report(vec![bucket("weekly", 1.0)]),
+                now - chrono::Duration::minutes(11),
+            ),
+            "agy quota report is stale",
+        );
+        refused(gate("Authentication required", now), "agy is not logged in");
+        // No report, and one with no bucket, which `quota()` does not publish.
+        for output in ["{}".to_string(), report(Vec::new())] {
+            refused(gate(&output, now), "no agy quota/login report on this host");
+        }
+        let none = "agy quota report has no Gemini weekly bucket";
+        refused(of(vec![bucket("5h", 1.0)]), none);
+        let other = json!({"status": "SUCCESS", "command": {"data": {"groups": [
+            {"name": "Claude and GPT models", "buckets": [bucket("weekly", 1.0)]}
+        ]}}});
+        refused(gate(&other.to_string(), now), none);
+        refused(
+            of(vec![bucket("weekly", 1.0), bucket("5h", 0.49)]),
+            "agy Gemini 5-hour quota has 49% left and resets too far out",
+        );
+        // A name the fleet does not know may be the 5-hour bucket under a new one.
+        refused(
+            of(vec![bucket("weekly", 1.0), bucket("3h", 0.0)]),
+            "agy quota report has an unknown bucket: gemini 3h",
+        );
+        // The older TSV rendering, which keeps such a bucket too.
+        let tsv = |second: &str| {
+            let response = format!("Gemini Models\tWeekly Limit Remaining\t90%\t{far}\n{second}");
+            gate(
+                &json!({"status": "SUCCESS", "response": response}).to_string(),
+                now,
+            )
+        };
+        assert_eq!(tsv(""), None);
+        refused(
+            tsv(&format!("Gemini Models\tShort Limit\t0%\t{far}\n")),
+            "agy quota report has an unknown bucket: gemini Short Limit",
         );
     }
 }

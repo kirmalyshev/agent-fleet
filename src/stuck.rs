@@ -3510,6 +3510,45 @@ profile = "work"
         c.map(|c| c.kind)
     }
 
+    /// #2874: on an account with no 5-hour bucket, the live line still refuses a spawn, and
+    /// only until the next probe, which reports no such bucket and replaces the row.
+    #[test]
+    fn agy_cap_on_an_account_with_no_5_hour_bucket_holds_until_the_next_probe() {
+        let now = Utc::now();
+        let probe = |read_at| AgentQuota {
+            host: "h".into(),
+            kind: "agy".into(),
+            windows: vec![crate::event::QuotaWindow {
+                name: "gemini week".into(),
+                used_pct: 10.0,
+                resets_at: Some(now + Duration::hours(30)),
+            }],
+            plan: None,
+            exhausted: false,
+            read_at,
+        };
+        let mut s = State::default();
+        let mut report = |q| {
+            let host = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let e = crate::event::Envelope::new(host, "p", Known::AgentQuota(q));
+            s.apply(&e.into_event());
+            (
+                crate::spawn::quota_block_reason(&s, "h", "agy", now),
+                agy_capped_quota(&s, "h", Some(now + Duration::hours(4)), now),
+            )
+        };
+        let (held, capped) = report(probe(now - Duration::minutes(1)));
+        assert_eq!(held, None);
+        assert_eq!(
+            report(capped).0.as_deref(),
+            Some("agy Gemini 5-hour quota has 0% left and resets too far out")
+        );
+        assert_eq!(report(probe(now + Duration::seconds(1))).0, None);
+    }
+
     #[test]
     fn agy_spent_reset_ignores_the_claude_gpt_buckets() {
         let now = Utc::now();

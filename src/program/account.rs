@@ -91,6 +91,10 @@ pub(crate) struct Floor {
     pub min_left: f64,
     /// Less is enough when the window resets within this.
     pub near_reset: Option<chrono::Duration>,
+    /// `Some(prefix)`: a report without this window passes this floor, and the others decide.
+    /// Not when it has a window named `prefix…` that no floor knows: that may be this one,
+    /// renamed. `None`: a report without it is refused.
+    pub may_be_absent: Option<&'static str>,
 }
 
 /// Where a profile sends its requests, and the variable that holds the key for it.
