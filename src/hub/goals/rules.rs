@@ -59,6 +59,9 @@ struct Mode {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct Line {
     decision: &'static str,
+    /// The key of `[decide]` its Save writes; none where nobody can change the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'static str>,
     who: &'static str,
     source: &'static str,
 }
@@ -339,6 +342,7 @@ fn who_rows(
     (crate::decide::answers(&said, lead_yes).rows())
         .map(|(row, who, source)| Line {
             decision: row.decision,
+            key: row.key,
             who: who.words(),
             source: source.words(),
         })

@@ -1,7 +1,8 @@
-//! "Save" on the board's Rules screen (#2823): the chosen merge mode as a pull request that
-//! changes `[merge] mode` in the repository's `.agent-fleet/fleet.toml` and nothing else, and
-//! the press as the person's recorded yes to it, at its head. Nothing is merged by the press.
-//! A mode stricter than the one that counts is also written to this machine's own section.
+//! "Save" on the board's Rules screen (#2823): the chosen merge mode, or who decides one row,
+//! as a pull request that changes that one key of the repository's `.agent-fleet/fleet.toml`
+//! and nothing else, and the press as the person's recorded yes to it, at its head. Nothing is
+//! merged by the press. A mode stricter than the one that counts is also written to this
+//! machine's own section.
 //!
 //! The commit is made with git's plumbing on an index of its own: the checkout's files and
 //! index are not touched, so no `pre-commit` hook runs. The push runs the repository's
@@ -23,13 +24,16 @@ use super::super::super::{
     PRESS_REF, Scope, Shared, board_operator, checked, error, operator_only, reject,
 };
 use super::{Others, connected, runs_elsewhere, with_mode};
+use crate::decide::{Row, Who};
+use crate::event::Level;
 use crate::event::{
     Actor, ActorKind, AskAnswered, AskRaised, COORDINATOR, Envelope, Event, Known, MsgSent,
 };
 use crate::fleet_config::{FleetConfig, MergeMode};
 use crate::state::AskState;
 
-/// The first published version that reads `[merge] mode` of a repository's own file. `None`
+/// The first published version that reads `[merge] mode` and `[decide]` of a repository's own
+/// file. `None`
 /// until the release's number is known, and Save writes nothing until then.
 const FIRST_VERSION: Option<&str> = None;
 
@@ -39,6 +43,70 @@ const LIMIT: Duration = Duration::from_secs(300);
 const BRANCH: &str = "agent-fleet/merge-mode";
 const FILE: &str = ".agent-fleet/fleet.toml";
 const RULE: &str = crate::decide::PRESS_RULE;
+
+/// What one Save changes in the repository's file.
+#[derive(Debug, Clone, Copy)]
+enum Change<'a> {
+    Mode(&'a str),
+    Decide(&'static Row, Who),
+}
+
+impl Change<'_> {
+    fn table(&self) -> &'static str {
+        match self {
+            Self::Mode(_) => "merge",
+            Self::Decide(..) => "decide",
+        }
+    }
+
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Mode(_) => "mode",
+            // Only a row with a key is ever saved.
+            Self::Decide(row, _) => row.key.unwrap_or_default(),
+        }
+    }
+
+    fn value(&self) -> &str {
+        match self {
+            Self::Mode(mode) => mode,
+            Self::Decide(_, Who::Person) => "you",
+            Self::Decide(_, Who::GoalLead) => "lead",
+        }
+    }
+
+    fn branch(&self) -> String {
+        match self {
+            Self::Mode(_) => BRANCH.to_string(),
+            Self::Decide(..) => format!("agent-fleet/decide-{}", self.key()),
+        }
+    }
+
+    /// How the question of its press begins; [`last_is_yes`] and [`crate::decide::saved_lead`]
+    /// read the log back by these.
+    fn saved(&self, slug: &str) -> String {
+        match self {
+            Self::Mode(mode) => saved_for(slug, mode),
+            Self::Decide(row, who) => format!(
+                "{}\"{}\":",
+                crate::decide::press_begins(slug, row),
+                who.words()
+            ),
+        }
+    }
+
+    /// What whoever carries the pull request is told the person did.
+    fn told(&self, slug: &str) -> String {
+        match self {
+            Self::Mode(mode) => format!("{slug} merges by \"{}\"", label(mode)),
+            Self::Decide(row, who) => format!(
+                "in {slug}, \"{}\" is decided by \"{}\"",
+                row.decision,
+                who.words()
+            ),
+        }
+    }
+}
 
 pub(crate) use crate::forge::BranchPull as Pull;
 
@@ -163,46 +231,51 @@ impl Deadline {
     }
 }
 
-/// `src` with `mode` as `[merge] mode`, every other byte kept.
-fn with_top_mode(src: &str, mode: &str) -> Result<String> {
-    let by_hand = "cannot set [merge] mode of the repository's file in place; write it by hand";
-    let mut want: toml::Table = src.parse().context("the repository's fleet.toml")?;
-    let merge = want
-        .entry("merge")
+/// What `src` says with `value` as `[table] key`.
+fn with_value(src: &str, table: &str, key: &str, value: &str) -> Option<toml::Table> {
+    let mut want: toml::Table = src.parse().ok()?;
+    let held = want
+        .entry(table)
         .or_insert_with(|| toml::Table::new().into());
-    let merge = merge.as_table_mut().context(by_hand)?;
-    merge.insert("mode".into(), mode.into());
+    held.as_table_mut()?.insert(key.into(), value.into());
+    Some(want)
+}
 
-    let value = toml::Value::String(mode.into()).to_string();
+/// `src` with `value` as `[table] key`, every other byte kept.
+fn with_key(src: &str, table: &str, key: &str, value: &str) -> Result<String> {
+    let by_hand =
+        format!("cannot set [{table}] {key} of the repository's file in place; write it by hand");
+    let had: toml::Table = src.parse().context("the repository's fleet.toml")?;
+    let want = with_value(src, table, key, value).context(by_hand.clone())?;
+
+    let written = toml::Value::String(value.into()).to_string();
+    let header = format!("[{table}]");
     let mut lines: Vec<String> = src.split_inclusive('\n').map(String::from).collect();
     let end_of = |l: &str| if l.ends_with("\r\n") { "\r\n" } else { "\n" };
     let newline = lines.first().map_or("\n", |l| end_of(l));
-    let is_merge = |l: &String| l.split('#').next().is_some_and(|l| l.trim() == "[merge]");
-    match lines.iter().position(is_merge) {
+    let is_ours = |l: &String| l.split('#').next().is_some_and(|l| l.trim() == header);
+    match lines.iter().position(is_ours) {
         Some(h) => {
             let end = (h + 1..lines.len())
                 .find(|&i| crate::setup::is_header(&lines[i], None))
                 .unwrap_or(lines.len());
             let old =
-                (h + 1..end).find(|&i| crate::setup::key_of(&lines[i]).as_deref() == Some("mode"));
+                (h + 1..end).find(|&i| crate::setup::key_of(&lines[i]).as_deref() == Some(key));
             match old {
                 Some(i) => {
-                    let said = src
-                        .parse::<toml::Table>()?
-                        .get("merge")
-                        .and_then(|m| m.get("mode"))
+                    let said = (had.get(table).and_then(|t| t.get(key)))
                         .and_then(toml::Value::as_str)
-                        .context(by_hand)?
-                        .to_string();
+                        .context(by_hand.clone())?;
                     let quoted = [format!("\"{said}\""), format!("'{said}'")];
                     let found = quoted.iter().find(|q| lines[i].contains(q.as_str()));
-                    lines[i] = lines[i].replacen(found.context(by_hand)?.as_str(), &value, 1);
+                    let found = found.context(by_hand.clone())?.as_str();
+                    lines[i] = lines[i].replacen(found, &written, 1);
                 }
                 None => {
                     if !lines[h].ends_with('\n') {
                         lines[h].push_str(newline);
                     }
-                    lines.insert(h + 1, format!("mode = {value}{newline}"));
+                    lines.insert(h + 1, format!("{key} = {written}{newline}"));
                 }
             }
         }
@@ -212,20 +285,20 @@ fn with_top_mode(src: &str, mode: &str) -> Result<String> {
             {
                 last.push_str(newline);
             }
-            lines.push(format!("[merge]{newline}"));
-            lines.push(format!("mode = {value}{newline}"));
+            lines.push(format!("{header}{newline}"));
+            lines.push(format!("{key} = {written}{newline}"));
         }
     }
     let out = lines.concat();
-    if out.parse::<toml::Table>().ok().as_ref() != Some(&want) {
+    if out.parse::<toml::Table>().ok() != Some(want) {
         bail!(by_hand);
     }
     Ok(out)
 }
 
-/// Whether `after` differs from `before` in the mode line, and its header where there was
-/// none, and in nothing else.
-fn only_the_mode(before: &str, after: &str) -> bool {
+/// Whether `after` differs from `before` in the line of `key`, and the header of `table` where
+/// there was none, and in nothing else.
+fn only_the_key(before: &str, after: &str, table: &str, key: &str) -> bool {
     let a: Vec<&str> = before.lines().collect();
     let b: Vec<&str> = after.lines().collect();
     let front = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -233,19 +306,29 @@ fn only_the_mode(before: &str, after: &str) -> bool {
         .zip(b[front..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    let is_mode = |l: &&str| crate::setup::key_of(l).as_deref() == Some("mode");
-    let ours = |l: &&str| is_mode(l) || l.trim() == "[merge]";
+    let header = format!("[{table}]");
+    let is_key = |l: &&str| crate::setup::key_of(l).as_deref() == Some(key);
+    let ours = |l: &&str| is_key(l) || l.trim() == header;
     let (was, now) = (&a[front..a.len() - back], &b[front..b.len() - back]);
-    was.len() <= 1 && was.iter().all(is_mode) && now.len() <= 2 && now.iter().all(ours)
+    was.len() <= 1 && was.iter().all(is_key) && now.len() <= 2 && now.iter().all(ours)
 }
 
 /// Whether brief, profiles and rules stay what they are when the repository's file becomes
 /// `after`: a file that only adds to the machine's, or none, turns into one read over it.
-fn keeps_the_machines(machine: &Path, checkout: &Path, after: &str) -> Result<()> {
-    let why = "a [merge] mode in the repository's file would change which brief, profiles or \
-               rules its agents start with; write the whole file by hand";
-    let src = std::fs::read_to_string(machine.join("fleet.toml")).context(why)?;
-    let before = FleetConfig::parse(&src).context(why)?;
+fn keeps_the_machines(
+    machine: &Path,
+    checkout: &Path,
+    after: &str,
+    (table, key): (&str, &str),
+) -> Result<()> {
+    let why = || {
+        format!(
+            "a [{table}] {key} in the repository's file would change which brief, profiles or \
+             rules its agents start with; write the whole file by hand"
+        )
+    };
+    let src = std::fs::read_to_string(machine.join("fleet.toml")).with_context(why)?;
+    let before = FleetConfig::parse(&src).with_context(why)?;
     let (cfg, _, alone) = crate::fleet_config::parse_over(after, Some(machine), checkout)?;
     let said = |dir: &Path, c: &FleetConfig| {
         let review = c.review_brief.as_ref().map(|b| dir.join(b));
@@ -254,7 +337,7 @@ fn keeps_the_machines(machine: &Path, checkout: &Path, after: &str) -> Result<()
     };
     let dir = checkout.join(".agent-fleet");
     if alone.is_some() || said(machine, &before) != said(&dir, &cfg) {
-        bail!(why);
+        bail!(why());
     }
     Ok(())
 }
@@ -276,7 +359,7 @@ fn base(d: &Deadline, checkout: &Path) -> Result<Base> {
         .git(checkout, &["rev-parse", "--verify", &at])?
         .trim()
         .to_string();
-    let listed = d.git(checkout, &["ls-tree", &commit, "--", FILE])?;
+    let listed = d.git(checkout, &["ls-tree", "--full-tree", &commit, "--", FILE])?;
     let file = match listed.split_whitespace().next() {
         None => None,
         Some(kind @ ("100644" | "100755")) => {
@@ -313,14 +396,14 @@ fn commit(d: &Deadline, checkout: &Path, base: &Base, text: &str, title: &str) -
     Ok(made.trim().to_string())
 }
 
-/// Whether `head` changes the mode line of [`FILE`] to `mode` against what it parted from
+/// Whether `head` makes `change` to [`FILE`] against what it parted from
 /// `base` at, and nothing else.
 fn is_the_change(
     d: &Deadline,
     checkout: &Path,
     base: &Base,
     head: &str,
-    mode: &str,
+    change: Change,
 ) -> Result<bool> {
     let from = d.git(checkout, &["merge-base", &base.commit, head])?;
     let from = from.trim();
@@ -336,17 +419,19 @@ fn is_the_change(
         return Ok(false);
     }
     let after = d.git(checkout, &["show", &format!("{head}:{FILE}")])?;
-    let had = d.git(checkout, &["ls-tree", from, "--", FILE])?;
+    let had = d.git(checkout, &["ls-tree", "--full-tree", from, "--", FILE])?;
     let before = if had.trim().is_empty() {
         String::new()
     } else {
         d.git(checkout, &["show", &format!("{from}:{FILE}")])?
     };
-    let said = after.parse::<toml::Table>().ok();
-    let said = said
-        .as_ref()
-        .and_then(|t| t.get("merge")?.get("mode")?.as_str());
-    Ok(said == Some(mode) && only_the_mode(&before, &after))
+    let (table, key) = (change.table(), change.key());
+    let want = with_value(&before, table, key, change.value());
+    Ok(after
+        .parse::<toml::Table>()
+        .ok()
+        .is_some_and(|t| Some(t) == want)
+        && only_the_key(&before, &after, table, key))
 }
 
 /// Branches this hub pushed and could not open a pull request of, for a server that does not
@@ -361,44 +446,54 @@ fn pull_request(
     machine: &Path,
     checkout: &Path,
     slug: &str,
-    mode: &str,
+    change: Change,
     first: &str,
     unopened: &mut Unopened,
 ) -> Result<(Pull, String)> {
     let base = base(d, checkout)?;
     let said = base.file.as_ref().map(|(_, text)| text.as_str());
-    let title = format!("fleet.toml: [merge] mode = \"{mode}\"");
+    let (table, key, value) = (change.table(), change.key(), change.value());
+    let title = format!("fleet.toml: [{table}] {key} = \"{value}\"");
+    let named = match change {
+        Change::Mode(_) => "[merge] mode".to_string(),
+        Change::Decide(..) => format!("[{table}] {key}"),
+    };
+    let unknown = match change {
+        Change::Mode(_) => "[merge] mode",
+        Change::Decide(..) => "[decide]",
+    };
     let body = format!(
         "Everybody who runs agent-fleet on this repository needs version {first} or newer: an \
-         older one knows no `[merge] mode` and starts no agent here.\n\nSaved on the board's \
-         Rules page. It changes `[merge] mode` of `{FILE}` and nothing else."
+         older one knows no `{unknown}` and starts no agent here.\n\nSaved on the board's \
+         Rules page. It changes `{named}` of `{FILE}` and nothing else."
     );
+    let ours_branch = change.branch();
     for n in 1..100 {
         let branch = match n {
-            1 => BRANCH.to_string(),
-            n => format!("{BRANCH}-{n}"),
+            1 => ours_branch.clone(),
+            n => format!("{ours_branch}-{n}"),
         };
         let at = format!("refs/heads/{branch}");
         let there = d.git(checkout, &["ls-remote", "origin", &at])?;
         let there = there.split_whitespace().next().map(str::to_string);
-        let key = (slug.to_string(), branch.clone());
+        let left = (slug.to_string(), branch.clone());
         let head = match there {
             None => {
                 if said.is_some_and(|s| {
                     let t = s.parse::<toml::Table>().ok();
-                    t.and_then(|t| t.get("merge")?.get("mode")?.as_str().map(String::from))
+                    t.and_then(|t| t.get(table)?.get(key)?.as_str().map(String::from))
                         .as_deref()
-                        == Some(mode)
+                        == Some(value)
                 }) {
                     bail!("the repository's file on {} says that already", base.branch);
                 }
-                let text = with_top_mode(said.unwrap_or_default(), mode)?;
+                let text = with_key(said.unwrap_or_default(), table, key, value)?;
                 if said.is_none_or(crate::fleet_config::is_addition) {
-                    keeps_the_machines(machine, checkout, &text)?;
+                    keeps_the_machines(machine, checkout, &text, (table, key))?;
                 }
                 let head = commit(d, checkout, &base, &text, &title)?;
-                if !is_the_change(d, checkout, &base, &head, mode)? {
-                    bail!("the commit would change more than the mode; nothing was pushed");
+                if !is_the_change(d, checkout, &base, &head, change)? {
+                    bail!("the commit would change more than {key}; nothing was pushed");
                 }
                 let to = format!("{head}:{at}");
                 // The one command that runs the repository's hook.
@@ -410,7 +505,7 @@ fn pull_request(
                 d.git(checkout, &["fetch", "--quiet", "origin", &branch])?;
                 if let Some(open) = pulls.iter().find(|p| p.open) {
                     let head = open.head.clone().unwrap_or(head);
-                    if !is_the_change(d, checkout, &base, &head, mode)? {
+                    if !is_the_change(d, checkout, &base, &head, change)? {
                         bail!("a pull request for this is open already: {}", open.url);
                     }
                     return Ok((open.clone(), head));
@@ -419,9 +514,9 @@ fn pull_request(
                 let ours = if server.lists_closed() {
                     pulls.is_empty()
                 } else {
-                    unopened.contains(&key)
+                    unopened.contains(&left)
                 };
-                if !ours || !is_the_change(d, checkout, &base, &head, mode)? {
+                if !ours || !is_the_change(d, checkout, &base, &head, change)? {
                     continue;
                 }
                 head
@@ -430,18 +525,18 @@ fn pull_request(
         let made = server.open(&branch, &head, &base.branch, (&title, &body), d.left()?);
         return match made {
             Ok(pull) => {
-                unopened.remove(&key);
+                unopened.remove(&left);
                 Ok((pull, head))
             }
             Err(e) => {
-                unopened.insert(key);
+                unopened.insert(left);
                 Err(e.context(format!(
                     "{branch} is pushed, the pull request is not opened; press Save again"
                 )))
             }
         };
     }
-    bail!("too many branches named {BRANCH} are left over on the server")
+    bail!("too many branches named {ours_branch} are left over on the server")
 }
 
 /// What Rules calls the mode on its screen.
@@ -460,7 +555,7 @@ fn record(
     hub: &mut super::super::super::Hub,
     project: &str,
     slug: &str,
-    mode: &str,
+    change: Change,
     pull: &Pull,
     head: &str,
     press: &str,
@@ -480,17 +575,86 @@ fn record(
     }
     let question = format!(
         "{} {url} at {head}. Saved on the board's Rules page.",
-        saved_for(slug, mode)
+        change.saved(slug)
     );
     let text = format!(
-        "The person opened {url} with Save on the board's Rules page: {slug} merges by \
-         \"{}\". Their yes to that setting is recorded at {head}. Its checks and a reader \
-         are still owed: carry it to the merge.",
-        label(mode)
+        "The person opened {url} with Save on the board's Rules page: {}. Their yes to that \
+         setting is recorded at {head}. Its checks and a reader are still owed: carry it to \
+         the merge.",
+        change.told(slug)
     );
     let pull = Some((url, number));
     pressed(hub, project, slug, pull, question, true, press, text)?;
+    if matches!(change, Change::Decide(_, Who::Person)) {
+        let text = format!(
+            "The person took a row back with Save on the board's Rules page: {}. Ask them \
+             about it from now on; {url} puts that into the repository once merged.",
+            change.told(slug)
+        );
+        tell_leads(hub, project, slug, press, &text)?;
+    }
     Ok(true)
+}
+
+/// Who hears of a press on the Rules page: the project lead, else the coordinator.
+fn hears(
+    hub: &super::super::super::Hub,
+    project: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    (hub.state.project_lead(project))
+        .filter(|a| hub.state.agent_gone(a, now).is_none())
+        .unwrap_or_else(|| COORDINATOR.to_string())
+}
+
+/// `text` to each standing lead that works on `slug`, besides the one [`hears`]: one told
+/// earlier that the row is a lead's would go on deciding it.
+fn tell_leads(
+    hub: &mut super::super::super::Hub,
+    project: &str,
+    slug: &str,
+    press: &str,
+    text: &str,
+) -> Result<()> {
+    let now = chrono::Utc::now();
+    let repos = (hub.machine_dir.as_deref()).map(crate::fleet_config::registered);
+    let repos = repos.and_then(Result::ok).unwrap_or_default();
+    let told = hears(hub, project, now);
+    let state = &hub.state;
+    let works_here = |id: &str, level: Level| {
+        match level {
+            // It stands in no repository; told by its alias already, where that was the one.
+            Level::RootCoordinator => told != COORDINATOR,
+            _ => crate::broadcast::repo_of(state, id, &repos)
+                .is_some_and(|r| r.eq_ignore_ascii_case(slug)),
+        }
+    };
+    let leads: Vec<String> = (state.roles.iter())
+        .filter(|(id, role)| {
+            role.level != Level::Implementer
+                && **id != told
+                && state.agents.contains_key(id)
+                && state.agent_gone(id, now).is_none()
+                && works_here(id, role.level)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let events = (leads.into_iter())
+        .map(|to| {
+            let tell = Known::MsgSent(MsgSent {
+                to,
+                kind: "FYI".into(),
+                reference: format!("{PRESS_REF}{press}"),
+                text: text.to_string(),
+                closes: Vec::new(),
+                group: None,
+            });
+            checked(Envelope::new(board_operator(), project, tell))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("{e:?}"))?;
+    hub.append_all(events).map_err(|e| anyhow!("{e:?}"))?;
+    Ok(())
 }
 
 /// How the question of each press begins. [`last_is_yes`] reads the log back by these.
@@ -579,9 +743,7 @@ fn pressed(
     // Keep mine has no pull request: a task with no issue, which a question must name.
     let task = || format!("task:{}/merge-mode", crate::state::task_project(slug));
     raised.task = Some(pull.map_or_else(task, |(_, n)| crate::state::task_id(slug, n)));
-    let to = (hub.state.project_lead(project))
-        .filter(|a| hub.state.agent_gone(a, now).is_none())
-        .unwrap_or_else(|| COORDINATOR.to_string());
+    let to = hears(hub, project, now);
     let tell = Known::MsgSent(MsgSent {
         to,
         kind: "FYI".into(),
@@ -627,7 +789,42 @@ fn older(
 #[derive(Deserialize)]
 pub(crate) struct Saved {
     project: String,
-    mode: String,
+    /// The merge mode's Save.
+    mode: Option<String>,
+    /// A row's Save: its key of `[decide]`, and `you` or `lead`.
+    key: Option<String>,
+    who: Option<String>,
+}
+
+/// The one change `saved` asks for. "lead" over this computer's "you" would change nothing, so
+/// it is refused.
+fn change_of<'a>(saved: &'a Saved, machine: &Path) -> Result<Change<'a>> {
+    match (&saved.mode, &saved.key, &saved.who) {
+        (Some(mode), None, None) if MergeMode::known(mode) => Ok(Change::Mode(mode)),
+        (Some(mode), None, None) => bail!("{mode} is no merge mode"),
+        (None, Some(key), Some(who)) => {
+            let row = (crate::decide::rows().iter())
+                .find(|r| r.key == Some(key.as_str()))
+                .ok_or_else(|| anyhow!("{key} is no row that can be changed"))?;
+            let who = match who.as_str() {
+                "you" => Who::Person,
+                "lead" => Who::GoalLead,
+                _ => bail!("{who} is neither you nor lead"),
+            };
+            let mine = crate::decide::said(Some(machine), None, true).machine;
+            let kept = mine.context("your settings do not read")?;
+            // On a row of the person's, a word nobody reads keeps it theirs too.
+            let keeps = kept.get(key).is_some_and(|w| {
+                let said = w.as_str();
+                said == Some("you") || row.who == Who::Person && said != Some("lead")
+            });
+            if who == Who::GoalLead && keeps {
+                bail!("your settings keep this one yours: change it there");
+            }
+            Ok(Change::Decide(row, who))
+        }
+        _ => bail!("one Save changes the merge mode, or who decides one row"),
+    }
 }
 
 /// What the press reads of the hub before it lets go of the lock.
@@ -669,9 +866,7 @@ pub(crate) async fn post_save(
     let done = tokio::task::spawn_blocking(move || {
         let on = FIRST_VERSION.filter(|_| crate::writers::WRITERS_ON);
         let first = on.context("this release does not write merge rules yet")?;
-        if !MergeMode::known(&b.mode) {
-            bail!("{} is no merge mode", b.mode);
-        }
+        let change = change_of(&b, &seen.machine)?;
         let (slug, checkout) = connected(&seen.machine, &b.project)
             .ok_or_else(|| anyhow!("no repository of {} is connected on the hub", b.project))?;
         let behind = older(&seen.hosts, &slug, crate::cmdline::COMMIT);
@@ -699,7 +894,7 @@ pub(crate) async fn post_save(
             &seen.machine,
             &checkout,
             &slug,
-            &b.mode,
+            change,
             first,
             &mut seen.unopened,
         );
@@ -708,7 +903,7 @@ pub(crate) async fn post_save(
         let press = crate::event::new_id();
         let new = {
             let mut hub = shared.lock().unwrap();
-            record(&mut hub, &b.project, &slug, &b.mode, &pull, &head, &press).with_context(
+            record(&mut hub, &b.project, &slug, change, &pull, &head, &press).with_context(
                 || {
                     format!(
                         "the pull request is open ({}), your yes is not recorded; press Save \
@@ -718,7 +913,9 @@ pub(crate) async fn post_save(
                 },
             )?
         };
-        stricter_here(&seen, &slug, &checkout, &b.mode)?;
+        if let Change::Mode(mode) = change {
+            stricter_here(&seen, &slug, &checkout, mode)?;
+        }
         shared.lock().unwrap().rules_read.forget(&b.project);
         if !new {
             bail!("a pull request for this is open already: {}", pull.url);

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
+use crate::event::{AgentRole, AgentState, AgentUp};
 use crate::hub::Hub;
 use crate::store::Store;
 
@@ -63,7 +64,8 @@ impl Fleet {
     fn press(&self, server: &Fake, mode: &str, unopened: &mut Unopened) -> Result<(Pull, String)> {
         let d = Deadline(Instant::now() + LIMIT);
         let (m, co) = (self.dir.path(), self.checkout());
-        pull_request(&d, server, m, &co, SLUG, mode, "9.9.9", unopened)
+        let change = Change::Mode(mode);
+        pull_request(&d, server, m, &co, SLUG, change, "9.9.9", unopened)
     }
 }
 
@@ -204,15 +206,13 @@ fn the_mode_line_is_the_one_thing_that_changes() {
             "[merge]\n  mode = \"never\"  # why\n[x]\n",
         ),
     ] {
-        let got = with_top_mode(before, "never").unwrap();
+        let got = with_key(before, "merge", "mode", "never").unwrap();
         assert_eq!(got, after);
-        assert!(only_the_mode(before, &got), "{before:?}");
+        assert!(only_the_key(before, &got, "merge", "mode"), "{before:?}");
     }
-    assert!(with_top_mode("merge = { gate = \"g\" }", "never").is_err());
-    assert!(!only_the_mode(
-        "[merge]\ngate = \"a\"\n",
-        "[merge]\ngate = \"b\"\n"
-    ));
+    assert!(with_key("merge = { gate = \"g\" }", "merge", "mode", "never").is_err());
+    let (a, b) = ("[merge]\ngate = \"a\"\n", "[merge]\ngate = \"b\"\n");
+    assert!(!only_the_key(a, b, "merge", "mode"));
 }
 
 #[test]
@@ -225,8 +225,30 @@ fn the_press_is_recorded_once_as_the_persons_yes_at_the_head() {
         head: Some(head.clone()),
         open: true,
     };
-    assert!(record(&mut h, "shop", SLUG, "never", &pull, &head, "p1").unwrap());
-    assert!(!record(&mut h, "shop", SLUG, "never", &pull, &head, "p2").unwrap());
+    assert!(
+        record(
+            &mut h,
+            "shop",
+            SLUG,
+            Change::Mode("never"),
+            &pull,
+            &head,
+            "p1"
+        )
+        .unwrap()
+    );
+    assert!(
+        !record(
+            &mut h,
+            "shop",
+            SLUG,
+            Change::Mode("never"),
+            &pull,
+            &head,
+            "p2"
+        )
+        .unwrap()
+    );
     let asks: Vec<_> = h.state.asks.values().collect();
     let [AskState::Answered(a)] = asks.as_slice() else {
         panic!("{asks:?}");
@@ -310,12 +332,191 @@ fn the_newest_press_on_the_rules_page_is_what_the_log_says() {
         last_is_yes(&asks, slug, mode)
     };
     assert!(!yes(&h, SLUG, "leads"));
-    assert!(record(&mut h, "shop", SLUG, "leads", &pull, &head, "p1").unwrap());
+    assert!(
+        record(
+            &mut h,
+            "shop",
+            SLUG,
+            Change::Mode("leads"),
+            &pull,
+            &head,
+            "p1"
+        )
+        .unwrap()
+    );
     assert!(yes(&h, SLUG, "leads"));
     assert!(!yes(&h, SLUG, "visible") && !yes(&h, "o/other", "leads"));
     keep(&mut h, "shop", SLUG, "ask").unwrap();
     assert!(!yes(&h, SLUG, "leads") && !yes(&h, SLUG, "ask"));
     let next = "b".repeat(40);
-    assert!(record(&mut h, "shop", SLUG, "visible", &pull, &next, "p2").unwrap());
+    assert!(
+        record(
+            &mut h,
+            "shop",
+            SLUG,
+            Change::Mode("visible"),
+            &pull,
+            &next,
+            "p2"
+        )
+        .unwrap()
+    );
     assert!(yes(&h, SLUG, "visible") && !yes(&h, SLUG, "leads"));
+}
+
+fn row(key: &str) -> &'static Row {
+    let rows = crate::decide::rows();
+    rows.iter().find(|r| r.key == Some(key)).unwrap()
+}
+
+#[test]
+fn a_rows_save_pushes_its_one_key_and_the_press_is_its_yes() {
+    let theirs = "# ours\n[decide]\ncode = \"you\" # careful\n";
+    let f = Fleet::new(Some(&format!(
+        "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n\
+                                      [[rules]]\nprofile = \"p\"\n{theirs}"
+    )));
+    let (server, mut unopened) = (Fake::default(), Unopened::new());
+    let sees = row("user_sees");
+    let change = Change::Decide(sees, Who::GoalLead);
+    let press = |change, unopened: &mut Unopened| {
+        let d = Deadline(Instant::now() + LIMIT);
+        let (m, co) = (f.dir.path(), f.checkout());
+        pull_request(&d, &server, m, &co, SLUG, change, "9.9.9", unopened)
+    };
+    let (pull, head) = press(change, &mut unopened).unwrap();
+    let branch = "agent-fleet/decide-user_sees";
+    assert_eq!(f.origin(&["rev-parse", branch]).trim(), head);
+    let was = f.origin(&["show", &format!("main:{FILE}")]);
+    assert_eq!(
+        f.origin(&["show", &format!("{branch}:{FILE}")]),
+        was.replace("[decide]\n", "[decide]\nuser_sees = \"lead\"\n")
+    );
+    // The word the file has already is no pull request.
+    let kept = press(Change::Decide(row("code"), Who::Person), &mut unopened);
+    assert!(kept.unwrap_err().to_string().contains("says that already"));
+
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    assert!(record(&mut h, "shop", SLUG, change, &pull, &head, "p1").unwrap());
+    let types = ["ask.raised", "ask.answered"];
+    let log = h.store.of_types(&types, 0, "", usize::MAX).unwrap();
+    let log: Vec<_> = log.into_iter().map(|(_, e)| e).collect();
+    assert!(crate::decide::saved_lead(&log, SLUG, sees));
+    assert!(!crate::decide::saved_lead(&log, SLUG, row("deploy")));
+    // It is no press on the merge mode.
+    assert!(!last_is_yes(&log, SLUG, "leads"));
+}
+
+#[test]
+fn a_save_is_of_the_mode_or_of_one_row_and_never_over_your_own_you() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("fleet.toml"),
+        "[decide]\ndeploy = \"you\"\n",
+    )
+    .unwrap();
+    let said = |mode: Option<&str>, key: Option<&str>, who: Option<&str>| {
+        let saved = Saved {
+            project: "shop".into(),
+            mode: mode.map(String::from),
+            key: key.map(String::from),
+            who: who.map(String::from),
+        };
+        change_of(&saved, dir.path())
+            .map(|c| format!("{} {} {}", c.table(), c.key(), c.value()))
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(said(Some("ask"), None, None).unwrap(), "merge mode ask");
+    let ok = |key, who| said(None, Some(key), Some(who)).unwrap();
+    assert_eq!(ok("user_sees", "lead"), "decide user_sees lead");
+    assert_eq!(ok("deploy", "you"), "decide deploy you");
+    for (got, why) in [
+        (
+            said(None, Some("deploy"), Some("lead")),
+            "keep this one yours",
+        ),
+        (said(None, Some("money"), Some("lead")), "no row"),
+        (said(None, Some("code"), Some("Goal lead")), "neither"),
+        (said(Some("ask"), Some("code"), Some("you")), "one Save"),
+        (said(None, Some("code"), None), "one Save"),
+    ] {
+        let got = got.unwrap_err();
+        assert!(got.contains(why), "{got}");
+    }
+}
+
+#[test]
+fn a_press_from_a_checkout_below_the_root_keeps_the_roots_file() {
+    let f = Fleet::new(Some(THEIRS));
+    let below = f.checkout().join("sub");
+    std::fs::create_dir_all(&below).unwrap();
+    let d = Deadline(Instant::now() + LIMIT);
+    let (server, mut unopened) = (Fake::default(), Unopened::new());
+    let change = Change::Mode("never");
+    pull_request(
+        &d,
+        &server,
+        f.dir.path(),
+        &below,
+        SLUG,
+        change,
+        "9.9.9",
+        &mut unopened,
+    )
+    .unwrap();
+    assert_eq!(
+        f.origin(&["show", &format!("{BRANCH}:{FILE}")]),
+        THEIRS.replace("\"ask\"", "\"never\"")
+    );
+}
+
+#[test]
+fn a_row_taken_back_is_told_to_every_standing_lead_of_the_repository() {
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let toml = "[repos]\n\"o/shop\" = \"/w/shop\"\n\"o/other\" = \"/w/other\"\n";
+    std::fs::write(dir.path().join("fleet.toml"), toml).unwrap();
+    h.machine_dir = Some(dir.path().into());
+    for (name, level, tree) in [
+        ("root", Level::RootCoordinator, "/elsewhere"),
+        ("lead", Level::DomainLead, "/w/shop/a"),
+        ("worker", Level::Implementer, "/w/shop/b"),
+        ("theirs", Level::DomainLead, "/w/other/c"),
+    ] {
+        let agent = format!("agent:h/s/{name}");
+        let up = Known::AgentUp(AgentUp {
+            agent: agent.clone(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        let role = Known::AgentRole(AgentRole {
+            agent: agent.clone(),
+            level: Some(level),
+            lead: None,
+            domain: None,
+        });
+        for body in [up, role] {
+            let host = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            let e = Envelope::new(host, "shop", body);
+            h.append_all(vec![checked(e).unwrap()]).unwrap();
+        }
+        h.state.first_cwd.insert(agent, tree.into());
+    }
+    let pull = Pull {
+        number: 7,
+        url: "https://example.com/o/shop/pull/7".into(),
+        head: None,
+        open: true,
+    };
+    let change = Change::Decide(row("code"), Who::Person);
+    assert!(record(&mut h, "shop", SLUG, change, &pull, &"a".repeat(40), "p1").unwrap());
+    let mut heard: Vec<_> = (h.state.mail.values()).map(|m| m.msg.to.clone()).collect();
+    heard.sort();
+    // No project lead: the coordinator's tell is the press's own.
+    assert_eq!(heard, ["agent:h/s/lead", COORDINATOR]);
 }

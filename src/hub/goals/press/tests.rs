@@ -1170,6 +1170,17 @@ async fn nobody_but_a_signed_in_board_writes_a_lead_or_an_order_as_the_person() 
         let got = post().bearer_auth(token).send().await.unwrap().status();
         assert_eq!(got, 403, "{token}");
     }
+    // A row's Save opens a pull request and records the yes: the same ones, and not yet.
+    let row = json!({"project": "p", "key": "user_sees", "who": "lead"});
+    let post = || {
+        http.post(format!("{base}/board/goals/rules/save"))
+            .json(&row)
+    };
+    assert_eq!(post().send().await.unwrap().status(), 401);
+    for token in ["hosttok", "agenttok"] {
+        let got = post().bearer_auth(token).send().await.unwrap().status();
+        assert_eq!(got, 403, "{token}");
+    }
 }
 
 #[test]

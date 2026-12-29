@@ -14,7 +14,7 @@ import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
-import {GOAL_PATHS, postModels, postRule, type Rules} from '../goals.ts';
+import {GOAL_PATHS, postModels, postRule, postWho, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {short} from '../goalsView.ts';
 import {Failed, Foot, Note, NotSaved, usePress, Window} from './GoalActs.tsx';
@@ -171,10 +171,50 @@ function Asked({rules, token}: {rules: Rules; token: string}) {
   );
 }
 
-function Who({rules}: {rules: Rules}) {
+/** Who decides one row, as a pull request of the repository. */
+function RowWindow({row, project, token, onClose}: {row: Line; project: string; token: string; onClose: () => void}) {
+  const was = row.who === 'You' ? 'you' : 'lead';
+  const [who, setWho] = useState<'you' | 'lead'>(was);
+  const [press, setPress] = useState<{isSending?: boolean; error?: string}>({});
+  const save = async () => {
+    if (who === was) return onClose();
+    setPress({isSending: true});
+    const error = await postWho(token, project, row.key!, who);
+    if (error !== null) return setPress({error});
+    askSoon(GOAL_PATHS.rules(project), token);
+    onClose();
+  };
+  return (
+    <Window
+      title={row.decision}
+      onClose={onClose}
+      foot={
+        <>
+          {press.error !== undefined && <NotSaved error={press.error} />}
+          <HStack gap={2} hAlign="end" wrap="wrap">
+            <Button label="Cancel" variant="ghost" onClick={onClose} />
+            <Button label="Save" variant="primary" isLoading={press.isSending} isDisabled={press.isSending} onClick={() => void save()} />
+          </HStack>
+          <Note>{`Opens a pull request in ${project}. Saving is your yes to it.`}</Note>
+        </>
+      }>
+      <RadioList label="Who decides" value={who} onChange={v => setWho(v as 'you' | 'lead')}>
+        <RadioListItem value="you" label="You" description="It comes to you as a question" />
+        <RadioListItem value="lead" label="Goal lead" description="The lead decides, and writes down why" />
+      </RadioList>
+    </Window>
+  );
+}
+
+function Who({rules, token}: {rules: Rules; token: string}) {
   const {isMobile} = useAppShellMobile();
+  const [open, setOpen] = useState<string>();
   const lines: Line[] = rules.rows.map(r => ({...r, id: r.decision}));
-  const act = (r: Line) => r.source === 'Built in' && <Text type="supporting" color="secondary">cannot be changed</Text>;
+  const chosen = lines.find(r => r.id === open);
+  const act = (r: Line) => {
+    if (r.source === 'Built in') return <Text type="supporting" color="secondary">cannot be changed</Text>;
+    return rules.writes && !!r.key && <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label="Change" onClick={() => setOpen(r.id)} />;
+  };
   const columns: TableColumn<Line>[] = [
     {key: 'decision', header: 'Decision', width: proportional(3), renderCell: r => <Text wordBreak="break-word">{r.decision}</Text>},
     {key: 'who', header: 'Who decides', width: proportional(1), renderCell: r => <Text weight="semibold">{r.who}</Text>},
@@ -184,6 +224,7 @@ function Who({rules}: {rules: Rules}) {
   return (
     <VStack gap={2}>
       <Heading level={2}>Who decides what</Heading>
+      {chosen && <RowWindow row={chosen} project={rules.project} token={token} onClose={() => setOpen(undefined)} />}
       {isMobile ? (
         <VStack gap={2}>
           {lines.map(r => (
@@ -296,7 +337,7 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
               {!isMobile && <Models rules={rules} token={token} />}
             </>
           )}
-          <Who rules={rules} />
+          <Who rules={rules} token={token} />
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
           {isMobile && <Models rules={rules} token={token} />}
           {rules.writes && <Save rules={rules} token={token} mode={value} />}

@@ -621,6 +621,41 @@ test('what a lead decided says its row and the reason on a line of its own', () 
 
 for (const options of WIDTHS) {
   const {width} = options.viewport;
+  test(`a row’s window at ${width} px: who decides, saved as a pull request, and no press on a built-in row`, () => {
+    const rows = [
+      {decision: 'Money, new keys and access', who: 'You', source: 'Built in'},
+      {decision: 'Shared test server', key: 'test_server', who: 'Goal lead', source: 'Default'},
+    ];
+    rules = {project: 'storefront', rows, writes: true};
+    return open('#tab=goals&token=good', options, async tab => {
+      const sent: unknown[] = [];
+      await tab.route('**/board/goals/rules/save', route => {
+        sent.push(route.request().postDataJSON());
+        return sent.length === 1 ? route.fulfill({status: 409, json: {error: 'the repository’s file on main says that already'}}) : route.fulfill({json: {}});
+      });
+      await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      const change = tab.getByRole('button', {name: 'Change', exact: true});
+      await change.click();
+      assert.equal(await change.count(), 1);
+      const window = tab.getByRole('dialog', {name: 'Shared test server'});
+      for (const words of ['It comes to you as a question', 'The lead decides, and writes down why', 'Opens a pull request in storefront. Saving is your yes to it.']) await window.getByText(words).waitFor();
+      // The word it has already: nothing is sent.
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      await change.click();
+      await window.getByRole('radio', {name: 'You'}).click();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.getByText('Not saved: the repository’s file on main says that already').waitFor();
+      await window.getByRole('button', {name: 'Save'}).click();
+      await window.waitFor({state: 'detached'});
+      assert.deepEqual(sent, [sent[0], {project: 'storefront', key: 'test_server', who: 'you'}]);
+      await fits(tab);
+    }, /409/);
+  });
+}
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
   test(`the models window at ${width} px: a select for each role, and only what changed is saved`, () => {
     const models = [{role: 'Project lead', model: 'Opus', key: 'project-lead'}, {role: 'Goal lead', model: 'Sonnet', key: 'goal-lead'}, {role: 'Implementer', model: 'The lead picks by the task'}];
     rules = {project: 'storefront', rows: [], models, choices: [{class: 'strong', model: 'Opus'}, {class: 'medium', model: 'Sonnet'}], writes: true};
