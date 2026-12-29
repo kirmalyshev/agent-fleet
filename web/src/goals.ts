@@ -35,6 +35,8 @@ export type GoalsBoard = {
   unanswered?: {id: string; by: string; to: string; question: string; since: string}[];
   /** The proposed goals, newest first: a card each. Absent from an older hub. */
   proposed?: GoalsBoard['fresh'];
+  /** The hub shows and writes what is new of #2823: "Map" shows. */
+  writes?: boolean;
   /** "What you told your leads": the ones the person has not seen, newest first. */
   noted: Note[];
   /** How many "All notes" lists. */
@@ -94,6 +96,8 @@ export type GoalRow = {
 
 export type GoalProject = {
   name: string;
+  /** Who is named to lead it, above the leads of its goals. */
+  lead?: Lead;
   /** `made` is absent while the hub still reads its decision book: draw no number. */
   decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};

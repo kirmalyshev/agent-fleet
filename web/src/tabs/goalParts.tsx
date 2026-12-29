@@ -11,7 +11,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
-import type {GoalTask, Pull} from '../goals.ts';
+import type {GoalMark, GoalRow, GoalTask, Pull} from '../goals.ts';
 import {brief, goalAddress, short} from '../goalsView.ts';
 import {TitleStart} from '../StartNew.tsx';
 import {markOf, StateMark, type Mark} from '../StateMark.tsx';
@@ -19,6 +19,10 @@ import {markOf, StateMark, type Mark} from '../StateMark.tsx';
 type Agents = Record<string, {state?: string; since?: string}>;
 export const agentsOf = (board: Board) => board.state.agents as Agents;
 export type Paneof = (agent: string) => string | null;
+
+export const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'proposed', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
+export const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
+export const markedAs = (row: GoalRow) => (isProposed(row) ? ('proposed' as const) : row.mark);
 
 /** Every mark as wide as the others: the working one is smaller, and the text beside it would jump. */
 export const Shape = (p: {state: Mark; label: string}) => (

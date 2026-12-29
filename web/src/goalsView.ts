@@ -1,9 +1,10 @@
 // The Goals tab's own reading of its address and of times. No DOM here.
 
 /** What `#goals/<card>` shows. */
-export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string} | {page: 'notes'} | {page: 'rules'; project: string};
+export type Route = {page: 'projects'} | {page: 'leads'} | {page: 'map'} | {page: 'goal'; id: string} | {page: 'history'; id: string} | {page: 'none'; project: string} | {page: 'decisions'; project: string} | {page: 'notes'} | {page: 'rules'; project: string};
 export function route(card: string | null): Route {
   if (card === 'leads') return {page: 'leads'};
+  if (card === 'map') return {page: 'map'};
   if (card === 'notes') return {page: 'notes'};
   if (card?.startsWith('rules/')) return {page: 'rules', project: card.slice('rules/'.length)};
   if (card?.startsWith('none/')) return {page: 'none', project: card.slice('none/'.length)};

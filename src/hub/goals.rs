@@ -49,6 +49,9 @@ pub(super) struct GoalsBoard {
     /// Why the decisions cannot be read; absent else, also while they are being read.
     #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
     decisions_failed: Option<String>,
+    /// Whether the page offers what shows or writes something new: [`crate::writers::WRITERS_ON`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    writes: bool,
 }
 
 #[derive(Serialize)]
@@ -132,6 +135,9 @@ struct RowTasks {
 #[derive(Serialize)]
 struct Project {
     name: String,
+    /// The agent named to lead it above the leads of its goals (`lead.project`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lead: Option<Lead>,
     decisions: OpenMade,
     #[serde(rename = "noGoal")]
     no_goal: NoGoalCounts,
@@ -361,13 +367,22 @@ impl<'a> Index<'a> {
 }
 
 fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
-    let agent = state.current(g.answers().lead()?);
+    Some(as_lead(state, g.answers().lead()?, now))
+}
+
+fn project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
+    Some(as_lead(state, state.project_leads.get(project)?, now))
+}
+
+/// `agent` as the page draws a lead: by the id it runs as now.
+fn as_lead(state: &State, agent: &str, now: DateTime<Utc>) -> Lead {
+    let agent = state.current(agent);
     let gone = state.agent_gone(agent, now);
-    Some(Lead {
+    Lead {
         agent: agent.into(),
         gone: gone.is_some(),
         gone_since: gone.flatten(),
-    })
+    }
 }
 
 fn name(id: &str, g: &Goal) -> GoalName {
@@ -417,7 +432,10 @@ pub(super) fn board(
     }
     // What moved last is first among equals.
     rows.sort_by(|a, b| (a.rank, b.moved, &a.id).cmp(&(b.rank, a.moved, &b.id)));
-    let projects = projects(state, &rows, book);
+    let mut projects = projects(state, &rows, book);
+    for p in &mut projects {
+        p.lead = project_lead(state, &p.name, now);
+    }
     // The rows go project by project, in the order of the page's sections.
     let at = |name: &str| projects.iter().position(|p| p.name == name);
     rows.sort_by_key(|r| at(&r.project));
@@ -503,6 +521,7 @@ pub(super) fn board(
         unanswered: unanswered(state, now),
         noted_all: noted.len(),
         noted,
+        writes: crate::writers::WRITERS_ON,
     }
 }
 
@@ -513,6 +532,7 @@ fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
     fn entry<'a, 'b>(all: &'b mut BTreeMap<&'a str, Project>, name: &'a str) -> &'b mut Project {
         all.entry(name).or_insert_with(|| Project {
             name: name.into(),
+            lead: None,
             decisions: OpenMade::default(),
             no_goal: NoGoalCounts::default(),
             reached: 0,
@@ -1194,15 +1214,7 @@ pub(super) fn page(
         }
     });
     let (between, decided_by_leads) = leads_asks(state, id);
-    let project_lead = state.project_leads.get(&g.project).map(|l| {
-        let agent = state.current(l);
-        let gone = state.agent_gone(agent, now);
-        Lead {
-            agent: agent.into(),
-            gone: gone.is_some(),
-            gone_since: gone.flatten(),
-        }
-    });
+    let project_lead = project_lead(state, &g.project, now);
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);

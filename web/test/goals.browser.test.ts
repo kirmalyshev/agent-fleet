@@ -440,3 +440,57 @@ for (const options of WIDTHS) {
   });
 }
 
+
+/** The board of a hub that shows what is new, with one project led. */
+function mapped(): Board {
+  const b = withGoals();
+  b.goals!.writes = true;
+  b.goals!.projects[0].lead = {agent: agent('storefront-lead')};
+  return b;
+}
+const cutOrOver = (tab: Page) =>
+  tab.locator('[data-map]').evaluate(map => {
+    const boxes = [...map.querySelectorAll('a, button')].map(a => a.getBoundingClientRect());
+    return boxes.flatMap((x, i) => boxes.slice(i + 1).filter(y => x.left < y.right - 1 && y.left < x.right - 1 && x.top < y.bottom - 1 && y.top < x.bottom - 1)).length;
+  });
+
+test('no map from a hub that shows nothing new: its address shows the projects', () =>
+  open('#tab=goals&token=good', COMPUTER, async tab => {
+    await tab.evaluate(() => void (location.hash = 'goals/map'));
+    await tab.getByRole('radio', {name: 'By project', checked: true}).waitFor();
+    assert.equal(await tab.getByRole('radio', {name: 'Map'}).count(), 0);
+    assert.equal(await tab.locator('[data-map]').count(), 0);
+  }));
+
+for (const options of WIDTHS) {
+  const {width} = options.viewport;
+  test(`the map at ${width} px: goals, their leads and who leads each project`, () => {
+    board = mapped();
+    return open('#tab=goals&token=good', options, async tab => {
+      await widen(tab);
+      await tab.getByRole('radio', {name: 'Map'}).click();
+      const map = tab.locator('[data-map]');
+      await map.getByRole('button', {name: /^storefront-lead/}).waitFor();
+      assert.match(tab.url(), /#goals\/map$/);
+      await map.getByRole('link', {name: /^storefront ?, led by storefront-lead/}).waitFor();
+      await map.getByRole('link', {name: /Returns work.*/}).getByText('Nobody yet').waitFor();
+      assert.equal(await cutOrOver(tab), 0);
+      await fits(tab);
+      if (width === 390) {
+        assert.deepEqual(await small(tab), []);
+        // One project at a time, the others one press away.
+        assert.equal(await map.getByRole('link', {name: /^The app is in both/}).count(), 0);
+        await tab.getByRole('button', {name: /^shop-app · 1 waits · nobody leads$/}).click();
+        await map.getByRole('link', {name: /The app is in both/}).waitFor();
+        await map.getByText('Nobody leads it').waitFor();
+      } else {
+        for (const {id} of board.goals!.rows) await map.locator(`a[href="#goals/${id}"]`).waitFor();
+        await map.getByRole('button', {name: /^stock-lead/}).getByText('No goal').waitFor();
+        // A lead pressed: what it has to do with, alone.
+        await map.getByRole('button', {name: /^search-lead/}).click();
+        await map.getByRole('link', {name: /typing mistake/}).waitFor();
+        assert.equal(await map.getByRole('link', {name: /^The app is in both/}).count(), 0);
+      }
+    });
+  });
+}

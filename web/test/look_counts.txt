@@ -4,5 +4,6 @@
 Attach.tsx control 2
 PaneField.tsx control 1
 tabs/FieldCard.tsx control 4
+tabs/GoalsMap.tsx control 3
 tabs/chart.tsx colour 1
 tabs/marks.tsx control 1

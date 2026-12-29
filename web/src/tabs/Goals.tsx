@@ -17,7 +17,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {FirstSteps} from '../FirstSteps.tsx';
-import {GOAL_PATHS, hasGoals, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
+import {GOAL_PATHS, hasGoals, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, rulesAddress, short} from '../goalsView.ts';
 import {RepoRules} from './Rules.tsx';
 import {usePanes} from '../OpenPane.tsx';
@@ -30,6 +30,7 @@ import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskG
 import {ProjectFoot} from './ProjectFoot.tsx';
 import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
+import {GoalsMap} from './GoalsMap.tsx';
 import {BetweenLeads, DecidedByLeads, Steps} from './GoalLeads.tsx';
 import {NewNotes, NotesPage} from './Notes.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
@@ -39,12 +40,10 @@ import {webUrl} from '../inbox.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
-import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TALL, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
+import {agentsOf, Crumb, Dim, isProposed, markedAs, SAYS, Section, Shape, Tagged, TALL, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
-import type {Mark} from '../StateMark.tsx';
 import type {TabProps} from './tab.ts';
 
-const SAYS: Record<Mark & (GoalMark | 'proposed'), string> = {proposed: 'proposed', asking: 'waits for you', working: 'in work', stuck: 'blocked', idle: 'nobody works on it', none: 'no task yet'};
 /** The goal opened last: coming Back, the focus returns to it. */
 let opened: string | null = null;
 
@@ -56,8 +55,6 @@ const AgentName = ({agent, to, isGone, isStrong}: {agent: string; to: string | n
 
 /** The tag of a lead that is gone; how long, where the hub knows. */
 const gone = (lead: Lead, now: number) => (lead.goneSince ? `Gone for ${brief(lead.goneSince, now)}` : 'Gone');
-const isProposed = (row: GoalRow) => row.waits?.ask === 'accept';
-const markedAs = (row: GoalRow) => (isProposed(row) ? ('proposed' as const) : row.mark);
 const asksToAccept = (row: GoalRow) => isProposed(row) && !row.notAGoal;
 const Proposed = () => <Token size="sm" label="Proposed" />;
 const Nobody = ({isQuiet}: {isQuiet: boolean}) => (isQuiet ? <Dim>Nobody yet</Dim> : <Tagged label="Nobody yet" />);
@@ -322,7 +319,7 @@ function summary({counts: c}: GoalsBoard): string {
   ].filter(Boolean).join(', ')}.`;
 }
 
-function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {board: Board; goals: GoalsBoard; token: string; filter: string; onFilter: (f: string) => void; isByLead: boolean; now: number; skew: number}) {
+function Lists({board, goals, token, filter, onFilter, view, now, skew}: {board: Board; goals: GoalsBoard; token: string; filter: string; onFilter: (f: string) => void; view: 'projects' | 'leads' | 'map'; now: number; skew: number}) {
   const {isMobile} = useAppShellMobile();
   const paneOf = usePanes(token, goals.rows.length > 0);
   // Back from a goal: to the row it was opened from.
@@ -344,17 +341,20 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
       </VStack>
     );
   }
-  const List_ = isByLead ? ByLead : ByProject;
+  // A hub that offers nothing new has no map: its address shows the projects.
+  const shown = view === 'map' && !goals.writes ? 'projects' : view;
+  const List_ = shown === 'leads' ? ByLead : ByProject;
   return (
     <Page title="Goals" summary={summary(goals)} filter={filter} onFilter={onFilter}>
       <NewNotes goals={goals} token={token} />
       <HStack>
-        <SegmentedControl label="Show the goals" size={isMobile ? 'lg' : 'md'} style={isMobile ? {minHeight: 44} : undefined} value={isByLead ? 'leads' : 'projects'} onChange={v => void (location.hash = v === 'leads' ? 'goals/leads' : 'goals')}>
+        <SegmentedControl label="Show the goals" size={isMobile ? 'lg' : 'md'} style={isMobile ? {minHeight: 44} : undefined} value={shown} onChange={v => void (location.hash = v === 'projects' ? 'goals' : `goals/${v}`)}>
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="projects" label="By project" />
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="leads" label="By lead" />
+          {goals.writes && <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="map" label="Map" />}
         </SegmentedControl>
       </HStack>
-      <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />
+      {shown === 'map' ? <GoalsMap goals={goals} filter={filter} onFilter={onFilter} /> : <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />}
     </Page>
   );
 }
@@ -806,5 +806,5 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;
-  return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} isByLead={to.page === 'leads'} now={now} skew={skew} />;
+  return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} view={to.page === 'leads' || to.page === 'map' ? to.page : 'projects'} now={now} skew={skew} />;
 }

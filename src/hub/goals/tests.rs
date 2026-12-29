@@ -141,6 +141,31 @@ fn a_goals_page_carries_its_web_links_and_offers_no_new_one() {
 }
 
 #[test]
+fn the_board_sends_who_leads_a_project_and_says_when_that_one_is_gone() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "Faster", false);
+    let b = l.board();
+    assert!(b["projects"][0].get("lead").is_none());
+    assert!(
+        b.get("writes").is_none(),
+        "the switch is off: no page offers the new"
+    );
+    let named = Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: Some(IDLE.into()),
+    });
+    l.say(ROOT, named, None);
+    assert_eq!(l.board()["projects"][0]["lead"], json!({"agent": IDLE}));
+    // Named, and no such agent here: as gone as a lead of a goal.
+    let named = Known::ProjectLead(ProjectLead {
+        project: "p".into(),
+        lead: Some("agent:h/s/ghost".into()),
+    });
+    l.say(ROOT, named, None);
+    assert_eq!(l.board()["projects"][0]["lead"]["gone"], true);
+}
+
+#[test]
 fn a_question_between_the_leads_shows_until_the_coordinator_is_rung_and_after() {
     let mut l = Log::new();
     l.goal(LEAD, "goal:a", "Faster", false);
