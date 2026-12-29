@@ -380,18 +380,14 @@ fn lead_of(state: &State, g: &Goal, now: DateTime<Utc>) -> Option<Lead> {
     Some(as_lead(state, g.answers().lead()?, now))
 }
 
-fn project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
-    Some(as_lead(state, state.project_leads.get(project)?, now))
-}
-
 /// The project lead one can turn to: a gone one is shown as nobody, as its questions go.
-fn standing_project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
-    project_lead(state, project, now).filter(|l| !l.gone)
+fn project_lead(state: &State, project: &str, now: DateTime<Utc>) -> Option<Lead> {
+    Some(as_lead(state, state.project_leads.get(project)?, now)).filter(|l| !l.gone)
 }
 
-/// `agent` as the page draws a lead: by the id it runs as now.
+/// `agent` as the page draws a lead: who runs its work now.
 fn as_lead(state: &State, agent: &str, now: DateTime<Utc>) -> Lead {
-    let agent = state.current(agent);
+    let agent = &*state.running_now(agent);
     let gone = state.agent_gone(agent, now);
     Lead {
         agent: agent.into(),
@@ -827,8 +823,7 @@ fn steps(state: &State, g: &Goal, now: DateTime<Utc>) -> Vec<Step> {
         at: g.versions.first().map(|v| v.at),
         ..step("proposed", "done")
     }];
-    let checking =
-        proposed && checked.is_none() && standing_project_lead(state, &g.project, now).is_some();
+    let checking = proposed && checked.is_none() && project_lead(state, &g.project, now).is_some();
     if let Some(c) = checked {
         out.push(Step {
             by: Some(who(&c.by)),
@@ -1243,7 +1238,7 @@ pub(super) fn page(
         }
     });
     let (between, decided_by_leads) = leads_asks(state, id);
-    let project_lead = standing_project_lead(state, &g.project, now);
+    let project_lead = project_lead(state, &g.project, now);
     let lead = lead_of(state, g, now);
     let followed = lead.as_ref().is_some_and(|l| !l.gone);
     let others = g.waits.iter().filter(|(_, w)| w.on != OPERATOR);

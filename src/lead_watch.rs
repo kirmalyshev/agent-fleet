@@ -255,7 +255,11 @@ async fn mend(host: &Arc<Host>, s: &State, root: &str) {
         Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
     };
     let now = Utc::now();
-    let (say, after) = missing(gone_leads(s, now), before.clone(), now);
+    let mut gone = gone_leads(s, now);
+    // What a crash took here and the return has not given up on is no lead to replace.
+    let coming = crate::host::still_coming(&host.cfg.data_dir);
+    gone.retain(|lead, _| !coming.contains(lead));
+    let (say, after) = missing(gone, before.clone(), now);
     if (anew || after != before)
         && let Err(err) = save(&file, &after)
     {

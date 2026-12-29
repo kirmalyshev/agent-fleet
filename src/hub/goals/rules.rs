@@ -405,8 +405,7 @@ fn read(
 /// `rules` with who leads the project now.
 fn answered(hub: &Shared, mut rules: Rules) -> Response {
     let hub = hub.lock().unwrap();
-    rules.project_lead =
-        super::standing_project_lead(&hub.state, &rules.project, chrono::Utc::now());
+    rules.project_lead = super::project_lead(&hub.state, &rules.project, chrono::Utc::now());
     axum::Json(rules).into_response()
 }
 

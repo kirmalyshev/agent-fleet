@@ -186,9 +186,8 @@ pub fn left_by(lead: &str, lost: &[Lost]) -> String {
     format!("{lead} is gone and still leads {}", each.join(", "))
 }
 
-/// Each gone lead still named for a project or an open goal, that the fleet does not bring
-/// back by itself: a handoff or a rename under way does, and so does the host of a `[leads]`
-/// slot that is not stopped.
+/// Each gone lead still named for a project or an open goal, by who ran its work last, that the
+/// fleet does not bring back by itself: the host of a `[leads]` slot that is not stopped does.
 pub fn gone_leads(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Lost>> {
     let projects = s
         .project_leads
@@ -202,12 +201,13 @@ pub fn gone_leads(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Vec<Lost>> 
         .filter_map(|(id, g)| Some((g.answers().lead()?, Lost::Goal(id.clone()))));
     let mut out = BTreeMap::<String, Vec<Lost>>::new();
     for (lead, lost) in projects.chain(goals) {
-        let lead = s.current(lead);
+        let lead = s.running_now(lead);
         let restarted = s.standing_leads.values().any(|slot| {
-            s.current(&slot.holder) == lead && !matches!(slot.phase(), LeadPhase::Stopped { .. })
+            s.running_now(&slot.holder) == lead
+                && !matches!(slot.phase(), LeadPhase::Stopped { .. })
         });
-        if !restarted && s.name_due(lead).is_none() {
-            out.entry(lead.into()).or_default().push(lost);
+        if !restarted {
+            out.entry(lead).or_default().push(lost);
         }
     }
     out

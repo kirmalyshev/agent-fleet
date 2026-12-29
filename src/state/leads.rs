@@ -923,6 +923,7 @@ impl State {
             );
             tells.push((new.to_string(), text));
         }
+        let was = was.map(|old| self.running_now(old));
         if let Some(old) = was.filter(|old| self.agent_gone(old, now).is_none()) {
             let new = now_led.unwrap_or("nobody");
             let text = format!("{by} named {new} to lead the project {project} in your place");
