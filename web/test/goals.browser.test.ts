@@ -483,6 +483,11 @@ for (const options of WIDTHS) {
         await tab.getByRole('button', {name: /^shop-app · 1 waits · nobody leads$/}).click();
         await map.getByRole('link', {name: /The app is in both/}).waitFor();
         await map.getByText('Nobody leads it').waitFor();
+        // A lead pressed with no goal here: the filter says so, with its way back.
+        await tab.getByRole('button', {name: /^storefront · /}).click();
+        await map.getByRole('button', {name: /^storefront-lead/}).click();
+        await tab.getByRole('button', {name: /^Clear/}).click();
+        await map.getByRole('link', {name: /Returns work.*/}).waitFor();
       } else {
         for (const {id} of board.goals!.rows) await map.locator(`a[href="#goals/${id}"]`).waitFor();
         await map.getByRole('button', {name: /^stock-lead/}).getByText('No goal').waitFor();
@@ -490,6 +495,17 @@ for (const options of WIDTHS) {
         await map.getByRole('button', {name: /^search-lead/}).click();
         await map.getByRole('link', {name: /typing mistake/}).waitFor();
         assert.equal(await map.getByRole('link', {name: /^The app is in both/}).count(), 0);
+        // One that leads a project and has no goal keeps the project, with its dashed line.
+        await tab.getByRole('textbox', {name: 'Filter'}).fill('');
+        await map.getByRole('button', {name: /^storefront-lead/}).click();
+        await map.getByRole('link', {name: /^storefront ?, led by storefront-lead/}).waitFor();
+        await map.getByRole('link', {name: /typing mistake/}).waitFor({state: 'detached'});
+        assert.equal(await map.locator('path[stroke-dasharray]').count(), 1);
+        // And one with no goal at all stays itself.
+        await tab.getByRole('textbox', {name: 'Filter'}).fill('');
+        await map.getByRole('button', {name: /^stock-lead/}).click();
+        await map.getByRole('link', {name: /^storefront ?, led by/}).waitFor({state: 'detached'});
+        await map.getByRole('button', {name: /^stock-lead/}).getByText('No goal').waitFor();
       }
     });
   });

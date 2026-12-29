@@ -41,8 +41,9 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
   // A phone shows one project at a time.
   const picked = goals.projects.find(p => p.name === wanted)?.name ?? goals.projects[0]?.name;
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)) && (!isMobile || r.project === picked));
-  const projects = goals.projects.filter(p => (isMobile ? p.name === picked : !filter.trim() || shown.some(r => r.project === p.name) || matches(filter, p.name)));
-  const idle = filter.trim() || isMobile ? [] : goals.byLead.flatMap(g => (g.lead && !g.goals.length ? [g.lead] : []));
+  // A project also stays by the name of its lead: a lead pressed filters by it.
+  const projects = goals.projects.filter(p => (isMobile ? p.name === picked : !filter.trim() || shown.some(r => r.project === p.name) || matches(filter, p.name, p.lead && short(p.lead.agent))));
+  const idle = isMobile ? [] : goals.byLead.flatMap(g => (g.lead && !g.goals.length && matches(filter, short(g.lead.agent)) ? [g.lead] : []));
   const m = width ? layout(projects, shown, idle, width, isMobile) : undefined;
   const on = (id: string) => ({onMouseEnter: () => setActive(id), onMouseLeave: () => setActive(undefined), onFocus: () => setActive(id), onBlur: () => setActive(undefined)});
   const place = (b: Box, id: string): CSSProperties => ({...BOX, left: b.x, top: b.y, width: b.w, height: b.h, ...(active === id && {borderColor: 'var(--color-text-primary)', borderWidth: 2})});
