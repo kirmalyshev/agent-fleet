@@ -328,6 +328,29 @@ fn saved_yes(hub: &Shared, slug: &str, mode: &str) -> bool {
     asks_in_log(hub).is_ok_and(|asks| save::last_is_yes(&asks, slug, mode))
 }
 
+/// The rows of who decides what for `slug`, as its agents on this computer are told them.
+/// `elsewhere`: it is worked on by another computer too, whose own settings are not known here,
+/// so nothing this computer's file alone hands over is shown as handed over.
+fn who_rows(
+    machine: &Path,
+    checkout: &Path,
+    on: bool,
+    elsewhere: bool,
+    lead_yes: &dyn Fn(&crate::decide::Row) -> bool,
+) -> Vec<Line> {
+    let mut said = crate::decide::said(Some(machine), Some(checkout), on);
+    if elsewhere && let Some(mine) = &mut said.machine {
+        mine.retain(|_, word| word.as_str() == Some("you"));
+    }
+    (crate::decide::answers(&said, lead_yes).rows())
+        .map(|(row, who, source)| Line {
+            decision: row.decision,
+            who: who.words(),
+            source: source.words(),
+        })
+        .collect()
+}
+
 /// What `slug`, checked out at `checkout`, merges by, as [`crate::merge::rules::modes`] reads it.
 /// `yes`: [`saved_yes`] of this repository, asked only where the answer matters.
 fn read(
@@ -336,6 +359,7 @@ fn read(
     slug: &str,
     checkout: &Path,
     yes: &dyn Fn(&str) -> bool,
+    rows: Vec<Line>,
 ) -> Result<Rules> {
     let modes = crate::merge::rules::modes(slug, checkout, machine)?;
     if let Some(e) = modes.unread {
@@ -355,13 +379,6 @@ fn read(
         .map(word)
         .filter(|a| !modes.own || yes(a));
     let (models, choices) = models(machine, checkout);
-    let rows = (crate::decide::rows().iter())
-        .map(|r| Line {
-            decision: r.decision,
-            who: r.who.words(),
-            source: r.source.words(),
-        })
-        .collect();
     Ok(Rules {
         project: project.into(),
         mode,
@@ -494,7 +511,14 @@ fn allow(
     if let Some(why) = runs_elsewhere(&slug, host.as_deref(), here, others) {
         bail!(why);
     }
-    let now = read(machine, project, &slug, &checkout, &|m| yes(&slug, m))?;
+    let now = read(
+        machine,
+        project,
+        &slug,
+        &checkout,
+        &|m| yes(&slug, m),
+        Vec::new(),
+    )?;
     let offered = [now.asked, now.mode.as_ref().map(|m| m.word)];
     if now.asked.is_none() || !offered.contains(&Some(mode)) {
         let modes = crate::merge::rules::modes(&slug, &checkout, machine)?;
@@ -567,7 +591,7 @@ pub(crate) async fn get_rules(
         return reject(r);
     }
     let shared_hub = hub.clone();
-    let (machine, written) = {
+    let (machine, written, others) = {
         let hub = hub.lock().unwrap();
         if let Some((at, rules)) = hub.rules_read.by_project.get(&q.project)
             && at.elapsed() < KEPT
@@ -576,7 +600,11 @@ pub(crate) async fn get_rules(
             drop(hub);
             return answered(&shared_hub, rules);
         }
-        (hub.machine_dir.clone(), hub.rules_read.written)
+        let others: Others = (hub.state.hosts.iter())
+            .filter(|(name, _)| !crate::hub::panes::is_here(&hub.local, name))
+            .map(|(name, h)| (name.clone(), h.repos.clone()))
+            .collect();
+        (hub.machine_dir.clone(), hub.rules_read.written, others)
     };
     let project = q.project.clone();
     let shared = hub.clone();
@@ -584,7 +612,14 @@ pub(crate) async fn get_rules(
         let dir = machine?;
         let (slug, checkout) = connected(&dir, &project)?;
         let yes = |mode: &str| saved_yes(&shared, &slug, mode);
-        Some(read(&dir, &project, &slug, &checkout, &yes))
+        let elsewhere =
+            (others.iter()).any(|(_, repos)| repos.iter().any(|r| r.eq_ignore_ascii_case(&slug)));
+        let on = crate::writers::WRITERS_ON;
+        let lead_yes = |row: &crate::decide::Row| {
+            asks_in_log(&shared).is_ok_and(|log| crate::decide::saved_lead(&log, &slug, row))
+        };
+        let rows = who_rows(&dir, &checkout, on, elsewhere, &lead_yes);
+        Some(read(&dir, &project, &slug, &checkout, &yes, rows))
     })
     .await;
     match read {
@@ -652,7 +687,8 @@ mod tests {
         let yours = format!("{yours}\n[repos]\n\"o/shop\" = {:?}\n", checkout);
         std::fs::write(dir.path().join("fleet.toml"), yours).unwrap();
         let (slug, co) = connected(dir.path(), "shop").unwrap();
-        read(dir.path(), "shop", &slug, &co, yes).unwrap()
+        let rows = who_rows(dir.path(), &co, false, false, &|_| false);
+        read(dir.path(), "shop", &slug, &co, yes, rows).unwrap()
     }
 
     #[test]
@@ -680,6 +716,50 @@ mod tests {
         let got = read_with("", "");
         assert_eq!((got.mode, got.asked, got.writes), (None, None, false));
         assert_eq!(got.rows.len(), crate::decide::rows().len());
+    }
+
+    #[test]
+    fn who_decides_is_the_default_branchs_word_and_only_the_persons_hands_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, co) = (dir.path().join("origin"), dir.path().join("co"));
+        std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        let theirs = "[decide]\nuser_sees = \"lead\"\ncode = \"you\"\n";
+        std::fs::write(origin.join(".agent-fleet/fleet.toml"), theirs).unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "rules"]);
+        git(dir.path(), &["clone", "-q", "origin", "co"]);
+        // What the working tree says counts for nothing.
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "[decide]\ndeploy = \"lead\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[decide]\ndeploy = \"lead\"\n",
+        )
+        .unwrap();
+        let said = |on, elsewhere, yes: bool| {
+            let rows = who_rows(dir.path(), &co, on, elsewhere, &|_| yes);
+            let of = |d: &str| rows.iter().find(|l| l.decision.starts_with(d)).unwrap();
+            ["What a user", "Deploy", "Code"].map(|d| (of(d).who, of(d).source))
+        };
+        let (you, lead) = ("You", "Goal lead");
+        assert_eq!(
+            said(true, false, false),
+            [
+                (you, "Default"),
+                (lead, "Your settings"),
+                (you, "Repository")
+            ]
+        );
+        assert_eq!(said(true, false, true)[0], (lead, "Repository"));
+        assert_eq!(said(true, true, false)[1], (you, "Default"));
+        assert_eq!(
+            said(false, false, true),
+            [(you, "Default"), (you, "Default"), (lead, "Default")]
+        );
     }
 
     #[test]
@@ -835,7 +915,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
             press(true).unwrap();
             press(true).unwrap();
-            let got = read(dir.path(), "shop", "o/shop", &co, &|_| false).unwrap();
+            let got = read(dir.path(), "shop", "o/shop", &co, &|_| false, Vec::new()).unwrap();
             assert_eq!((got.asked, got.mode.unwrap().word), (None, held));
         }
     }

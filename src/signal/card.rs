@@ -23,10 +23,10 @@ use steps::steps;
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-fn reason(root: bool) -> String {
+fn reason(root: bool, answers: &crate::decide::Answers) -> String {
     format!(
         "{REASON} A step that is not the operator's gets no card. {}",
-        crate::decide::whose_it_is(root)
+        crate::decide::whose_it_is(root, answers)
     )
 }
 
@@ -38,6 +38,7 @@ pub async fn hook(
     hub: Option<&str>,
     token_file: Option<&Path>,
     host: &str,
+    machine: Option<&Path>,
     input: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
@@ -62,9 +63,15 @@ pub async fn hook(
         let client = crate::client::Client::new(&url, token, paths.spool());
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
-        uncarded(&state, &agent, message, &steps, &turn).then(|| {
-            json!({ "decision": "block", "reason": reason(state.is_root(&agent)) }).to_string()
-        })
+        if !uncarded(&state, &agent, message, &steps, &turn) {
+            return None;
+        }
+        let repos = machine.map(crate::fleet_config::registered);
+        let repos = repos.and_then(Result::ok).unwrap_or_default();
+        let at = crate::broadcast::checkout_of(&state, &agent, &repos);
+        let answers = crate::decide::asked(&client, machine, at).await;
+        let reason = reason(state.is_root(&agent), &answers);
+        Some(json!({ "decision": "block", "reason": reason }).to_string())
     })
     .await
     .ok()?

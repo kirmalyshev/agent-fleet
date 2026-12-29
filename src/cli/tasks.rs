@@ -1163,13 +1163,25 @@ where
             if addressee.is_none() && (rule.is_none() || why.is_none()) {
                 bail!("{}", without_rule(std::env::args().skip(1)));
             }
-            let leads = rule.as_deref().and_then(crate::decide::leads_row);
-            if let Some(row) = leads.filter(|_| addressee.is_none()) {
-                bail!(
-                    "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
-                    row.decision,
-                    row.who.words().to_lowercase()
-                );
+            if let Some(rule) = rule.as_deref().filter(|_| addressee.is_none()) {
+                // With no state the repository is not known: nothing is handed over.
+                let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+                let repos = machine.as_deref().map(crate::fleet_config::registered);
+                let repos = repos.and_then(Result::ok).unwrap_or_default();
+                let me = match &state {
+                    Ok(_) => Some(ctx.me().await?.id),
+                    Err(_) => None,
+                };
+                let at = state.as_ref().ok().zip(me.as_deref());
+                let at = at.and_then(|(s, me)| crate::broadcast::checkout_of(s, me, &repos));
+                let answers = crate::decide::asked(&ctx.client()?, machine.as_deref(), at).await;
+                if let Some(row) = answers.leads_row(rule) {
+                    bail!(
+                        "nothing was raised: \"{}\" is the {}'s to decide, not the operator's. Decide it, or ask the coordinator: agent-fleet tell coordinator ASK <ref> \"<question>\"",
+                        row.decision,
+                        crate::decide::Who::GoalLead.words().to_lowercase()
+                    );
+                }
             }
             let length = question.chars().count();
             if length > hub::MAX_ASK_QUESTION {

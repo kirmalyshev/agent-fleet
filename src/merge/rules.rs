@@ -151,8 +151,12 @@ pub(crate) fn modes(repo: &str, checkout: &Path, machine: &Path) -> anyhow::Resu
     })
 }
 
-/// `[decide]` is read and nothing acts on it yet (#2823): who sets it is told so.
+/// Until the release turns it on (#2823), `[decide]` is read and nothing acts on it: who sets
+/// it is told so.
 fn decide_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+    if crate::writers::WRITERS_ON {
+        return Vec::new();
+    }
     let sets = |src: String| {
         src.parse::<toml::Table>()
             .is_ok_and(|t| t.contains_key("decide"))

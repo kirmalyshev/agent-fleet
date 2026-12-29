@@ -235,7 +235,7 @@ async fn the_hook_is_silent_on_a_retry_a_subagent_and_other_events() {
     ] {
         let mut v = stop.clone();
         v[key] = value;
-        let got = hook(&paths, None, None, "h", &v.to_string(), |_| {
+        let got = hook(&paths, None, None, "h", None, &v.to_string(), |_| {
             panic!("{key}: nothing is looked up")
         })
         .await;

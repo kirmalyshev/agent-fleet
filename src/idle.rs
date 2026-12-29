@@ -673,6 +673,13 @@ pub(crate) async fn tell_whose(host: &Host, state: &State, told: &mut HashSet<St
         if told.contains(&id) {
             continue;
         }
+        let mut msg = msg;
+        let machine = host.cfg.config_dir.as_deref();
+        let repos = machine.map(crate::fleet_config::registered);
+        let repos = repos.and_then(Result::ok).unwrap_or_default();
+        let at = crate::broadcast::checkout_of(state, &msg.to, &repos);
+        let answers = crate::decide::asked(&host.client, machine, at).await;
+        msg.text = crate::decide::whose_it_is(state.is_root(&msg.to), &answers);
         let mut env = host.presence(Known::MsgSent(msg));
         env.id.clone_from(&id);
         if host.publish(env).await {
@@ -705,7 +712,8 @@ fn whose_unsaid(s: &State, prefix: &str) -> Vec<(String, MsgSent)> {
                     to: id.clone(),
                     kind: TellKind::Card.wire().into(),
                     reference: "who-decides".into(),
-                    text: crate::decide::whose_it_is(s.is_root(id)),
+                    // `tell_whose` words it for the agent's repository.
+                    text: String::new(),
                     closes: Vec::new(),
                     group: None,
                 },

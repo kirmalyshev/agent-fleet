@@ -7,7 +7,6 @@
 //! index are not touched, so no `pre-commit` hook runs. The push runs the repository's
 //! `pre-push` hook as any push does.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -25,7 +24,7 @@ use super::super::super::{
 };
 use super::{Others, connected, runs_elsewhere, with_mode};
 use crate::event::{
-    Actor, ActorKind, AskAnswered, AskRaised, Body, COORDINATOR, Envelope, Event, Known, MsgSent,
+    Actor, ActorKind, AskAnswered, AskRaised, COORDINATOR, Envelope, Event, Known, MsgSent,
 };
 use crate::fleet_config::{FleetConfig, MergeMode};
 use crate::state::AskState;
@@ -39,7 +38,7 @@ const LIMIT: Duration = Duration::from_secs(300);
 
 const BRANCH: &str = "agent-fleet/merge-mode";
 const FILE: &str = ".agent-fleet/fleet.toml";
-const RULE: &str = "merge approval";
+const RULE: &str = crate::decide::PRESS_RULE;
 
 pub(crate) use crate::forge::BranchPull as Pull;
 
@@ -533,25 +532,9 @@ pub(super) fn last_is_yes(asks: &[Event], slug: &str, mode: &str) -> bool {
         format!("Change how {slug} merges to "),
     );
     let keep = kept(slug);
-    let mut presses = HashMap::new();
-    let mut last = false;
-    for e in asks {
-        let Body::Known(body) = &e.body else { continue };
-        match body {
-            Known::AskRaised(a) if a.rule.as_deref() == Some(RULE) => {
-                if a.question.starts_with(&save) || a.question.starts_with(&keep) {
-                    presses.insert(e.id.as_str(), a.question.starts_with(&yes));
-                }
-            }
-            Known::AskAnswered(a) if e.actor == board_operator() => {
-                if let Some(is_yes) = e.re.as_deref().and_then(|re| presses.get(re)) {
-                    last = *is_yes && a.approve;
-                }
-            }
-            _ => {}
-        }
-    }
-    last
+    crate::decide::newest_press_is_yes(asks, |q| {
+        (q.starts_with(&save) || q.starts_with(&keep)).then(|| q.starts_with(&yes))
+    })
 }
 
 /// A press on the Rules page: a question of rule "merge approval" with the person's answer to

@@ -69,6 +69,18 @@ pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> 
         .map(|(repo, _)| repo.clone())
 }
 
+/// [`repo_of`] the agent with its connected checkout.
+pub(crate) fn checkout_of<'a>(
+    s: &State,
+    agent: &str,
+    checkouts: &'a Checkouts,
+) -> Option<(&'a str, &'a Path)> {
+    let repo = repo_of(s, agent, checkouts)?;
+    (checkouts.iter())
+        .find(|(slug, _)| slug.eq_ignore_ascii_case(&repo))
+        .map(|(slug, dir)| (slug.as_str(), dir.as_path()))
+}
+
 /// The root coordinator, which serves every repository and so may stand in none (#1828).
 fn serves_all(s: &State, agent: &str) -> bool {
     s.roles

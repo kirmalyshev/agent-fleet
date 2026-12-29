@@ -412,9 +412,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let var = |k: &str| std::env::var(k).ok();
                     // A `Stop` with a question and no card is refused: the turn goes on, so no
                     // `turn_end` is written for it.
-                    if let Some(out) =
-                        signal::card_hook(paths, hub, token, &host, &input, var).await
-                    {
+                    let machine = fleet_config::machine_dir(&cli.instance);
+                    let card = signal::card_hook(
+                        paths,
+                        hub,
+                        token,
+                        &host,
+                        machine.as_deref(),
+                        &input,
+                        var,
+                    );
+                    if let Some(out) = card.await {
                         let _ = std::io::Write::write_all(
                             &mut std::io::stdout().lock(),
                             format!("{out}\n").as_bytes(),
