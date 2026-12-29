@@ -34,6 +34,7 @@ use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
+use crate::event::{Body, Known};
 use crate::fleet_config::FleetConfig;
 use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
@@ -43,6 +44,7 @@ use crate::program::start::Coordinator;
 use crate::program::start::claude_setup;
 use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
+use crate::store::Store;
 use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
 
 /// What a person gives on the command line in place of an answer.
@@ -166,19 +168,53 @@ pub(super) async fn state(ctx: &Ctx) -> Option<State> {
     }
 }
 
-/// How long `--remove` gives the host to say the coordinator it closed down.
+/// How long `--remove` gives the host to say the coordinator it closes down, all asking included.
 const SAID_DOWN: Duration = Duration::from_secs(5);
 
-/// Waits until the hub no longer has the coordinator in `pane`: the multiplexer tells the host of
-/// a closed pane only a moment later, and a host ended before that never says it (#1901). No wait
-/// where no hub answers, and none past [`SAID_DOWN`], however slow the hub is.
-async fn until_said_down(ctx: &Ctx, pane: &str) {
-    let gone = async {
-        while state(ctx).await.is_some_and(|s| s.coordinator_in(pane)) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+/// The `agent.down` a host has yet to write of the coordinator.
+struct Down {
+    agent: String,
+    /// The hub's newest event while the agent was up: its down comes after it.
+    after: Option<String>,
+    /// What is left of [`SAID_DOWN`].
+    left: Duration,
+}
+
+/// What to wait for once `pane` is closed; `None` where no hub answers with the coordinator in it.
+async fn down_to_come(ctx: &Ctx, pane: &str) -> Option<Down> {
+    let asked = tokio::time::Instant::now();
+    let state = tokio::time::timeout(SAID_DOWN, state(ctx)).await.ok()??;
+    let agent = state.coordinator().filter(|_| state.coordinator_in(pane))?;
+    Some(Down {
+        agent: agent.to_string(),
+        after: state.last.clone(),
+        left: SAID_DOWN.saturating_sub(asked.elapsed()),
+    })
+}
+
+/// Waits until the host's `agent.down` is in the hub and in the local copy, which `ps` reads once
+/// the hub is gone. The multiplexer tells the host of a closed pane only a moment later, and a
+/// host ended before that never says it (#1901). Nothing is written here: the host takes the
+/// hub's events into the copy. Gives up without a word, at the latest after `down.left`.
+async fn until_said_down(ctx: &Ctx, down: Down) {
+    let pause = || tokio::time::sleep(Duration::from_millis(100));
+    let said = async {
+        while state(ctx).await?.agents.contains_key(&down.agent) {
+            pause().await;
         }
+        let client = ctx.client().ok()?;
+        let after = down.after.as_deref();
+        let downs = client.events_of(&["agent.down"], after).await.ok()?;
+        let event = downs.iter().find(
+            |e| matches!(&e.body, Body::Known(Known::AgentDown(d)) if d.agent == down.agent),
+        )?;
+        let copy = Store::open_readonly(&ctx.paths.replica()).ok()?;
+        while !copy.contains(&event.id).ok()? {
+            pause().await;
+        }
+        Some(())
     };
-    let _ = tokio::time::timeout(SAID_DOWN, gone).await;
+    let _ = tokio::time::timeout(down.left, said).await;
 }
 
 /// The panes `setup` works in, and its record of them.
@@ -3067,7 +3103,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     }
     let _moving = removing(&ctx.paths.dir)?;
     // The coordinator first and the hub last: each can still report its end. The coordinator's is
-    // said by the host, which hears of the close a moment later, so it is waited for (#1901).
+    // said by the host, which hears of the close a moment later, so it is waited for, there and in
+    // the local copy (#1901).
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
         Role::Coordinator => 0,
@@ -3088,6 +3125,14 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                             "the {name} takes a while to end: waiting up to a minute"
                         )));
                     };
+                    // Asked before the close: what the host says of it comes after this.
+                    let down = match pane.role == Role::Coordinator
+                        && (host.is_some_and(Proven::alive)
+                            || host_runs(&ctx.paths.dir).unwrap_or(false))
+                    {
+                        true => down_to_come(&ctx, &pane.pane).await,
+                        false => None,
+                    };
                     if let Err(e) = close(mux, pane, slow).await {
                         // Agents' worktrees stand grouped under the coordinator's workspace.
                         if !format!("{e:#}").contains("confirmation_required") {
@@ -3103,11 +3148,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                     }
                     closed = true;
                     say(good(format!("closed the {name}'s pane")));
-                    if pane.role == Role::Coordinator
-                        && (host.is_some_and(Proven::alive)
-                            || host_runs(&ctx.paths.dir).unwrap_or(false))
-                    {
-                        until_said_down(&ctx, &pane.pane).await;
+                    if let Some(down) = down {
+                        until_said_down(&ctx, down).await;
                     }
                 }
             }
