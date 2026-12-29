@@ -23,7 +23,7 @@ use serde::Deserialize;
 use super::super::super::{
     PRESS_REF, Scope, Shared, board_operator, checked, error, operator_only, reject,
 };
-use super::{Others, connected, runs_elsewhere, with_mode};
+use super::{Others, asks_in_log, connected, runs_elsewhere, with_mode};
 use crate::decide::{Row, Who};
 use crate::event::Level;
 use crate::event::{
@@ -99,9 +99,14 @@ impl Change<'_> {
     fn told(&self, slug: &str) -> String {
         match self {
             Self::Mode(mode) => format!("{slug} merges by \"{}\"", label(mode)),
+            // Not yet where it was taken back: the merge puts it into the file.
             Self::Decide(row, who) => format!(
-                "in {slug}, \"{}\" is decided by \"{}\"",
+                "in {slug}, \"{}\" is {} by \"{}\"",
                 row.decision,
+                match who {
+                    Who::Person => "to be decided",
+                    Who::GoalLead => "decided",
+                },
                 who.words()
             ),
         }
@@ -577,23 +582,72 @@ fn record(
         "{} {url} at {head}. Saved on the board's Rules page.",
         change.saved(slug)
     );
+    // A row taken back is not in force until the merge: the way that is open is said, to the
+    // one the press tells and to every other lead of the repository.
+    let back = matches!(change, Change::Decide(_, Who::Person));
+    let open = match back {
+        true => format!(
+            " From now on ask them about it; until {url} is merged, with --rule \"my lead \
+             cannot decide this\"."
+        ),
+        false => String::new(),
+    };
     let text = format!(
-        "The person opened {url} with Save on the board's Rules page: {}. Their yes to that \
-         setting is recorded at {head}. Its checks and a reader are still owed: carry it to \
-         the merge.",
+        "The person opened {url} with Save on the board's Rules page: {}.{open} Their yes to \
+         that setting is recorded at {head}. Its checks and a reader are still owed: carry it \
+         to the merge.",
         change.told(slug)
     );
-    let pull = Some((url, number));
-    pressed(hub, project, slug, pull, question, true, press, text)?;
-    if matches!(change, Change::Decide(_, Who::Person)) {
-        let text = format!(
-            "The person took a row back with Save on the board's Rules page: {}. Ask them \
-             about it from now on; {url} puts that into the repository once merged.",
+    let also = back.then(|| {
+        let said = format!(
+            "The person took a row back with Save on the board's Rules page: {}.{open}",
             change.told(slug)
         );
-        tell_leads(hub, project, slug, press, &text)?;
-    }
+        (other_leads(hub, project, slug), said)
+    });
+    let pull = Some((url, number));
+    pressed(hub, project, slug, pull, question, true, press, text, also)?;
     Ok(true)
+}
+
+/// The default branch and its commit, where the file there says `change` already and only the
+/// person's yes puts it in force: a row of theirs given to the goal lead. Read as a Save reads
+/// it, freshly fetched.
+fn said_already(d: &Deadline, checkout: &Path, change: Change) -> Result<Option<(String, String)>> {
+    if !matches!(change, Change::Decide(row, Who::GoalLead) if row.who == Who::Person) {
+        return Ok(None);
+    }
+    let base = base(d, checkout)?;
+    let said = base.file.as_ref().and_then(|(_, text)| {
+        let t = text.parse::<toml::Table>().ok()?;
+        t.get(change.table())?
+            .get(change.key())?
+            .as_str()
+            .map(String::from)
+    });
+    Ok((said.as_deref() == Some(change.value())).then_some((base.branch, base.commit)))
+}
+
+/// The person's yes to what the file on `branch` says at `commit`: no pull request, so no
+/// checks and no merge are owed.
+fn record_said(
+    hub: &mut super::super::super::Hub,
+    project: &str,
+    slug: &str,
+    change: Change,
+    (branch, commit): (&str, &str),
+    press: &str,
+) -> Result<()> {
+    let question = format!(
+        "{} {FILE} on {branch} at {commit}. Saved on the board's Rules page.",
+        change.saved(slug)
+    );
+    let text = format!(
+        "The person said yes on the board's Rules page to what {slug}'s file on {branch} says \
+         already: {}.",
+        change.told(slug)
+    );
+    pressed(hub, project, slug, None, question, true, press, text, None)
 }
 
 /// Who hears of a press on the Rules page: the project lead, else the coordinator.
@@ -607,15 +661,9 @@ fn hears(
         .unwrap_or_else(|| COORDINATOR.to_string())
 }
 
-/// `text` to each standing lead that works on `slug`, besides the one [`hears`]: one told
-/// earlier that the row is a lead's would go on deciding it.
-fn tell_leads(
-    hub: &mut super::super::super::Hub,
-    project: &str,
-    slug: &str,
-    press: &str,
-    text: &str,
-) -> Result<()> {
+/// Each standing lead that works on `slug`, besides the one [`hears`]: one told earlier that
+/// a row is a lead's would go on deciding it.
+fn other_leads(hub: &super::super::super::Hub, project: &str, slug: &str) -> Vec<String> {
     let now = chrono::Utc::now();
     let repos = (hub.machine_dir.as_deref()).map(crate::fleet_config::registered);
     let repos = repos.and_then(Result::ok).unwrap_or_default();
@@ -629,7 +677,7 @@ fn tell_leads(
                 .is_some_and(|r| r.eq_ignore_ascii_case(slug)),
         }
     };
-    let leads: Vec<String> = (state.roles.iter())
+    (state.roles.iter())
         .filter(|(id, role)| {
             role.level != Level::Implementer
                 && **id != told
@@ -638,23 +686,7 @@ fn tell_leads(
                 && works_here(id, role.level)
         })
         .map(|(id, _)| id.clone())
-        .collect();
-    let events = (leads.into_iter())
-        .map(|to| {
-            let tell = Known::MsgSent(MsgSent {
-                to,
-                kind: "FYI".into(),
-                reference: format!("{PRESS_REF}{press}"),
-                text: text.to_string(),
-                closes: Vec::new(),
-                group: None,
-            });
-            checked(Envelope::new(board_operator(), project, tell))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow!("{e:?}"))?;
-    hub.append_all(events).map_err(|e| anyhow!("{e:?}"))?;
-    Ok(())
+        .collect()
 }
 
 /// How the question of each press begins. [`last_is_yes`] reads the log back by these.
@@ -685,7 +717,9 @@ pub(super) fn keep(
         label(mode)
     );
     let press = crate::event::new_id();
-    pressed(hub, project, slug, None, question, false, &press, text)
+    pressed(
+        hub, project, slug, None, question, false, &press, text, None,
+    )
 }
 
 /// Whether the newest of the person's presses for `slug` in `asks`, the log's questions and
@@ -713,6 +747,7 @@ fn pressed(
     approve: bool,
     press: &str,
     text: String,
+    also: Option<(Vec<String>, String)>,
 ) -> Result<()> {
     let now = chrono::Utc::now();
     let host = Actor {
@@ -764,8 +799,22 @@ fn pressed(
     };
     let mut answered = envelope(board_operator(), Known::AskAnswered(answered));
     answered.re = Some(raised.id.clone());
+    let more = also.into_iter().flat_map(|(leads, text)| {
+        leads.into_iter().map(move |to| {
+            Known::MsgSent(MsgSent {
+                to,
+                kind: "FYI".into(),
+                reference: format!("{PRESS_REF}{press}"),
+                text: text.clone(),
+                closes: Vec::new(),
+                group: None,
+            })
+        })
+    });
+    let more = more.map(|tell| envelope(board_operator(), tell));
     let events = [raised, tell, answered]
         .into_iter()
+        .chain(more)
         .map(checked)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("{e:?}"))?;
@@ -812,7 +861,7 @@ fn change_of<'a>(saved: &'a Saved, machine: &Path) -> Result<Change<'a>> {
                 _ => bail!("{who} is neither you nor lead"),
             };
             let mine = crate::decide::said(Some(machine), None, true).machine;
-            let kept = mine.context("your settings do not read")?;
+            let kept = mine.context("your settings file cannot be read")?;
             // On a row of the person's, a word nobody reads keeps it theirs too.
             let keeps = kept.get(key).is_some_and(|w| {
                 let said = w.as_str();
@@ -876,6 +925,22 @@ pub(crate) async fn post_save(
                 behind.join(", ")
             );
         }
+        let d = Deadline(Instant::now() + LIMIT);
+        if let Some((branch, commit)) = said_already(&d, &checkout, change)? {
+            // Said once: a second press after it has nothing to add.
+            let yes = asks_in_log(&shared).is_ok_and(|log| match change {
+                Change::Decide(row, _) => crate::decide::saved_lead(&log, &slug, row),
+                Change::Mode(_) => false,
+            });
+            let mut hub = shared.lock().unwrap();
+            if !yes {
+                let press = crate::event::new_id();
+                let at = (branch.as_str(), commit.as_str());
+                record_said(&mut hub, &b.project, &slug, change, at, &press)?;
+            }
+            hub.rules_read.forget(&b.project);
+            return Ok(());
+        }
         let gh = crate::forge::program();
         let server: Box<dyn Server> = match crate::forge::writes_to(&slug, &gh) {
             Ok(remote) => Box::new(Other(remote, runtime)),
@@ -887,7 +952,6 @@ pub(crate) async fn post_save(
                 })
             }
         };
-        let d = Deadline(Instant::now() + LIMIT);
         let made = pull_request(
             &d,
             server.as_ref(),

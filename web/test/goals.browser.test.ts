@@ -634,6 +634,7 @@ for (const options of WIDTHS) {
         return sent.length === 1 ? route.fulfill({status: 409, json: {error: 'the repository’s file on main says that already'}}) : route.fulfill({json: {}});
       });
       await tab.evaluate(() => void (location.hash = 'goals/rules/storefront'));
+      await tab.getByText('Default: neither your settings nor the repository’s own rules say otherwise.').waitFor();
       const change = tab.getByRole('button', {name: 'Change', exact: true});
       await change.click();
       assert.equal(await change.count(), 1);

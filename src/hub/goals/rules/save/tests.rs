@@ -519,4 +519,57 @@ fn a_row_taken_back_is_told_to_every_standing_lead_of_the_repository() {
     heard.sort();
     // No project lead: the coordinator's tell is the press's own.
     assert_eq!(heard, ["agent:h/s/lead", COORDINATOR]);
+    // The press tells both the way that is open until the merge.
+    let open = "until https://example.com/o/shop/pull/7 is merged, with --rule \"my lead cannot \
+                decide this\"";
+    for mail in h.state.mail.values() {
+        let text = &mail.msg.text;
+        assert!(
+            text.contains(open) && text.contains("to be decided by \"You\""),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_yes_to_what_the_file_says_already_needs_no_pull_request() {
+    let theirs = "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n\
+                  [decide]\nuser_sees = \"lead\"\ncode = \"lead\"\n";
+    let f = Fleet::new(Some(theirs));
+    let d = Deadline(Instant::now() + LIMIT);
+    let co = f.checkout();
+    let lead = |key| Change::Decide(row(key), Who::GoalLead);
+    // Another key, a row that is a lead's anyway and "You" are no such yes.
+    for change in [
+        lead("deploy"),
+        lead("code"),
+        Change::Decide(row("user_sees"), Who::Person),
+        Change::Mode("leads"),
+    ] {
+        assert_eq!(said_already(&d, &co, change).unwrap(), None, "{change:?}");
+    }
+    let (branch, commit) = said_already(&d, &co, lead("user_sees")).unwrap().unwrap();
+    assert_eq!(branch, "main");
+    assert_eq!(f.origin(&["rev-parse", "main"]).trim(), commit);
+
+    let mut h = Hub::new(Store::memory().unwrap()).unwrap();
+    let who = |h: &Hub| {
+        let types = ["ask.raised", "ask.answered"];
+        let log = h.store.of_types(&types, 0, "", usize::MAX).unwrap();
+        let log: Vec<_> = log.into_iter().map(|(_, e)| e).collect();
+        let said = crate::decide::said(Some(f.dir.path()), Some(&co), true);
+        let answers = crate::decide::answers(&said, &|r| crate::decide::saved_lead(&log, SLUG, r));
+        answers.leads_row("product choice").is_some()
+    };
+    assert!(!who(&h));
+    let at = (branch.as_str(), commit.as_str());
+    record_said(&mut h, "shop", SLUG, lead("user_sees"), at, "p1").unwrap();
+    assert!(who(&h));
+    let asks: Vec<_> = h.state.asks.values().collect();
+    let [AskState::Answered(a)] = asks.as_slice() else {
+        panic!("{asks:?}");
+    };
+    assert!(a.approve && a.ask.reference.is_none());
+    assert!(a.ask.question.contains(&commit), "{}", a.ask.question);
+    assert_eq!(f.origin(&["branch", "--list", "agent-fleet/*"]), "");
 }

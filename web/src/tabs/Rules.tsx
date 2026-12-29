@@ -245,7 +245,9 @@ function Who({rules, token}: {rules: Rules; token: string}) {
           <Table idKey="id" data={lines} columns={columns} verticalAlign="top" />
         </Card>
       )}
-      <Text type="supporting" color="secondary" display="block">Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.</Text>
+      <Text type="supporting" color="secondary" display="block">
+        {rules.writes ? 'Default: neither your settings nor the repository’s own rules say otherwise.' : 'Default: this holds unless the repository’s own rules say otherwise. This page does not read those rules.'}
+      </Text>
     </VStack>
   );
 }
