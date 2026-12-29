@@ -10,7 +10,7 @@ use crate::cli::goals::{connected_repos, goal_id, projects, too_long, writers_pr
 use crate::cli::{Cmd, ProposalCmd};
 use crate::decide;
 use crate::event::{
-    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, ProjectLead,
+    Actor, ActorKind, Envelope, GoalChecked, GoalLinked, Known, LinkRole, MsgSent, ProjectLead,
     ProjectOrdered, ProposalAccepted, ProposalDeclined, ProposalEnded, ProposalMade, TaskLinked,
 };
 use crate::state::{
@@ -126,8 +126,31 @@ pub(crate) async fn project_lead(
         Some(lead) => format!("{lead} leads {project}"),
         None => format!("nobody leads {project}"),
     };
-    send(ctx, Envelope::new(me, project, Known::ProjectLead(body))).await?;
+    let was = state.project_lead(project);
+    let tells = state.lead_tells(
+        project,
+        was.as_deref(),
+        body.lead.as_deref(),
+        "the coordinator",
+        now,
+    );
+    send(
+        ctx,
+        Envelope::new(me.clone(), project, Known::ProjectLead(body)),
+    )
+    .await?;
     println!("lead.project: {said}");
+    for (to, text) in tells.into_iter().filter(|(to, _)| *to != me.id) {
+        let tell = Known::MsgSent(MsgSent {
+            to,
+            kind: "FYI".into(),
+            reference: project.into(),
+            text,
+            closes: Vec::new(),
+            group: None,
+        });
+        send(ctx, Envelope::new(me.clone(), project, tell)).await?;
+    }
     Ok(())
 }
 

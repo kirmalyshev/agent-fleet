@@ -905,6 +905,32 @@ impl State {
         Ok(())
     }
 
+    /// Whom to tell that `by` ("the operator", "the coordinator") changes who leads `project`
+    /// from `was` to `now_led`, and in what words.
+    pub(crate) fn lead_tells(
+        &self,
+        project: &str,
+        was: Option<&str>,
+        now_led: Option<&str>,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String)> {
+        let mut tells = Vec::new();
+        if let Some(new) = now_led {
+            let text = format!(
+                "{by} named you to lead the project {project}: its leads' questions come to \
+                 you, and you check its new goals before the operator's yes"
+            );
+            tells.push((new.to_string(), text));
+        }
+        if let Some(old) = was.filter(|old| self.agent_gone(old, now).is_none()) {
+            let new = now_led.unwrap_or("nobody");
+            let text = format!("{by} named {new} to lead the project {project} in your place");
+            tells.push((old.to_string(), text));
+        }
+        tells
+    }
+
     /// The fold of the events only the leads read. `fold_one` calls it for these variants only;
     /// only the host a set or a slot is of may write them.
     pub(super) fn fold_leads(&mut self, e: &Event, k: &Known) {

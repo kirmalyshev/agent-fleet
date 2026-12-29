@@ -403,7 +403,8 @@ impl Hub {
     fn press_once(&mut self, p: &GoalPress, now: DateTime<Utc>) -> Result<Value, Refused> {
         match &p.action {
             Action::Lead { project, lead } => {
-                return self.press_lead(project, lead.as_deref(), now, crate::writers::WRITERS_ON);
+                let on = crate::writers::WRITERS_ON;
+                return self.press_lead(project, lead.as_deref(), &p.press, now, on);
             }
             Action::Order { projects } => {
                 return self.press_order(projects, now, crate::writers::WRITERS_ON);
@@ -925,6 +926,7 @@ impl Hub {
         &mut self,
         project: &str,
         lead: Option<&str>,
+        press: &str,
         now: DateTime<Utc>,
         on: bool,
     ) -> Result<Value, Refused> {
@@ -938,20 +940,41 @@ impl Hub {
             return Err(conflict("the hub has no such project"));
         }
         let lead = lead.map(|l| self.state.running_now(l));
+        let was = self.state.project_lead(project);
+        // Before the checks: a window saved as it opened changes nothing, whoever it names.
+        if was == lead {
+            return Ok(json!({ "now": now }));
+        }
         if let Some(lead) = &lead {
             (self.state.refuses_project_lead(lead, now)).map_err(|why| conflict(&why))?;
         }
-        if self.state.project_lead(project) != lead {
-            let named = Known::ProjectLead(crate::event::ProjectLead {
-                project: project.into(),
-                lead,
-            });
-            self.append_all(vec![checked(event(project, now, named, None))?])?;
+        let tells = self.state.lead_tells(
+            project,
+            was.as_deref(),
+            lead.as_deref(),
+            "the operator",
+            now,
+        );
+        let named = Known::ProjectLead(crate::event::ProjectLead {
+            project: project.into(),
+            lead,
+        });
+        let mut events = vec![checked(event(project, now, named, None))?];
+        let mut to = Vec::new();
+        for (agent, text) in tells {
+            events.push(checked(event(
+                project,
+                now,
+                fyi(agent.clone(), press, text),
+                None,
+            ))?);
+            to.push(agent);
         }
-        Ok(json!({ "now": now }))
+        self.append_all(events)?;
+        Ok(told(now, to))
     }
 
-    /// Writes `project.ordered` as the person, as few as make the order the window showed.
+    /// Writes `project.ordered` as the person, so that the order the window showed holds.
     fn press_order(
         &mut self,
         wanted: &[String],
@@ -970,12 +993,12 @@ impl Hub {
             return Err(conflict("the projects changed; look again"));
         }
         let mut events = Vec::new();
-        for project in self.state.project_moves(&page, wanted) {
+        for project in self.state.project_moves(wanted) {
             let last = Known::ProjectOrdered(crate::event::ProjectOrdered {
                 project: project.clone(),
                 before: None,
             });
-            events.push(checked(event(&project, now, last, None))?);
+            events.push(checked(event(project, now, last, None))?);
         }
         if !events.is_empty() {
             self.append_all(events)?;

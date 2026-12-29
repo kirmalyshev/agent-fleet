@@ -34,6 +34,16 @@ fn says(h: &mut Hub, agent: &str, body: Known) -> String {
     id
 }
 
+fn says_of(h: &mut Hub, agent: &str, task: &str, body: Known) {
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: agent.into(),
+    };
+    let mut e = Envelope::new(actor, "project:p", body).task(task);
+    e.ts = now();
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
 /// What a lead says of `goal:a`.
 fn lead_says(h: &mut Hub, body: Known) -> String {
     says(h, LEAD, body)
@@ -986,56 +996,122 @@ fn persons(h: &Hub) -> Vec<String> {
 fn the_person_names_who_leads_a_project_and_nobody_again() {
     let mut h = hub();
     proposed_goal(&mut h);
-    let off = h.press_lead("project:p", Some(LEAD), now(), false);
+    let off = h.press_lead("project:p", Some(LEAD), "p0", now(), false);
     assert_eq!(why(off), "this release does not write that yet");
     for (project, lead, refused) in [
         ("project:p", "agent:h/s/worker", "has no lead's role"),
         ("project:p", "agent:h/s/ghost", "the hub knows no agent"),
         ("other", LEAD, "the hub has no such project"),
     ] {
-        let got = why(h.press_lead(project, Some(lead), now(), true));
+        let got = why(h.press_lead(project, Some(lead), "p0", now(), true));
         assert!(got.contains(refused), "{got}");
     }
     assert!(persons(&h).is_empty(), "a refused press writes nothing");
-    h.press_lead("project:p", Some(LEAD), now(), true).unwrap();
+    let got = h.press_lead("project:p", Some(LEAD), "p1", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([LEAD]));
     assert_eq!(h.state.project_lead("project:p").as_deref(), Some(LEAD));
-    h.press_lead("project:p", Some(LEAD), now(), true).unwrap();
+    h.press_lead("project:p", Some(LEAD), "p2", now(), true)
+        .unwrap();
     assert_eq!(persons(&h).len(), 1, "it is so already");
-    h.press_lead("project:p", None, now(), true).unwrap();
+    let other = "agent:h/s/idle";
+    let got = h.press_lead("project:p", Some(other), "p3", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([other, LEAD]));
+    let got = h.press_lead("project:p", None, "p4", now(), true);
+    assert_eq!(got.unwrap()["told"], json!([other]));
     assert_eq!(h.state.project_lead("project:p"), None);
-    assert_eq!(persons(&h).len(), 2);
+    assert_eq!(persons(&h).len(), 3);
+    let heard = |press: &str| {
+        let mail = h.state.mail.values();
+        mail.filter(|m| m.msg.reference == format!("{PRESS_REF}{press}"))
+            .map(|m| (m.msg.kind.clone(), m.msg.to.clone(), m.msg.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let named = heard("p1");
+    assert_eq!(
+        (named[0].0.as_str(), named[0].1.as_str()),
+        ("FYI", LEAD),
+        "{named:?}"
+    );
+    assert_eq!(
+        named[0].2,
+        "the operator named you to lead the project project:p: its leads' questions come to \
+         you, and you check its new goals before the operator's yes"
+    );
+    let replaced = heard("p4");
+    assert_eq!(
+        replaced[0].2,
+        "the operator named nobody to lead the project project:p in your place"
+    );
+}
+
+/// Saved as the window opened, on a lead who is gone: nothing to refuse.
+#[test]
+fn a_gone_lead_saved_unchanged_is_not_refused() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    let gone = "agent:h/s/ghost";
+    (h.state.project_leads).insert("project:p".into(), gone.into());
+    h.press_lead("project:p", Some(gone), "p1", now(), true)
+        .unwrap();
+    assert!(persons(&h).is_empty());
+    let got = h.press_lead("project:p", None, "p2", now(), true).unwrap();
+    assert_eq!(got["told"], json!([]), "the one gone hears nothing");
 }
 
 #[test]
-fn the_persons_order_of_projects_is_written_as_few_moves_as_make_it() {
+fn a_saved_order_of_projects_holds_in_the_queue_whatever_the_rows_do() {
     let mut h = hub();
-    for project in ["a", "b", "c"] {
+    for p in ["a", "b", "c"] {
         let body = Known::GoalCreated(GoalCreated {
-            goal: format!("goal:{project}"),
-            project: project.into(),
+            goal: format!("goal:{p}"),
+            project: p.into(),
             text: "A".into(),
             known: None,
-            proposed: true,
+            proposed: false,
         });
         says(&mut h, ROOT, body);
+        let task = format!("task:{p}/1");
+        let created = json!({ "title": p });
+        let body = Known::TaskCreated(serde_json::from_value(created).unwrap());
+        says_of(&mut h, ROOT, &task, body);
+        let under = Known::TaskGoalSet(crate::event::TaskGoalSet {
+            goal: Some(format!("goal:{p}")),
+        });
+        says_of(&mut h, ROOT, &task, under);
     }
     let shown = |h: &Hub| board(&h.state, &Default::default(), None, now()).order;
+    // The projects as the queue ranks their tasks.
+    let queued = |h: &Hub| {
+        let places = crate::priority::places(&h.state);
+        let mut all: Vec<(usize, String)> = (places.iter())
+            .map(|(task, (at, _))| (*at, task[5..task.len() - 2].to_string()))
+            .collect();
+        all.sort();
+        all.into_iter().map(|(_, p)| p).collect::<Vec<_>>()
+    };
     let was = shown(&h);
     let named = |order: &[usize]| order.iter().map(|i| was[*i].clone()).collect::<Vec<_>>();
     let off = h.press_order(&named(&[1, 0, 2]), now(), false);
     assert_eq!(why(off), "this release does not write that yet");
     let fewer = h.press_order(&named(&[1, 0]), now(), true);
     assert_eq!(why(fewer), "the projects changed; look again");
+    // Saved as it stands: what nobody placed is placed, all but the last.
     h.press_order(&named(&[0, 1, 2]), now(), true).unwrap();
-    assert!(persons(&h).is_empty(), "nothing moved");
-    h.press_order(&named(&[1, 0, 2]), now(), true).unwrap();
-    assert_eq!(shown(&h), named(&[1, 0, 2]));
-    // The other two stand as the page has them: nobody has to place them.
-    assert_eq!(persons(&h).len(), 1);
-    for order in [[2, 1, 0], [0, 2, 1], [1, 2, 0]] {
+    assert_eq!(persons(&h).len(), 2);
+    h.press_order(&named(&[0, 1, 2]), now(), true).unwrap();
+    assert_eq!(persons(&h).len(), 2, "it is so already");
+    for order in [[1, 0, 2], [2, 1, 0], [0, 2, 1], [1, 2, 0]] {
         h.press_order(&named(&order), now(), true).unwrap();
         assert_eq!(shown(&h), named(&order));
+        assert_eq!(queued(&h), named(&order));
     }
+    // A question for the person ranks its row first; the saved order stays.
+    let last = named(&[0])[0].clone();
+    let ask = json!({ "question": "which?" });
+    let ask = Known::AskRaised(serde_json::from_value(ask).unwrap());
+    says_of(&mut h, ROOT, &format!("task:{last}/1"), ask);
+    assert_eq!(shown(&h), named(&[1, 2, 0]));
+    assert_eq!(queued(&h), named(&[1, 2, 0]));
 }
 
 /// Written as the person only from a signed-in board: a command of an agent writes through

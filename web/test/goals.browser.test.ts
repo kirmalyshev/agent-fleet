@@ -540,6 +540,10 @@ for (const options of WIDTHS) {
       await window.waitFor({state: 'detached'});
       assert.deepEqual(sent, [{do: 'lead', project: 'storefront', lead: agent('search-lead')}]);
       await fits(tab);
+      // One who is gone keeps its name, with the map's tag.
+      rules = {project: 'storefront', rows: [], writes: true, projectLead: {agent: agent('old-lead'), gone: true}};
+      await tab.getByText('Gone', {exact: true}).waitFor({timeout: 15_000});
+      await tab.getByText('old-lead').waitFor();
     });
   });
 

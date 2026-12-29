@@ -12,6 +12,7 @@ import {Section} from '@astryxdesign/core/Section';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
 import {pixel, proportional, Table, type TableColumn} from '@astryxdesign/core/Table';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {Token} from '@astryxdesign/core/Token';
 import {GOAL_PATHS, postRule, type Rules} from '../goals.ts';
 import {askError, askSoon, isSettled, useAsked} from '../useAsked.ts';
 import {short} from '../goalsView.ts';
@@ -201,7 +202,10 @@ function ProjectLead({rules, leads, token}: {rules: Rules; leads: string[]; toke
       <Card padding={4}>
         <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
           <VStack gap={0.5}>
-            <Text type="code" weight="semibold" color={lead ? undefined : 'secondary'}>{lead ? short(lead.agent) : 'Nobody'}</Text>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Text type="code" weight="semibold" color={lead && !lead.gone ? undefined : 'secondary'}>{lead ? short(lead.agent) : 'Nobody'}</Text>
+              {lead?.gone && <Token size="sm" color="yellow" label="Gone" />}
+            </HStack>
             <Dim>{lead ? 'Answers its leads’ questions and checks new goals before your yes.' : 'Questions go to the coordinator.'}</Dim>
           </VStack>
           <Button size={isMobile ? 'lg' : 'sm'} variant="secondary" label={lead ? 'Change' : 'Name a lead'} onClick={() => setOpen(true)} />

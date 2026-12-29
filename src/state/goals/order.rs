@@ -185,27 +185,17 @@ impl State {
         standing.into_iter().map(str::to_string).collect()
     }
 
-    /// The moves that make the projects stand as `wanted`, one `project.ordered` each: every one
-    /// "last of the placed", which moves as few as can be. `wanted` names what
-    /// [`State::projects_standing`] of `page` does, each once.
-    pub(crate) fn project_moves(&self, page: &[String], wanted: &[String]) -> Vec<String> {
-        if self.projects_standing(page) == wanted {
-            return Vec::new();
-        }
+    /// The projects to put last of the placed, one after the other, so that they stand as
+    /// `wanted`. Every one is placed then, but for one at the very end: the queue gives all
+    /// that nobody placed the same place (`priority::places`), and the page's own order of them
+    /// moves with the work. `wanted` names what [`State::projects_standing`] does, each once.
+    pub(crate) fn project_moves<'a>(&self, wanted: &'a [String]) -> &'a [String] {
         let placed = |x: &String| self.project_order.iter().any(|p| p.id == *x);
         let kept = (self.project_order.iter().zip(wanted))
             .take_while(|(p, w)| p.id == **w)
             .count();
-        // The tail nobody has to place: unplaced ones that already stand in the page's order.
-        let at = |x: &String| page.iter().position(|p| p == x);
-        let mut tail = wanted.len();
-        while tail > kept
-            && !placed(&wanted[tail - 1])
-            && (tail == wanted.len() || at(&wanted[tail - 1]) < at(&wanted[tail]))
-        {
-            tail -= 1;
-        }
-        wanted[kept..tail].to_vec()
+        let end = wanted.len() - usize::from(wanted.last().is_some_and(|w| !placed(w)));
+        wanted.get(kept..end).unwrap_or_default()
     }
 
     /// The order of the projects with `d` done. The state has no list of them, so what can be
