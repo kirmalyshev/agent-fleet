@@ -87,7 +87,7 @@ export function GoalsMap({goals, filter, onFilter}: {goals: GoalsBoard; filter: 
                     </button>
                     <Link href={rulesAddress(p.name)} type="supporting" hasUnderline style={isMobile ? TALL : undefined}>Rules</Link>
                   </span>
-                  {!p.lead && <span><Tag label="Nobody leads it" /></span>}
+                  {!p.lead && <Text type="supporting" color="secondary">Nobody leads it</Text>}
                 </div>
                 {m.inProject.get(p.name)!.map(r => {
                   const s = says(r);

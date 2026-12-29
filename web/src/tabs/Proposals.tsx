@@ -15,7 +15,7 @@ import {askError, isSettled, useAsked} from '../useAsked.ts';
 import {Crumb, Dim} from './goalParts.tsx';
 import {SuggestionCard, useHeld} from './Suggested.tsx';
 
-const DECIDED = {accepted: ['Accepted', 'blue'], ended: ['Done', 'green'], declined: ['Declined', 'default']} as const;
+const DECIDED = {accepted: ['Accepted', 'blue'], ended: ['Done', 'green'], declined: ['Not started', 'default']} as const;
 
 export function ProposalsPage({project, token, now}: {project: string; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
@@ -40,13 +40,14 @@ export function ProposalsPage({project, token, now}: {project: string; token: st
             <List hasDividers density="balanced">
               {decided.map(p => {
                 const [label, color] = DECIDED[p.state as keyof typeof DECIDED];
-                const says = p.state === 'accepted' ? (p.says ?? 'No outcome yet') : p.says;
+                // One the command line accepted with no goal was not started.
+                const word = p.state === 'accepted' && p.goal ? 'Started' : label;
                 return (
                   <ListItem
                     key={p.name}
                     align="first-line"
                     label={<Text wordBreak="break-word">{p.goal ? <Link href={goalAddress(p.goal)} hasUnderline>{p.text}</Link> : p.text}</Text>}
-                    description={<VStack gap={1} hAlign="start"><Token size="sm" color={color} label={label} />{says && <Dim>{says}</Dim>}</VStack>}
+                    description={<VStack gap={1} hAlign="start"><Token size="sm" color={color} label={word} />{p.says && <Dim>{p.says}</Dim>}</VStack>}
                   />
                 );
               })}

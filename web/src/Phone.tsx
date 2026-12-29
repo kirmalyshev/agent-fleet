@@ -42,8 +42,8 @@ export const GROUPS: {title: string; tabs: Tab[]}[] = [
 
 /** Below the content, never over it, so it covers no terminal's input line. */
 export function TabBar({tab, waiting, coordinator}: {tab: Tab; waiting: number; coordinator: Coordinator}) {
-  // A tab without a place of its own in the bar is one of More's; a project's rules hang on Goals.
-  const selected = coordinator.isThere ? 'coordinator' : tab === 'rules' ? 'goals' : BAR.some(t => t.id === tab) ? tab : 'more';
+  // A tab without a place of its own in the bar is one of More's.
+  const selected = coordinator.isThere ? 'coordinator' : BAR.some(t => t.id === tab) ? tab : 'more';
   return (
     <LayoutFooter padding={0} hasDivider>
       {/* Every tab is a link, so the address changes and the choice follows it. */}

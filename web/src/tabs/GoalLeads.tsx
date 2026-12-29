@@ -228,20 +228,18 @@ function Claimed({d, project, now}: {d: Decided; project: string; now: number}) 
   if (!d.claimedAt) return null;
   const names = (d.told ?? []).map(a => (a === 'coordinator' ? 'the coordinator' : short(a)));
   const at = when(d.claimedAt, now);
-  const told = names.length ? `Told ${names.join(' and ')}${at === 'just now' ? ' ' : ', '}${at}.` : undefined;
-  const words = d.claimedWords;
-  const said = words && `You said: “${words}”${/[.!?]$/.test(words) ? '' : '.'}`;
+  // Under the person's own words the time of it goes unsaid while it is now.
+  const since = at !== 'just now' ? `, ${at}` : d.claimedWords ? '' : ` ${at}`;
+  const told = names.length ? `Told ${names.join(' and ')}${since}.` : undefined;
   return (
     <Dim>
       <span aria-hidden="true" style={{color: 'var(--color-success)'}}>● </span>
       {!told
         ? `You said this was yours, ${at}. Passed on.`
-        : said
-          ? `${said} ${told} The old decision holds until the lead changes it.`
-          : `You left it as it is. ${told} Next time it comes to you.`}
-      {' To make it yours for good, '}
-      <Link href={rulesAddress(project)} type="supporting" hasUnderline>change the rule</Link>
-      {'.'}
+        : d.claimedWords
+          ? `${told} The old decision holds until the lead changes it.`
+          : `You left it as it is. ${told} Next time it comes to you.`}{' '}
+      <Link href={rulesAddress(project)} type="supporting" hasUnderline>Change the rule</Link>
     </Dim>
   );
 }

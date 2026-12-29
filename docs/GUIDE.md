@@ -2213,7 +2213,7 @@ its file.
 Work an agent proposes waits under **Proposed by agents** at the end of the Inbox, the newest three
 and how many more each project has, outside the Inbox's number: nothing waits for it. **Start it as
 a goal** opens its words to change, then **Start** makes the goal with your yes and tells the
-coordinator to give it a lead; **Undo** drops it again while no lead has it. **No** turns it down.
+coordinator to give it a lead; **Drop the goal** drops it again while no lead has it; the proposal stays decided. **No** turns it down.
 The same cards are on the project's page of proposals. A project named on a card opens its goals.
 Both presses are off until a later release.
 

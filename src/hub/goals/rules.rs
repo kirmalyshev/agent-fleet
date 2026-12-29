@@ -483,9 +483,15 @@ fn set_models(
     let (_, checkout) = connected(machine, project)
         .ok_or_else(|| anyhow!("no repository of {project} is connected on the hub"))?;
     readable(machine)?;
-    // What else does not load is not quoted here: its words may be the file's.
-    let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine))
-        .map_err(|_| anyhow!("fleet.toml does not load: `agent-fleet doctor` says why"))?;
+    // What else does not load is not quoted here: its words may be the file's. It is the
+    // person's file only where the repository has none, or its own loads by itself.
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, Some(machine)).map_err(|_| {
+        let theirs = checkout.join(".agent-fleet/fleet.toml").exists();
+        match !theirs || crate::fleet_config::load_in(&checkout, None).is_ok() {
+            true => anyhow!("your settings file has a mistake"),
+            false => anyhow!("fleet.toml does not load: `agent-fleet doctor` says why"),
+        }
+    })?;
     let mut saved = Vec::new();
     for (key, class) in set {
         let (role, _) = (SET_HERE.iter().find(|(_, k)| k == key))
@@ -1111,6 +1117,19 @@ mod tests {
                 .all(|r| r.role == "Goal lead" || r.repo.is_none())
         );
         std::fs::remove_file(&theirs).unwrap();
+        let good = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            format!("{good}[roles]\nreader = 5\n").replacen(
+                "[roles]\ngoal-lead",
+                "[roles.old]\ngoal-lead",
+                1,
+            ),
+        )
+        .unwrap();
+        let got = refused(save("goal-lead", "strong", true));
+        assert_eq!(got, "your settings file has a mistake");
+        std::fs::write(&file, good).unwrap();
         let (rows, choices) = models(dir.path(), "o/r", &checkout);
         let goal = rows.iter().find(|r| r.key == Some("goal-lead")).unwrap();
         assert_eq!(goal.model, "Opus");

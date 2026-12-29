@@ -8,6 +8,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
+import {Link} from '@astryxdesign/core/Link';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
@@ -69,14 +70,28 @@ export function Failed({press, again = true, lead}: {press: Press; again?: boole
   return <NotSaved lead={lead} error={error} words={newest && `The words now, version ${newest.version}: “${newest.text}”`} onRetry={again ? press.retry : undefined} />;
 }
 
+/** The hub's reasons that a person cannot act on as they are worded. Any other stays as it says it.
+ *  `isFinal`: the same press cannot succeed, so it is not offered again. */
+function plain(error: string): {title: string; isFinal?: true; isHosts?: true} | undefined {
+  if (error === 'this release does not write that yet') return {title: 'Not sent: this version of agent-fleet cannot do it yet.', isFinal: true};
+  const older = /^update agent-fleet on (.+) first: it runs another build than the hub$/.exec(error)?.[1]?.split(', ');
+  if (older) {
+    const names = older.map(n => `“${n}”`).join(', ');
+    return {title: `Not saved: the ${older.length > 1 ? `computers ${names} run` : `computer ${names} runs`} another version of agent-fleet. Update ${older.length > 1 ? 'them' : 'it'} first.`, isHosts: true};
+  }
+  // The place of the mistake is left to the file: the person opens it either way.
+  if (error.startsWith('fleet.toml cannot be read') || error === 'your settings file has a mistake') return {title: 'Not saved: your settings file has a mistake.'};
+}
+
 export function NotSaved({error, words, onRetry, lead = 'Not saved:'}: {error: string; words?: string; onRetry?: () => void; /** What did not happen. */ lead?: string}) {
   const {isMobile} = useAppShellMobile();
+  const said = plain(error);
   return (
     <Banner
       status="error"
-      title={`${lead} ${error}`}
-      description={words}
-      endContent={onRetry ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
+      title={said?.title ?? `${lead} ${error}`}
+      description={said?.isHosts ? <Link href="#hosts" type="supporting" hasUnderline>Hosts</Link> : words}
+      endContent={onRetry && !said?.isFinal ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={onRetry} /> : undefined}
     />
   );
 }

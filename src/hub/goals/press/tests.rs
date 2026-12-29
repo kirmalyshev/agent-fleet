@@ -1366,11 +1366,7 @@ fn a_start_is_undone_only_while_nobody_has_the_goal() {
         h.state.goals["goal:cache-the-pages"].phase(),
         GoalPhase::Dropped { .. }
     ));
-    assert!(
-        heard(&h, "p3")[0]
-            .1
-            .contains("the goal is dropped, give it to nobody")
-    );
+    assert!(heard(&h, "p3")[0].1.contains("give it to nobody"));
     let again = h.press_unstart("one", "p4", now(), true).unwrap();
     assert_eq!(again["duplicate"], json!(true));
     // Another screen, which still shows the card: nobody would lead a dropped goal.

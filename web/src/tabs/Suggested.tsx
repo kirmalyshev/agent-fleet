@@ -64,6 +64,10 @@ export function SuggestionCard({p, done, writes, token, now, pane, hold, release
   const made = done && done.did !== 'declined' ? done : undefined;
   const goal = made?.goal;
   const words = made?.text ?? p.text;
+  // Refused as somebody has taken it up: the card says so in place of the button.
+  const refused = undo.state.at === 'failed' ? undo.state.error : '';
+  const leads = /^(.+) has the goal already: open it to give it up$/.exec(refused)?.[1];
+  const held = leads ? `${leads} leads it now` : refused.startsWith('work is under the goal already') ? 'Work is under it now' : undefined;
   const decline = () => {
     hold(p);
     void no.send({do: 'proposal', proposal: p.name, accept: false}, reply => hold(p, {did: 'declined', told: reply.told?.[0]}));
@@ -95,24 +99,32 @@ export function SuggestionCard({p, done, writes, token, now, pane, hold, release
             <Next press={no} href={proposalsAddress(p.project)} label={`See the proposals of ${p.project}`} />
           </>
         )}
-        {done?.did === 'started' && (
-          <>
-            <HStack gap={3} vAlign="center" wrap="wrap">
-              <Words>Started. The coordinator picks a lead.</Words>
-              <Button size={size} variant="secondary" label="Undo" isDisabled={undo.isOff} isLoading={undo.isSending} onClick={unstart} />
-            </HStack>
-            <Failed press={undo} again={false} lead="Not undone." />
-            {goal && <Next press={undo} href={goalAddress(goal)} label="Open the goal" />}
-          </>
-        )}
+        {done?.did === 'started' &&
+          (held ? (
+            <Words>{`Started. ${held}, so it cannot be dropped here.`}</Words>
+          ) : (
+            <>
+              <HStack gap={3} vAlign="center" wrap="wrap">
+                <Words>Started. The coordinator picks a lead.</Words>
+                <Button size={size} variant="secondary" label="Drop the goal" isDisabled={undo.isOff} isLoading={undo.isSending} onClick={unstart} />
+              </HStack>
+              <Failed press={undo} again={false} lead="Not dropped." />
+            </>
+          ))}
         {done?.did === 'already' && <Words>Started already. The goal has its own words.</Words>}
         {done?.did === 'undone' && (
+          <Words>
+            {'Dropped. The proposal is under '}
+            <Link href={proposalsAddress(p.project)} hasUnderline>Decided</Link>
+            {'.'}
+          </Words>
+        )}
+        {done?.did === 'declined' && (
           <>
-            <Words>The goal is dropped. The proposal stays under Decided.</Words>
+            <Words>{`Not started.${done.told ? ` ${told(done.told)} is told.` : ''}`}</Words>
             <Link href={proposalsAddress(p.project)} hasUnderline>{`Decided in ${p.project}`}</Link>
           </>
         )}
-        {done?.did === 'declined' && <Words>{`Not started.${done.told ? ` ${told(done.told)} is told.` : ''}`}</Words>}
       </VStack>
       {isStarting && (
         <Start

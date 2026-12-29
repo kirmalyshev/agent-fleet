@@ -1189,7 +1189,7 @@ impl Hub {
         Ok(answer)
     }
 
-    /// "Undo" of a start: the goal is dropped, while no lead has it and no task is under it.
+    /// "Drop the goal" after a start: the goal is dropped, while no lead has it and no task is under it.
     /// The proposal stays accepted: the table has no way back.
     fn press_unstart(
         &mut self,
@@ -1237,7 +1237,7 @@ impl Hub {
             .proposer(&by, now)
             .filter(|a| coordinator.as_ref() != Some(a));
         let said = format!(
-            "the operator undid the start of {id}: the goal is dropped, give it to nobody. \
+            "the operator dropped {id}, started a moment ago: give it to nobody. \
              Proposal {name} stays decided."
         );
         let mut told_to = Vec::new();

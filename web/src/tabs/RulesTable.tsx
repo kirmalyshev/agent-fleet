@@ -236,8 +236,8 @@ function All({names, token}: {names: string[]; token: string}) {
   return (
     <Page title="Rules">
       <VStack gap={4}>
-        {projects.length ? <Projects projects={projects} paneOf={paneOf} /> : <EmptyState headingLevel={2} isCompact title="No project yet" description="Every project with a goal or open work shows here." />}
         {isUnread && <Unread />}
+        {projects.length ? <Projects projects={projects} paneOf={paneOf} /> : <EmptyState headingLevel={2} isCompact title="No project yet" description="Every project with a goal or open work shows here." />}
         <Models projects={projects} token={token} />
         <Text display="block">
           <Text weight="semibold">Always yours:</Text>

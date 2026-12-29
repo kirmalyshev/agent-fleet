@@ -60,10 +60,12 @@ function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
   const [pr, Pr] = [link('pull request'), link('Pull request')];
   const then = mode ? 'The new rule holds' : value === 'you' ? 'You decide again' : 'The goal lead decides';
   const again = mode ? 'choose it and press Save again' : 'press Change to save again';
-  const isGood = is === 'open' || is === 'merged';
+  // Orange where the person has something to do before it goes on.
+  const isTheirs = is === 'moved' || (is === 'open' && mine && !holds);
+  const dot = isTheirs ? 'var(--color-text-orange)' : is === 'open' || is === 'merged' ? 'var(--color-success)' : undefined;
   return (
     <Text display="block">
-      {isGood && <span aria-hidden="true" style={{color: 'var(--color-success)'}}>● </span>}
+      {dot && <span aria-hidden="true" style={{color: dot}}>● </span>}
       {is === 'moved' && (
         <>
           {Pr}
@@ -89,11 +91,18 @@ function Saved({waits, mode}: {waits?: Waits; mode?: true}) {
           {mine ? ' puts it in the repository once you merge it.' : ' puts it in the repository. Nothing for you to do.'}
         </>
       )}
-      {is === 'open' && !holds && (
+      {is === 'open' && !holds && mine && (
         <>
-          {`Saved. ${then} once ${mine ? 'you merge ' : ''}`}
+          {'Saved. Merge '}
           {pr}
-          {mine ? '. It waits for you.' : ' merges. Nothing for you to do.'}
+          {`, then ${then[0]!.toLowerCase()}${then.slice(1)}.`}
+        </>
+      )}
+      {is === 'open' && !holds && !mine && (
+        <>
+          {`Saved. ${then} once `}
+          {pr}
+          {' merges. Nothing for you to do.'}
         </>
       )}
     </Text>
@@ -318,7 +327,7 @@ function ProjectLead({rules, leads, token}: {rules: Rules; leads: string[]; toke
 }
 
 /** Said while the switch is off, where every row shows what holds by default: no file is read. */
-export const Unread = () => <Text type="supporting" color="secondary" display="block">The repositories’ own rules for who decides are not read yet.</Text>;
+export const Unread = () => <Text type="supporting" color="secondary" display="block">Who decides: these are the defaults. What a repository says itself is not read yet.</Text>;
 
 export function RepoRules({project, token, leads}: {project: string; token: string; /** The leads that are up. */ leads: string[]}) {
   const {isMobile} = useAppShellMobile();
@@ -345,8 +354,8 @@ export function RepoRules({project, token, leads}: {project: string; token: stri
         <>
           <Asked rules={rules} token={token} />
           <When rules={rules} token={token} value={value} onChange={setChosen} />
-          <Who rules={rules} token={token} />
           {!rules.writes && <Unread />}
+          <Who rules={rules} token={token} />
           {rules.writes && <ProjectLead rules={rules} leads={leads} token={token} />}
         </>
       )}
