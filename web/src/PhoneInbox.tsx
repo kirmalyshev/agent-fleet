@@ -17,9 +17,8 @@ import {folded} from './answers.ts';
 import {age, hasHosts, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
 import {GiveTask, SentTasks} from './GiveTask.tsx';
-import {Name} from './Name.tsx';
 import {goalAddress, spelled} from './goalsView.ts';
-import {OpenPane, usePanes} from './OpenPane.tsx';
+import {usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
 import {setCard, useAnswers, useKept, retakeAsk} from './inboxStore.ts';
@@ -27,7 +26,7 @@ import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
 import {useInboxGoals} from './Late.tsx';
-import {Answered, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
+import {AgentLink, ForGoal, Answered, AskerMark, Blocks, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -83,8 +82,9 @@ function Row({to, mark, state, label, description, since, opens}: {to: string; m
 /** How many of the working agents the list shows before "N more". */
 const SHOWN = 3;
 
-function Agents({board, skew}: {board: Board; skew: number}) {
+function Agents({board, token, skew}: {board: Board; token: string; skew: number}) {
   const rows = agentRows(board, '');
+  const paneOf = usePanes(token, rows.length > 0);
   const since = (id: string) => (board.state.episodes?.[id] as {since?: string} | undefined)?.since;
   // `waiting` is a pause the fleet ends itself.
   const stuck = rows.filter(a => a.stuck && a.stuck.cause !== 'waiting');
@@ -95,7 +95,7 @@ function Agents({board, skew}: {board: Board; skew: number}) {
       {working.length > 0 && (
         <Group title="Working" count={working.length}>
           {working.slice(0, SHOWN).map(a => (
-            <Row key={a.id} to="#agents" mark="working" state="working" label={short(a.id)} description={a.tasks[0]?.title || a.tasks[0]?.name || a.role || a.host} since={ago(a.since, skew)} />
+            <Row key={a.id} to={paneOf(a.id) ?? '#agents'} mark="working" state="working" label={short(a.id)} description={a.tasks[0]?.title || a.tasks[0]?.name || a.role || a.host} since={ago(a.since, skew)} />
           ))}
           {working.length > SHOWN && <ListItem href="#agents" label={`${working.length - SHOWN} more`} endContent={<Icon icon={ChevronRight} color="secondary" />} />}
         </Group>
@@ -103,7 +103,7 @@ function Agents({board, skew}: {board: Board; skew: number}) {
       {stuck.length > 0 && (
         <Group title="Stuck" count={stuck.length}>
           {stuck.map(a => (
-            <Row key={a.id} to="#agents" mark="stuck" state="stuck" label={short(a.id)} description={why(a)} since={ago(since(a.id) ?? a.since, skew)} />
+            <Row key={a.id} to={paneOf(a.id) ?? '#agents'} mark="stuck" state="stuck" label={short(a.id)} description={why(a)} since={ago(since(a.id) ?? a.since, skew)} />
           ))}
         </Group>
       )}
@@ -196,9 +196,9 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         return null;
       })}
       {isEmpty ? (
-        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
+        <Text type="supporting" color="secondary" display="block" justify="center">Nothing waits for you.</Text>
       ) : (
-        !waiting && !onGoals.waiting && !onGoals.proposed && !onGoals.unanswered && !onGoals.failed && <Text color="secondary">Nothing is waiting for you.</Text>
+        !waiting && !onGoals.waiting && !onGoals.proposed && !onGoals.unanswered && !onGoals.failed && <Text color="secondary">Nothing waits for you.</Text>
       )}
       {groups.map(([title, items, mark]) => {
         const more = mark ? [...goalRows, ...notices] : [];
@@ -210,7 +210,6 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         );
       })}
       {onGoals.sections}
-      {waiting + goals.length + stuckAsks.length > 0 && <Text type="supporting" color="secondary" display="block">Press a line to open it and answer.</Text>}
       {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
         <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
       )}
@@ -229,7 +228,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
           />
         ))}
       {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
-      <Agents board={board} skew={skew} />
+      <Agents board={board} token={token} skew={skew} />
       {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );
@@ -241,7 +240,8 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
   const kept = useKept().cards[id] ?? {};
   const mine = useAnswers()[id];
   const actions = useActions(toList);
-  const pane = usePanes(token, true)(lead?.agent ?? ask.by);
+  const paneOf = usePanes(token, true);
+  const pane = paneOf(lead?.agent ?? ask.by);
   useBoardTruth(board, askedAt);
   useCardGuards();
   const root = useRef<HTMLDivElement>(null);
@@ -285,16 +285,16 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                 </HStack>
                 <HStack gap={1.5} vAlign="center" wrap="wrap">
                   <AskerMark item={item} board={board} />
-                  <Name>{short(ask.by)}</Name>
+                  <AgentLink agent={ask.by} paneOf={paneOf} />
                   <Text type="supporting" color="secondary" hasTabularNumbers>{`asks you, ${spelled(ask.since, Date.now() + skew)} ago`}</Text>
                   {lead && lead.agent !== ask.by && (
                     <>
                       <Text type="supporting" color="secondary">Lead</Text>
-                      <Name>{short(lead.agent)}</Name>
+                      <AgentLink agent={lead.agent} paneOf={paneOf} />
                     </>
                   )}
                 </HStack>
-                <OpenPane to={pane} isFinger />
+                <ForGoal item={item} />
                 {isShort(ask.question) ? <QuestionLinks text={ask.question} /> : <QuestionBody text={ask.question} />}
                 <Context text={ask.context} question={ask.question} />
                 {shots.map(name => (
@@ -319,7 +319,7 @@ export function QuestionScreen({item, board, token, skew, askedAt, banner}: Prop
                   </HStack>
                 )}
                 {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
-                <WhyYou ask={item.ask} />
+                <WhyYou item={item} />
               </VStack>
             </LayoutContent>
           }

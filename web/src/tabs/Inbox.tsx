@@ -38,7 +38,7 @@ import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
-import {OpenPane, usePanes} from '../OpenPane.tsx';
+import {usePanes} from '../OpenPane.tsx';
 import {PlainWords} from '../PlainWords.tsx';
 import {markOf, StateMark} from '../StateMark.tsx';
 import {FirstSteps} from '../FirstSteps.tsx';
@@ -49,7 +49,7 @@ import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
 import {Picture, useInboxGoals} from '../Late.tsx';
-import {plural, spelled} from '../goalsView.ts';
+import {goalAddress, rulesAddress, spelled} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -257,7 +257,7 @@ export function AskerMark({item, board}: {item: Item; board: Board}) {
 export const Blocks = ({item}: {item: Item}) => item.blocks && !item.answer && <Token size="sm" color="orange" label="Blocks work" />;
 
 /** Who asks, who leads the work, how old the question is, and the work itself. */
-function Who({item, board, heading, pane}: {item: Item; board: Board; heading: string; pane?: string | null}) {
+function Who({item, board, heading, paneOf}: {item: Item; board: Board; heading: string; paneOf?: (agent: string) => string | null}) {
   const {lead} = item;
   // With no lead named, the asker and the asker's task are what is known.
   const task = item.ask.task ? (board.state.tasks[item.ask.task] as {title?: string; url?: string | null} | undefined) : undefined;
@@ -271,7 +271,7 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
       <HStack gap={1.5} vAlign="center" wrap="wrap">
         <HStack gap={1.5} vAlign="center" maxWidth="100%" style={{minWidth: 0}}>
           <AskerMark item={item} board={board} />
-          <Name>{short(item.ask.by)}</Name>
+          <AgentLink agent={item.ask.by} paneOf={paneOf} />
           <StackItem>
             <Text type="supporting" color="secondary" hasTabularNumbers textWrap="nowrap">{`asks you, ${spelled(item.ask.since, Date.now())} ago`}</Text>
           </StackItem>
@@ -279,10 +279,9 @@ function Who({item, board, heading, pane}: {item: Item; board: Board; heading: s
         {lead && lead.agent !== item.ask.by && (
           <HStack gap={1.5} vAlign="center">
             <Text type="supporting" color="secondary">Lead</Text>
-            <Name>{short(lead.agent)}</Name>
+            <AgentLink agent={lead.agent} paneOf={paneOf} />
           </HStack>
         )}
-        <OpenPane to={pane ?? null} />
       </HStack>
       {(title || link) && (
         <Text type="supporting" color="secondary" wordBreak="break-word">
@@ -394,7 +393,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
       />
       <HStack gap={3} wrap="wrap" vAlign="center">
         <Button label="Back to the options" variant="ghost" onClick={() => setCard(item.id, {note: undefined})} />
-        <NothingSent item={item} />
+        <NotSent item={item} kept={kept} />
       </HStack>
       <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
@@ -403,7 +402,7 @@ export function NoteBox({item, kept, actions}: {item: Item; kept: Kept; actions:
 
 /** The words over the options. */
 export const PressOne = ({item, kept}: {item: Item; kept: Kept}) =>
-  (item.ask.options?.length ?? 0) > 0 && <Text type="supporting" color="secondary" display="block">{kept.draft ? 'Press one to answer. Your words below go with it:' : 'Press one to answer:'}</Text>;
+  (item.ask.options?.length ?? 0) > 0 && !!kept.draft && <Text type="supporting" color="secondary" display="block">Your words below go with your choice:</Text>;
 
 /** One's own words under the options, and the press that sends them. */
 export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; actions: Actions; text?: ComponentProps<'textarea'>}) {
@@ -419,39 +418,66 @@ export function Reply({item, kept, actions, text}: {item: Item; kept: Kept; acti
       {/* A phone's long answer scrolls in the footer: the press stays at its foot. */}
       <HStack gap={3} vAlign="center" wrap="wrap" style={isMobile ? {position: 'sticky', bottom: 0, zIndex: 1, background: 'var(--color-background-surface)'} : undefined}>
         <Button label="Send my words" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={!composed(draft, files) || isUploading(files)} onClick={() => actions.send(item)} />
-        <NothingSent item={item} />
+        <NotSent item={item} kept={kept} />
       </HStack>
       <SendBack item={item} kept={kept} actions={actions} />
     </VStack>
   );
 }
 
-/** Why the operator is asked, as a footnote (#1741). */
-export function WhyYou({ask}: {ask: Item['ask']}) {
+/** Why the operator is asked, as a footnote (#1741); the rule leads to the project's Rules. */
+export function WhyYou({item}: {item: Item}) {
+  const said = whyYou(item.ask);
+  if (!said) return null;
+  const rule = said.rule?.replace(/[.\s]+$/, '');
   return (
     <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-      {whyYou(ask)}
+      {'Why you: '}
+      {rule && (item.rules ? <Link href={rulesAddress(item.rules)} type="supporting" hasUnderline>{rule}</Link> : rule)}
+      {rule && said.why && '. '}
+      {said.why}
     </Text>
   );
 }
 
-/** In place of an answer: the card goes back to the lead (#2881). Words typed go with it. */
+/** In place of an answer: the card goes back to who decides (#2881). Words typed go with it. */
 export function SendBack({item, kept, actions}: {item: Item; kept: Kept; actions: Actions}) {
   const {isMobile} = useAppShellMobile();
   if (!item.send_back) return null;
   return (
     <VStack gap={2} hAlign="start">
       <Divider />
-      <Text type="supporting" color="secondary" display="block">Not yours to decide?</Text>
-      <Button label="Send it back: the lead decides" variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={isUploading(kept.files)} onClick={() => actions.sendBack(item)} />
-      <Text type="supporting" color="secondary" display="block">{`Sends “${SENT_BACK}” to the lead and closes the card. You can undo it.`}</Text>
+      <Button label={`Send it back: ${short(item.send_back)} decides`} variant="secondary" size={isMobile ? 'lg' : 'md'} isDisabled={isUploading(kept.files)} onClick={() => actions.sendBack(item)} />
     </VStack>
   );
 }
 
-/** Until the card has an answer (#2881). */
-const NothingSent = ({item}: {item: Item}) =>
-  !item.answer && !item.pending && <Text type="supporting" weight="semibold"><span style={{color: 'var(--color-text-orange)'}}>Nothing sent yet</span></Text>;
+/** While there are words or a file in the field of a card with no answer (#2881). */
+const NotSent = ({item, kept}: {item: Item; kept: Kept}) =>
+  !item.answer && !item.pending && !!composed(kept.draft ?? '', kept.files ?? []) && <Text type="supporting" color="secondary">Not sent yet</Text>;
+
+/** A card sent back, in a line. */
+const sentBackSays = (item: Item) => `Sent back. ${item.send_back ? short(item.send_back) : 'The lead'} decides.`;
+
+/** An agent's name, the way to its pane where it has one. */
+export function AgentLink({agent, paneOf}: {agent: string; paneOf?: (agent: string) => string | null}) {
+  const {isMobile} = useAppShellMobile();
+  const to = paneOf?.(agent);
+  const name = <Name>{short(agent)}</Name>;
+  return to ? <Link href={to} type="inherit" hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{name}</Link> : name;
+}
+
+/** "For: <goal>", the way to it. */
+export function ForGoal({item}: {item: Item}) {
+  const {isMobile} = useAppShellMobile();
+  if (!item.goal) return null;
+  return (
+    <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
+      {'For: '}
+      <Link href={goalAddress(item.goal.id)} type="supporting" hasUnderline style={isMobile ? {display: 'inline-flex', alignItems: 'center', minHeight: 44} : undefined}>{item.goal.text}</Link>
+    </Text>
+  );
+}
 
 /** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
 export function TimeLeft({until, skew}: {until: string; skew: number}) {
@@ -477,7 +503,7 @@ export function OnTheWay({item, mine, skew, answer, heading}: {
   const isWithdrawing = mine?.phase === 'withdrawing';
   const chose = mine?.isOthers ? 'Answered first elsewhere:' : answer.approve ? 'You approved' : 'You chose';
   const status =
-    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>Sent back: the lead decides.{until && <TimeLeft until={until} skew={skew} />}</>
+    isSentBack(answer) && !isWithdrawing && !mine?.isOthers && !mine?.error ? <>{sentBackSays(item)}{until && <TimeLeft until={until} skew={skew} />}</>
     : mine?.phase === 'saving' ? `Saving “${plain(answer.answer)}”…`
     : mine?.phase === 'sent' ? `Sent “${plain(answer.answer)}”`
     : isWithdrawing ? `Taking back “${plain(answer.answer)}”…`
@@ -532,7 +558,7 @@ export function Answered({item, mine, heading, onChange}: {item: Item; mine?: An
       heading={heading}
       dot="success"
       // A question between agents: the one it waited on hears it too.
-      status={`${lateLine(mine) ?? (isSentBack(answer) ? 'Sent back: the lead decides.' : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
+      status={`${lateLine(mine) ?? (isSentBack(answer) ? sentBackSays(item) : `${ask.addressee ? 'You answered' : answer.approve ? 'Approved' : 'Answered'}: ${plain(answer.answer)}${/[.?!…]$/.test(plain(answer.answer)) ? '' : '.'}`)} ${answer.acked ? `${holder} took it.` : `Waiting for ${holder} to take it.`}${ask.addressee && short(ask.addressee) !== holder ? ` ${short(ask.addressee)} was told.` : ''}`}
       action={<Button label="Change" size="sm" variant="ghost" onClick={onChange} />}
     />
   );
@@ -578,7 +604,7 @@ export const cardKeys = (item: Item, kept: Kept, actions: Actions, pane?: string
   };
 };
 
-export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone, pane}: {
+export function AskCard({item, board, token, skew, kept, mine, isMarked, actions, isPhone, paneOf}: {
   item: Item;
   board: Board;
   token: string;
@@ -589,10 +615,11 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
   actions: Actions;
   /** Answer controls a finger can hit, as on the phone's question screen. */
   isPhone?: boolean;
-  /** Where its asker's pane is; the card inside Panes is given none. */
-  pane?: string | null;
+  /** Where an agent's pane is; the card inside Panes is given none. */
+  paneOf?: (agent: string) => string | null;
 }) {
   const {id, ask, answer} = item;
+  const pane = paneOf?.(item.lead?.agent ?? ask.by);
   const task = ask.task ? (board.state.tasks[ask.task] as {url?: string | null} | undefined) : undefined;
   const many = manyReposOf(ask, item.lead?.url, item.lead?.reference, task?.url);
   const heading = headingOf(id, ask, board.state.tasks, many);
@@ -618,7 +645,8 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
               </Heading>
               <Blocks item={item} />
             </HStack>
-            <Who item={item} board={board} heading={heading} pane={pane} />
+            <Who item={item} board={board} heading={heading} paneOf={paneOf} />
+            <ForGoal item={item} />
           </VStack>
           {late && <Text wordBreak="break-word">{late}</Text>}
           {mine?.phase === 'failed' && <FailedPress item={item} mine={mine} actions={actions} />}
@@ -649,7 +677,7 @@ export function AskCard({item, board, token, skew, kept, mine, isMarked, actions
             <NoteBox item={item} kept={kept} actions={actions} />
           )}
           {item.gone && !answer && <GoneNote gone={item.gone} board={board} />}
-          <WhyYou ask={ask} />
+          <WhyYou item={item} />
         </VStack>
       </Card>
     </ManyRepos>
@@ -784,14 +812,6 @@ export function InboxTab(props: TabProps) {
   return useAppShellMobile().isMobile ? <PhoneList {...props} /> : <Cards {...props} />;
 }
 
-/** The line under the title: what waits, by kind. */
-function summary(questions: number, goals: number, things: number, notices: number) {
-  if (!(questions || goals || things || notices)) return '0 questions wait for you.';
-  const parts = [questions && plural(questions, 'question'), goals && plural(goals, 'goal'), things && `${plural(things, 'thing')} on goals`, notices && plural(notices, 'notice')].filter(Boolean) as string[];
-  const said = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0]!;
-  return `${said} ${questions + goals + things + notices === 1 ? 'waits' : 'wait'} for you. What blocks work comes first.`;
-}
-
 function Cards({board, token, skew, askedAt, address}: TabProps) {
   const all = useMemo(() => board.inbox ?? [], [board]);
   const kept = useKept();
@@ -838,7 +858,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   };
   const cards = (items: Item[]) =>
     items.map(item => (
-      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />
+      <AskCard key={item.id} item={item} board={board} token={token} skew={skew} kept={kept.cards[item.id] ?? {}} mine={mine[item.id]} isMarked={marked === item.id} actions={actions} paneOf={paneOf} />
     ));
   const section = (title: string, items: Item[]) =>
     items.length > 0 && (
@@ -866,11 +886,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
             <Heading level={1}>Inbox</Heading>
-            {!isEmpty && (
-              <Text color="secondary">
-                {summary(waiting, onGoals.proposed, onGoals.waiting, onGoals.unanswered)}
-              </Text>
-            )}
+            {!isEmpty && !!(waiting || onGoals.proposed || onGoals.waiting || onGoals.unanswered) && <Text color="secondary">What blocks work comes first.</Text>}
           </VStack>
         </StackItem>
         {!isEmpty && <Filter value={kept.filter} onChange={setFilter} />}
@@ -886,13 +902,13 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       <FleetAlarm board={board} tab="inbox" />
       {isEmpty && hasNone ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
-          No questions for you right now.
+          Nothing waits for you.
         </Text>
       ) : hasNone && !onGoals.count ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
-          <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
+          <EmptyState headingLevel={2} title="Nothing waits for you." />
         )
       ) : (
         <VStack gap={4}>

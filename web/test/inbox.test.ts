@@ -230,13 +230,12 @@ test('the `$ ` lines of a context are its commands, and what a reader cannot see
   assert.equal(shortText('see `curl https://example.com/a/b`'), 'see `curl https://example.com/a/b`');
 });
 
-test('the footnote names the rule and why, and says when none was given (#1741)', () => {
+test('the footnote names the rule and why, and is not drawn with neither (#1741)', () => {
   const ask = {by: 'agent:h/s/a', question: 'q', since: ''};
-  assert.equal(whyYou(ask), 'Why you: not given');
-  assert.equal(whyYou({...ask, rule: ' ', why: null}), 'Why you: not given');
-  assert.equal(whyYou({...ask, rule: 'money', why: 'It costs money.'}), 'Why you: money. It costs money.');
-  assert.equal(whyYou({...ask, rule: 'money.'}), 'Why you: money.');
-  assert.equal(whyYou({...ask, why: 'It costs money.'}), 'Why you: It costs money.');
+  assert.equal(whyYou(ask), null);
+  assert.equal(whyYou({...ask, rule: ' ', why: null}), null);
+  assert.deepEqual(whyYou({...ask, rule: 'money', why: 'It costs money.'}), {rule: 'money', why: 'It costs money.'});
+  assert.deepEqual(whyYou({...ask, why: 'It costs money.'}), {rule: undefined, why: 'It costs money.'});
 });
 
 test('the PR form of a forge that numbers apart is text, not a link', () => {

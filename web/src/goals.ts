@@ -98,6 +98,8 @@ export type GoalRow = {
 
 export type GoalProject = {
   name: string;
+  /** Its Rules screen answers. */
+  rules?: true;
   /** `made` is absent while the hub still reads its decision book: draw no number. */
   decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};

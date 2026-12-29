@@ -265,9 +265,9 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
 
   test('typed words are said to go with a pressed option', () =>
     open(async page => {
-      await card(page, 'first').getByText('Press one to answer:').waitFor();
+      await card(page, 'first').getByRole('button', {name: /Yearly first/}).waitFor();
       await card(page, 'first').getByRole('textbox').fill('after the backup');
-      await card(page, 'first').getByText('Press one to answer. Your words below go with it:').waitFor();
+      await card(page, 'first').getByText('Your words below go with your choice:').waitFor();
     }));
 
   test('line 6: each card names the lead with its work, or says none is named', () =>
@@ -536,7 +536,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.deepEqual(order, ['first', 'third', 'second']);
       await card(page, 'first').getByText('gets your answer').waitFor();
       await card(page, 'second').getByText('your answer waits for a coordinator. The task is finished.', {exact: false}).waitFor();
-      await page.getByText('3 questions wait').waitFor();
+      await page.getByText('What blocks work comes first.').waitFor();
     }));
 
 
@@ -587,7 +587,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           const items = ['first', 'second', 'third'].map(id => hub.item(id)!);
           hub.change(() => []);
           await soon(page, field(page).waitFor());
-          await page.getByText('No questions for you right now.').waitFor();
+          await page.getByText('Nothing waits for you.').waitFor();
           assert.equal(await page.getByText(/blockers first|Nothing is waiting/).count(), 0);
           assert.equal(await page.getByRole('button', {name: 'Start new'}).count(), 0, 'the page is the prompt already');
           await field(page).click();
@@ -915,33 +915,56 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
   }
 });
 
+for (const width of [1200, 390]) {
+  test(`a card says which goal it is for and leads its rule to the project's Rules, at ${width} px (#2881)`, () =>
+    open(
+      async (page, hub) => {
+        hub.change(items => {
+          items[0].goal = {id: 'goal:pay', text: 'A customer can pay on one page'};
+          items[0].rules = 'storefront';
+          items[0].ask.rule = 'product choice';
+          items[0].ask.why = 'It changes what visitors see.';
+        });
+        if (width < 600) await page.goto(`${hub.url}#inbox/first`);
+        const scope = width < 600 ? page.locator('body') : card(page, 'first');
+        await scope.getByRole('link', {name: 'A customer can pay on one page'}).waitFor({timeout: 10_000});
+        assert.equal(await scope.getByRole('link', {name: 'A customer can pay on one page'}).getAttribute('href'), '#goals/goal:pay');
+        assert.equal(await scope.getByRole('link', {name: 'product choice'}).getAttribute('href'), '#goals/rules/storefront');
+        assert.equal(await page.getByRole('link', {name: 'Open pane'}).count(), 0);
+      },
+      {width},
+    ));
+}
+
 suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
-  const BACK = 'Send it back: the lead decides';
+  const BACK = 'Send it back: pricing-lead decides';
   for (const width of [1200, 390]) {
     test(`answers “Decide this yourself” as no approval, with Undo; other answers mark nothing, at ${width} px`, () =>
       open(
         async (page, hub) => {
           hub.change(items => {
-            items[0].send_back = true;
+            items[0].send_back = 'agent:studio/acme/pricing-lead';
           });
           const show = async (id: string) => {
             if (width < 600) await page.goto(`${hub.url}#inbox/${id}`);
           };
           const scope = (id: string) => (width < 600 ? page.locator('body') : card(page, id));
           await show('first');
-          await scope('first').getByText('Nothing sent yet').waitFor({timeout: 10_000});
-          await scope('first').getByText('Not yours to decide?').waitFor();
+          await scope('first').getByRole('button', {name: BACK}).waitFor();
+          assert.equal(await page.getByText('Not sent yet').count(), 0, 'nothing typed, nothing to warn of');
+          await scope('first').getByRole('textbox').fill('half a thought');
+          await scope('first').getByText('Not sent yet').waitFor();
+          await scope('first').getByRole('textbox').fill('');
           assert.equal(await page.getByRole('checkbox').count(), 0, 'no tick anywhere');
           await settle(page);
           await scope('first').getByRole('button', {name: BACK}).click();
           await arrived(hub.posts, 1);
-          await page.getByText('Sent back: the lead decides.').first().waitFor();
+          await page.getByText('Sent back. pricing-lead decides.').first().waitFor();
           await settle(page);
           await page.getByRole('button', {name: 'Undo'}).first().click();
           // A phone went back to the list with the press.
           await show('first');
           await scope('first').getByRole('button', {name: BACK}).waitFor();
-          await scope('first').getByText('Nothing sent yet').waitFor();
           await settle(page);
           await scope('first').getByRole('button', {name: /Yearly first/}).click();
           await arrived(hub.posts, 3);
@@ -949,7 +972,7 @@ suite('send it back (#2881)', {concurrency: availableParallelism()}, () => {
           assert.deepEqual(answers.map(p => [p.answer, p.approve, p.avoidable]), [['Decide this yourself', false, true], ['Yearly first — the saving is shown next to the price', false, undefined]]);
           // Where the hub does not offer it, there is no button.
           await show('second');
-          await scope('second').getByText('Nothing sent yet').waitFor();
+          await scope('second').getByRole('button', {name: /./}).first().waitFor();
           assert.equal(await scope('second').getByRole('button', {name: BACK}).count(), 0);
         },
         {width},

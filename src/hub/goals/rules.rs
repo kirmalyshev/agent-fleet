@@ -127,6 +127,18 @@ pub(super) fn connected(machine: &Path, project: &str) -> Option<(String, PathBu
     named.next().is_none().then_some(one)
 }
 
+/// The projects, in lower case, whose Rules screen answers: what [`connected`] finds, read once
+/// for a whole answer of the board.
+pub(super) fn connected_projects(machine: &Path) -> std::collections::BTreeSet<String> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for (slug, _) in crate::fleet_config::registered(machine).unwrap_or_default() {
+        let project = crate::state::task_project(&slug).to_lowercase();
+        *counts.entry(project).or_default() += 1;
+    }
+    let ones = counts.into_iter().filter(|(_, n)| *n == 1);
+    ones.map(|(project, _)| project).collect()
+}
+
 /// What `slug`, checked out at `checkout`, merges by, as [`crate::merge::rules::modes`] reads it.
 fn read(machine: &Path, project: &str, slug: &str, checkout: &Path) -> Result<Rules> {
     let modes = crate::merge::rules::modes(slug, checkout, machine)?;

@@ -145,7 +145,7 @@ export function Reword({goal, token, onClose}: {goal: Wording; token: string; on
     onClose();
   };
   return (
-    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={cancel} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={save} /></>}>
+    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={cancel} press={press} label={isProposed ? 'Save and start' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={save} /></>}>
       {newer && <Banner status="warning" title={`New words came while you wrote: version ${newer.version}`} description={`“${newer.text}”${newer.known ? ` Reached when: ${newer.known}` : ''}`} />}
       <TextArea label="What should be true in the end" value={text} onChange={draft => change({draft})} rows={3} maxLength={MAX_CHARS.text} />
       {isFromBefore && typed && <Note>Your words from before, not saved</Note>}
@@ -222,7 +222,7 @@ export function ChangeGoal({goal, projects, token}: {goal: GoalPage; projects: s
   );
 }
 
-export function Accept({goal, token, isQuiet, label = 'Accept'}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean; label?: string}) {
+export function Accept({goal, token, isQuiet, label = 'Yes, start'}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean; label?: string}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (

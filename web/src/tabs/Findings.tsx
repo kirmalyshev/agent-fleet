@@ -1,3 +1,5 @@
+import {useEffect, useRef} from 'react';
+import {Button} from '@astryxdesign/core/Button';
 import {useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -9,7 +11,7 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {Finding} from '../board.ts';
 import {FindingWords} from '../FindingWords.tsx';
-import {findingPlain, findingsSummary, groupFindings, home, matches} from '../findings.ts';
+import {findingPlain, findingsSummary, groupFindings, home, matches, findingKey, reportAddress} from '../findings.ts';
 import {Name} from '../Name.tsx';
 import {Page} from '../Page.tsx';
 import {PlainWords} from '../PlainWords.tsx';
@@ -66,7 +68,11 @@ function Kind({kind, rows}: {kind: string; rows: Finding[]}) {
   );
 }
 
-export function Findings({title, board, filter, onFilter}: TabProps) {
+export function Findings({title, board, filter, onFilter, card}: TabProps) {
+  // #findings/<kind subject>: that finding, marked and in view, once per visit of its address.
+  const asked = card ? decodeURIComponent(card) : null;
+  const marked = useRef<HTMLDivElement>(null);
+  useEffect(() => marked.current?.scrollIntoView({block: 'nearest'}), [asked]);
   const shown = board.findings.filter(f => matches(filter, f.kind, f.subject, f.detail));
   const {you, kinds} = groupFindings(shown);
   return (
@@ -82,8 +88,13 @@ export function Findings({title, board, filter, onFilter}: TabProps) {
       ) : (
         <VStack gap={6}>
           {you.map((finding, index) => (
-            <div key={`${finding.kind} ${finding.subject} ${index}`} data-row="">
-              <Banner status="error" title={finding.detail} description={<FindingWords finding={finding} />} />
+            <div key={`${finding.kind} ${finding.subject} ${index}`} data-row="" {...(findingKey(finding) === asked && {ref: marked, 'data-marked': '', style: {outline: '2px solid var(--color-text-primary)', borderRadius: 'var(--radius-container)'}})}>
+              <Banner
+                status="error"
+                title={finding.detail}
+                description={<FindingWords finding={finding} />}
+                endContent={finding.kind === 'bug' ? <Button label="Report it" variant="secondary" size="sm" href={reportAddress(finding.detail, board)} target="_blank" rel="noreferrer" /> : undefined}
+              />
             </div>
           ))}
           <VStack gap={5}>

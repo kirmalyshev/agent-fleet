@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Board} from '../src/board.ts';
-import {boardWaits, fleetAlarm, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, waitsFor} from '../src/findings.ts';
+import {boardWaits, fleetAlarm, codeParts, findingPlain, findingsSummary, groupFindings, home, matches, reportAddress, waitsFor} from '../src/findings.ts';
 
 const finding = (kind: string, subject = 'x', detail = '') => ({kind, subject, detail});
 
@@ -53,13 +53,16 @@ test('the line under the title', () => {
 const board: Board = {
   state: {
     agents: {a1: {}, lead: {}},
+    roles: {boss: {level: 'lead'}},
     episodes: {
       a1: {program: {cause: 'question', since: '2026-01-01T00:00:00Z', detail: 'y/n?'}},
       gone: {program: {cause: 'question', detail: 'from a retired agent'}},
     },
     asks: {
       carded: {by: 'lead', question: 'on a card'},
-      loose: {by: 'impl', question: 'no card'},
+      loose: {by: 'boss', question: 'no card'},
+      between: {by: 'impl', question: 'another’s', addressee: 'lead'},
+      theirs: {by: 'impl', question: 'another’s too'},
     },
     tasks: {},
     worktrees: {},
@@ -77,11 +80,11 @@ test('the Inbox has no waiting bars, and an ask with its card is no second one',
 });
 
 test('the alarm is one line on what only the person can handle, on every tab but Findings (#2881)', () => {
-  const found = {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
+  const found = {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.', to: '#findings/bug%20x'};
   assert.deepEqual(fleetAlarm([finding('rotate-refused'), finding('bug')], 'inbox'), found);
-  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you:', then: 'A machine runs on its battery at 20% or less.'});
+  assert.deepEqual(fleetAlarm([finding('battery')], 'agents'), {found: 'One finding needs you:', then: 'A machine runs on its battery at 20% or less.', to: '#findings/battery%20x'});
   assert.deepEqual(fleetAlarm([finding('tick')], 'agents')!.then, 'No scheduler completes coordinator tick on the coordinator\'s host, so red or conflicting PRs wake nobody.');
-  assert.deepEqual(fleetAlarm(board.findings, 'inbox'), {found: '4 findings need you.', then: ''});
+  assert.deepEqual(fleetAlarm(board.findings, 'inbox'), {found: '4 things only you can fix', then: '', to: '#findings'});
   assert.equal(fleetAlarm([finding('duplicate')], 'inbox'), null);
   assert.equal(fleetAlarm(board.findings, 'findings'), null);
 });
@@ -102,4 +105,14 @@ test('an implementer’s ask waits for its lead when up, else the root', () => {
   assert.equal(waitsFor(state, 'agent:h/r/lead'), 'you');
   assert.equal(waitsFor(state, 'host:h'), 'you');
   assert.equal(waitsFor({...state, agents: {}}, 'agent:h/r/impl'), 'the coordinator');
+});
+
+test('the public report of a bug names no project, host, path or number (#2881)', () => {
+  const board = {state: {hosts: {bigbox: {}}, agents: {'agent:bigbox/shop/cart-lead': {}}, tasks: {'task:acme/secretshop/7': {}}}} as unknown as Board;
+  const said = reportAddress('task:acme/secretshop/7 is in an impossible state — cart lead on bigbox at /home/me/x, see https://intra.example/run for 42', board);
+  const url = new URL(said);
+  assert.equal(url.origin + url.pathname, 'https://github.com/kirmalyshev/agent-fleet/issues/new');
+  const body = url.searchParams.get('body')!;
+  assert.match(body, /> … is in an impossible state — … on … at … see … for …/);
+  assert.doesNotMatch(body, /acme|secretshop|cart|bigbox|home|intra|42/);
 });

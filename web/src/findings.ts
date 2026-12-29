@@ -157,9 +157,9 @@ export function waitsFor({agents, roles = {}}: Board['state'], by?: string): str
 export type Wait = {who: string; by?: string; since?: string; text: string};
 
 /**
- * The bars above a tab: what waits for a person (an agent stopped on a question; an ask with no
- * Inbox card, since a card already asks it). The Inbox holds only what the operator decides: none
- * there.
+ * The bars above a tab: what waits for the person (#2881). An agent stopped on a prompt in its
+ * terminal, and an ask with no Inbox card that is not between agents; one that is has its card
+ * once the agent it waits on is silent. The Inbox holds only what the operator decides: none there.
  */
 export function boardWaits({state: s, inbox}: Board, tab: string): Wait[] {
   if (tab === 'inbox') return [];
@@ -169,22 +169,44 @@ export function boardWaits({state: s, inbox}: Board, tab: string): Wait[] {
       .filter(([id, stop]) => stop.program?.cause === 'question' && s.agents[id])
       .map(([id, stop]) => ({who: id, since: stop.program!.since, text: stop.program!.detail ?? ''})),
     ...Object.entries(s.asks ?? {})
-      .filter(([id]) => !carded.has(id))
+      .filter(([id, ask]) => !carded.has(id) && !ask.addressee && waitsFor(s, ask.by) === 'you')
       .map(([id, ask]) => ({who: ask.by || id, by: ask.by, since: ask.since, text: codeParts(headingOf(id, ask, s.tasks)).join('')})),
   ].reverse();
 }
 
+/** A finding's own address on the Findings tab. */
+export const findingKey = ({kind, subject}: {kind: string; subject: string}) => `${kind} ${subject}`;
+
 /**
  * The one line on the findings only the person can handle (#2881), in the Inbox and above the
- * other tabs: what was found, then what that asks of them. The Findings tab shows each itself.
+ * other tabs: what was found, what that asks of them, and where "Open" goes. The Findings tab
+ * shows each itself.
  */
-export function fleetAlarm(findings: Finding[], tab: string): {found: string; then: string} | null {
+export function fleetAlarm(findings: Finding[], tab: string): {found: string; then: string; to: string} | null {
   if (tab === 'findings') return null;
   const you = findings.filter(finding => findingPlain(finding.kind).you);
   if (!you.length) return null;
-  if (you.length > 1) return {found: `${you.length} findings need you.`, then: ''};
-  if (you[0]!.kind === 'bug') return {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.'};
+  if (you.length > 1) return {found: `${you.length} things only you can fix`, then: '', to: '#findings'};
+  const to = `#findings/${encodeURIComponent(findingKey(you[0]!))}`;
+  if (you[0]!.kind === 'bug') return {found: 'agent-fleet found a bug in itself.', then: 'Only you can report it.', to};
   const {who, next} = findingPlain(you[0]!.kind);
   const first = next.split(/(?<=\.) |; /)[0]!.replaceAll('`', '').replace(/\.?$/, '.');
-  return {found: 'One finding needs you:', then: who ? first : `${you[0]!.kind}.`};
+  return {found: 'One finding needs you:', then: who ? first : `${you[0]!.kind}.`, to};
+}
+
+/**
+ * The page where the person reports a bug the fleet caught, with its line filled in. They send it
+ * themselves. Public, so only plain words stay: a name, path, address or number is "…", and so is
+ * every word the board knows as a name of a host, project, repository or agent.
+ */
+export function reportAddress(detail: string, {state}: Board): string {
+  const named = [state.hosts, state.agents, state.tasks, state.worktrees].flatMap(map => Object.keys(map ?? {}));
+  const known = new Set(named.flatMap(name => name.toLowerCase().split(/[^a-z0-9]+/)));
+  const line = detail
+    .split(/\s+/)
+    .map(word => (/^[A-Za-z']+[,.;:]?$|^—$/.test(word) && !known.has(word.toLowerCase().replace(/\W+$/, '')) ? word : '…'))
+    .join(' ')
+    .replace(/…( …)+/g, '…');
+  const body = `agent-fleet caught a bug in itself:\n\n> ${line}\n\nNames, paths and numbers are left out ("…").`;
+  return `https://github.com/kirmalyshev/agent-fleet/issues/new?${new URLSearchParams({title: 'A bug agent-fleet caught in itself', body})}`;
 }

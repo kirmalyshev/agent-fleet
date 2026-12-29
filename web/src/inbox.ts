@@ -26,14 +26,14 @@ export type Answered = {answer: string; approve?: boolean; avoidable?: boolean |
 /** The asker is down with nobody in its place (#1415): `to` gets the answer, `finished` its task. */
 export type Gone = {to?: string | null; finished?: boolean};
 /** `holder`: who has the answer now, the asker or the lead or root it was handed on to (#1350). */
-/** `send_back`: the hub offers to send it back to the lead (#2881); absent from an older hub. */
-export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: boolean};
+/** `send_back`: the hub offers to send it back, to who then decides (#2881); `goal` and `rules`
+ *  (the project with a Rules screen) are its links. An older hub sends none of the three. */
+export type Item = {id: string; lead?: Lead | null; ask: Ask; blocks?: boolean; answer?: Answered | null; holder?: string | null; pending?: Pending | null; gone?: Gone | null; send_back?: string | null; goal?: {id: string; text: string} | null; rules?: string | null};
 
-/** The small line under a question: why the operator is the one asked (#1741). */
-export function whyYou({rule, why}: Ask): string {
-  const said = [rule, why].flatMap(s => s?.trim() || []);
-  if (!said.length) return 'Why you: not given';
-  return `Why you: ${said.map((s, i) => (i < said.length - 1 ? s.replace(/[.\s]+$/, '') : s)).join('. ')}`;
+/** Why the operator is asked (#1741): the rule and the sentence, or `null` with neither. */
+export function whyYou({rule, why}: Ask): {rule?: string; why?: string} | null {
+  const said = {rule: rule?.trim() || undefined, why: why?.trim() || undefined};
+  return said.rule || said.why ? said : null;
 }
 
 /** What "Send it back" answers; the hub knows the card by it and tells the asker what to do (#2881). */

@@ -248,7 +248,7 @@ test('red is only for what needs a person, and it says who handles it', async ()
     await open('#tab=findings&token=good', {}, async tab => {
       await tab.getByText('Handled by the coordinator, then you.').waitFor();
       assert.equal(await tab.locator('.astryx-banner[data-status=error]').count(), 1);
-      assert.equal(await tab.locator('.astryx-banner[data-status=warning]').count(), 1);
+      await tab.getByText(/^Waiting for you: /).waitFor();
     });
   } finally {
     serve(BOARD);
@@ -602,4 +602,19 @@ test('a hub that fails or does not answer is not told as a used link', async () 
       await tab.getByText('The hub did not answer.').waitFor();
       assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
     });
+});
+
+test('a finding has an address of its own, and a bug the fleet caught can be reported (#2881)', async () => {
+  serve({...BOARD, findings: [{kind: 'bug', subject: 'host:studio', detail: 'an impossible state'}]});
+  try {
+    await open('#tab=findings&token=good', {}, async tab => {
+      const report = tab.getByRole('link', {name: 'Report it'});
+      assert.match((await report.getAttribute('href'))!, /^https:\/\/github\.com\/kirmalyshev\/agent-fleet\/issues\/new\?/);
+      assert.equal(await tab.locator('[data-marked]').count(), 0);
+      await tab.evaluate(() => void (location.hash = `findings/${encodeURIComponent('bug host:studio')}`));
+      await tab.locator('[data-marked]').waitFor();
+    });
+  } finally {
+    serve(BOARD);
+  }
 });

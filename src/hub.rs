@@ -3430,7 +3430,7 @@ fn board_json(
         .iter()
         .filter_map(|(id, a)| Some((id, crate::state::worktree_of(s, a)?.0)))
         .collect();
-    let inbox = s.inbox();
+    let inbox = hub.inbox_shown(s.inbox());
     let mut projected = s.board_projection(now, all_tasks);
     // The newest event's id is another with every event, and the page never reads it.
     projected.last = None;

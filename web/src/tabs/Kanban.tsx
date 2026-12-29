@@ -183,7 +183,7 @@ function QuestionCard({card, board, fleet, skew, isOpen, pane}: Asked & {card: K
                   )}
                 </>
               )}
-              <WhyYou ask={ask} />
+              <WhyYou item={item ?? {id, ask}} />
               {item && <Link href={`#inbox/${encodeURIComponent(id)}`}>Open in the Inbox</Link>}
             </VStack>
           )}
